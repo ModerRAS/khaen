@@ -1,0 +1,690 @@
+//! 系统级多位置复数频域预算 HF FIR 优化器。
+//!
+//! 与逐 lane 幅度/参考位设计不同，本模块把固定 LF 解之后的整套系统残差
+//! `Y[p,i,k] = LF[p,i,k] + C_HP[k]·H[p,i,k]·W_HF[i,k]` 直接写入统一目标：
+//! 多位置加权 RMS 幅度、参考位复误差与跨位置复方差共同决定每个 HF FIR。
+//! 每个 HF FIR 仍遵守同一抽头长度与共同系统总延迟 D_sys：逐 lane 声明 FIR 主峰
+//! `D_lane = D_sys − 该 lane 支路（C_HP·H）IR 峰`，保护窗
+//! `[0, D_lane-pre_window_samples)` 的系数严格为零。候选回代 `total_response` 并用
+//! `objective_from_total` 复核，只有统一 J 严格下降且所有主峰等于各自 D_lane 才替换。
+//!
+//! 边界：这是固定 LF 解下的系统级 HF 块优化，不是 LF/HF 全局最优证明，
+//! 也不把内部质量门当成 Dirac 合格。
+
+use anyhow::{bail, Result};
+
+use crate::crossover::Crossover;
+use crate::joint::{objective_from_total, Objective};
+use crate::linalg::{Cx, Fft};
+use crate::metrics::reference_position;
+use crate::model::{
+    total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PlantSet, TargetCurve,
+    TotalResponse, Weights,
+};
+
+/// 系统级 HF 优化参数。
+#[derive(Clone, Debug)]
+pub struct SystemHfOptions {
+    /// 最大非线性共轭梯度迭代数（逐 lane）。
+    pub max_iterations: usize,
+    /// 梯度最大分量的收敛门限（归一化目标，内部数值）。
+    pub tolerance: f64,
+    /// 时域系数平方正则权重（相对于归一化统一目标）。
+    pub regularization: f64,
+    /// 超过 `weights.hf_max_gain_db` 时的软约束惩罚权重。
+    pub gain_penalty: f64,
+    /// 各 lane 声明 FIR 主峰之前允许保留的峰前时间窗（48 kHz samples）；更早系数严格为零。
+    pub pre_window_samples: usize,
+}
+
+impl Default for SystemHfOptions {
+    fn default() -> Self {
+        Self {
+            max_iterations: 160,
+            tolerance: 1e-5,
+            regularization: 1e-9,
+            gain_penalty: 8.0,
+            pre_window_samples: 0,
+        }
+    }
+}
+
+/// 系统级 HF 优化结果。
+#[derive(Clone, Debug)]
+pub struct SystemHfOptimization {
+    /// 被接受的 HF FIR（严格改善且主峰锚定时为新解，否则原样回退）。
+    pub solution: HfSolution,
+    /// 返回 HF 回代后的完整系统响应。
+    pub total: TotalResponse,
+    /// 返回 HF 的统一目标。
+    pub objective: Objective,
+    /// 逐 lane 声明的 HF FIR 主峰 index（`D − 支路 IR 峰`）。
+    pub lane_anchors: Vec<usize>,
+    /// 初始 HF 的统一目标。
+    pub before: Objective,
+    /// 返回 HF 相对初始是否严格改善。
+    pub improved: bool,
+    /// 各 HF lane 实际迭代数。
+    pub lane_iterations: Vec<usize>,
+    /// 各 HF lane 是否达到梯度门限。
+    pub lane_converged: Vec<bool>,
+    /// 候选解（接受前）的统一目标，用于判断未接受时距基线多远。
+    pub candidate_objective: Option<Objective>,
+    /// 候选解（接受前）的各 HF FIR 实际主峰 index。
+    pub candidate_peak_indices: Vec<usize>,
+    /// 候选解的所有 HF lane 主峰是否都精确等于各自声明 `lane_anchors[i]`。
+    pub candidate_anchored: bool,
+    /// 返回 HF FIR 在整个设计网格上的最大幅度增益（dB）。
+    pub max_gain_db: f64,
+}
+
+struct LaneProblem<'a> {
+    fft: &'a Fft,
+    nfft: usize,
+    taps: usize,
+    support_start: usize,
+    freqs: &'a [f64],
+    lf: Vec<Vec<Cx>>,
+    a: Vec<Vec<Cx>>,
+    pw: &'a [f64],
+    target: &'a [Cx],
+    w: &'a [f64],
+    ws: &'a [f64],
+    mu: f64,
+    inv_norm: f64,
+    regularization: f64,
+    gain_penalty: f64,
+    cap: f64,
+    cap_band: (f64, f64),
+    refp: usize,
+}
+
+impl LaneProblem<'_> {
+    fn evaluate(&self, x: &[f64], need_grad: bool) -> (f64, Vec<f64>) {
+        let f = self.fft.rfft(x);
+        let bins = f.len();
+        let np = self.pw.len();
+        let mut cost = 0.0f64;
+        let mut d = if need_grad {
+            vec![Cx::new(0.0, 0.0); bins]
+        } else {
+            Vec::new()
+        };
+        let mut y = vec![Cx::new(0.0, 0.0); np];
+        for k in 0..bins {
+            let wk = self.w[k];
+            let wsk = self.ws[k];
+            let in_cap = self.freqs[k] >= self.cap_band.0 && self.freqs[k] <= self.cap_band.1;
+            let fk = f[k];
+            let gain_excess = if in_cap {
+                let mag = fk.norm();
+                if mag > self.cap {
+                    mag / self.cap - 1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            if wk == 0.0 && wsk == 0.0 && gain_excess == 0.0 {
+                continue;
+            }
+            for p in 0..np {
+                y[p] = self.lf[p][k] + self.a[p][k] * fk;
+            }
+            let mut mean = Cx::new(0.0, 0.0);
+            let mut mean_a = Cx::new(0.0, 0.0);
+            let mut pw_sum = 0.0f64;
+            for p in 0..np {
+                mean += y[p] * self.pw[p];
+                mean_a += self.a[p][k] * self.pw[p];
+                pw_sum += self.pw[p] * y[p].norm_sqr();
+            }
+            let dm = pw_sum.sqrt() - self.target[k].norm();
+            let e_ref = y[self.refp] - self.target[k];
+            let mut sp = 0.0f64;
+            for p in 0..np {
+                sp += self.pw[p] * (y[p] - mean).norm_sqr();
+            }
+            cost += (wk * (dm * dm + e_ref.norm_sqr()) + self.mu * wsk * sp) * self.inv_norm;
+            if need_grad {
+                let mut dk = Cx::new(0.0, 0.0);
+                if wk != 0.0 {
+                    dk += e_ref.conj() * self.a[self.refp][k] * wk;
+                    let rms = pw_sum.sqrt();
+                    if rms > 1e-30 {
+                        let mut s_amp = Cx::new(0.0, 0.0);
+                        for p in 0..np {
+                            s_amp += y[p].conj() * self.a[p][k] * self.pw[p];
+                        }
+                        dk += s_amp * (wk * dm / rms);
+                    }
+                }
+                if wsk != 0.0 && self.mu != 0.0 {
+                    let mut s_amp = Cx::new(0.0, 0.0);
+                    for p in 0..np {
+                        s_amp += y[p].conj() * self.a[p][k] * self.pw[p];
+                    }
+                    dk += (s_amp - mean.conj() * mean_a) * (wsk * self.mu);
+                }
+                d[k] += dk * self.inv_norm;
+            }
+            if gain_excess > 0.0 {
+                cost += self.gain_penalty * gain_excess * gain_excess;
+                if need_grad {
+                    let mag = fk.norm();
+                    d[k] += fk.conj() * (self.gain_penalty * gain_excess / (self.cap * mag));
+                }
+            }
+        }
+        let x_sq: f64 = x.iter().map(|v| v * v).sum();
+        cost += self.regularization * x_sq;
+        if !need_grad {
+            return (cost, Vec::new());
+        }
+        let mut full = vec![Cx::new(0.0, 0.0); self.nfft];
+        full[..bins].copy_from_slice(&d);
+        self.fft.forward(&mut full);
+        let mut g = vec![0.0f64; self.taps];
+        for t in 0..self.taps {
+            if t >= self.support_start {
+                g[t] = 2.0 * full[t].re + 2.0 * self.regularization * x[t];
+            }
+        }
+        (cost, g)
+    }
+}
+
+/// 投影到声明主峰约束：保留 `w[D]` 的符号，且 `|w[t]| <= |w[D]|`（所有 `t != D`）。
+/// 主峰系数允许为负（混合相位常见）；配合线搜索可保持 D 是主峰。
+fn project_anchor(x: &mut [f64], anchor: usize) {
+    if anchor >= x.len() {
+        return;
+    }
+    let max_other = x
+        .iter()
+        .enumerate()
+        .filter(|(t, _)| *t != anchor)
+        .map(|(_, v)| v.abs())
+        .fold(0.0f64, f64::max);
+    let old = x[anchor];
+    let sign = if old.is_finite() && old < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let lim = old.abs().max(if max_other.is_finite() {
+        max_other * (1.0 + 1e-9)
+    } else {
+        0.0
+    });
+    x[anchor] = sign * lim;
+    for (t, v) in x.iter_mut().enumerate() {
+        if t != anchor && v.abs() > lim {
+            *v = lim.copysign(*v);
+        }
+    }
+}
+
+fn fir_peak_index(fir: &[f64]) -> usize {
+    fir.iter()
+        .enumerate()
+        .fold((0usize, -1.0f64), |(bi, bv), (t, v)| {
+            let av = v.abs();
+            if av > bv {
+                (t, av)
+            } else {
+                (bi, bv)
+            }
+        })
+        .0
+}
+
+/// 固定 LF 解，以完整系统复数/幅度/空间统一目标重新求解所有 HF FIR。
+///
+/// 输入 `initial_hf` 必须为 FIR 解；`cfg.hf_taps` 定义返回 FIR 长度。每条 HF lane 的声明
+/// FIR 主峰 = 共同系统目标延迟 − 该 lane 支路（`C_HP·H`）IR 峰。只有新解的统一 `j_total`
+/// 严格更低**且**全部候选 FIR 主峰精确等于各自声明主峰才接受；
+/// 否则返回初始 HF 与原目标，`improved=false`。
+pub fn optimize_hf_system_response(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    weights: &Weights,
+    lf: &LfSolution,
+    initial_hf: &HfSolution,
+    options: &SystemHfOptions,
+) -> Result<SystemHfOptimization> {
+    plants.validate(cfg)?;
+    if initial_hf.mode != HfMode::Fir {
+        bail!("系统级 HF 优化只接受 FIR 初始解");
+    }
+    if options.max_iterations == 0 {
+        bail!("max_iterations 必须 > 0");
+    }
+    if !options.tolerance.is_finite() || options.tolerance <= 0.0 {
+        bail!("tolerance 必须为有限正数");
+    }
+    if !options.regularization.is_finite() || options.regularization < 0.0 {
+        bail!("regularization 必须为有限非负数");
+    }
+    if !options.gain_penalty.is_finite() || options.gain_penalty < 0.0 {
+        bail!("gain_penalty 必须为有限非负数");
+    }
+    let taps = cfg.hf_taps;
+    let d = cfg.target_delay;
+    if d >= taps {
+        bail!("声明主峰 target_delay={d} 必须落在 HF FIR 长度 {taps} 内");
+    }
+    let n_hf = plants.n_hf_speakers;
+    if initial_hf.fir.len() < n_hf {
+        bail!(
+            "初始 HF FIR 只有 {} lane，少于 n_hf_speakers={n_hf}",
+            initial_hf.fir.len()
+        );
+    }
+    if initial_hf.fir.iter().any(|v| v.len() > cfg.nfft) {
+        bail!("初始 HF FIR 长度超过 nfft={}", cfg.nfft);
+    }
+    let fft = Fft::new(cfg.nfft);
+    let refp = reference_position(plants);
+    let (_, c_hp_bins) = xover.responses(&cfg.freqs());
+    let mut lane_anchors = Vec::with_capacity(n_hf);
+    for i in 0..n_hf {
+        let branch: Vec<Cx> = (0..cfg.bins())
+            .map(|k| c_hp_bins[k] * plants.positions[refp].h[i][k])
+            .collect();
+        let ir = fft.irfft(&branch);
+        let branch_peak = fir_peak_index(&ir);
+        let Some(anchor) = d.checked_sub(branch_peak) else {
+            bail!("HF lane {i} 支路 IR 峰 {branch_peak} 晚于共同总延迟 D={d}，无法用因果 FIR 对齐");
+        };
+        lane_anchors.push(anchor);
+    }
+    let base_total = total_response(plants, lf, initial_hf, xover, cfg)?;
+    let before = objective_from_total(plants, cfg, target, weights, &base_total);
+    let freqs = cfg.freqs();
+    let bins = freqs.len();
+    let n_p = plants.n_positions();
+    let pw = plants.position_weights();
+    let t_all = target.complex(cfg);
+    // 与 `objective_from_total` 的分母保持一致：含全部输入（含只走 LF 的低音炮）的目标功率。
+    let mut norm = 0.0f64;
+    for k in 0..bins {
+        let w = weights.joint_freq[k];
+        let t_pow = t_all[k].norm_sqr();
+        norm += w * (n_hf as f64 * t_pow);
+        for _ in n_hf..plants.n_inputs {
+            norm += w * t_pow * base_total.c_lp[k].norm_sqr();
+        }
+    }
+    let inv_norm = 1.0 / norm.max(1e-30);
+    let cap = 10f64.powf(weights.hf_max_gain_db / 20.0);
+    // 先把初始 FIR 的主峰平移到声明 D，保持波形形状作为可行热启动；避免从零/双峰
+    // 开始导致非凸主峰约束把统一目标推到很远。
+    let mut candidate_fir: Vec<Vec<f64>> = (0..n_hf)
+        .map(|i| {
+            let anchor = lane_anchors[i];
+            let src: Vec<f64> = initial_hf.fir[i].iter().take(taps).copied().collect();
+            let old_peak = fir_peak_index(&src);
+            let mut x = vec![0.0; taps];
+            for t in 0..taps {
+                let src_t = t as isize + old_peak as isize - anchor as isize;
+                if src_t >= 0 && (src_t as usize) < src.len() {
+                    x[t] = src[src_t as usize];
+                }
+            }
+            let start = anchor.saturating_sub(options.pre_window_samples).min(taps);
+            for v in x.iter_mut().take(start) {
+                *v = 0.0;
+            }
+            project_anchor(&mut x, anchor);
+            x
+        })
+        .collect();
+    let mut lane_iterations = vec![0usize; n_hf];
+    let mut lane_converged = vec![false; n_hf];
+    let mut finite = true;
+    for i in 0..n_hf {
+        let anchor = lane_anchors[i];
+        let support_start = anchor.saturating_sub(options.pre_window_samples).min(taps);
+        let mut lf_lane = vec![vec![Cx::new(0.0, 0.0); bins]; n_p];
+        let mut a_lane = vec![vec![Cx::new(0.0, 0.0); bins]; n_p];
+        for p in 0..n_p {
+            for k in 0..bins {
+                lf_lane[p][k] = base_total.lf[p][i][k];
+                a_lane[p][k] = base_total.c_hp[k] * plants.positions[p].h[i][k];
+            }
+        }
+        let problem = LaneProblem {
+            fft: &fft,
+            nfft: cfg.nfft,
+            taps,
+            support_start,
+            freqs: &freqs,
+            lf: lf_lane,
+            a: a_lane,
+            pw: &pw,
+            target: &t_all,
+            w: &weights.joint_freq,
+            ws: &weights.joint_spatial_freq,
+            mu: weights.joint_spatial_weight,
+            inv_norm,
+            regularization: options.regularization,
+            gain_penalty: options.gain_penalty,
+            cap,
+            cap_band: weights.hf_cap_band,
+            refp,
+        };
+        let mut x = candidate_fir[i].clone();
+        let (mut cost, mut g) = problem.evaluate(&x, true);
+        if !cost.is_finite() || g.iter().any(|v| !v.is_finite()) {
+            finite = false;
+            break;
+        }
+        let mut direction = vec![0.0; taps];
+        for t in 0..taps {
+            direction[t] = if t >= support_start { -g[t] } else { 0.0 };
+        }
+        let mut alpha = 1.0f64;
+        let mut iter = 0usize;
+        let mut converged = false;
+        while iter < options.max_iterations {
+            let gmax = g.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if gmax <= options.tolerance {
+                converged = true;
+                break;
+            }
+            let mut gd = 0.0f64;
+            for t in 0..taps {
+                gd += g[t] * direction[t];
+            }
+            if !gd.is_finite() || gd >= 0.0 {
+                for t in 0..taps {
+                    direction[t] = if t >= support_start { -g[t] } else { 0.0 };
+                }
+                gd = -g.iter().map(|v| v * v).sum::<f64>();
+                alpha = 1.0;
+            }
+            let mut accepted = false;
+            let mut x_new = vec![0.0f64; taps];
+            for _ in 0..36 {
+                for t in 0..taps {
+                    x_new[t] = if t >= support_start {
+                        x[t] + alpha * direction[t]
+                    } else {
+                        0.0
+                    };
+                }
+                project_anchor(&mut x_new, anchor);
+                let (trial_cost, _) = problem.evaluate(&x_new, false);
+                if trial_cost.is_finite() && trial_cost <= cost + 1e-4 * alpha * gd {
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+            x = x_new;
+            let g2_old: f64 = g.iter().map(|v| v * v).sum();
+            let (new_cost, new_g) = problem.evaluate(&x, true);
+            cost = new_cost;
+            g = new_g;
+            if g.iter().any(|v| !v.is_finite()) {
+                finite = false;
+                break;
+            }
+            let g2: f64 = g.iter().map(|v| v * v).sum();
+            let beta = if g2_old > 1e-30 {
+                (g2 / g2_old).max(0.0)
+            } else {
+                0.0
+            };
+            for t in 0..taps {
+                direction[t] = if t >= support_start {
+                    -g[t] + beta * direction[t]
+                } else {
+                    0.0
+                };
+            }
+            alpha = (alpha * 1.5).min(1.0);
+            iter += 1;
+        }
+        if !finite {
+            break;
+        }
+        candidate_fir[i] = x;
+        lane_iterations[i] = iter;
+        lane_converged[i] = converged;
+    }
+    let candidate_hf = HfSolution {
+        mode: HfMode::Fir,
+        phase: initial_hf.phase,
+        fir: candidate_fir,
+        peq: initial_hf.peq.clone(),
+    };
+    let candidate_total = if finite {
+        Some(total_response(plants, lf, &candidate_hf, xover, cfg)?)
+    } else {
+        None
+    };
+    let candidate_obj = candidate_total
+        .as_ref()
+        .map(|t| objective_from_total(plants, cfg, target, weights, t));
+    let candidate_peak_indices: Vec<usize> =
+        candidate_hf.fir.iter().map(|f| fir_peak_index(f)).collect();
+    let candidate_anchored = candidate_peak_indices
+        .iter()
+        .zip(lane_anchors.iter())
+        .all(|(idx, anchor)| idx == anchor);
+    let improved = finite
+        && candidate_anchored
+        && candidate_obj.as_ref().is_some_and(|o| {
+            o.j_total.is_finite()
+                && before.j_total.is_finite()
+                && o.j_total < before.j_total - 1e-12
+        });
+    let (solution, total, objective) = if improved {
+        (
+            candidate_hf,
+            candidate_total.expect("improved candidate has total"),
+            candidate_obj
+                .clone()
+                .expect("improved candidate has objective"),
+        )
+    } else {
+        (initial_hf.clone(), base_total, before.clone())
+    };
+    let mut max_mag = 0.0f64;
+    for fir in solution.fir.iter().take(n_hf) {
+        for k in fft.rfft(fir) {
+            max_mag = max_mag.max(k.norm());
+        }
+    }
+    Ok(SystemHfOptimization {
+        solution,
+        total,
+        objective,
+        lane_anchors,
+        before,
+        improved,
+        lane_iterations,
+        lane_converged,
+        candidate_objective: candidate_obj,
+        candidate_peak_indices,
+        candidate_anchored,
+        max_gain_db: 20.0 * max_mag.max(1e-30).log10(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crossover::Crossover;
+    use crate::linalg::Cx;
+    use crate::model::{
+        DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet, PositionPlant,
+        TargetCurve, Weights,
+    };
+
+    fn flat_cfg(
+        n_hf: usize,
+        n_pos: usize,
+    ) -> (DualRateConfig, PlantSet, Crossover, TargetCurve, Weights) {
+        let cfg = DualRateConfig {
+            nfft: 512,
+            lf_factor: 16,
+            lf_taps: 16,
+            hf_taps: 160,
+            target_delay: 32,
+            fc_hz: 200.0,
+            ..DualRateConfig::default()
+        };
+        let freqs = cfg.freqs();
+        let positions = (0..n_pos)
+            .map(|p| PositionPlant {
+                name: format!("pos-{p}"),
+                weight: 1.0,
+                h: vec![vec![Cx::new(1.0, 0.0); freqs.len()]; n_hf],
+            })
+            .collect();
+        let plants = PlantSet {
+            positions,
+            n_speakers: n_hf,
+            n_inputs: n_hf,
+            n_hf_speakers: n_hf,
+            freqs: cfg.freqs(),
+            fs: cfg.fs,
+        };
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let target = TargetCurve::flat(&cfg.freqs(), 0.0, cfg.target_delay);
+        let weights = Weights::default_for(&cfg);
+        (cfg, plants, xover, target, weights)
+    }
+
+    fn zero_lf(cfg: &DualRateConfig, n_hf: usize) -> LfSolution {
+        LfSolution {
+            taps: cfg.lf_taps,
+            filters: vec![vec![vec![0.0; cfg.lf_taps]; n_hf]; n_hf],
+        }
+    }
+
+    fn delayed_hf(cfg: &DualRateConfig, n_hf: usize, amp: f64) -> HfSolution {
+        let mut fir = vec![vec![0.0; cfg.hf_taps]; n_hf];
+        for lane in 0..n_hf {
+            fir[lane][cfg.target_delay] = amp;
+        }
+        HfSolution {
+            mode: HfMode::Fir,
+            phase: PhaseMode::Mixed,
+            fir,
+            peq: vec![Vec::new(); n_hf],
+        }
+    }
+
+    #[test]
+    fn system_hf_optimizer_lowers_unified_objective_on_multiposition_case() {
+        let (cfg, plants, xover, target, weights) = flat_cfg(1, 2);
+        let lf = zero_lf(&cfg, 1);
+        let initial = delayed_hf(&cfg, 1, 0.5);
+        let options = SystemHfOptions {
+            max_iterations: 240,
+            tolerance: 1e-10,
+            regularization: 1e-12,
+            gain_penalty: 20.0,
+            pre_window_samples: 0,
+        };
+        let out = optimize_hf_system_response(
+            &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
+        )
+        .unwrap();
+        assert!(out.candidate_anchored, "主峰必须锁在声明 D");
+        assert_eq!(out.candidate_peak_indices, out.lane_anchors);
+        assert!(
+            out.improved,
+            "系统级优化应降低统一目标：before={:?} after={:?}",
+            out.before.j_total, out.objective.j_total
+        );
+        assert!(out.objective.j_total < out.before.j_total);
+        assert!(out.candidate_anchored);
+        let peak_lane = out
+            .solution
+            .fir
+            .iter()
+            .map(|f| {
+                f.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .unwrap()
+                    .0
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(peak_lane, out.lane_anchors);
+    }
+
+    #[test]
+    fn system_hf_optimizer_enforces_declared_pre_window_support() {
+        let (cfg, plants, xover, target, weights) = flat_cfg(1, 1);
+        let lf = zero_lf(&cfg, 1);
+        let initial = delayed_hf(&cfg, 1, 0.5);
+        let pre = 12usize;
+        let options = SystemHfOptions {
+            max_iterations: 120,
+            tolerance: 1e-10,
+            regularization: 1e-12,
+            gain_penalty: 20.0,
+            pre_window_samples: pre,
+        };
+        let out = optimize_hf_system_response(
+            &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
+        )
+        .unwrap();
+        if out.improved {
+            let start = out.lane_anchors[0] - pre;
+            assert!(out.solution.fir[0][..start].iter().all(|v| *v == 0.0));
+        }
+        assert!(out.candidate_anchored);
+    }
+
+    #[test]
+    fn system_hf_optimizer_rejects_unsupported_inputs() {
+        let (cfg, plants, xover, target, weights) = flat_cfg(1, 1);
+        let lf = zero_lf(&cfg, 1);
+        let initial = delayed_hf(&cfg, 1, 0.5);
+        let mut bad = SystemHfOptions::default();
+        bad.max_iterations = 0;
+        assert!(optimize_hf_system_response(
+            &plants, &cfg, &xover, &target, &weights, &lf, &initial, &bad
+        )
+        .is_err());
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.target_delay = bad_cfg.hf_taps;
+        assert!(optimize_hf_system_response(
+            &plants,
+            &bad_cfg,
+            &xover,
+            &target,
+            &weights,
+            &lf,
+            &initial,
+            &SystemHfOptions::default()
+        )
+        .is_err());
+        let mut bad_initial = initial.clone();
+        bad_initial.mode = HfMode::Peq;
+        assert!(optimize_hf_system_response(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &lf,
+            &bad_initial,
+            &SystemHfOptions::default()
+        )
+        .is_err());
+    }
+}
