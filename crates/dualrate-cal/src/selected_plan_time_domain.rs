@@ -1,0 +1,355 @@
+//! 被选预算解的参考位时域导出闸门（内部保守线，不是 Dirac 认证）。
+//!
+//! 用实际 `RationalResampler`、LR4、有限 LF/HF FIR 与 plant IR 卷积模拟参考位，
+//! 要求每个 HF 内容输入的完整时域主峰落在声明总延迟加重采样侧延迟上，且主峰前
+//! 一个配置时间窗（默认 48 kHz 下 96 samples=2 ms）的幅度/能量不超过内部线。
+//! 这里只做离线校验，不写设备、不把任何研究原型当成可执行方案。
+use anyhow::{bail, ensure, Context, Result};
+use khaen_core::kernels::resample::RationalResampler;
+use serde::Serialize;
+
+use crate::crossover::Crossover;
+use crate::linalg::{Cx, Fft};
+use crate::metrics::reference_position;
+use crate::model::{DualRateConfig, HfSolution, LfSolution, PlantSet};
+
+/// 默认内部线：峰前最大瞬时幅度相对总峰不得超过 −40 dB。
+pub const INTERNAL_PRE_PEAK_LIMIT_DB: f64 = -40.0;
+/// 默认内部线：峰前窗外能量相对整个输出响应能量不得超过 −40 dB。
+pub const INTERNAL_PRE_ENERGY_LIMIT_DB: f64 = -40.0;
+/// 默认激励长度（单点脉冲样本数）；覆盖所选滤波器/plant 尾长。
+pub const DEFAULT_TIME_DOMAIN_IMPULSE_SAMPLES: usize = 1usize << 15;
+
+/// 时域导出闸门选项。阈值只是项目内部保守量化，不是 Dirac 标准。
+#[derive(Clone, Debug)]
+pub struct TimeDomainGateOptions {
+    /// 单位脉冲输入长度（48 kHz 样本）。
+    pub impulse_samples: usize,
+    /// 主峰之前排除在“窗外”之外的保护窗宽（48 kHz 样本）。
+    pub pre_window_samples: usize,
+    /// 峰前窗外最大瞬时幅度/总峰幅度上限（dB）。
+    pub max_pre_peak_db: f64,
+    /// 峰前窗外能量/全输出能量上限（dB）。
+    pub max_pre_energy_db: f64,
+}
+
+impl Default for TimeDomainGateOptions {
+    fn default() -> Self {
+        Self {
+            impulse_samples: DEFAULT_TIME_DOMAIN_IMPULSE_SAMPLES,
+            pre_window_samples: 96,
+            max_pre_peak_db: INTERNAL_PRE_PEAK_LIMIT_DB,
+            max_pre_energy_db: INTERNAL_PRE_ENERGY_LIMIT_DB,
+        }
+    }
+}
+
+impl TimeDomainGateOptions {
+    /// 按配置采样率取 2 ms 峰前窗（48 kHz 为 96 samples），其余用默认内部线。
+    pub fn for_config(cfg: &DualRateConfig) -> Self {
+        let window = ((0.002 * cfg.fs).round() as usize).max(1);
+        Self {
+            pre_window_samples: window,
+            ..Self::default()
+        }
+    }
+}
+
+/// 单个参考位输入声道的时域核对结果。
+#[derive(Clone, Debug, Serialize)]
+pub struct TimeDomainChannelReport {
+    /// 内容输入索引（也是对应 HF 扬声器索引）。
+    pub input: usize,
+    /// 完整输出样本数。
+    pub output_samples: usize,
+    /// 完整输出（LF+HF）主峰样本 index。
+    pub total_peak_sample: usize,
+    /// 仅 LF 支路主峰样本 index（诊断）。
+    pub lf_only_peak_sample: usize,
+    /// 仅 HF 支路主峰样本 index（诊断）。
+    pub hf_only_peak_sample: usize,
+    /// 声明的完整输出主峰 index。
+    pub expected_peak_sample: usize,
+    /// 主峰窗外最大瞬时幅度相对总峰（dB）。
+    pub pre_peak_db: f64,
+    /// 主峰窗外能量相对全输出能量（dB）。
+    pub pre_energy_db: f64,
+}
+
+/// 参考位时域核对汇总。
+#[derive(Clone, Debug, Serialize)]
+pub struct TimeDomainGateReport {
+    /// 被核对的位置 index。
+    pub reference_position: usize,
+    /// 输出主峰声明值（候选 D_sys + 重采样侧延迟）。
+    pub expected_peak_sample: usize,
+    /// 重采样器引入并须计入数字预算的侧延迟（48 kHz samples）。
+    pub resampler_side_delay_samples: usize,
+    /// 排除在“窗外”之外的峰前 2 ms 窗宽。
+    pub pre_window_samples: usize,
+    /// 各输入声道最差（最大）峰前瞬时幅度 dB。
+    pub max_pre_peak_db: f64,
+    /// 各输入声道最差（最大）峰前能量 dB。
+    pub max_pre_energy_db: f64,
+    /// 所用内部上限（dB），明确非 Dirac 认证。
+    pub limit_pre_peak_db: f64,
+    /// 所用内部上限（dB）。
+    pub limit_pre_energy_db: f64,
+    /// 逐输入声道明细。
+    pub channels: Vec<TimeDomainChannelReport>,
+}
+
+fn down(x: &[f64], factor: usize, taps: usize, cutoff: f64) -> Result<Vec<f64>> {
+    let xf: Vec<f32> = x.iter().map(|v| *v as f32).collect();
+    let mut r =
+        RationalResampler::new(factor as u32, 1, taps, cutoff).context("构建降采样器失败")?;
+    let n = r.output_len_for(xf.len());
+    let mut out = vec![0.0f32; n];
+    let got = r.process(&xf, &mut out);
+    out.truncate(got);
+    Ok(out.iter().map(|v| *v as f64).collect())
+}
+
+fn up(x: &[f64], factor: usize, taps: usize, cutoff: f64) -> Result<Vec<f64>> {
+    let xf: Vec<f32> = x.iter().map(|v| *v as f32).collect();
+    let mut r =
+        RationalResampler::new(1, factor as u32, taps, cutoff).context("构建升采样器失败")?;
+    let n = r.output_len_for(xf.len());
+    let mut out = vec![0.0f32; n];
+    let got = r.process(&xf, &mut out);
+    out.truncate(got);
+    Ok(out.iter().map(|v| *v as f64).collect())
+}
+
+fn fft_conv(a: &[f64], b: &[f64]) -> Vec<f64> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let need = a.len() + b.len().saturating_sub(1);
+    let mut n = 1usize;
+    while n < need {
+        n <<= 1;
+    }
+    let fft = Fft::new(n);
+    let mut ab = vec![Cx::new(0.0, 0.0); n];
+    let mut bb = vec![Cx::new(0.0, 0.0); n];
+    for (i, v) in a.iter().enumerate() {
+        ab[i].re = *v;
+    }
+    for (i, v) in b.iter().enumerate() {
+        bb[i].re = *v;
+    }
+    fft.forward(&mut ab);
+    fft.forward(&mut bb);
+    for i in 0..n {
+        ab[i] *= bb[i];
+    }
+    fft.inverse(&mut ab);
+    ab.into_iter().map(|v| v.re).collect()
+}
+
+fn add_into(dst: &mut Vec<f64>, src: &[f64]) {
+    if dst.len() < src.len() {
+        dst.resize(src.len(), 0.0);
+    }
+    for (i, v) in src.iter().enumerate() {
+        dst[i] += *v;
+    }
+}
+
+fn simulate(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    plants: &PlantSet,
+    lf: &LfSolution,
+    hf: &HfSolution,
+    reference: usize,
+    input: usize,
+    impulse_samples: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let factor = cfg.lf_factor;
+    let taps = cfg.resampler_taps_per_phase;
+    let cutoff = cfg.resampler_cutoff_norm;
+    let mut x = vec![0.0f64; impulse_samples];
+    x[0] = 1.0;
+    let lp = xover.process(&x, false);
+    let low = down(&lp, factor, taps, cutoff)?;
+    let mut lf_out: Vec<f64> = Vec::new();
+    for s in 0..plants.n_speakers {
+        let w_low = fft_conv(&low, &lf.filters[s][input]);
+        let u = up(&w_low, factor, taps, cutoff)?;
+        let h_ir = Fft::new(cfg.nfft).irfft(&plants.positions[reference].h[s]);
+        let y = fft_conv(&u, &h_ir);
+        add_into(&mut lf_out, &y);
+    }
+    let hf_sig = fft_conv(&hf.fir[input], &x);
+    let hp = xover.process(&hf_sig, true);
+    let side = taps * factor - 1;
+    let mut delayed = vec![0.0f64; side];
+    delayed.extend(hp);
+    let h_ir_i = Fft::new(cfg.nfft).irfft(&plants.positions[reference].h[input]);
+    let hf_out = fft_conv(&delayed, &h_ir_i);
+    let mut total = lf_out.clone();
+    add_into(&mut total, &hf_out);
+    Ok((total, lf_out, hf_out))
+}
+
+fn peak_index(y: &[f64]) -> usize {
+    y.iter()
+        .enumerate()
+        .max_by(|a, b| {
+            a.1.abs()
+                .partial_cmp(&b.1.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn waveform_metrics(
+    y: &[f64],
+    expected_peak: usize,
+    pre_window: usize,
+) -> Result<(usize, f64, f64)> {
+    ensure!(!y.is_empty(), "时域输出为空");
+    ensure!(y.iter().all(|v| v.is_finite()), "时域输出含非有限值");
+    let peak = peak_index(y);
+    let peak_mag = y[peak].abs();
+    ensure!(peak_mag > 1e-300, "时域输出总峰为零，无法核对声明延迟");
+    let cut = peak.saturating_sub(pre_window);
+    let max_pre = y[..cut].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let pre_energy: f64 = y[..cut].iter().map(|v| v * v).sum();
+    let total_energy: f64 = y.iter().map(|v| v * v).sum();
+    let pre_peak_db = if max_pre > 0.0 {
+        (20.0 * (max_pre / peak_mag).log10()).max(-300.0)
+    } else {
+        -300.0
+    };
+    let pre_energy_db = if pre_energy > 0.0 {
+        (10.0 * (pre_energy / total_energy.max(1e-300)).log10()).max(-300.0)
+    } else {
+        -300.0
+    };
+    let _ = expected_peak;
+    Ok((peak, pre_peak_db, pre_energy_db))
+}
+
+/// 对参考位实际多速率时域链做内部导出核对。
+///
+/// 该函数假定 `h` 是已按时间原点对齐的 plant 复频响（单位脉冲卷积后的直达主峰在
+/// 原点）；若实测 IR 带传播/对齐偏移，应先把参考直达峰对齐后再调用。
+pub fn verify_selected_plan_time_domain(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    hf: &HfSolution,
+    options: &TimeDomainGateOptions,
+) -> Result<TimeDomainGateReport> {
+    plants.validate(cfg)?;
+    if options.impulse_samples == 0 || options.impulse_samples > (1usize << 20) {
+        bail!("impulse_samples 必须落在 1..=1048576");
+    }
+    if !options.max_pre_peak_db.is_finite() || !options.max_pre_energy_db.is_finite() {
+        bail!("时域内部阈值必须有限");
+    }
+    let n_s = plants.n_speakers;
+    let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
+    if lf.filters.len() != n_s || lf.filters.iter().any(|r| r.len() != n_i) {
+        bail!("LF 解维度与 plant 不符");
+    }
+    if hf.fir.len() != n_hf || hf.fir.iter().any(|r| r.is_empty()) {
+        bail!("HF FIR 路数/长度与声明的 n_hf_speakers 不符");
+    }
+    if cfg.resampler_taps_per_phase == 0 || cfg.lf_factor == 0 {
+        bail!("重采样器抽头数和降采样倍数必须 > 0");
+    }
+    let side = cfg.resampler_taps_per_phase * cfg.lf_factor - 1;
+    let expected = cfg.target_delay.saturating_add(side);
+    let reference = reference_position(plants);
+    let mut channels = Vec::with_capacity(n_hf);
+    let mut max_pre_peak = f64::NEG_INFINITY;
+    let mut max_pre_energy = f64::NEG_INFINITY;
+    for input in 0..n_hf {
+        let (total, lf_only, hf_only) = simulate(
+            cfg,
+            xover,
+            plants,
+            lf,
+            hf,
+            reference,
+            input,
+            options.impulse_samples,
+        )
+        .with_context(|| format!("模拟参考位输入 {input} 失败"))?;
+        let (peak, pre_peak_db, pre_energy_db) =
+            waveform_metrics(&total, expected, options.pre_window_samples)?;
+        ensure!(
+            peak == expected,
+            "输入 {input}: 完整时域主峰 {peak} != 声明总峰 {expected}（D_sys {} + 重采样侧延迟 {side}）",
+            cfg.target_delay
+        );
+        ensure!(
+            pre_peak_db <= options.max_pre_peak_db,
+            "输入 {input}: 峰前窗外最大幅度 {pre_peak_db:.3} dB > 内部线 {:.3} dB",
+            options.max_pre_peak_db
+        );
+        ensure!(
+            pre_energy_db <= options.max_pre_energy_db,
+            "输入 {input}: 峰前窗外能量 {pre_energy_db:.3} dB > 内部线 {:.3} dB",
+            options.max_pre_energy_db
+        );
+        max_pre_peak = max_pre_peak.max(pre_peak_db);
+        max_pre_energy = max_pre_energy.max(pre_energy_db);
+        channels.push(TimeDomainChannelReport {
+            input,
+            output_samples: total.len(),
+            total_peak_sample: peak,
+            lf_only_peak_sample: peak_index(&lf_only),
+            hf_only_peak_sample: peak_index(&hf_only),
+            expected_peak_sample: expected,
+            pre_peak_db,
+            pre_energy_db,
+        });
+    }
+    Ok(TimeDomainGateReport {
+        reference_position: reference,
+        expected_peak_sample: expected,
+        resampler_side_delay_samples: side,
+        pre_window_samples: options.pre_window_samples,
+        max_pre_peak_db: max_pre_peak,
+        max_pre_energy_db: max_pre_energy,
+        limit_pre_peak_db: options.max_pre_peak_db,
+        limit_pre_energy_db: options.max_pre_energy_db,
+        channels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_gate_accepts_clean_peak_and_rejects_early_lobe() {
+        let mut y = vec![0.0f64; 256];
+        y[80] = 1.0;
+        y[10] = 0.001;
+        let (peak, amp, en) = waveform_metrics(&y, 80, 24).unwrap();
+        assert_eq!(peak, 80);
+        assert!(amp <= INTERNAL_PRE_PEAK_LIMIT_DB);
+        assert!(en <= INTERNAL_PRE_ENERGY_LIMIT_DB);
+        y[30] = 0.05; // 在 2ms 窗外（80-24=56 → 仅 0..56 属窗外）
+        let (_, amp, en) = waveform_metrics(&y, 80, 24).unwrap();
+        assert!(amp > INTERNAL_PRE_PEAK_LIMIT_DB);
+        assert!(en > INTERNAL_PRE_ENERGY_LIMIT_DB);
+    }
+
+    #[test]
+    fn waveform_gate_rejects_zero_and_non_finite() {
+        assert!(waveform_metrics(&[0.0; 16], 8, 4).is_err());
+        let mut y = vec![0.0; 16];
+        y[4] = f64::NAN;
+        assert!(waveform_metrics(&y, 4, 2).is_err());
+    }
+}

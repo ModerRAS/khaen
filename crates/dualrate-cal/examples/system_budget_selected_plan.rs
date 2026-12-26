@@ -92,10 +92,13 @@ fn main() -> Result<()> {
         "decoded_roundtrip_bytes_equal": true,
         "post_fir_absent": selected.plan.post_fir.is_none(),
         "metrics": selected.metrics,
-        "quality_gate": "passed_and_recomputed_from_chosen_filters",
+        "time_domain_gate": selected.time_domain,
+        "quality_gate": "passed_and_recomputed_from_chosen_filters_plus_reference_time_domain",
+        "time_domain_gate_is_internal_not_dirac": true,
         "limitations": [
             "single-position synthetic fixture only; not real-room/multipoint validation",
-            "internal conservative gate is not Dirac qualification",
+            "internal conservative frequency/time-domain gates are not Dirac qualification",
+            "time-domain check covers one synthetic reference position and pre-window 2ms only; not all seats/rooms",
             "other stages delay is caller input; full-chain automatic latency accounting is not implemented",
             "scalar diagonal HF only; research matrix/oracle modules are not exported here",
             "not wired to daemon/device deployment and not played"

@@ -54,6 +54,7 @@ pub mod measured_plant;
 pub mod metrics;
 pub mod model;
 pub mod plot;
+pub mod selected_plan_time_domain;
 pub mod sim;
 pub mod system_budget;
 pub mod system_budget_search;
