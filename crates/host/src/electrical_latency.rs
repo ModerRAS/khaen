@@ -145,21 +145,27 @@ pub(crate) enum AdmissionObservation {
 
 /// 单位脉冲响应最晚可能非零的样本下标（含）
 ///
-/// 每级都用**完整系数长度/保护延迟**，不假定主抽头或居中：
-/// - content/crossover/post FIR 延长 `len - 1`；IIR 的无限尾由实测尾闸负责，
+/// 入到出的信号通路是串联的数字阶段：每段取**该段最慢支路**，再相加；并列的 fold、
+/// 主矩阵与各低速率带、各 lane 的保护/末级 FIR 不串行累加。每段都用全部有限支撑，
+/// 不假定主抽头或居中：
+/// - content/crossover/post FIR 每段取最长支路的 `len - 1`；IIR 的无限尾由实测尾闸负责，
 /// - 低速率 matrix 带：抽取器有限支撑 `P` 个低速率样本，带内 FIR `taps - 1`，
 ///   插值器每低速率样本再形成 `P` 个全速率输出；故最晚全速率下标为
 ///   `(taps + 2*P - 2) * factor - 1`（`P` 是实际重采样每相抽头数）。
+///   全速率支路（`decimation == interpolation == 1`）没有重采样，末样本是 `taps - 1`。
 ///   这是有限支撑上界，不是峰值或群延迟估算，因此不会用主抽头猜晚峰。
 /// - protection 是纯延迟；routing 只搬移/归并、不增加时间。
 pub(crate) fn finite_response_horizon_samples(plan: &Plan) -> u64 {
     let mut horizon = 0u64;
     if let Some(content) = &plan.content {
-        for fold in &content.folds {
-            if let Some(filter) = &fold.filter {
-                horizon = horizon.saturating_add(filter.taps.len().saturating_sub(1) as u64);
-            }
-        }
+        let longest_fold = content
+            .folds
+            .iter()
+            .filter_map(|fold| fold.filter.as_ref())
+            .map(|filter| filter.taps.len().saturating_sub(1) as u64)
+            .max()
+            .unwrap_or(0);
+        horizon = horizon.saturating_add(longest_fold);
     }
     if let Some(crossover) = &plan.crossover {
         if let Some(filter) = crossover
@@ -173,10 +179,14 @@ pub(crate) fn finite_response_horizon_samples(plan: &Plan) -> u64 {
     if let Some(matrix) = &plan.matrix {
         let per_phase = crate::graph::RESAMPLE_TAPS_PER_PHASE as u64;
         let matrix_horizon = |taps: usize, decimation: u8, interpolation: u8| -> u64 {
+            let taps = taps as u64;
+            if decimation.max(1) == 1 && interpolation.max(1) == 1 {
+                return taps.saturating_sub(1);
+            }
             let factor = u64::from(decimation.max(interpolation).max(1));
-            (taps as u64)
-                .saturating_add(per_phase.saturating_mul(2).saturating_sub(2))
+            taps.saturating_add(per_phase.saturating_mul(2).saturating_sub(2))
                 .saturating_mul(factor)
+                .saturating_sub(1)
         };
         let mut longest = matrix_horizon(
             matrix.taps as usize,
@@ -190,7 +200,6 @@ pub(crate) fn finite_response_horizon_samples(plan: &Plan) -> u64 {
                 band.interpolation,
             ));
         }
-        // 低速率分支多出的末端 1 个样本不减：上界保守一点，避免 off-by-one 漏掉晚峰。
         horizon = horizon.saturating_add(longest);
     }
     if let Some(post_fir) = &plan.post_fir {
@@ -626,8 +635,37 @@ mod tests {
                 peq: Vec::new(),
             }],
         });
-        // content 100 + crossover 4 + max(main 4, band (512+30)*16=8672) + post 32 + protection 17。
+        // content 100 + crossover 4 + max(全速率main 3, 低速率band (512+30)*16−1=8671) + post 32 + protection 17。
         // 矩阵带的最右可能非零全速率样本由完整 taps 和 2P−2 个重采样跨相样本决定，与最大系数位置无关。
-        assert_eq!(finite_response_horizon_samples(&plan), 8_825);
+        assert_eq!(finite_response_horizon_samples(&plan), 8_824);
+    }
+
+    #[test]
+    fn parallel_finite_folds_contribute_longest_path_not_their_sum() {
+        use khaen_core::plan::{ContentSection, Fold, FoldFilter, FoldFilterKind, FoldFilterMode};
+
+        let fir_fold = |dst: u16, taps: usize| Fold {
+            src: 0,
+            dst,
+            gain: 1.0,
+            filter: Some(FoldFilter {
+                kind: FoldFilterKind::LowCut,
+                mode: FoldFilterMode::Fir,
+                label: 0,
+                hz: 1_000.0,
+                sections: Vec::new(),
+                taps: vec![0.0; taps],
+            }),
+        };
+        let plan = Plan {
+            content: Some(ContentSection {
+                in_channels: 1,
+                out_lanes: 3,
+                // 来自同一输入的多条 fold 并列；单位脉冲会各自经过自己的 FIR，但最大路径只取最长支路。
+                folds: vec![fir_fold(0, 1024), fir_fold(1, 2048), fir_fold(2, 1024)],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(finite_response_horizon_samples(&plan), 2047);
     }
 }
