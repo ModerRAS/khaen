@@ -30,7 +30,11 @@ fn env_usizes(name: &str, default: &str) -> Result<Vec<usize>> {
 fn main() -> Result<()> {
     let cfg = DualRateConfig::default();
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-    let (plants, _) = synthetic_plants(&cfg, &SimSpec::default())?;
+    let spec = SimSpec {
+        n_positions: env_usize("NPOS", 5),
+        ..SimSpec::default()
+    };
+    let (plants, _) = synthetic_plants(&cfg, &spec)?;
     let target = synthetic_target(&cfg);
     let weights = Weights::default_for(&cfg);
     let mut joint = JointOptions::from_config(&cfg);
@@ -66,8 +70,13 @@ fn main() -> Result<()> {
                 "beats_standard_joint_baseline": c.beats_standard_joint_baseline,
                 "beats_original_config_baseline": c.beats_original_config_baseline,
                 "gate_passed": c.quality_gate.passed,
+                "baseline_gate_passed": c.baseline_quality_gate.passed,
                 "gate_failures": c.quality_gate.failures,
                 "eligible": c.eligible,
+                "choice": c.choice.map(|x| match x {
+                    khaen_dualrate_cal::system_budget_search::SystemBudgetCandidateChoice::StandardJointBaseline => "standard_joint_baseline",
+                    khaen_dualrate_cal::system_budget_search::SystemBudgetCandidateChoice::RefinedBlocks => "refined_blocks",
+                }),
                 "rounds": c.refined.rounds,
                 "hf_updates": c.refined.hf_updates,
                 "lf_updates": c.refined.lf_updates,
@@ -83,6 +92,11 @@ fn main() -> Result<()> {
         "standard_joint_objective_j_total": out.standard_joint_objective_j_total,
         "standard_joint_metrics": out.standard_joint_metrics,
         "selected_index": out.selected_index,
+        "selected_choice": out.selected().and_then(|c| c.choice).map(|x| match x {
+            khaen_dualrate_cal::system_budget_search::SystemBudgetCandidateChoice::StandardJointBaseline => "standard_joint_baseline",
+            khaen_dualrate_cal::system_budget_search::SystemBudgetCandidateChoice::RefinedBlocks => "refined_blocks",
+        }),
+        "selected_objective_j_total": out.selected().and_then(|c| c.chosen_objective()).map(|o| o.j_total),
         "candidates": cands,
         "limitations": ["synthetic fixture; internal conservative gate is not Dirac qualification", "other_stages_delay_ms is caller input; no all-stage automatic latency accounting", "block-coordinate alternate optimization, not global optimum", "not production/device validated"]
     });

@@ -1,10 +1,12 @@
 //! 可配置系统延迟预算下的候选搜索：共同 D_sys / HF 抽头候选 → 标准联合基线 →
 //! 系统级多位置复数 HF/LF 交替块 → 保守系统质量门与统一 J 双验收。
 //!
-//! 只有候选同时满足：① `D_sys` 不超过调用方给出的剩余数字延迟预算；
-//! ② 结果相对同一候选的标准联合基线严格降低统一 J；③ 系统级 HF/LF 交替块相对
-//! 候选自身联合基线严格改善；④ 四频带系统指标通过内部保守质量门，才写入
-//! `selected_index`。否则返回全部候选诊断且 `selected_index=None`，不写方案。
+//! 每个候选先检查 `D_sys` 不超过调用方给出的剩余数字延迟预算，再运行同候选的
+//! 标准联合基线与系统级 HF/LF 交替块。若交替块严格降低统一 J **且**通过四频带
+//! 内部保守质量门，选交替块；若交替块未改善或未过门，但**标准联合基线自身**已
+//! 通过同一质量门，则保留标准联合基线为可用候选（`choice=StandardJointBaseline`），
+//! 不把“无需再改”误判为无候选。两者都不满足的候选被拒绝，全部被拒绝时
+//! `selected_index=None`，不写方案。
 //!
 //! 边界：内部质量门不是 Dirac 合格；`other_stages_delay_ms` 仍是调用方给出的其他
 //! 数字阶段延迟，不是自动整链核算。输出仅在内存中，不写设备/ABI v3。
@@ -12,7 +14,9 @@
 use anyhow::{bail, Result};
 
 use crate::crossover::Crossover;
-use crate::joint::{objective_from_total, run_joint_calibration, JointOptions, Objective};
+use crate::joint::{
+    objective_from_total, run_joint_calibration, JointOptions, JointResult, Objective,
+};
 use crate::metrics::{evaluate_system, BandMetrics};
 use crate::model::{DualRateConfig, HfMode, PlantSet, TargetCurve, Weights};
 use crate::system_budget::{
@@ -66,10 +70,15 @@ pub struct SystemBudgetCandidate {
     pub hf_taps: usize,
     /// 同候选的标准联合校准在交替优化前的统一目标。
     pub candidate_baseline_objective: Objective,
+    /// 同候选的标准联合校准解（含 LF/HF FIR、总响应）；交替块未改善或未过门时
+    /// 若该基线过门，这是 `chosen_total` 返回的可用解。
+    pub baseline_solution: JointResult,
     /// 标准联合初始化后，经系统级复数 HF/LF 交替块得到的结果。
     pub refined: SystemJointOptimization,
     /// 候选标准联合基线的四频带系统指标。
     pub baseline_metrics: Vec<BandMetrics>,
+    /// 候选标准联合基线自身的四频带内部保守质量门。
+    pub baseline_quality_gate: SystemQualityGate,
     /// 交替块结果的四频带系统指标。
     pub refined_metrics: Vec<BandMetrics>,
     /// 交替块相对候选自身标准联合基线是否严格改善。
@@ -79,10 +88,51 @@ pub struct SystemBudgetCandidate {
     /// 交替块统一 J 是否也严格低于原始配置（预算生效前）的标准联合基线；仅诊断，
     /// 不参与验收，因为原始配置的 D_sys 可能超出本次调用方预算。
     pub beats_original_config_baseline: bool,
-    /// 四频带内部保守质量门。
+    /// 交替块结果自身的四频带内部保守质量门（基线门另见 `baseline_quality_gate`）。
     pub quality_gate: SystemQualityGate,
-    /// 以上全部条件同时满足才为 true。
+    /// 被选为可用候选的解类型；两种条件都不满足时为 None。
+    pub choice: Option<SystemBudgetCandidateChoice>,
+    /// `choice.is_some()`。
     pub eligible: bool,
+}
+
+/// 可用候选的解类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemBudgetCandidateChoice {
+    /// 交替块未改善或未过门，但同候选标准联合基线已通过质量门；直接保留基线解。
+    StandardJointBaseline,
+    /// 交替块严格低于同候选标准基线且通过质量门。
+    RefinedBlocks,
+}
+
+impl SystemBudgetCandidate {
+    /// 被选候选的统一目标：按实际采用的解（基线或交替块）取值。
+    pub fn chosen_objective(&self) -> Option<&Objective> {
+        match self.choice? {
+            SystemBudgetCandidateChoice::StandardJointBaseline => {
+                Some(&self.candidate_baseline_objective)
+            }
+            SystemBudgetCandidateChoice::RefinedBlocks => Some(&self.refined.objective),
+        }
+    }
+
+    /// 被选候选实际采用的总响应。
+    pub fn chosen_total(&self) -> Option<&crate::model::TotalResponse> {
+        match self.choice? {
+            SystemBudgetCandidateChoice::StandardJointBaseline => {
+                Some(&self.baseline_solution.total)
+            }
+            SystemBudgetCandidateChoice::RefinedBlocks => Some(&self.refined.total),
+        }
+    }
+
+    /// 被选候选实际采用的内部质量门结果。
+    pub fn chosen_quality_gate(&self) -> Option<&SystemQualityGate> {
+        match self.choice? {
+            SystemBudgetCandidateChoice::StandardJointBaseline => Some(&self.baseline_quality_gate),
+            SystemBudgetCandidateChoice::RefinedBlocks => Some(&self.quality_gate),
+        }
+    }
 }
 
 /// 内部保守系统质量门结果（不是 Dirac 判定）。
@@ -282,6 +332,7 @@ pub fn search_system_budget(
         );
         let baseline_metrics =
             evaluate_system(&ccfg, plants, &candidate_joint.total, &candidate_target);
+        let baseline_quality_gate = check_system_quality_gate(&baseline_metrics);
         let refined = optimize_system_hf_lf_alternating(
             plants,
             &ccfg,
@@ -305,22 +356,28 @@ pub fn search_system_budget(
             && refined.objective.j_total < baseline_obj.j_total - 1e-12;
         let beats_original_config_baseline = refined.objective.j_total.is_finite()
             && refined.objective.j_total < standard_obj.j_total - 1e-12;
-        let eligible = strict_finite(&refined.objective)
+        let refined_accepted = strict_finite(&refined.objective)
             && strictly_improved_candidate_baseline
             && beats_standard_joint_baseline
             && quality_gate.passed;
+        let baseline_accepted = strict_finite(&baseline_obj) && baseline_quality_gate.passed;
+        let choice = select_candidate_choice(refined_accepted, baseline_accepted);
+        let eligible = choice.is_some();
         candidates.push(SystemBudgetCandidate {
             config: ccfg,
             system_delay_samples: d,
             hf_taps: taps,
             candidate_baseline_objective: baseline_obj,
+            baseline_solution: candidate_joint,
             refined,
             baseline_metrics,
+            baseline_quality_gate,
             refined_metrics,
             strictly_improved_candidate_baseline,
             beats_standard_joint_baseline,
             beats_original_config_baseline,
             quality_gate,
+            choice,
             eligible,
         });
     }
@@ -329,7 +386,9 @@ pub fn search_system_budget(
         .enumerate()
         .filter(|(_, c)| c.eligible)
         .fold(None::<(usize, f64)>, |best, (i, c)| {
-            let j = c.refined.objective.j_total;
+            let Some(j) = c.chosen_objective().map(|o| o.j_total) else {
+                return best;
+            };
             match best {
                 Some((_, bj)) if j >= bj => best,
                 _ => Some((i, j)),
@@ -346,6 +405,20 @@ pub fn search_system_budget(
         candidates,
         selected_index,
     })
+}
+
+/// 交替块严格改善且过门时优先采用它；否则基线自身过门时保留基线；两者都不满足拒绝。
+fn select_candidate_choice(
+    refined_accepted: bool,
+    baseline_accepted: bool,
+) -> Option<SystemBudgetCandidateChoice> {
+    if refined_accepted {
+        Some(SystemBudgetCandidateChoice::RefinedBlocks)
+    } else if baseline_accepted {
+        Some(SystemBudgetCandidateChoice::StandardJointBaseline)
+    } else {
+        None
+    }
 }
 
 fn strict_finite(obj: &Objective) -> bool {
@@ -388,6 +461,23 @@ mod tests {
         assert_eq!(got.hf_taps, 256);
         assert_eq!(got.joint_rounds, 7);
         assert_eq!(base.hf_taps, cfg.hf_taps);
+    }
+
+    #[test]
+    fn selection_prefers_accepted_refinement_then_gated_baseline() {
+        assert_eq!(
+            select_candidate_choice(true, true),
+            Some(SystemBudgetCandidateChoice::RefinedBlocks)
+        );
+        assert_eq!(
+            select_candidate_choice(false, true),
+            Some(SystemBudgetCandidateChoice::StandardJointBaseline)
+        );
+        assert_eq!(
+            select_candidate_choice(true, false),
+            Some(SystemBudgetCandidateChoice::RefinedBlocks)
+        );
+        assert_eq!(select_candidate_choice(false, false), None);
     }
 
     #[test]
