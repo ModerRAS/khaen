@@ -85,6 +85,15 @@ fn main() -> Result<()> {
         "choice": choice,
         "target_delay_samples": selected.config.target_delay,
         "hf_taps": selected.config.hf_taps,
+        "delay_budget": {
+            "total_ms": search.delay_budget.total_delay_ms,
+            "other_stages_ms_excluding_resampler_side": search.delay_budget.other_stages_delay_ms,
+            "total_budget_samples": search.delay_budget.total_budget_samples,
+            "other_stages_samples": search.delay_budget.other_stages_samples,
+            "resampler_side_delay_samples": search.delay_budget.resampler_side_delay_samples,
+            "available_fir_delay_ms": search.delay_budget.available_fir_delay_ms,
+            "max_system_delay_samples": search.delay_budget.max_system_delay_samples,
+        },
         "plan_path": out_plan,
         "plan_bytes": plan_bytes,
         "plan_stage_count": selected.plan.stage_count(),
@@ -99,7 +108,7 @@ fn main() -> Result<()> {
             "single-position synthetic fixture only; not real-room/multipoint validation",
             "internal conservative frequency/time-domain gates are not Dirac qualification",
             "time-domain check covers one synthetic reference position and pre-window 2ms only; not all seats/rooms",
-            "other stages delay is caller input; full-chain automatic latency accounting is not implemented",
+            "resampler side delay is counted automatically from config; other-stage delays remain caller input, so full-chain accounting is not automatic",
             "scalar diagonal HF only; research matrix/oracle modules are not exported here",
             "not wired to daemon/device deployment and not played"
         ]

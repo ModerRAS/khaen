@@ -8,13 +8,14 @@
 //! 不把“无需再改”误判为无候选。两者都不满足的候选被拒绝，全部被拒绝时
 //! `selected_index=None`，不写方案。
 //!
-//! 边界：内部质量门不是 Dirac 合格；`other_stages_delay_ms` 仍是调用方给出的其他
-//! 数字阶段延迟，不是自动整链核算。搜索仅在内存中；另提供显式导出入口，只允许把
+//! 边界：内部质量门不是 Dirac 合格。双速率重采样侧延迟由配置自动计入总预算；
+//! `other_stages_delay_ms` 是除该已知侧延迟之外仍由调用方提供的其他数字阶段延迟，
+//! 不是自动整链核算。搜索仅在内存中；另提供显式导出入口，只允许把
 //! 再验过内部质量门的被选解写成 ABI v3 分频支路 FIR 方案，不写设备。
 
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::crossover::Crossover;
 use crate::export::{build_plan, write_plan, PlanExportOptions};
@@ -26,7 +27,8 @@ use crate::model::{
     total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PlantSet, TargetCurve, Weights,
 };
 use crate::selected_plan_time_domain::{
-    verify_selected_plan_time_domain, TimeDomainGateOptions, TimeDomainGateReport,
+    resampler_side_delay_samples, verify_selected_plan_time_domain, TimeDomainGateOptions,
+    TimeDomainGateReport,
 };
 use crate::system_budget::{
     optimize_system_hf_lf_alternating, SystemHfOptions, SystemJointOptimization,
@@ -43,7 +45,8 @@ pub const SYSTEM_GATE_MAX_MEAN_MAG_DB: f64 = 1.0;
 pub struct SystemBudgetSearchOptions {
     /// 整条数字链路总延迟预算上限（ms）。
     pub total_delay_ms: f64,
-    /// 调用方给定的其他数字阶段延迟（ms）；未知时不应调用本入口。
+    /// 除双速率重采样侧延迟之外，调用方给定的其他数字阶段延迟（ms）。
+    /// 重采样侧延迟由 `DualRateConfig` 自动计入，不要在此重复包含。未知时不应调用本入口。
     pub other_stages_delay_ms: f64,
     /// 候选共同系统目标延迟 D_sys（48 kHz samples）；必须 >=1 且不超过剩余预算。
     pub candidate_system_delays_samples: Vec<usize>,
@@ -67,6 +70,76 @@ impl SystemBudgetSearchOptions {
             max_outer_rounds: 3,
         }
     }
+}
+
+/// 总数字延迟预算的可审计换算。已知重采样侧延迟自动计入，剩余样本上限才分配给 `D_sys`。
+#[derive(Clone, Debug)]
+pub struct SystemBudgetDelayBudget {
+    /// 调用方给出的整条数字链路总预算（ms）。
+    pub total_delay_ms: f64,
+    /// 调用方给出的其他数字阶段延迟（ms），不含本结构自动计入的重采样侧延迟。
+    pub other_stages_delay_ms: f64,
+    /// 向下取整的总预算样本数（48 kHz）。
+    pub total_budget_samples: usize,
+    /// 向上取整的其他阶段样本数（保守）。
+    pub other_stages_samples: usize,
+    /// 由 `cfg` 自动计算的重采样器侧延迟样本数。
+    pub resampler_side_delay_samples: usize,
+    /// 扣除其他阶段和重采样侧延迟后，还允许分配给 `D_sys` 的时间（ms）。
+    pub available_fir_delay_ms: f64,
+    /// 候选 `D_sys` 可用的最大样本数（实际输出主峰等于 `D_sys + 重采样侧延迟`）。
+    pub max_system_delay_samples: usize,
+}
+
+/// 将总预算/其他阶段时间换算为候选 `D_sys` 上限，自动计入重采样器固定侧延迟。
+pub fn system_budget_delay_budget(
+    cfg: &DualRateConfig,
+    total_delay_ms: f64,
+    other_stages_delay_ms: f64,
+) -> Result<SystemBudgetDelayBudget> {
+    cfg.validate()?;
+    if !total_delay_ms.is_finite() || total_delay_ms < 0.0 {
+        bail!("total_delay_ms 必须为有限非负数");
+    }
+    if !other_stages_delay_ms.is_finite() || other_stages_delay_ms < 0.0 {
+        bail!("other_stages_delay_ms 必须为有限非负数");
+    }
+    if other_stages_delay_ms > total_delay_ms {
+        bail!("other_stages_delay_ms 超过 total_delay_ms，预算不可行");
+    }
+    let total_exact = total_delay_ms * cfg.fs / 1000.0;
+    let other_exact = other_stages_delay_ms * cfg.fs / 1000.0;
+    if !total_exact.is_finite() || total_exact > usize::MAX as f64 {
+        bail!("total_delay_ms 换算样本数溢出或非有限");
+    }
+    if !other_exact.is_finite() || other_exact > usize::MAX as f64 {
+        bail!("other_stages_delay_ms 换算样本数溢出或非有限");
+    }
+    let total_budget_samples = (total_exact + 1e-9).floor().max(0.0) as usize;
+    let other_stages_samples = (other_exact - 1e-9).ceil().max(0.0) as usize;
+    let side = resampler_side_delay_samples(cfg)?;
+    let fixed_overhead = other_stages_samples
+        .checked_add(side)
+        .context("固定数字阶段延迟样本数溢出")?;
+    if fixed_overhead > total_budget_samples {
+        bail!(
+            "固定数字阶段延迟 other={} + resampler_side={} samples 超过总预算 {} samples（total={} ms）",
+            other_stages_samples,
+            side,
+            total_budget_samples,
+            total_delay_ms
+        );
+    }
+    let max_system_delay_samples = total_budget_samples - fixed_overhead;
+    Ok(SystemBudgetDelayBudget {
+        total_delay_ms,
+        other_stages_delay_ms,
+        total_budget_samples,
+        other_stages_samples,
+        resampler_side_delay_samples: side,
+        available_fir_delay_ms: max_system_delay_samples as f64 * 1000.0 / cfg.fs,
+        max_system_delay_samples,
+    })
 }
 
 /// 单个候选的独立验收结果。
@@ -181,6 +254,8 @@ pub struct SystemBudgetSearchOutcome {
     pub available_fir_delay_ms: f64,
     /// 向下取整后的最大 D_sys（samples）。
     pub max_system_delay_samples: usize,
+    /// 含自动重采样侧延迟的总预算换算明细。
+    pub delay_budget: SystemBudgetDelayBudget,
     /// 原始配置（预算生效前）标准联合基线的统一 J；跨 D 比较仅作诊断。
     pub standard_joint_objective_j_total: f64,
     /// 原始配置标准联合基线四频带指标。
@@ -378,9 +453,6 @@ pub fn search_system_budget(
     if !options.other_stages_delay_ms.is_finite() || options.other_stages_delay_ms < 0.0 {
         bail!("other_stages_delay_ms 必须为有限非负数");
     }
-    if options.other_stages_delay_ms > options.total_delay_ms {
-        bail!("other_stages_delay_ms 超过 total_delay_ms，预算不可行");
-    }
     if options.max_outer_rounds == 0 {
         bail!("max_outer_rounds 必须 > 0");
     }
@@ -396,10 +468,10 @@ pub fn search_system_budget(
     if standard_joint_options.hf_mode != HfMode::Fir {
         bail!("系统预算搜索需要标准联合基线使用 FIR 模式以比较同架构候选");
     }
-    let available_fir_delay_ms = options.total_delay_ms - options.other_stages_delay_ms;
-    let max_system_delay_samples = (available_fir_delay_ms * cfg.fs / 1000.0 + 1e-9)
-        .floor()
-        .max(0.0) as usize;
+    let delay_budget =
+        system_budget_delay_budget(cfg, options.total_delay_ms, options.other_stages_delay_ms)?;
+    let available_fir_delay_ms = delay_budget.available_fir_delay_ms;
+    let max_system_delay_samples = delay_budget.max_system_delay_samples;
     let mut pairs = Vec::new();
     for &d in &options.candidate_system_delays_samples {
         if d == 0 {
@@ -528,6 +600,7 @@ pub fn search_system_budget(
         other_stages_delay_ms: options.other_stages_delay_ms,
         available_fir_delay_ms,
         max_system_delay_samples,
+        delay_budget,
         standard_joint_objective_j_total: standard_obj.j_total,
         standard_joint_metrics,
         candidates,
@@ -561,6 +634,26 @@ fn strict_finite(obj: &Objective) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delay_budget_automatically_reserves_resampler_side_delay() {
+        let cfg = DualRateConfig::default();
+        let b = system_budget_delay_budget(&cfg, 60.0, 20.0).expect("budget feasible");
+        assert_eq!(b.total_budget_samples, 2_880);
+        assert_eq!(b.other_stages_samples, 960);
+        assert_eq!(b.resampler_side_delay_samples, 255);
+        assert_eq!(b.max_system_delay_samples, 1_665);
+        assert!((b.available_fir_delay_ms - 34.6875).abs() < 1e-12);
+
+        // 5 ms=240 samples 小于重采样器固定侧延迟 255 samples：即使 D_sys 很小也不可行。
+        let err = system_budget_delay_budget(&cfg, 5.0, 0.0).unwrap_err();
+        assert!(err.to_string().contains("resampler_side=255"), "{err}");
+
+        // 参数非法必须拒绝，不能下溢成巨大预算。
+        assert!(system_budget_delay_budget(&cfg, 60.0, -1.0).is_err());
+        assert!(system_budget_delay_budget(&cfg, 60.0, 61.0).is_err());
+        assert!(system_budget_delay_budget(&cfg, f64::NAN, 0.0).is_err());
+    }
 
     #[test]
     fn gate_reports_failures_and_not_dirac() {

@@ -88,7 +88,15 @@ fn main() -> Result<()> {
         .collect();
     let report = json!({
         "schema": "khaen-system-budget-search-probe/v1",
-        "budget": {"total_ms": out.total_delay_ms, "other_ms": out.other_stages_delay_ms, "available_fir_ms": out.available_fir_delay_ms, "max_system_delay_samples": out.max_system_delay_samples},
+        "budget": {
+            "total_ms": out.total_delay_ms,
+            "other_ms_excluding_resampler_side": out.other_stages_delay_ms,
+            "total_budget_samples": out.delay_budget.total_budget_samples,
+            "other_stages_samples": out.delay_budget.other_stages_samples,
+            "resampler_side_delay_samples": out.delay_budget.resampler_side_delay_samples,
+            "available_fir_ms": out.available_fir_delay_ms,
+            "max_system_delay_samples": out.max_system_delay_samples,
+        },
         "standard_joint_objective_j_total": out.standard_joint_objective_j_total,
         "standard_joint_metrics": out.standard_joint_metrics,
         "selected_index": out.selected_index,
@@ -98,7 +106,7 @@ fn main() -> Result<()> {
         }),
         "selected_objective_j_total": out.selected().and_then(|c| c.chosen_objective()).map(|o| o.j_total),
         "candidates": cands,
-        "limitations": ["synthetic fixture; internal conservative gate is not Dirac qualification", "other_stages_delay_ms is caller input; no all-stage automatic latency accounting", "block-coordinate alternate optimization, not global optimum", "not production/device validated"]
+        "limitations": ["synthetic fixture; internal conservative gate is not Dirac qualification", "resampler side delay is counted automatically; other stage delays remain caller input and full-chain accounting is not automatic", "block-coordinate alternate optimization, not global optimum", "not production/device validated"]
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())

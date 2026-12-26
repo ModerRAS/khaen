@@ -55,6 +55,20 @@ impl TimeDomainGateOptions {
     }
 }
 
+/// 双采样率分频链路中重采样器引入的固定侧延迟（48 kHz samples）。
+///
+/// 参考位 HF 路径为对齐 LF 抽取/插值而延迟 `taps_per_phase * lf_factor - 1` 样本；
+/// 该量是实际数字延迟，必须进入系统总预算，不能只校验 FIR 的 `D_sys`。
+pub fn resampler_side_delay_samples(cfg: &DualRateConfig) -> Result<usize> {
+    if cfg.resampler_taps_per_phase == 0 || cfg.lf_factor == 0 {
+        bail!("重采样器抽头数和降采样倍数必须 > 0");
+    }
+    cfg.resampler_taps_per_phase
+        .checked_mul(cfg.lf_factor)
+        .and_then(|v| v.checked_sub(1))
+        .context("重采样侧延迟样本数溢出")
+}
+
 /// 单个参考位输入声道的时域核对结果。
 #[derive(Clone, Debug, Serialize)]
 pub struct TimeDomainChannelReport {
@@ -184,7 +198,7 @@ fn simulate(
     }
     let hf_sig = fft_conv(&hf.fir[input], &x);
     let hp = xover.process(&hf_sig, true);
-    let side = taps * factor - 1;
+    let side = resampler_side_delay_samples(cfg)?;
     let mut delayed = vec![0.0f64; side];
     delayed.extend(hp);
     let h_ir_i = Fft::new(cfg.nfft).irfft(&plants.positions[reference].h[input]);
@@ -262,10 +276,7 @@ pub fn verify_selected_plan_time_domain(
     if hf.fir.len() != n_hf || hf.fir.iter().any(|r| r.is_empty()) {
         bail!("HF FIR 路数/长度与声明的 n_hf_speakers 不符");
     }
-    if cfg.resampler_taps_per_phase == 0 || cfg.lf_factor == 0 {
-        bail!("重采样器抽头数和降采样倍数必须 > 0");
-    }
-    let side = cfg.resampler_taps_per_phase * cfg.lf_factor - 1;
+    let side = resampler_side_delay_samples(cfg)?;
     let expected = cfg.target_delay.saturating_add(side);
     let reference = reference_position(plants);
     let mut channels = Vec::with_capacity(n_hf);
