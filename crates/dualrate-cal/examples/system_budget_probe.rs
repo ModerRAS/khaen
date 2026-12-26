@@ -60,6 +60,7 @@ fn main() -> Result<()> {
         pre_window_samples: 96,
         log_mag_weight: 0.0,
         mag_dispersion_weight: 0.0,
+        log_abs_weight: 0.0,
     };
     let out = optimize_hf_system_response(
         &plants, &cfg, &xover, &target, &weights, &joint.lf, &joint.hf, &opts,

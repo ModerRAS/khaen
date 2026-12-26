@@ -104,6 +104,9 @@ pub struct SystemHfOptions {
     /// 逐位置幅度一致性（离散度）罚项权重：压低各位置 |Y| 相对 |T| 的平方偏差，
     /// 避免只约束功率平均幅度时不同位置正负偏差互相抵消。0 保持旧行为。
     pub mag_dispersion_weight: f64,
+    /// 可选：按声学位置权重统计的逐位置平均绝对 dB 幅度偏差（平滑 L1）罚项权重。
+    /// 这与系统质量门的 `mag_mean_abs_dev_db` 同口径；0.0 保持旧行为。
+    pub log_abs_weight: f64,
 }
 
 impl Default for SystemHfOptions {
@@ -116,6 +119,7 @@ impl Default for SystemHfOptions {
             pre_window_samples: 96,
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
+            log_abs_weight: 0.0,
         }
     }
 }
@@ -173,6 +177,7 @@ struct LaneProblem<'a> {
     refp: usize,
     log_mag_weight: f64,
     mag_dispersion_weight: f64,
+    log_abs_weight: f64,
 }
 
 impl LaneProblem<'_> {
@@ -225,6 +230,7 @@ impl LaneProblem<'_> {
             let log_tmag = self.target[k].norm().max(1e-12);
             let mut log_sum = 0.0f64;
             let mut disp_sum = 0.0f64;
+            let mut log_abs_sum = 0.0f64;
             if self.log_mag_weight > 0.0 && wk > 0.0 {
                 for p in 0..np {
                     let mag = y[p].norm().max(1e-12);
@@ -239,11 +245,19 @@ impl LaneProblem<'_> {
                     disp_sum += d * d;
                 }
             }
+            if self.log_abs_weight > 0.0 && wk > 0.0 {
+                for p in 0..np {
+                    let mag = y[p].norm().max(1e-12);
+                    let l = (mag / log_tmag).ln();
+                    log_abs_sum += self.pw[p] * (l * l + 1e-4).sqrt();
+                }
+            }
             let upw = 1.0 / np.max(1) as f64;
             cost += (wk * (dm * dm + e_ref.norm_sqr())
                 + self.mu * wsk * sp
                 + self.log_mag_weight * wk * log_sum * upw
-                + self.mag_dispersion_weight * wk * disp_sum * upw)
+                + self.mag_dispersion_weight * wk * disp_sum * upw
+                + self.log_abs_weight * wk * log_abs_sum * (20.0 / 10.0f64.ln()))
                 * self.inv_norm;
             if need_grad {
                 let mut dk = Cx::new(0.0, 0.0);
@@ -281,6 +295,19 @@ impl LaneProblem<'_> {
                         let mag = yp.norm().max(1e-12);
                         let alpha = self.mag_dispersion_weight * wk * upw;
                         dk += yp.conj() * self.a[p][k] * (alpha * 2.0 * (mag - tmag) / mag);
+                    }
+                }
+                if self.log_abs_weight > 0.0 && wk > 0.0 {
+                    let db = 20.0 / 10.0f64.ln();
+                    let alpha = self.log_abs_weight * wk * db;
+                    for p in 0..np {
+                        let yp = y[p];
+                        let mag = yp.norm().max(1e-12);
+                        let l = (mag / log_tmag).ln();
+                        let smooth = (l * l + 1e-4).sqrt();
+                        dk += yp.conj()
+                            * self.a[p][k]
+                            * (alpha * self.pw[p] * l / (smooth * mag * mag));
                     }
                 }
                 d[k] += dk * self.inv_norm;
@@ -393,6 +420,9 @@ pub fn optimize_hf_system_response(
     }
     if !options.mag_dispersion_weight.is_finite() || options.mag_dispersion_weight < 0.0 {
         bail!("mag_dispersion_weight 必须为有限非负数");
+    }
+    if !options.log_abs_weight.is_finite() || options.log_abs_weight < 0.0 {
+        bail!("log_abs_weight 必须为有限非负数");
     }
     let taps = cfg.hf_taps;
     let d = cfg.target_delay;
@@ -510,6 +540,7 @@ pub fn optimize_hf_system_response(
             refp,
             log_mag_weight: options.log_mag_weight,
             mag_dispersion_weight: options.mag_dispersion_weight,
+            log_abs_weight: options.log_abs_weight,
         };
         let mut x = candidate_fir[i].clone();
         let (mut cost, mut g) = problem.evaluate(&x, true);
@@ -912,6 +943,147 @@ mod tests {
     }
 
     #[test]
+    fn auxiliary_magnitude_penalty_gradient_matches_finite_difference() {
+        let cfg = DualRateConfig {
+            nfft: 64,
+            lf_factor: 16,
+            lf_taps: 4,
+            hf_taps: 8,
+            target_delay: 2,
+            fc_hz: 200.0,
+            ..DualRateConfig::default()
+        };
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let fft = Fft::new(cfg.nfft);
+        let pw = vec![0.6, 0.4];
+        let lf = vec![vec![Cx::new(0.0, 0.0); bins]; 2];
+        let a_target = TargetCurve::flat(&freqs, -1.5, 2).complex(&cfg);
+        let a = vec![
+            vec![Cx::new(1.0, 0.0); bins],
+            a_target
+                .iter()
+                .map(|v| Cx::new(v.re * 0.8 + 0.1, v.im * 0.8 - 0.05))
+                .collect(),
+        ];
+        let w = vec![1.0; bins];
+        let ws = vec![0.0; bins];
+        let problem = LaneProblem {
+            fft: &fft,
+            nfft: cfg.nfft,
+            taps: cfg.hf_taps,
+            support_start: 0,
+            freqs: &freqs,
+            lf,
+            a,
+            pw: &pw,
+            target: &a_target,
+            w: &w,
+            ws: &ws,
+            mu: 0.0,
+            inv_norm: 1.0,
+            regularization: 1e-5,
+            gain_penalty: 0.0,
+            cap: 100.0,
+            cap_band: (0.0, f64::INFINITY),
+            refp: 0,
+            log_mag_weight: 0.7,
+            mag_dispersion_weight: 0.2,
+            log_abs_weight: 3.0,
+        };
+        let x: Vec<f64> = (0..cfg.hf_taps)
+            .map(|t| 0.07 * ((t as f64) * 0.9).sin())
+            .collect();
+        let (_, g) = problem.evaluate(&x, true);
+        assert!(g.iter().all(|v| v.is_finite()));
+        let eps = 1e-6;
+        for t in 0..cfg.hf_taps {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[t] += eps;
+            xm[t] -= eps;
+            let cp = problem.evaluate(&xp, false).0;
+            let cm = problem.evaluate(&xm, false).0;
+            let fd = (cp - cm) / (2.0 * eps);
+            // 该求解器的复梯度约定整体带 2 倍实系数（与既有统一 J 梯度一致），
+            // 共轭梯度只依赖方向与相对缩放；这里按同一约定核对二分之一后的解析梯度。
+            let analytic = 0.5 * g[t];
+            assert!(
+                (fd - analytic).abs() <= 1e-3 * (1.0 + fd.abs()),
+                "tap {t}: analytic={analytic} finite_diff={fd}"
+            );
+        }
+    }
+
+    #[test]
+    fn smoothed_log_absolute_penalty_lowers_positional_mean_absolute_deviation() {
+        let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+        let mut plants = plants;
+        let ref_mag = plants.positions[0].h[0][0].norm();
+        for k in 0..plants.bins() {
+            plants.positions[1].h[0][k] = plants.positions[0].h[0][k] * 0.65;
+            plants.positions[1].h[1][k] = plants.positions[0].h[1][k] * 0.65;
+        }
+        assert!(ref_mag > 0.0);
+        let lf = zero_lf(&cfg, 2);
+        let initial = delayed_hf(&cfg, 2, 0.5);
+        let base_opts = SystemHfOptions {
+            max_iterations: 400,
+            tolerance: 1e-9,
+            regularization: 1e-12,
+            gain_penalty: 20.0,
+            pre_window_samples: 0,
+            log_mag_weight: 0.0,
+            mag_dispersion_weight: 0.0,
+            log_abs_weight: 0.0,
+        };
+        let plain = optimize_hf_system_response(
+            &plants, &cfg, &xover, &target, &weights, &lf, &initial, &base_opts,
+        )
+        .unwrap();
+        let weighted = optimize_hf_system_response(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &lf,
+            &initial,
+            &SystemHfOptions {
+                log_abs_weight: 20.0,
+                ..base_opts
+            },
+        )
+        .unwrap();
+        let m_plain = crate::metrics::evaluate_band(
+            &cfg,
+            &plants,
+            &plain.total,
+            &target,
+            (250.0, 16_000.0),
+            "HF",
+        );
+        let m_weighted = crate::metrics::evaluate_band(
+            &cfg,
+            &plants,
+            &weighted.total,
+            &target,
+            (250.0, 16_000.0),
+            "HF",
+        );
+        let plain_metric = m_plain.mag_mean_abs_dev_db;
+        let weighted_metric = m_weighted.mag_mean_abs_dev_db;
+        assert!(
+            weighted_metric < plain_metric,
+            "dB L1 辅助罚项应降低与质量门同口径的逐位置幅度偏差：plain={plain_metric} weighted={weighted_metric}"
+        );
+        assert!(
+            weighted_metric < plain_metric - 0.01,
+            "构造的两位置幅度失配应能被 L1 罚项压低：plain={plain_metric} weighted={weighted_metric}"
+        );
+    }
+
+    #[test]
     fn system_hf_optimizer_lowers_unified_objective_on_multiposition_case() {
         let (cfg, plants, xover, target, weights) = flat_cfg(1, 2);
         let lf = zero_lf(&cfg, 1);
@@ -924,6 +1096,7 @@ mod tests {
             pre_window_samples: 0,
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
+            log_abs_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -967,6 +1140,7 @@ mod tests {
             pre_window_samples: pre,
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
+            log_abs_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1031,6 +1205,7 @@ mod tests {
             pre_window_samples: 0,
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
+            log_abs_weight: 0.0,
         };
         let joint_opts = JointOptions {
             lf_taps: cfg.lf_taps,
