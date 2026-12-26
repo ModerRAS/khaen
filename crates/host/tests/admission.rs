@@ -465,8 +465,51 @@ fn long_finite_response_extends_measurement_window_within_cap() {
         "必须由延长后的实测看到晚于默认窗口的响应，实际预算 {}",
         admitted.budget.latency_samples
     );
-    // 报告 API 当前固定使用默认预算门16384，不能收下这个自定义大预算方案；这里直接用已准入的
-    // 真实图在65536帧上测输出，独立确认晚峰确实晚于默认窗口而非仅建模值变大。
+    // 报告也必须尊重调用方显式批准的准入上限，并为已知有限晚响应扩窗；再用已准入的真实图在
+    // 65536帧上独立测量，确认晚峰确实晚于默认窗口而非仅建模值变大。
+    let options = khaen_host::ElectricalLatencyOptions {
+        admission_limits: limits.clone(),
+        ..Default::default()
+    };
+    let report = khaen_host::measure_exported_plan_electrical_latency(&plan, &options)
+        .expect("report with explicit admission budget");
+    assert_eq!(report.requested_impulse_frames, 32_768);
+    assert_eq!(report.impulse_frames, 40_448);
+    assert!(report.auto_expanded_impulse_frames);
+    assert_eq!(report.admission_max_latency_samples, 100_000);
+    assert_eq!(
+        report.admission_latency_samples,
+        admitted.budget.latency_samples
+    );
+    assert!(report.passed_budget, "{:?}", report.violations);
+
+    let report_only_tighter = khaen_host::measure_exported_plan_electrical_latency(
+        &plan,
+        &khaen_host::ElectricalLatencyOptions {
+            max_delay_samples: Some(admitted.budget.latency_samples - 1),
+            ..options.clone()
+        },
+    )
+    .expect("report computes violations instead of refusing compile");
+    assert!(!report_only_tighter.passed_budget);
+    assert!(report_only_tighter
+        .violations
+        .iter()
+        .any(|v| v.contains("超过预算")));
+
+    let no_expand = khaen_host::measure_exported_plan_electrical_latency(
+        &plan,
+        &khaen_host::ElectricalLatencyOptions {
+            auto_expand_impulse_frames: false,
+            ..options
+        },
+    )
+    .expect_err("fixed default window must not silently omit a finite late peak");
+    assert!(
+        no_expand.to_string().contains("实测窗口不足"),
+        "{no_expand}"
+    );
+
     use khaen_host::{EngineConfig, PlanGraph, Processor};
     let cfg = EngineConfig {
         block_frames: plan.block_size as usize,

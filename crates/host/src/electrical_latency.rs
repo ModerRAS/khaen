@@ -3,7 +3,8 @@
 //! 这里刻意**不乘 plant/麦克风 IR**：数字预算只能统计 host 处理图的电输出到达，
 //! 不能把现实声传播与房间到达混入。报告分别给出图自身估算延迟与逐输入/逐输出
 //! 实测电峰；二者不一致时明确标记，供导出/准入审计使用。
-//! 边界：固定有限帧单位脉冲核对，不是长时间稳态测试，也不判断声学/Dirac 质量。
+//! 边界：有限帧单位脉冲核对（默认可按已知有限支撑自动扩窗，设硬上限），
+//! 不是长时间稳态测试，也不判断声学/Dirac 质量。
 use std::fmt;
 
 use khaen_core::plan::Plan;
@@ -16,12 +17,19 @@ use crate::graph::{KernelChoice, PlanGraph};
 /// 电信号延迟核对选项。
 #[derive(Clone, Debug)]
 pub struct ElectricalLatencyOptions {
-    /// 每个输入测试的单位脉冲帧数；必须覆盖滤波器尾长。
+    /// 每个输入请求的单位脉冲帧数；须覆盖滤波器尾长。
+    /// `auto_expand_impulse_frames=true` 时这是起始下限，会按已知有限支撑按块向上扩窗。
     pub impulse_frames: usize,
     /// 输出峰值/尾部活动阈值（浮点线性幅度）。
     pub magnitude_floor: f32,
     /// 可选总电延迟预算（plan.sample_rate 样本）；超过则记入 violations。
     pub max_delay_samples: Option<u64>,
+    /// 本次报告核对所用的 host 准入上限；默认 `AdmissionLimits::default()`（硬上限 16384 样本）。
+    /// 更大但经调用方显式批准的总预算须同步放宽这里，不能只改 `max_delay_samples` 绕过编译准入。
+    pub admission_limits: AdmissionLimits,
+    /// 已知有限响应可能贴到实测窗口未核对区时，自动按 `plan.block_size` 向上扩窗（有界到
+    /// [`MAX_ADMISSION_IMPULSE_FRAMES`]）。默认 true；false 时覆盖不足直接报错而不是缩窄实测。
+    pub auto_expand_impulse_frames: bool,
 }
 
 impl Default for ElectricalLatencyOptions {
@@ -30,6 +38,8 @@ impl Default for ElectricalLatencyOptions {
             impulse_frames: 32_768,
             magnitude_floor: 1e-7,
             max_delay_samples: None,
+            admission_limits: AdmissionLimits::default(),
+            auto_expand_impulse_frames: true,
         }
     }
 }
@@ -61,7 +71,13 @@ pub struct ElectricalLatencyReport {
     pub sample_rate: u32,
     pub input_channels: usize,
     pub output_channels: usize,
+    /// 实际送入图处理的帧数（自动扩窗后的有效窗口）。
     pub impulse_frames: usize,
+    /// 调用方请求的起始帧数；与 `impulse_frames` 不同表示发生过自动扩窗。
+    pub requested_impulse_frames: usize,
+    pub auto_expanded_impulse_frames: bool,
+    /// 本次核对采用的准入总延迟上限（不是 `max_delay_samples` 的报告判据）。
+    pub admission_max_latency_samples: u64,
     pub magnitude_floor: f32,
     /// `PlanGraph::estimated_latency_samples()` 仅 matrix + post_fir 段的估算；**不是整图/全链总延迟**，
     /// 不含 content fold FIR、crossover/protection 等其它数字阶段。
@@ -203,6 +219,44 @@ pub(crate) fn finite_response_horizon_samples(plan: &Plan) -> u64 {
 /// 131072 帧在 48 kHz 约 2.73 s，足以覆盖默认最高延迟许可下的合法有限支撑，仍是有界工作。
 pub const MAX_ADMISSION_IMPULSE_FRAMES: usize = 131_072;
 
+/// 选出能完整核对有限支撑的窗口：先尊重请求帧数；不足且允许扩窗时，为有限响应上界和
+/// 尾部 guard 留足余量，再按块对齐上取整。返回实际帧数与所需有限支撑上界；无法在硬上限内
+/// 覆盖时返回 `(required, available)`，调用方必须 fail-closed。
+fn measurement_window_for(
+    plan: &Plan,
+    requested_frames: usize,
+    allow_expand: bool,
+) -> Result<(usize, u64), (u64, usize)> {
+    let block_frames = (plan.block_size as usize).max(1);
+    let guard_cap = block_frames.max(64);
+    let requested_frames = requested_frames.max(1);
+    let required = finite_response_horizon_samples(plan);
+    let requested_available = requested_frames.saturating_sub(requested_frames.min(guard_cap));
+    if required < requested_available as u64 {
+        return Ok((requested_frames, required));
+    }
+    if !allow_expand {
+        return Err((required, requested_available));
+    }
+    let needed = required.saturating_add(guard_cap as u64).saturating_add(1);
+    let capacity_guard = guard_cap.clamp(1, MAX_ADMISSION_IMPULSE_FRAMES);
+    let capacity = MAX_ADMISSION_IMPULSE_FRAMES.saturating_sub(capacity_guard);
+    let Ok(needed) = usize::try_from(needed) else {
+        return Err((required, capacity));
+    };
+    let rounded = needed.div_ceil(block_frames).saturating_mul(block_frames);
+    if needed > MAX_ADMISSION_IMPULSE_FRAMES || rounded > MAX_ADMISSION_IMPULSE_FRAMES {
+        return Err((required, capacity));
+    }
+    let frames = rounded;
+    let guard = frames.min(guard_cap);
+    let available = frames - guard;
+    if required >= available as u64 {
+        return Err((required, available));
+    }
+    Ok((frames, required))
+}
+
 /// 准入阶段用默认单位脉冲口径测整图的实际电峰；只构造原始图，不再调用准入。
 ///
 /// 有限支撑可能碰到实测窗口末尾，或实测尾部仍有活动/输出非有限时，显式返回非成功结果，
@@ -229,33 +283,17 @@ pub(crate) fn observe_electrical_peak_without_admission(plan: &Plan) -> Admissio
         input_channels: in_ch,
         output_channels: out_ch,
     };
-    // 报告尾部闸只排除最后 guard 帧；有限支撑的响应若可能落入该区或更晚，不能宣称已测完。
-    // 默认帧数优先；合法但更长的有限 FIR/延迟说明需要更长的实测窗口，按块向上取整并设硬上限。
-    let block_frames = (plan.block_size as usize).max(1);
-    let guard_cap = block_frames.max(64);
-    let default_frames = options.impulse_frames.max(1);
-    let required = finite_response_horizon_samples(plan);
-    let default_available = default_frames.saturating_sub(default_frames.min(guard_cap));
-    let mut frames = default_frames;
-    if required >= default_available as u64 {
-        let needed = required.saturating_add(guard_cap as u64).saturating_add(1);
-        let capacity_guard = guard_cap.clamp(1, MAX_ADMISSION_IMPULSE_FRAMES);
-        let capacity = MAX_ADMISSION_IMPULSE_FRAMES.saturating_sub(capacity_guard);
-        let Ok(needed) = usize::try_from(needed) else {
+    // 报告尾部闸只排除最后 guard 帧；默认帧数优先；合法但更长的有限 FIR/延迟自动扩窗。
+    let (frames, required) = match measurement_window_for(plan, options.impulse_frames, true) {
+        Ok(window) => window,
+        Err((required, available)) => {
             return AdmissionObservation::HorizonExceeded {
                 required,
-                available: capacity,
-            };
-        };
-        let rounded = needed.div_ceil(block_frames).saturating_mul(block_frames);
-        if needed > MAX_ADMISSION_IMPULSE_FRAMES || rounded > MAX_ADMISSION_IMPULSE_FRAMES {
-            return AdmissionObservation::HorizonExceeded {
-                required,
-                available: capacity,
+                available,
             };
         }
-        frames = rounded;
-    }
+    };
+    let guard_cap = (plan.block_size as usize).max(64);
     let guard = frames.min(guard_cap);
     let available = frames - guard;
     if required >= available as u64 {
@@ -308,7 +346,10 @@ pub(crate) fn observe_electrical_peak_without_admission(plan: &Plan) -> Admissio
 ///
 /// 每个输入使用全新图与单位脉冲，逐 DAC 输出记录最大峰值位置。构建/处理失败返回 `Err`；
 /// 准入总延迟估算低于实测峰、尾部截断或超出 `max_delay_samples` 进入 `violations`，调用方必须
-/// 检查 `passed_budget`。`PlanGraph::estimated_latency_samples()` 只是 matrix + post_fir 段，
+/// 检查 `passed_budget`。编译准入用 `options.admission_limits`（可显式配置的总预算上限），
+/// 报告预算判据用 `max_delay_samples`；二者分别记录在报告里。默认可按已知有限支撑自动扩窗，
+/// 有效窗口、请求窗口与准入上限均进报告；禁止扩窗而窗口不足时返回 `Err`，不省略有限晚响应。
+/// `PlanGraph::estimated_latency_samples()` 只是 matrix + post_fir 段，
 /// 低于总输出峰本身不构成违约；违约判定只针对准入的总延迟估算与实测峰。
 pub fn measure_exported_plan_electrical_latency(
     plan: &Plan,
@@ -334,19 +375,30 @@ pub fn measure_exported_plan_electrical_latency(
         input_channels: in_ch,
         output_channels: out_ch,
     };
-    let limits = AdmissionLimits::default();
+    let limits = &options.admission_limits;
+    let requested_frames = options.impulse_frames;
+    let (frames, _required) = measurement_window_for(
+        plan,
+        requested_frames,
+        options.auto_expand_impulse_frames,
+    )
+    .map_err(|(required, available)| {
+        ElectricalLatencyError::new(format!(
+            "实测窗口不足：有限响应可能最晚到样本 {required}，请求窗口仅核对前 {available} 样本；允许自动扩窗且不超过硬上限 {MAX_ADMISSION_IMPULSE_FRAMES} 帧才可通过"
+        ))
+    })?;
+    let expanded = frames != requested_frames;
     let matrix_post_estimated = {
-        let graph = PlanGraph::compile(plan, &cfg, &limits)
+        let graph = PlanGraph::compile(plan, &cfg, limits)
             .map_err(|e| ElectricalLatencyError::new(format!("方案图编译/准入失败: {e}")))?;
         graph.estimated_latency_samples()
     };
-    let admission_latency = admit(plan, &limits).budget.latency_samples;
-    let frames = options.impulse_frames;
+    let admission_latency = admit(plan, limits).budget.latency_samples;
     let guard = (plan.block_size as usize).max(64).min(frames);
     let mut per_input = Vec::with_capacity(in_ch);
     let mut any_tail = false;
     for input_channel in 0..in_ch {
-        let mut graph = PlanGraph::compile(plan, &cfg, &limits)
+        let mut graph = PlanGraph::compile(plan, &cfg, limits)
             .map_err(|e| ElectricalLatencyError::new(format!("方案图编译失败: {e}")))?;
         let mut x = vec![0.0f32; frames * in_ch];
         x[input_channel] = 1.0;
@@ -416,6 +468,9 @@ pub fn measure_exported_plan_electrical_latency(
         input_channels: in_ch,
         output_channels: out_ch,
         impulse_frames: frames,
+        requested_impulse_frames: requested_frames,
+        auto_expanded_impulse_frames: expanded,
+        admission_max_latency_samples: limits.max_latency_samples,
         magnitude_floor: options.magnitude_floor,
         graph_estimated_latency_samples: matrix_post_estimated,
         admission_latency_samples: admission_latency,

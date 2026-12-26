@@ -12,10 +12,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(32_768);
     let max_delay = env::var("MAX_DELAY").ok().and_then(|v| v.parse().ok());
+    let mut admission_limits = khaen_host::AdmissionLimits::default();
+    if let Some(v) = env::var("MAX_LATENCY").ok().and_then(|v| v.parse().ok()) {
+        admission_limits.max_latency_samples = v;
+    }
+    let auto_expand_impulse_frames = env::var("AUTO_EXPAND")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
+        .unwrap_or(true);
     let options = ElectricalLatencyOptions {
         impulse_frames: frames,
         magnitude_floor: 1e-7,
         max_delay_samples: max_delay,
+        admission_limits,
+        auto_expand_impulse_frames,
     };
     let report = measure_exported_plan_electrical_latency(&plan, &options)
         .map_err(|e| format!("electrical latency: {e}"))?;
