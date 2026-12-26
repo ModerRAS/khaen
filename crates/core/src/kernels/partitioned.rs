@@ -1,4 +1,4 @@
-//! [RT] 共享 FFT / 分区 b-p 历史卷积内核（legacy/pre-rewrite 的 T08 迁移；写域
+//! [RT] 共享 FFT / 分区 b-p 历史卷积内核（从 legacy/pre-rewrite 迁移的分区卷积；写域
 //! `crates/core/src/kernels/partitioned.rs`）。
 //!
 //! RT-MODULE: DSP 纯 worker 路径禁止析构/分配/锁/syscall/日志/panic；FFT plan/scratch 必须
@@ -43,7 +43,7 @@
 //!
 //! 精度分层：`partitioned_block_f32` 是 [RT] 生产入口；`partitioned_block_f64` 是
 //! [TEST]/offline oracle（不进入生产 RT 调用图）。FFT 引入无理旋转因子，故与精确 MAC 的
-//! 直算内核比较只能按容差（旧 T08 工程门：f64 相对 L2 <= 1e-12、f32 <= 1e-5）。
+//! 直算内核比较只能按容差（既有工程精度门：f64 相对 L2 <= 1e-12、f32 <= 1e-5）。
 //!
 //! 预分配契约：[NONRT] `PartitionedLayout::build` 给出 `plan_samples` / `state_samples` /
 //! `build_scratch_samples` 三个容量；调用方提供固定缓冲后由 `PartitionedPlan::build_f32` /

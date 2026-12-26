@@ -1,4 +1,4 @@
-//! [RT] 全采样率 direct 卷积内核（legacy/pre-rewrite 的 T07 迁移；写域
+//! [RT] 全采样率 direct 卷积内核（从 legacy/pre-rewrite 迁移的直算实现；写域
 //! `crates/core/src/kernels/direct.rs`）。
 //!
 //! RT-MODULE: 本文件实现 DSP 纯 worker 路径的 RT 模块，禁止析构/分配/锁/syscall/日志/panic；
@@ -40,7 +40,7 @@
 //! 旧仓测试中，本次迁移只保证算法与旧实现逐位一致。
 //!
 //! 与 plan/ABI 的边界：本模块消费 reference 语义图（A_map/a/g/p/scatter）。方案 v3 的
-//! Path/Role 表到 `DirectTopology` + `DirectCoeffsF32` 的适配属 host/compile 层（旧仓由 T26
+//! Path/Role 表到 `DirectTopology` + `DirectCoeffsF32` 的适配属 host/compile 层（旧仓由独立
 //! integrator 做同样的事），内核不解析方案文件。
 //!
 //! 错误码（旧 leaf 约定，数值见 `crate::kernels::RtStatus`）：容量/通道 -> ERR_CHANNELS；

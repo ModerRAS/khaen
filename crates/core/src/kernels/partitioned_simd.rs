@@ -31,7 +31,7 @@
 //! 标量参考的 FFT/复数乘加是非融合 mul+add/sub，SIMD 路径用 FMA 且蝶形部分重排；因此
 //! 与标量参考**非逐位一致**。实测（tests/kernels_simd.rs）：random 输入下 f32 每块相对
 //! L2 误差 <= 1e-5、单样本绝对误差 <= 1e-4（4096-tap 分区、随机输入；与 f64 oracle 的
-//! 误差门沿用 T08 的 f32 相对 L2 <= 1e-5 口径）。twiddle/滤波器频谱仍在 NONRT 由标量
+//! 误差门沿用既有 f32 相对 L2 <= 1e-5 口径）。twiddle/滤波器频谱仍在 NONRT 由标量
 //! 构建（build_f32 不变），SIMD 只影响 RT 内的正/逆变换与累加。
 
 use crate::kernels::direct::DirectTopology;

@@ -3,7 +3,8 @@
 //! 拒绝不是"警告后继续"：任何一项超预算或内部不自洽，都要在 `rejections` 里点名，
 //! 上层据此回 `admission_rejected`，不得带着超预算的图跑实时线程。
 //!
-//! 这里所有数字都是**估算下界**（由 taps/延迟/系数直接算），不是实测；实测延迟归 T22/T26。
+//! 延迟预算的建模部分由 taps/延迟/系数直接算；`admit` 另用真实 `PlanGraph` 单位脉冲电输出
+//! 实测峰覆盖建模低估，未覆盖/尾部活动/非有限输出显式拒绝。这里仍是电数字口径，不含传播或声学质量。
 
 use khaen_core::plan::{MAX_POST_FIR_PHASE_FAMILY, MAX_POST_FIR_TAPS};
 use khaen_core::rt::SAMPLE_RATES_HZ;
@@ -423,7 +424,7 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         // 矩阵从别的 lane 混进来的高频**不会被削低，而是被无声抹掉**：电平表看不出来、
         // 耳朵只会在「为什么高频没了」时才发现，而且事后无法从 plan 上判断是哪一步丢的。
         //
-        // **范围收窄（T289）**：本条只约束**主轴**（`matrix.coeffs` / `matrix.taps`）。
+        // **范围收窄**：本条只约束**主轴**（`matrix.coeffs` / `matrix.taps`）。
         // 多带（`MatrixSection.bands`）已经落地，**低频带不受本条约束**——
         // 带就是「这条通路只承载低频」的显式声明，正是本规则要保护的那种意图的表达方式。
         // 换句话说：想让跨 lane 的混音只作用在低频上，就把它放进带里，而不是放宽主轴。
@@ -549,7 +550,7 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         if section.lanes == 0 {
             rejections.push(Rejection::new("post_fir_lanes", "post_fir lanes = 0"));
         }
-        // 延迟预算：声明 D 只是设计目标/对齐声明；实测冲激峰可能晚于 D（T403 数据：budget +1..2，
+        // 延迟预算：声明 D 只是设计目标/对齐声明；实测冲激峰可能晚于 D（既有测量：budget +1..2，
         // 低频/超低 lane +68..123）。这里取 max(声明, 各 lane 峰) 作为保守的 worst-lane 延迟；
         // 与 graph::post_fir_latency_samples 共用同一个函数。
         post_fir_latency = crate::graph::post_fir_latency_samples(section);
@@ -605,7 +606,7 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
             }
             // 对齐合同：声明 latency_samples 是**对齐目标**，每条 lane 的冲激峰不得早于它
             // （否则该 lane 会比声明更早到达，与同段其他 lane 错位；典型误用是 D>0 却给
-            // taps=[1.0] 恒等）。峰晚于声明允许（T403 实测 budget +1..2、低频/超低 +68..123），
+            // taps=[1.0] 恒等）。峰晚于声明允许（既有实测 budget +1..2、低频/超低 +68..123），
             // 延迟预算由 post_fir_latency_samples 按最晚峰保守计。
             let peak = khaen_core::plan::fir_peak_index(&entry.coeffs);
             if (peak as u64) < u64::from(section.latency_samples) {

@@ -116,7 +116,7 @@ pub fn lock_process_memory() -> Result<(), String> {
 
 /// 把当前线程绑到指定 CPU（仅 Linux；`sched_setaffinity(0, ...)`）。
 ///
-/// 只供控制面显式创建的辅助线程调用（例如 T404 content worker 绑 CPU2）；
+/// 只供控制面显式创建的辅助线程调用（例如 content worker 绑 CPU2）；
 /// 主实时线程的绑核由 systemd `CPUAffinity`/部署层负责，不在块循环里调用。
 /// 失败返回 Err（调用方应 fail-closed 或不启用辅助线程），不静默当已绑定。
 #[cfg(target_os = "linux")]

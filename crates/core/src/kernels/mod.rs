@@ -12,7 +12,7 @@
 //! `process` 零分配、无锁、无 IO、无 panic；矩阵段的 3 kHz 低速率域用它做抽取 / 插值。
 //!
 //! 本模块从 legacy/pre-rewrite 分支（`rt-stack/crates/core/src/`）迁移，对应关系：
-//! [`direct`] ← 旧 `direct.rs`（WBS T07）；[`partitioned`] ← 旧 `partitioned.rs`（WBS T08）；
+//! [`direct`] ← 旧 `direct.rs` 的直算实现；[`partitioned`] ← 旧 `partitioned.rs` 的分区实现；
 //! [`RtStatus`] 与下面几个旧 `rt.rs` 常量 ← 旧 `rt.rs` 的最小必要子集（不整包搬）。
 //! 旧 `abi.rs` 的 plan 表结构（`KhaenPathV1` 等）不进入内核：内核消费 reference 语义图
 //! （A_map/a/g/p/scatter），方案 v3 到语义图的适配属 host/compile 层（方案 ABI 见 [`crate::plan`]）。
@@ -21,7 +21,7 @@
 //! f32 是生产精度，f64 只作 offline oracle（与旧实现一致）。迁移未改动任何数值行为；旧实现
 //! 遗留的文档/防御缺口以 `// NOTE(legacy-defect):` 原位标注，最终清单见迁移报告。
 //!
-//! # 显式 SIMD 与运行期派发（T39a）
+//! # 显式 SIMD 与运行期派发
 //!
 //! 标量入口 [`direct::direct_block_f32`] / [`partitioned::partitioned_block_f32`] 是**参考实现**：
 //! 行为逐位固定、既有测试继续用它。同语义的显式 SIMD 实现位于 [`direct_simd`] /
@@ -45,7 +45,7 @@
 //! 数值契约（SIMD vs 标量参考）：**非逐位一致**（FMA 融合 + 部分累加顺序重排），f32 生产精度
 //! 不变。direct：random 输入下每块相对 L2 <= 1e-6、单样本绝对 <= 1e-6（taps 1/8/64/2048/4096、
 //! block 64/128，见 tests/kernels_simd.rs 断言；实测 max_abs <= 2e-7）。partitioned：沿用
-//! T08 的 f32 门（相对 L2 <= 1e-5；实测 <= 4e-7）；f64 oracle 入口不受影响。
+//! 既有 f32 精度门（相对 L2 <= 1e-5；实测 <= 4e-7）；f64 oracle 入口不受影响。
 //!
 //! state 契约：direct 的 SIMD 路径在同一批分区里按**时序方向**存历史（见 [`direct_simd`]
 //! 模块文档），与标量参考的倒序环形约定不同，**同一 epoch 内不得混用**（换内核要重新清零
@@ -117,7 +117,7 @@ impl RtStatus {
 
 /// 每路径路由（输出角色, 源通道）数上限：旧 `rt.rs::MAX_MATRIX_PATHS`。
 ///
-/// 新 `crate::rt` 暂未收录（T10c 只收录类型/块长/taps 常量），暂存本模块。
+/// 新 `crate::rt` 暂未收录（该迁移只收录类型/块长/taps 常量），暂存本模块。
 pub const MAX_MATRIX_PATHS: usize = 128;
 /// 每路径分区数上限：旧 `rt.rs::MAX_PARTITIONS`（侧路 24000 点 / 低速率块 16 点 = 1500）。
 ///
