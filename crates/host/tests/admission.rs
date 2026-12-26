@@ -447,3 +447,49 @@ fn nonfinite_electrical_output_is_rejected_in_admission() {
         rejected.rejections
     );
 }
+
+#[test]
+fn long_finite_response_extends_measurement_window_within_cap() {
+    // 保护纯延迟把有限响应推到默认32768帧之外、但仍在硬上限131072内：准入应扩展实测窗口并取得真实峰，
+    // 而不是把默认窗口末尾当成响应已结束；再用真实图独立测量确认晚峰与预算一致。
+    let mut plan = base_plan();
+    plan.protection.as_mut().unwrap().entries[0].delay = 40_000;
+    let limits = AdmissionLimits {
+        max_latency_samples: 100_000,
+        ..AdmissionLimits::default()
+    };
+    let admitted = admit(&plan, &limits);
+    assert!(admitted.accepted, "{}", admitted.summary());
+    assert!(
+        admitted.budget.latency_samples > 32_768,
+        "必须由延长后的实测看到晚于默认窗口的响应，实际预算 {}",
+        admitted.budget.latency_samples
+    );
+    // 报告 API 当前固定使用默认预算门16384，不能收下这个自定义大预算方案；这里直接用已准入的
+    // 真实图在65536帧上测输出，独立确认晚峰确实晚于默认窗口而非仅建模值变大。
+    use khaen_host::{EngineConfig, PlanGraph, Processor};
+    let cfg = EngineConfig {
+        block_frames: plan.block_size as usize,
+        sample_rate: plan.sample_rate,
+        input_channels: 2,
+        output_channels: 2,
+    };
+    let mut graph = PlanGraph::compile(&plan, &cfg, &limits).expect("compile extended graph");
+    let frames = 65_536usize;
+    let mut input = vec![0.0f32; frames * 2];
+    input[0] = 1.0;
+    let mut output = vec![0.0f32; frames * 2];
+    graph.process(&input, &mut output);
+    // 与报告/准入一致：严格大于才替换，平分峰取最早位置（此例平台峰可能跨相邻样本）。
+    let mut observed = 0usize;
+    let mut peak_abs = 0.0f32;
+    for sample in 0..frames {
+        let magnitude = output[sample * 2].abs();
+        if magnitude > peak_abs {
+            peak_abs = magnitude;
+            observed = sample;
+        }
+    }
+    assert!(observed > 32_768, "晚峰应在默认窗口之外，实际 {observed}");
+    assert_eq!(admitted.budget.latency_samples, observed as u64);
+}
