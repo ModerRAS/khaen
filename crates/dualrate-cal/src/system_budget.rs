@@ -22,8 +22,9 @@ use crate::model::{
     TotalResponse, Weights,
 };
 
-/// 统一目标之外的辅助诊断：全部位置/输入按统一频权重归一化的相对幅度对数平方和。
+/// 统一目标之外的辅助诊断：全部位置等权（不采用声学位置权重）、按统一频权重归一化的相对幅度对数平方和。
 /// `log_mag_weight=0` 时返回 0；用于让求解器同时压低平均绝对幅度偏差，不改变 `Objective`。
+/// 注意：`metrics::BandMetrics` 的逐位置幅度偏差仍按声学位置权重统计，二者仅共享量纲目标。
 pub fn system_log_magnitude_penalty(
     plants: &PlantSet,
     cfg: &DualRateConfig,
@@ -74,7 +75,7 @@ pub fn system_log_magnitude_penalty(
             for p in 0..n_p {
                 let ymag = total.total[p][i][k].norm().max(1e-12);
                 let l = (ymag / tmag).ln();
-                // 质量门的逐位置绝对偏差等权；辅助罚项不能只按目标权重偏袒参考位。
+                // 辅助罚项把全部座位等权看待，避免只为参考位压低平均误差；显示指标仍按声学权重。
                 per += l * l / n_p.max(1) as f64;
             }
             sum += w * per;
