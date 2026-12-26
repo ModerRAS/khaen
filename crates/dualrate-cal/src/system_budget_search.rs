@@ -9,19 +9,26 @@
 //! `selected_index=None`，不写方案。
 //!
 //! 边界：内部质量门不是 Dirac 合格；`other_stages_delay_ms` 仍是调用方给出的其他
-//! 数字阶段延迟，不是自动整链核算。输出仅在内存中，不写设备/ABI v3。
+//! 数字阶段延迟，不是自动整链核算。搜索仅在内存中；另提供显式导出入口，只允许把
+//! 再验过内部质量门的被选解写成 ABI v3 分频支路 FIR 方案，不写设备。
+
+use std::path::Path;
 
 use anyhow::{bail, Result};
 
 use crate::crossover::Crossover;
+use crate::export::{build_plan, write_plan, PlanExportOptions};
 use crate::joint::{
     objective_from_total, run_joint_calibration, JointOptions, JointResult, Objective,
 };
 use crate::metrics::{evaluate_system, BandMetrics};
-use crate::model::{DualRateConfig, HfMode, PlantSet, TargetCurve, Weights};
+use crate::model::{
+    total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PlantSet, TargetCurve, Weights,
+};
 use crate::system_budget::{
     optimize_system_hf_lf_alternating, SystemHfOptions, SystemJointOptimization,
 };
+use khaen_core::plan::Plan;
 
 /// 内部保守系统质量门阈值（与导出闸门同口径，绝不是 Dirac 合格线）。
 pub const SYSTEM_GATE_MAX_RMS_COMPLEX_DB: f64 = -6.0;
@@ -133,6 +140,22 @@ impl SystemBudgetCandidate {
             SystemBudgetCandidateChoice::RefinedBlocks => Some(&self.quality_gate),
         }
     }
+
+    /// 被选候选实际采用的 LF 滤波器。
+    pub fn chosen_lf(&self) -> Option<&LfSolution> {
+        match self.choice? {
+            SystemBudgetCandidateChoice::StandardJointBaseline => Some(&self.baseline_solution.lf),
+            SystemBudgetCandidateChoice::RefinedBlocks => Some(&self.refined.lf),
+        }
+    }
+
+    /// 被选候选实际采用的 HF 滤波器。
+    pub fn chosen_hf(&self) -> Option<&HfSolution> {
+        match self.choice? {
+            SystemBudgetCandidateChoice::StandardJointBaseline => Some(&self.baseline_solution.hf),
+            SystemBudgetCandidateChoice::RefinedBlocks => Some(&self.refined.hf),
+        }
+    }
 }
 
 /// 内部保守系统质量门结果（不是 Dirac 判定）。
@@ -170,6 +193,98 @@ impl SystemBudgetSearchOutcome {
     pub fn selected(&self) -> Option<&SystemBudgetCandidate> {
         self.selected_index.and_then(|i| self.candidates.get(i))
     }
+}
+
+/// 已通过复核的被选候选 ABI v3 方案。
+#[derive(Clone, Debug)]
+pub struct SystemBudgetSelectedPlan {
+    /// 被选候选在 `SystemBudgetSearchOutcome::candidates` 中的索引。
+    pub candidate_index: usize,
+    /// 候选标量解类型（标准联合基线 / 系统级复数交替块）。
+    pub choice: SystemBudgetCandidateChoice,
+    /// 与候选共同 D_sys 及 HF 抽头数一致的导出配置。
+    pub config: DualRateConfig,
+    /// 用被选 LF/HF 重新回代、再验得到的四频带内部保守质量门指标。
+    pub metrics: Vec<BandMetrics>,
+    /// ABI v3 分频支路 FIR 方案（含矩阵段对齐）；仅标量 HF 解，不支持跨扬声器矩阵。
+    pub plan: Plan,
+}
+
+/// 从预算搜索结果中取出被选解，**重新回代**并复核内部质量门后构建 ABI v3 方案。
+///
+/// 不信任 outcome 中的缓存标签：必须有 `selected_index`、候选标记可用、且候选 `config`
+/// 的 `target_delay`/`hf_taps` 与候选字段一致；由 `chosen_lf`/`chosen_hf` 重新计算完整总响应
+/// 并跑 `evaluate_system` 质量门；目标幅度形状来自调用方，目标时延按候选配置
+/// `target_delay` 对齐（与搜索验收口径一致）。任一环节不满足都拒绝导出，不产生部分 Plan。
+/// 边界：这是保守内部导出闸门，不是 Dirac 合格；只导出对角标量 HF 方案，不把矩阵研究
+/// 原型或频域预言机伪装为可执行 ABI v3。
+pub fn build_selected_system_budget_plan(
+    outcome: &SystemBudgetSearchOutcome,
+    plants: &PlantSet,
+    xover: &Crossover,
+    target: &TargetCurve,
+    export_options: &PlanExportOptions,
+) -> Result<SystemBudgetSelectedPlan> {
+    let idx = outcome
+        .selected_index
+        .ok_or_else(|| anyhow::anyhow!("没有通过双验收的被选预算候选，拒绝导出方案"))?;
+    let cand = outcome
+        .candidates
+        .get(idx)
+        .ok_or_else(|| anyhow::anyhow!("selected_index={idx} 越界，拒绝导出方案"))?;
+    if !cand.eligible {
+        bail!("候选 {idx} 标记为不可用，拒绝导出方案");
+    }
+    let choice = cand
+        .choice
+        .ok_or_else(|| anyhow::anyhow!("候选 {idx} 缺少标量解选择，拒绝导出方案"))?;
+    let lf = cand
+        .chosen_lf()
+        .ok_or_else(|| anyhow::anyhow!("候选 {idx} 缺少可选 LF 解，拒绝导出方案"))?;
+    let hf = cand
+        .chosen_hf()
+        .ok_or_else(|| anyhow::anyhow!("候选 {idx} 缺少可选 HF 解，拒绝导出方案"))?;
+    if cand.config.target_delay != cand.system_delay_samples {
+        bail!("候选 {idx} 配置 target_delay 与候选 D_sys 不一致，拒绝导出方案");
+    }
+    if cand.config.hf_taps != cand.hf_taps {
+        bail!("候选 {idx} 配置 hf_taps 与候选抽头数不一致，拒绝导出方案");
+    }
+    if hf.fir.len() != plants.n_hf_speakers {
+        bail!("候选 {idx} HF FIR 路数不等于 plant 卫星数，拒绝导出方案");
+    }
+    let total = total_response(plants, lf, hf, xover, &cand.config)?;
+    let verification_target = candidate_target_with_delay(target, cand.config.target_delay);
+    let metrics = evaluate_system(&cand.config, plants, &total, &verification_target);
+    let gate = check_system_quality_gate(&metrics);
+    if !gate.passed {
+        bail!(
+            "候选 {idx} 复核质量门未通过，拒绝导出：{}",
+            gate.failures.join(" | ")
+        );
+    }
+    let plan = build_plan(&cand.config, xover, lf, hf, export_options)?;
+    Ok(SystemBudgetSelectedPlan {
+        candidate_index: idx,
+        choice,
+        config: cand.config.clone(),
+        metrics,
+        plan,
+    })
+}
+
+/// 原子写出已复核的被选 ABI v3 `.plan`，返回写入字节数；质量门/构建失败时不创建文件。
+pub fn write_selected_system_budget_plan(
+    path: &Path,
+    outcome: &SystemBudgetSearchOutcome,
+    plants: &PlantSet,
+    xover: &Crossover,
+    target: &TargetCurve,
+    export_options: &PlanExportOptions,
+) -> Result<usize> {
+    let selected =
+        build_selected_system_budget_plan(outcome, plants, xover, target, export_options)?;
+    write_plan(path, &selected.plan)
 }
 
 /// 对四频带系统指标做内部保守质量门检查（不是 Dirac 合格判定）。
@@ -490,5 +605,111 @@ mod tests {
         let got = candidate_target_with_delay(&target, 960);
         assert_eq!(got.delay_samples, 960);
         assert_eq!(got.gain_db, target.gain_db);
+    }
+
+    fn tiny_flat_fixture() -> (DualRateConfig, Crossover, PlantSet, TargetCurve, Weights) {
+        use crate::linalg::Cx;
+        use crate::model::PositionPlant;
+        let cfg = DualRateConfig {
+            nfft: 2048,
+            lf_factor: 16,
+            lf_taps: 64,
+            hf_taps: 256,
+            target_delay: 32,
+            fc_hz: 200.0,
+            ..DualRateConfig::default()
+        };
+        let freqs = cfg.freqs();
+        let plants = PlantSet {
+            positions: vec![PositionPlant {
+                name: "single".into(),
+                weight: 1.0,
+                h: vec![vec![Cx::new(1.0, 0.0); freqs.len()]; 1],
+            }],
+            n_speakers: 1,
+            n_inputs: 1,
+            n_hf_speakers: 1,
+            freqs: freqs.clone(),
+            fs: cfg.fs,
+        };
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let target = TargetCurve::flat(&freqs, 0.0, cfg.target_delay);
+        let weights = Weights::default_for(&cfg);
+        (cfg, xover, plants, target, weights)
+    }
+
+    #[test]
+    fn selected_plan_export_recomputes_gate_and_refuses_forged_eligibility() {
+        use crate::system_budget::SystemHfOptions;
+        let (cfg, xover, plants, target, weights) = tiny_flat_fixture();
+        let mut joint_opts = JointOptions::from_config(&cfg);
+        joint_opts.joint_rounds = 1;
+        let mut hf_opts = SystemHfOptions::default();
+        hf_opts.max_iterations = 40;
+        hf_opts.pre_window_samples = 0;
+        hf_opts.log_abs_weight = 0.0;
+        let opts = SystemBudgetSearchOptions {
+            total_delay_ms: 10.0,
+            other_stages_delay_ms: 0.0,
+            candidate_system_delays_samples: vec![cfg.target_delay],
+            candidate_hf_taps: vec![cfg.hf_taps],
+            pre_window_samples: 0,
+            max_outer_rounds: 1,
+        };
+        let outcome = search_system_budget(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &joint_opts,
+            &hf_opts,
+            &opts,
+        )
+        .unwrap();
+        assert!(
+            outcome.selected_index.is_none(),
+            "tiny fixture is intentionally gated out"
+        );
+        let export = PlanExportOptions {
+            dac_routes: vec![0],
+            main_taps: Some(32),
+            input_channels: 1,
+            fold_src: vec![0],
+            ..PlanExportOptions::default()
+        };
+        let missing = std::env::temp_dir().join(format!(
+            "khaen-selected-plan-must-not-exist-{}.plan",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert!(write_selected_system_budget_plan(
+            &missing, &outcome, &plants, &xover, &target, &export
+        )
+        .is_err());
+        assert!(
+            !missing.exists(),
+            "unselected outcome must not create a plan"
+        );
+
+        // 伪造缓存标签：把未过门候选硬标 eligible/choice 并指定 selected_index。
+        // 导出函数必须重新回代计算并再次质量门拒绝，不能信任这些字段。
+        let mut forged = outcome.clone();
+        forged.selected_index = Some(0);
+        forged.candidates[0].eligible = true;
+        forged.candidates[0].choice = Some(SystemBudgetCandidateChoice::StandardJointBaseline);
+        let err = build_selected_system_budget_plan(&forged, &plants, &xover, &target, &export)
+            .expect_err("forged eligibility must still fail recomputed gate")
+            .to_string();
+        assert!(err.contains("复核质量门"), "unexpected error: {err}");
+
+        // 配置与候选声明 D_sys 不一致必须在回代/构建前拒绝。
+        let mut tampered = forged.clone();
+        tampered.candidates[0].config.target_delay += 1;
+        let err = build_selected_system_budget_plan(&tampered, &plants, &xover, &target, &export)
+            .expect_err("tampered target_delay must fail")
+            .to_string();
+        assert!(err.contains("target_delay"), "unexpected error: {err}");
+        assert!(!missing.exists());
     }
 }
