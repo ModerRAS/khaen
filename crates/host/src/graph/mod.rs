@@ -471,6 +471,24 @@ impl PlanGraph {
                 config: config.sample_rate,
             });
         }
+        Self::build_without_admission(
+            plan,
+            config,
+            kernel_choice,
+            content_workers,
+            content_worker_cpu,
+        )
+    }
+
+    /// 分配并校验各段状态，**不调用准入**。仅供控制路径的实际电延迟测量构造原始图；
+    /// 调用方必须自己承担准入责任。公开 `compile*` 仍先在准入通过后才进入这里。
+    pub(crate) fn build_without_admission(
+        plan: &Plan,
+        config: &EngineConfig,
+        kernel_choice: KernelChoice,
+        content_workers: usize,
+        content_worker_cpu: Option<u32>,
+    ) -> Result<Self, CompileError> {
         let matrix_section = plan
             .matrix
             .as_ref()

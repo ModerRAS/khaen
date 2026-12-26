@@ -111,7 +111,12 @@ pub struct Budget {
     pub matrix_taps_per_cell: u32,
     /// 卷积抽头总数（分频 + 矩阵 + post_fir；ABI v4）。
     pub convolution_taps: u64,
-    /// 估算延迟（全采样率样本）：crossover + matrix + post_fir + protection。
+    /// 准入采用的数字延迟（全采样率样本）：分阶段建模值和整图单位脉冲实测峰取较大者。
+    ///
+    /// 建模值 = crossover + matrix + post_fir + protection；IIR 分频的相位群延迟、
+    /// 多抽头合成及折叠 FIR 的峰由控制路径构造并处理真实 `PlanGraph` 得到。
+    /// 实测口径为默认 `ElectricalLatencyOptions`（32768 帧、阈上峰值，逐输入新图）；
+    /// 方案不自洽而无法构造时保留建模值，正式编译随后拒绝。
     ///
     /// post_fir 取 `max(声明 latency_samples, 各 lane FIR 冲激峰位置)`，**不是** (taps-1)/2；
     /// 与 `graph::post_fir_latency_samples` 是同一个函数（单一来源）。
@@ -648,7 +653,14 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
     budget.coefficients = coefficients;
     budget.convolution_taps = convolution_taps;
     budget.state_samples = crossover_state + matrix_state + post_fir_state + protection_state;
-    let latency = crossover_latency + matrix_latency + post_fir_latency + protection_latency;
+    let modeled_latency =
+        crossover_latency + matrix_latency + post_fir_latency + protection_latency;
+    // 分阶段群延迟之和只是线性相位主抽头的建模值；多抽头/多输入合成、重采样相位与
+    // 非线性相位 IIR 可能把真实电峰推得更晚（部署单点方案 LF-only 实测 1127 > 1007）。
+    // 准入必须在控制路径核对整图实际单位脉冲峰，取两者较大值；否则会把低估的方案放进来。
+    let observed_latency =
+        crate::electrical_latency::observed_electrical_peak_without_admission(plan);
+    let latency = modeled_latency.max(observed_latency.unwrap_or(0));
     budget.latency_samples = latency;
     budget.memory_bytes = (coefficients + budget.state_samples) * 4 + plan_bytes;
 

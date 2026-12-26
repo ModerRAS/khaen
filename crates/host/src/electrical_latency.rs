@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::admission::{admit, AdmissionLimits};
 use crate::engine::{EngineConfig, Processor};
-use crate::graph::PlanGraph;
+use crate::graph::{KernelChoice, PlanGraph};
 
 /// 电信号延迟核对选项。
 #[derive(Clone, Debug)]
@@ -109,6 +109,61 @@ fn validate_options(options: &ElectricalLatencyOptions) -> Result<(), Electrical
         ));
     }
     Ok(())
+}
+
+/// 准入阶段用默认单位脉冲口径测整图的实际电峰；只构造原始图，不再调用准入。
+///
+/// 方案不自洽、输出非有限或构造失败时返回 `None`，由后续正式编译返回具体错误；
+/// `admit` 此时保留建模值，不把“量不出来”解释为延迟为零。
+pub(crate) fn observed_electrical_peak_without_admission(plan: &Plan) -> Option<u64> {
+    let options = ElectricalLatencyOptions::default();
+    let in_ch = plan
+        .content
+        .as_ref()
+        .map(|c| c.in_channels as usize)
+        .unwrap_or(1);
+    let out_ch = plan
+        .routing
+        .as_ref()
+        .map(|r| r.dac_channels as usize)
+        .unwrap_or_else(|| plan.matrix.as_ref().map(|m| m.rows as usize).unwrap_or(1));
+    if in_ch == 0 || out_ch == 0 {
+        return None;
+    }
+    let cfg = EngineConfig {
+        block_frames: plan.block_size as usize,
+        sample_rate: plan.sample_rate,
+        input_channels: in_ch,
+        output_channels: out_ch,
+    };
+    let frames = options.impulse_frames;
+    let mut worst = 0u64;
+    for input_channel in 0..in_ch {
+        let mut graph =
+            PlanGraph::build_without_admission(plan, &cfg, KernelChoice::Auto, 0, None).ok()?;
+        let mut x = vec![0.0f32; frames * in_ch];
+        x[input_channel] = 1.0;
+        let mut y = vec![0.0f32; frames * out_ch];
+        graph.process(&x, &mut y);
+        if y.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        for out in 0..out_ch {
+            let mut peak_index = 0usize;
+            let mut peak_abs = 0.0f32;
+            for frame in 0..frames {
+                let v = y[frame * out_ch + out].abs();
+                if v > peak_abs {
+                    peak_abs = v;
+                    peak_index = frame;
+                }
+            }
+            if peak_abs > options.magnitude_floor {
+                worst = worst.max(peak_index as u64);
+            }
+        }
+    }
+    Some(worst)
 }
 
 /// 用 host `PlanGraph` 的真实电输出（不乘 plant IR）核对实际电峰、准入估算与可选预算上限。

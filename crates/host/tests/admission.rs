@@ -339,3 +339,51 @@ fn too_many_bands_are_rejected() {
     let admission = admit(&plan_with_bands(bands), &AdmissionLimits::default());
     assert!(codes(&admission.rejections).contains(&"matrix_bands"));
 }
+
+#[test]
+fn iir_group_delay_peak_is_included_in_admission_budget() {
+    // 旧建模把 IIR 分频延迟记 0，只加矩阵主抽头/重采样群延迟与保护延迟。
+    // 二阶低通会让电峰明显后移：准入必须采用整图单位脉冲实测峰，并按该峰执行总预算门。
+    let mut plan = base_plan();
+    plan.crossover.as_mut().unwrap().filters = vec![
+        // y[n] = 0.02*x[n] + 0.98*y[n-1] = 0.02*x[n] + 0.98*x[n-1] + ...
+        // 一阶低通嵌入二阶 biquad（b2=a2=0），直流增益 1，稳定极点 0.98。
+        CrossoverFilter::iir(
+            0,
+            vec![PeqSection {
+                b0: 0.02,
+                b1: 0.0,
+                b2: 0.0,
+                a1: -0.98,
+                a2: 0.0,
+            }],
+            false,
+        ),
+        CrossoverFilter::fir(1, vec![0.5, 0.5]),
+    ];
+    let options = khaen_host::ElectricalLatencyOptions::default();
+    let report = khaen_host::measure_exported_plan_electrical_latency(&plan, &options)
+        .expect("electrical report");
+    let observed = report
+        .observed_max_peak_index
+        .expect("active electrical peak");
+    assert!(
+        observed as u64 > 139,
+        "二阶 IIR 后移应超过旧建模总预算 139，实测 {observed}"
+    );
+    assert!(report.passed_budget, "{:?}", report.violations);
+    assert!(report.admission_latency_covers_observed_peaks);
+    assert_eq!(report.admission_latency_samples, observed as u64);
+
+    let admitted = admit(&plan, &AdmissionLimits::default());
+    assert!(admitted.accepted, "{}", admitted.summary());
+    assert_eq!(admitted.budget.latency_samples, observed as u64);
+
+    let too_tight = AdmissionLimits {
+        max_latency_samples: observed as u64 - 1,
+        ..AdmissionLimits::default()
+    };
+    let rejected = admit(&plan, &too_tight);
+    assert!(!rejected.accepted);
+    assert!(codes(&rejected.rejections).contains(&"latency"));
+}
