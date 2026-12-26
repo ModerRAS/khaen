@@ -22,6 +22,67 @@ use crate::model::{
     TotalResponse, Weights,
 };
 
+/// 统一目标之外的辅助诊断：全部位置/输入按统一频权重归一化的相对幅度对数平方和。
+/// `log_mag_weight=0` 时返回 0；用于让求解器同时压低平均绝对幅度偏差，不改变 `Objective`。
+pub fn system_log_magnitude_penalty(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    target: &TargetCurve,
+    weights: &Weights,
+    total: &TotalResponse,
+    log_mag_weight: f64,
+) -> f64 {
+    if !log_mag_weight.is_finite() || log_mag_weight <= 0.0 {
+        return 0.0;
+    }
+    let bins = total.freqs.len();
+    if bins == 0 || total.total.is_empty() {
+        return 0.0;
+    }
+    let t_all = target.complex(cfg);
+    let n_hf = plants.n_hf_speakers;
+    let n_i = plants.n_inputs.min(total.total[0].len());
+    let n_p = plants.n_positions().min(total.total.len());
+    let mut norm = 0.0f64;
+    for k in 0..bins {
+        let w = weights.joint_freq[k];
+        let t_pow = t_all[k].norm_sqr();
+        for i in 0..n_i {
+            let target_pow = if i < n_hf {
+                t_pow
+            } else {
+                t_pow * total.c_lp[k].norm_sqr()
+            };
+            norm += w * target_pow;
+        }
+    }
+    let inv_norm = 1.0 / norm.max(1e-30);
+    let mut sum = 0.0f64;
+    for k in 0..bins {
+        let w = weights.joint_freq[k];
+        if w <= 0.0 {
+            continue;
+        }
+        for i in 0..n_i {
+            let target_c = if i < n_hf {
+                t_all[k]
+            } else {
+                t_all[k] * total.c_lp[k]
+            };
+            let tmag = target_c.norm().max(1e-12);
+            let mut per = 0.0f64;
+            for p in 0..n_p {
+                let ymag = total.total[p][i][k].norm().max(1e-12);
+                let l = (ymag / tmag).ln();
+                // 质量门的逐位置绝对偏差等权；辅助罚项不能只按目标权重偏袒参考位。
+                per += l * l / n_p.max(1) as f64;
+            }
+            sum += w * per;
+        }
+    }
+    log_mag_weight * inv_norm * sum
+}
+
 /// 系统级 HF 优化参数。
 #[derive(Clone, Debug)]
 pub struct SystemHfOptions {
@@ -36,6 +97,12 @@ pub struct SystemHfOptions {
     /// 各 lane 声明 FIR 主峰之前允许保留的峰前时间窗（48 kHz samples）；更早系数严格为零。
     /// 默认 96 samples 对应主扬声器 2 ms 的 Dirac 前振铃时间窗；不是总延迟档位。
     pub pre_window_samples: usize,
+    /// 可选：多位置相对目标幅度对数误差（ln(|Y|/|T|)）平方的附加权重，用于直接压低
+    /// 系统级平均绝对幅度偏差。0.0 保持原统一 J；>0 仍以统一 J 为主并同时优化该诊断量。
+    pub log_mag_weight: f64,
+    /// 逐位置幅度一致性（离散度）罚项权重：压低各位置 |Y| 相对 |T| 的平方偏差，
+    /// 避免只约束功率平均幅度时不同位置正负偏差互相抵消。0 保持旧行为。
+    pub mag_dispersion_weight: f64,
 }
 
 impl Default for SystemHfOptions {
@@ -46,6 +113,8 @@ impl Default for SystemHfOptions {
             regularization: 1e-9,
             gain_penalty: 8.0,
             pre_window_samples: 96,
+            log_mag_weight: 0.0,
+            mag_dispersion_weight: 0.0,
         }
     }
 }
@@ -101,6 +170,8 @@ struct LaneProblem<'a> {
     cap: f64,
     cap_band: (f64, f64),
     refp: usize,
+    log_mag_weight: f64,
+    mag_dispersion_weight: f64,
 }
 
 impl LaneProblem<'_> {
@@ -150,7 +221,29 @@ impl LaneProblem<'_> {
             for p in 0..np {
                 sp += self.pw[p] * (y[p] - mean).norm_sqr();
             }
-            cost += (wk * (dm * dm + e_ref.norm_sqr()) + self.mu * wsk * sp) * self.inv_norm;
+            let log_tmag = self.target[k].norm().max(1e-12);
+            let mut log_sum = 0.0f64;
+            let mut disp_sum = 0.0f64;
+            if self.log_mag_weight > 0.0 && wk > 0.0 {
+                for p in 0..np {
+                    let mag = y[p].norm().max(1e-12);
+                    let l = (mag / log_tmag).ln();
+                    log_sum += l * l;
+                }
+            }
+            if self.mag_dispersion_weight > 0.0 && wk > 0.0 {
+                let tmag = self.target[k].norm();
+                for p in 0..np {
+                    let d = y[p].norm() - tmag;
+                    disp_sum += d * d;
+                }
+            }
+            let upw = 1.0 / np.max(1) as f64;
+            cost += (wk * (dm * dm + e_ref.norm_sqr())
+                + self.mu * wsk * sp
+                + self.log_mag_weight * wk * log_sum * upw
+                + self.mag_dispersion_weight * wk * disp_sum * upw)
+                * self.inv_norm;
             if need_grad {
                 let mut dk = Cx::new(0.0, 0.0);
                 if wk != 0.0 {
@@ -170,6 +263,24 @@ impl LaneProblem<'_> {
                         s_amp += y[p].conj() * self.a[p][k] * self.pw[p];
                     }
                     dk += (s_amp - mean.conj() * mean_a) * (wsk * self.mu);
+                }
+                if self.log_mag_weight > 0.0 && wk > 0.0 {
+                    for p in 0..np {
+                        let yp = y[p];
+                        let mag = yp.norm().max(1e-12);
+                        let l = (mag / log_tmag).ln();
+                        let alpha = self.log_mag_weight * wk * upw;
+                        dk += yp.conj() * self.a[p][k] * (alpha * 2.0 * l / (mag * mag));
+                    }
+                }
+                if self.mag_dispersion_weight > 0.0 && wk > 0.0 {
+                    let tmag = self.target[k].norm();
+                    for p in 0..np {
+                        let yp = y[p];
+                        let mag = yp.norm().max(1e-12);
+                        let alpha = self.mag_dispersion_weight * wk * upw;
+                        dk += yp.conj() * self.a[p][k] * (alpha * 2.0 * (mag - tmag) / mag);
+                    }
                 }
                 d[k] += dk * self.inv_norm;
             }
@@ -275,6 +386,12 @@ pub fn optimize_hf_system_response(
     }
     if !options.gain_penalty.is_finite() || options.gain_penalty < 0.0 {
         bail!("gain_penalty 必须为有限非负数");
+    }
+    if !options.log_mag_weight.is_finite() || options.log_mag_weight < 0.0 {
+        bail!("log_mag_weight 必须为有限非负数");
+    }
+    if !options.mag_dispersion_weight.is_finite() || options.mag_dispersion_weight < 0.0 {
+        bail!("mag_dispersion_weight 必须为有限非负数");
     }
     let taps = cfg.hf_taps;
     let d = cfg.target_delay;
@@ -390,6 +507,8 @@ pub fn optimize_hf_system_response(
             cap,
             cap_band: weights.hf_cap_band,
             refp,
+            log_mag_weight: options.log_mag_weight,
+            mag_dispersion_weight: options.mag_dispersion_weight,
         };
         let mut x = candidate_fir[i].clone();
         let (mut cost, mut g) = problem.evaluate(&x, true);
@@ -494,12 +613,26 @@ pub fn optimize_hf_system_response(
         .iter()
         .zip(lane_anchors.iter())
         .all(|(idx, anchor)| idx == anchor);
+    let feasible_aux = system_log_magnitude_penalty(
+        plants,
+        cfg,
+        target,
+        weights,
+        &feasible_baseline_total,
+        options.log_mag_weight,
+    );
+    let candidate_aux = candidate_total.as_ref().map(|t| {
+        system_log_magnitude_penalty(plants, cfg, target, weights, t, options.log_mag_weight)
+    });
     let improved = finite
         && candidate_anchored
         && candidate_obj.as_ref().is_some_and(|o| {
             o.j_total.is_finite()
                 && feasible_before.j_total.is_finite()
-                && o.j_total < feasible_before.j_total - 1e-12
+                && candidate_aux.is_some_and(|aux| {
+                    aux.is_finite()
+                        && o.j_total + aux < feasible_before.j_total + feasible_aux - 1e-12
+                })
         });
     let (solution, total, objective) = if improved {
         (
@@ -560,12 +693,17 @@ pub struct SystemJointOptimization {
     pub lf_updates: usize,
     /// 每轮后重新回代得到的统一 J；索引 0 为初始解。
     pub objective_history: Vec<f64>,
+    /// 初始解的幅度对数辅助罚项（`log_mag_weight=0` 时为 0）。
+    pub baseline_log_mag_penalty: f64,
+    /// 最终解的幅度对数辅助罚项。
+    pub log_mag_penalty: f64,
 }
 
 impl SystemJointOptimization {
     /// 最终统一 J 是否严格低于进入交替前的统一 J。
     pub fn improved(&self) -> bool {
-        self.objective.j_total < self.baseline_objective.j_total - 1e-12
+        self.objective.j_total + self.log_mag_penalty
+            < self.baseline_objective.j_total + self.baseline_log_mag_penalty - 1e-12
     }
 }
 
@@ -600,6 +738,14 @@ pub fn optimize_system_hf_lf_alternating(
     if !baseline_objective.j_total.is_finite() {
         bail!("初始解统一目标非有限，不能启动系统联合交替");
     }
+    let baseline_aux = system_log_magnitude_penalty(
+        plants,
+        cfg,
+        target,
+        weights,
+        &baseline_total,
+        hf_options.log_mag_weight,
+    );
     let mut lf = initial_lf.clone();
     let mut hf = initial_hf.clone();
     let mut objective = baseline_objective.clone();
@@ -607,7 +753,7 @@ pub fn optimize_system_hf_lf_alternating(
     let mut rounds = 0usize;
     let mut hf_updates = 0usize;
     let mut lf_updates = 0usize;
-    let mut current_j = objective.j_total;
+    let mut current_score = objective.j_total + baseline_aux;
     for _ in 0..max_outer_rounds {
         let mut changed = false;
         let before_hf =
@@ -616,12 +762,24 @@ pub fn optimize_system_hf_lf_alternating(
             let candidate_total = total_response(plants, &lf, &before_hf.solution, xover, cfg)?;
             let candidate_obj =
                 objective_from_total(plants, cfg, target, weights, &candidate_total);
-            if candidate_obj.j_total.is_finite() && candidate_obj.j_total < current_j - 1e-12 {
+            let candidate_aux = system_log_magnitude_penalty(
+                plants,
+                cfg,
+                target,
+                weights,
+                &candidate_total,
+                hf_options.log_mag_weight,
+            );
+            let candidate_score = candidate_obj.j_total + candidate_aux;
+            if candidate_obj.j_total.is_finite()
+                && candidate_aux.is_finite()
+                && candidate_score < current_score - 1e-12
+            {
                 hf = before_hf.solution;
                 objective = candidate_obj;
-                current_j = objective.j_total;
+                current_score = candidate_score;
                 hf_updates += 1;
-                history.push(current_j);
+                history.push(objective.j_total);
                 changed = true;
             }
         }
@@ -630,12 +788,24 @@ pub fn optimize_system_hf_lf_alternating(
         )?;
         let candidate_total = total_response(plants, &lf_candidate.lf, &hf, xover, cfg)?;
         let candidate_obj = objective_from_total(plants, cfg, target, weights, &candidate_total);
-        if candidate_obj.j_total.is_finite() && candidate_obj.j_total < current_j - 1e-12 {
+        let candidate_aux = system_log_magnitude_penalty(
+            plants,
+            cfg,
+            target,
+            weights,
+            &candidate_total,
+            hf_options.log_mag_weight,
+        );
+        let candidate_score = candidate_obj.j_total + candidate_aux;
+        if candidate_obj.j_total.is_finite()
+            && candidate_aux.is_finite()
+            && candidate_score < current_score - 1e-12
+        {
             lf = lf_candidate.lf;
             objective = candidate_obj;
-            current_j = objective.j_total;
+            current_score = candidate_score;
             lf_updates += 1;
-            history.push(current_j);
+            history.push(objective.j_total);
             changed = true;
         }
         if !changed {
@@ -646,7 +816,18 @@ pub fn optimize_system_hf_lf_alternating(
     // 返回前最后回代，防止块内报告与权威 full-model 评估不一致。
     let final_total = total_response(plants, &lf, &hf, xover, cfg)?;
     let final_obj = objective_from_total(plants, cfg, target, weights, &final_total);
-    if !final_obj.j_total.is_finite() || final_obj.j_total > baseline_objective.j_total + 1e-12 {
+    let final_aux = system_log_magnitude_penalty(
+        plants,
+        cfg,
+        target,
+        weights,
+        &final_total,
+        hf_options.log_mag_weight,
+    );
+    if !final_obj.j_total.is_finite()
+        || !final_aux.is_finite()
+        || final_obj.j_total + final_aux > baseline_objective.j_total + baseline_aux + 1e-12
+    {
         bail!("系统联合交替最终统一目标退化或非有限，拒绝返回");
     }
     Ok(SystemJointOptimization {
@@ -659,6 +840,8 @@ pub fn optimize_system_hf_lf_alternating(
         hf_updates,
         lf_updates,
         objective_history: history,
+        baseline_log_mag_penalty: baseline_aux,
+        log_mag_penalty: final_aux,
     })
 }
 
@@ -738,6 +921,8 @@ mod tests {
             regularization: 1e-12,
             gain_penalty: 20.0,
             pre_window_samples: 0,
+            log_mag_weight: 0.0,
+            mag_dispersion_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -779,6 +964,8 @@ mod tests {
             regularization: 1e-12,
             gain_penalty: 20.0,
             pre_window_samples: pre,
+            log_mag_weight: 0.0,
+            mag_dispersion_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -841,6 +1028,8 @@ mod tests {
             regularization: 1e-10,
             gain_penalty: 10.0,
             pre_window_samples: 0,
+            log_mag_weight: 0.0,
+            mag_dispersion_weight: 0.0,
         };
         let joint_opts = JointOptions {
             lf_taps: cfg.lf_taps,

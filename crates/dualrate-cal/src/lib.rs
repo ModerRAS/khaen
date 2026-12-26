@@ -54,6 +54,7 @@ pub mod model;
 pub mod plot;
 pub mod sim;
 pub mod system_budget;
+pub mod system_budget_search;
 pub mod verify;
 
 pub use measured_plant::{plant_from_measured_irs, MeasuredPositionIrs};

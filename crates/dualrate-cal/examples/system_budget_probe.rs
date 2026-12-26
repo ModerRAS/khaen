@@ -58,6 +58,8 @@ fn main() -> Result<()> {
         regularization: 1e-10,
         gain_penalty: 20.0,
         pre_window_samples: 96,
+        log_mag_weight: 0.0,
+        mag_dispersion_weight: 0.0,
     };
     let out = optimize_hf_system_response(
         &plants, &cfg, &xover, &target, &weights, &joint.lf, &joint.hf, &opts,
