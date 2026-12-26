@@ -658,12 +658,41 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
     // 分阶段群延迟之和只是线性相位主抽头的建模值；多抽头/多输入合成、重采样相位与
     // 非线性相位 IIR 可能把真实电峰推得更晚（部署单点方案 LF-only 实测 1127 > 1007）。
     // 准入必须在控制路径核对整图实际单位脉冲峰，取两者较大值；否则会把低估的方案放进来。
-    let observed_latency =
-        crate::electrical_latency::observed_electrical_peak_without_admission(plan);
-    let latency = modeled_latency.max(observed_latency.unwrap_or(0));
+    // 只有实测完整覆盖且尾部安静时才把实测峰并入上界；测不到完整窗口不能被当成零延迟或旧建模已足够。
+    let mut observation_failure = None;
+    let measured = match crate::electrical_latency::observe_electrical_peak_without_admission(plan)
+    {
+        crate::electrical_latency::AdmissionObservation::Measured(peak) => Some(peak),
+        crate::electrical_latency::AdmissionObservation::Unbuildable => None,
+        crate::electrical_latency::AdmissionObservation::NonFiniteOutput => {
+            observation_failure = Some((
+                "latency_nonfinite",
+                "单位脉冲电输出含非有限值，不能建立准入延迟上界".to_owned(),
+            ));
+            None
+        }
+        crate::electrical_latency::AdmissionObservation::TailActive => {
+            observation_failure = Some((
+                "latency_tail_active",
+                "单位脉冲电输出在实测窗口末尾仍活动，真实峰/尾未结束".to_owned(),
+            ));
+            None
+        }
+        crate::electrical_latency::AdmissionObservation::HorizonExceeded {
+            required,
+            available,
+        } => {
+            observation_failure = Some(("latency_horizon_unverified", format!("有限响应可能最晚到样本 {required}，但只有前 {available} 样本经尾部闸核对；不能把未覆盖区当静音")));
+            None
+        }
+    };
+    let latency = modeled_latency.max(measured.unwrap_or(0));
     budget.latency_samples = latency;
     budget.memory_bytes = (coefficients + budget.state_samples) * 4 + plan_bytes;
 
+    if let Some((code, message)) = observation_failure {
+        rejections.push(Rejection::new(code, message));
+    }
     if lanes > limits.max_lanes {
         rejections.push(Rejection::new(
             "lanes",

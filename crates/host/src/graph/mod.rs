@@ -84,6 +84,7 @@ use content::ContentWorker;
 mod content;
 mod crossover;
 mod matrix;
+pub(crate) use matrix::RESAMPLE_TAPS_PER_PHASE;
 mod protection;
 mod routing;
 

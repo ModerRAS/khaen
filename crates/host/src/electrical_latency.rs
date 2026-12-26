@@ -111,11 +111,104 @@ fn validate_options(options: &ElectricalLatencyOptions) -> Result<(), Electrical
     Ok(())
 }
 
+/// 控制路径开环核对的结果；只有 [`Self::Measured`] 证明有限窗口内没有被截断的活动电输出。
+pub(crate) enum AdmissionObservation {
+    Measured(u64),
+    /// 图无法按默认口径构造；正式编译会报告具体错误，不把未测到当作零延迟。
+    Unbuildable,
+    /// 非有限输出无法给出有限峰；正式编译必须拒绝。
+    NonFiniteOutput,
+    /// 实测窗口末尾仍有活动；真实峰或 IIR 尾部还没有结束。
+    TailActive,
+    /// 按各阶段实际抽头数/延迟和重采样两侧有限支撑算出的最晚可能非零点已贴到未检查区。
+    HorizonExceeded {
+        required: u64,
+        available: usize,
+    },
+}
+
+/// 单位脉冲响应最晚可能非零的样本下标（含）
+///
+/// 每级都用**完整系数长度/保护延迟**，不假定主抽头或居中：
+/// - content/crossover/post FIR 延长 `len - 1`；IIR 的无限尾由实测尾闸负责，
+/// - 低速率 matrix 带：抽取器有限支撑 `P` 个低速率样本，带内 FIR `taps - 1`，
+///   插值器每低速率样本再形成 `P` 个全速率输出；故最晚全速率下标为
+///   `(taps + 2*P - 2) * factor - 1`（`P` 是实际重采样每相抽头数）。
+///   这是有限支撑上界，不是峰值或群延迟估算，因此不会用主抽头猜晚峰。
+/// - protection 是纯延迟；routing 只搬移/归并、不增加时间。
+pub(crate) fn finite_response_horizon_samples(plan: &Plan) -> u64 {
+    let mut horizon = 0u64;
+    if let Some(content) = &plan.content {
+        for fold in &content.folds {
+            if let Some(filter) = &fold.filter {
+                horizon = horizon.saturating_add(filter.taps.len().saturating_sub(1) as u64);
+            }
+        }
+    }
+    if let Some(crossover) = &plan.crossover {
+        if let Some(filter) = crossover
+            .filters
+            .iter()
+            .max_by_key(|filter| filter.coeffs.len())
+        {
+            horizon = horizon.saturating_add(filter.coeffs.len().saturating_sub(1) as u64);
+        }
+    }
+    if let Some(matrix) = &plan.matrix {
+        let per_phase = crate::graph::RESAMPLE_TAPS_PER_PHASE as u64;
+        let matrix_horizon = |taps: usize, decimation: u8, interpolation: u8| -> u64 {
+            let factor = u64::from(decimation.max(interpolation).max(1));
+            (taps as u64)
+                .saturating_add(per_phase.saturating_mul(2).saturating_sub(2))
+                .saturating_mul(factor)
+        };
+        let mut longest = matrix_horizon(
+            matrix.taps as usize,
+            matrix.decimation,
+            matrix.interpolation,
+        );
+        for band in &matrix.bands {
+            longest = longest.max(matrix_horizon(
+                band.taps as usize,
+                band.decimation,
+                band.interpolation,
+            ));
+        }
+        // 低速率分支多出的末端 1 个样本不减：上界保守一点，避免 off-by-one 漏掉晚峰。
+        horizon = horizon.saturating_add(longest);
+    }
+    if let Some(post_fir) = &plan.post_fir {
+        if let Some(entry) = post_fir
+            .entries
+            .iter()
+            .max_by_key(|entry| entry.coeffs.len())
+        {
+            horizon = horizon.saturating_add(entry.coeffs.len().saturating_sub(1) as u64);
+        }
+    }
+    if let Some(protection) = &plan.protection {
+        if let Some(delay) = protection
+            .entries
+            .iter()
+            .map(|entry| u64::from(entry.delay))
+            .max()
+        {
+            horizon = horizon.saturating_add(delay);
+        }
+    }
+    horizon
+}
+
+/// 准入实测最多扩展到这个帧数（含默认 32768）；超过则拒绝为未核实，不无界分配内存。
+/// 131072 帧在 48 kHz 约 2.73 s，足以覆盖默认最高延迟许可下的合法有限支撑，仍是有界工作。
+pub const MAX_ADMISSION_IMPULSE_FRAMES: usize = 131_072;
+
 /// 准入阶段用默认单位脉冲口径测整图的实际电峰；只构造原始图，不再调用准入。
 ///
-/// 方案不自洽、输出非有限或构造失败时返回 `None`，由后续正式编译返回具体错误；
-/// `admit` 此时保留建模值，不把“量不出来”解释为延迟为零。
-pub(crate) fn observed_electrical_peak_without_admission(plan: &Plan) -> Option<u64> {
+/// 有限支撑可能碰到实测窗口末尾，或实测尾部仍有活动/输出非有限时，显式返回非成功结果，
+/// 由 `admit` 拒绝；已知较长的有限支撑会自动把实测帧数按块对齐扩展（不改变阈值或峰定义）。
+/// 方案不自洽/构造失败返回 `Unbuildable`，由后续正式编译报告具体错误。
+pub(crate) fn observe_electrical_peak_without_admission(plan: &Plan) -> AdmissionObservation {
     let options = ElectricalLatencyOptions::default();
     let in_ch = plan
         .content
@@ -128,7 +221,7 @@ pub(crate) fn observed_electrical_peak_without_admission(plan: &Plan) -> Option<
         .map(|r| r.dac_channels as usize)
         .unwrap_or_else(|| plan.matrix.as_ref().map(|m| m.rows as usize).unwrap_or(1));
     if in_ch == 0 || out_ch == 0 {
-        return None;
+        return AdmissionObservation::Unbuildable;
     }
     let cfg = EngineConfig {
         block_frames: plan.block_size as usize,
@@ -136,17 +229,62 @@ pub(crate) fn observed_electrical_peak_without_admission(plan: &Plan) -> Option<
         input_channels: in_ch,
         output_channels: out_ch,
     };
-    let frames = options.impulse_frames;
+    // 报告尾部闸只排除最后 guard 帧；有限支撑的响应若可能落入该区或更晚，不能宣称已测完。
+    // 默认帧数优先；合法但更长的有限 FIR/延迟说明需要更长的实测窗口，按块向上取整并设硬上限。
+    let block_frames = (plan.block_size as usize).max(1);
+    let guard_cap = block_frames.max(64);
+    let default_frames = options.impulse_frames.max(1);
+    let required = finite_response_horizon_samples(plan);
+    let default_available = default_frames.saturating_sub(default_frames.min(guard_cap));
+    let mut frames = default_frames;
+    if required >= default_available as u64 {
+        let needed = required.saturating_add(guard_cap as u64).saturating_add(1);
+        let capacity_guard = guard_cap.clamp(1, MAX_ADMISSION_IMPULSE_FRAMES);
+        let capacity = MAX_ADMISSION_IMPULSE_FRAMES.saturating_sub(capacity_guard);
+        let Ok(needed) = usize::try_from(needed) else {
+            return AdmissionObservation::HorizonExceeded {
+                required,
+                available: capacity,
+            };
+        };
+        let rounded = needed.div_ceil(block_frames).saturating_mul(block_frames);
+        if needed > MAX_ADMISSION_IMPULSE_FRAMES || rounded > MAX_ADMISSION_IMPULSE_FRAMES {
+            return AdmissionObservation::HorizonExceeded {
+                required,
+                available: capacity,
+            };
+        }
+        frames = rounded;
+    }
+    let guard = frames.min(guard_cap);
+    let available = frames - guard;
+    if required >= available as u64 {
+        return AdmissionObservation::HorizonExceeded {
+            required,
+            available,
+        };
+    }
     let mut worst = 0u64;
     for input_channel in 0..in_ch {
-        let mut graph =
-            PlanGraph::build_without_admission(plan, &cfg, KernelChoice::Auto, 0, None).ok()?;
+        let Ok(mut graph) =
+            PlanGraph::build_without_admission(plan, &cfg, KernelChoice::Auto, 0, None)
+        else {
+            return AdmissionObservation::Unbuildable;
+        };
         let mut x = vec![0.0f32; frames * in_ch];
         x[input_channel] = 1.0;
         let mut y = vec![0.0f32; frames * out_ch];
         graph.process(&x, &mut y);
         if y.iter().any(|v| !v.is_finite()) {
-            return None;
+            return AdmissionObservation::NonFiniteOutput;
+        }
+        // 与报告同一阈值口径：任一输出在最后 guard 帧超过测量底即判定尾部尚未结束。
+        // 底以下的残差按报告同样口径不计为活动；可闻/量化尾不得靠该底隐藏。
+        if y.chunks_exact(out_ch)
+            .skip(frames - guard)
+            .any(|frame| frame.iter().any(|&v| v.abs() > options.magnitude_floor))
+        {
+            return AdmissionObservation::TailActive;
         }
         for out in 0..out_ch {
             let mut peak_index = 0usize;
@@ -163,7 +301,7 @@ pub(crate) fn observed_electrical_peak_without_admission(plan: &Plan) -> Option<
             }
         }
     }
-    Some(worst)
+    AdmissionObservation::Measured(worst)
 }
 
 /// 用 host `PlanGraph` 的真实电输出（不乘 plant IR）核对实际电峰、准入估算与可选预算上限。
@@ -366,5 +504,75 @@ mod tests {
         let (_, violations) = audit_latency_estimates(Some(1127), 1127, None, true, 256);
         assert_eq!(violations.len(), 1);
         assert!(violations[0].contains("尾部") || violations[0].contains("末尾"));
+    }
+
+    #[test]
+    fn finite_horizon_sums_full_taps_and_resampler_support_not_dominant_tap() {
+        use khaen_core::plan::{
+            ContentSection, CrossoverFilter, CrossoverSection, Fold, FoldFilter, FoldFilterKind,
+            FoldFilterMode, LaneFir, MatrixBand, MatrixSection, Plan, PostFirSection,
+            ProtectionEntry, ProtectionSection,
+        };
+        let mut plan = Plan {
+            block_size: 64,
+            ..Default::default()
+        };
+        plan.content = Some(ContentSection {
+            in_channels: 1,
+            out_lanes: 1,
+            folds: vec![Fold {
+                src: 0,
+                dst: 0,
+                gain: 1.0,
+                filter: Some(FoldFilter {
+                    kind: FoldFilterKind::LowCut,
+                    mode: FoldFilterMode::Fir,
+                    label: 0,
+                    hz: 0.0,
+                    sections: Vec::new(),
+                    taps: vec![0.0; 101],
+                }),
+            }],
+        });
+        plan.crossover = Some(CrossoverSection {
+            lanes: 2,
+            filters: vec![CrossoverFilter::fir(0, vec![0.0; 5])],
+        });
+        plan.matrix = Some(MatrixSection {
+            rows: 2,
+            cols: 2,
+            taps: 4,
+            decimation: 1,
+            interpolation: 1,
+            coeffs: vec![0.0; 2 * 2 * 4],
+            bands: vec![MatrixBand {
+                decimation: 16,
+                interpolation: 16,
+                taps: 512,
+                coeffs: vec![0.0; 2 * 2 * 512],
+            }],
+        });
+        plan.post_fir = Some(PostFirSection {
+            lanes: 2,
+            latency_samples: 0,
+            entries: vec![LaneFir {
+                lane: 0,
+                phase_family: 0,
+                coeffs: vec![0.0; 33],
+            }],
+        });
+        plan.protection = Some(ProtectionSection {
+            lanes: 2,
+            entries: vec![ProtectionEntry {
+                lane: 0,
+                delay: 17,
+                polarity: 1,
+                gain_db: 0.0,
+                peq: Vec::new(),
+            }],
+        });
+        // content 100 + crossover 4 + max(main 4, band (512+30)*16=8672) + post 32 + protection 17。
+        // 矩阵带的最右可能非零全速率样本由完整 taps 和 2P−2 个重采样跨相样本决定，与最大系数位置无关。
+        assert_eq!(finite_response_horizon_samples(&plan), 8_825);
     }
 }

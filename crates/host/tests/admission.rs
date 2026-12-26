@@ -387,3 +387,63 @@ fn iir_group_delay_peak_is_included_in_admission_budget() {
     assert!(!rejected.accepted);
     assert!(codes(&rejected.rejections).contains(&"latency"));
 }
+
+#[test]
+fn unverified_finite_horizon_is_rejected_not_assumed_quiet() {
+    // 已知较短的有限响应会自适应延长实测窗口；但保护延迟把响应推到硬上限之外时，
+    // 不能因为未检查区看起来静音就把旧建模值当作完整上界，也不能无界分配内存。
+    let mut plan = base_plan();
+    plan.protection.as_mut().unwrap().entries[0].delay = 200_000;
+    let limits = AdmissionLimits::default();
+    let rejected = admit(&plan, &limits);
+    assert!(!rejected.accepted);
+    assert!(
+        codes(&rejected.rejections).contains(&"latency_horizon_unverified"),
+        "{:?}",
+        rejected.rejections
+    );
+    assert!(codes(&rejected.rejections).contains(&"latency"));
+}
+
+#[test]
+fn active_iir_tail_at_window_end_is_rejected() {
+    // 一阶低通 y[n]=0.02*x[n]+0.9999*y[n-1]：单位脉冲峰在首样本，但第32768帧仍有
+    // 约 7.5e-4 的尾，远高于测量底 1e-7；尾部没结束就不能报告完整上界。
+    let mut plan = base_plan();
+    plan.crossover.as_mut().unwrap().filters = vec![
+        CrossoverFilter::iir(
+            0,
+            vec![PeqSection {
+                b0: 0.02,
+                b1: 0.0,
+                b2: 0.0,
+                a1: -0.9999,
+                a2: 0.0,
+            }],
+            false,
+        ),
+        CrossoverFilter::fir(1, vec![0.5, 0.5]),
+    ];
+    let limits = AdmissionLimits::default();
+    let rejected = admit(&plan, &limits);
+    assert!(!rejected.accepted);
+    assert!(
+        codes(&rejected.rejections).contains(&"latency_tail_active"),
+        "{:?}",
+        rejected.rejections
+    );
+}
+
+#[test]
+fn nonfinite_electrical_output_is_rejected_in_admission() {
+    // 各系数/增益单独看都是有限 f32，但单位脉冲乘积极溢出为 inf；不能把该输出当成已测到有限峰。
+    let mut plan = base_plan();
+    plan.content.as_mut().unwrap().folds[0].gain = f32::MAX;
+    plan.crossover.as_mut().unwrap().filters[0] = CrossoverFilter::fir(0, vec![2.0, 2.0]);
+    let rejected = admit(&plan, &AdmissionLimits::default());
+    assert!(
+        codes(&rejected.rejections).contains(&"latency_nonfinite"),
+        "{:?}",
+        rejected.rejections
+    );
+}
