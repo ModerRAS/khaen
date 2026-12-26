@@ -9,7 +9,7 @@ use std::fmt;
 use khaen_core::plan::Plan;
 use serde::Serialize;
 
-use crate::admission::AdmissionLimits;
+use crate::admission::{admit, AdmissionLimits};
 use crate::engine::{EngineConfig, Processor};
 use crate::graph::PlanGraph;
 
@@ -42,7 +42,10 @@ pub struct OutputElectricalPeak {
     pub peak_abs: f32,
 }
 
-/// 单个输入扫过所有输出后的电峰；`dominant` 是幅度最大的输出。
+/// 单个输入扫过所有输出后的电峰；`dominant` 是单位样本脉冲下幅度最大的输出。
+///
+/// LF-only 输入（例如 Sub）没有近单位的 HF 直通；低速率路径经过归一化插值后，单位样本的
+/// 原始电峰本来就可能只有约 1e-3 量级。不能把“没有近单位峰”单独当作丢输入异常。
 #[derive(Clone, Debug, Serialize)]
 pub struct InputElectricalPeaks {
     pub input_channel: usize,
@@ -60,12 +63,17 @@ pub struct ElectricalLatencyReport {
     pub output_channels: usize,
     pub impulse_frames: usize,
     pub magnitude_floor: f32,
-    /// `PlanGraph::estimated_latency_samples()` 的声称值。
+    /// `PlanGraph::estimated_latency_samples()` 仅 matrix + post_fir 段的估算；**不是整图/全链总延迟**，
+    /// 不含 content fold FIR、crossover/protection 等其它数字阶段。
     pub graph_estimated_latency_samples: u64,
+    /// 准入报告的总延迟估算 `Budget.latency_samples`（crossover + matrix + post_fir + protection）。
+    pub admission_latency_samples: u64,
     /// 实测所有输入/活动输出的最大峰值位置（不含 plant）。
     pub observed_max_peak_index: Option<usize>,
-    /// 图声称的延迟是否覆盖实测最大电峰；false 表示图估算/声明低估。
-    pub estimate_covers_observed_peaks: bool,
+    /// matrix + post_fir 段估算是否覆盖实测最大电峰（仅诊断；该段不含其它阶段，通常不应拿来判整图）。
+    pub matrix_post_segment_covers_observed_peaks: bool,
+    /// 准入总延迟估算是否覆盖实测最大电峰；false 表示准入估算低估整图输出。
+    pub admission_latency_covers_observed_peaks: bool,
     pub any_tail_active_at_end: bool,
     pub max_delay_samples: Option<u64>,
     pub passed_budget: bool,
@@ -103,11 +111,12 @@ fn validate_options(options: &ElectricalLatencyOptions) -> Result<(), Electrical
     Ok(())
 }
 
-/// 用 host `PlanGraph` 的真实电输出（不乘 plant IR）核对实际电峰、图估算与可选预算上限。
+/// 用 host `PlanGraph` 的真实电输出（不乘 plant IR）核对实际电峰、准入估算与可选预算上限。
 ///
 /// 每个输入使用全新图与单位脉冲，逐 DAC 输出记录最大峰值位置。构建/处理失败返回 `Err`；
-/// 图估算低于实测峰、尾部截断或超出 `max_delay_samples` 进入 `violations`，调用方必须检查
-/// `passed_budget`。
+/// 准入总延迟估算低于实测峰、尾部截断或超出 `max_delay_samples` 进入 `violations`，调用方必须
+/// 检查 `passed_budget`。`PlanGraph::estimated_latency_samples()` 只是 matrix + post_fir 段，
+/// 低于总输出峰本身不构成违约；违约判定只针对准入的总延迟估算与实测峰。
 pub fn measure_exported_plan_electrical_latency(
     plan: &Plan,
     options: &ElectricalLatencyOptions,
@@ -133,11 +142,12 @@ pub fn measure_exported_plan_electrical_latency(
         output_channels: out_ch,
     };
     let limits = AdmissionLimits::default();
-    let estimated = {
+    let matrix_post_estimated = {
         let graph = PlanGraph::compile(plan, &cfg, &limits)
             .map_err(|e| ElectricalLatencyError::new(format!("方案图编译/准入失败: {e}")))?;
         graph.estimated_latency_samples()
     };
+    let admission_latency = admit(plan, &limits).budget.latency_samples;
     let frames = options.impulse_frames;
     let guard = (plan.block_size as usize).max(64).min(frames);
     let mut per_input = Vec::with_capacity(in_ch);
@@ -198,44 +208,66 @@ pub fn measure_exported_plan_electrical_latency(
         .flat_map(|p| p.active_outputs.iter())
         .map(|p| p.peak_index)
         .max();
-    let estimate_covers = observed_peak_index
-        .map(|i| estimated >= i as u64)
+    let segment_covers = observed_peak_index
+        .map(|i| matrix_post_estimated >= i as u64)
         .unwrap_or(true);
-    let mut violations = Vec::new();
-    if !estimate_covers {
-        violations.push(format!(
-            "PlanGraph 估算延迟 {estimated} 小于实测最大电峰 {:?}",
-            observed_peak_index
-        ));
-    }
-    if any_tail {
-        violations.push(format!("末尾 {guard} 帧仍有超过阈值的输出；核对帧数不足"));
-    }
-    if let Some(max) = options.max_delay_samples {
-        if estimated > max {
-            violations.push(format!(
-                "PlanGraph 估算延迟 {estimated} 超过预算 {max} samples"
-            ));
-        }
-        if let Some(peak) = observed_peak_index.filter(|&i| i as u64 > max) {
-            violations.push(format!("实测最大电峰 {peak} 超过预算 {max} samples"));
-        }
-    }
+    let (admission_covers, violations) = audit_latency_estimates(
+        observed_peak_index,
+        admission_latency,
+        options.max_delay_samples,
+        any_tail,
+        guard,
+    );
     Ok(ElectricalLatencyReport {
         sample_rate: plan.sample_rate,
         input_channels: in_ch,
         output_channels: out_ch,
         impulse_frames: frames,
         magnitude_floor: options.magnitude_floor,
-        graph_estimated_latency_samples: estimated,
+        graph_estimated_latency_samples: matrix_post_estimated,
+        admission_latency_samples: admission_latency,
         observed_max_peak_index: observed_peak_index,
-        estimate_covers_observed_peaks: estimate_covers,
+        matrix_post_segment_covers_observed_peaks: segment_covers,
+        admission_latency_covers_observed_peaks: admission_covers,
         any_tail_active_at_end: any_tail,
         max_delay_samples: options.max_delay_samples,
         passed_budget: violations.is_empty(),
         violations,
         per_input,
     })
+}
+
+fn audit_latency_estimates(
+    observed_peak_index: Option<usize>,
+    admission_latency: u64,
+    max_delay_samples: Option<u64>,
+    any_tail: bool,
+    guard: usize,
+) -> (bool, Vec<String>) {
+    let covers = observed_peak_index
+        .map(|i| admission_latency >= i as u64)
+        .unwrap_or(true);
+    let mut violations = Vec::new();
+    if !covers {
+        violations.push(format!(
+            "准入总延迟估算 {admission_latency} 小于实测最大电峰 {:?}",
+            observed_peak_index
+        ));
+    }
+    if any_tail {
+        violations.push(format!("末尾 {guard} 帧仍有超过阈值的输出；核对帧数不足"));
+    }
+    if let Some(max) = max_delay_samples {
+        if admission_latency > max {
+            violations.push(format!(
+                "准入总延迟估算 {admission_latency} 超过预算 {max} samples"
+            ));
+        }
+        if let Some(peak) = observed_peak_index.filter(|&i| i as u64 > max) {
+            violations.push(format!("实测最大电峰 {peak} 超过预算 {max} samples"));
+        }
+    }
+    (covers, violations)
 }
 
 #[cfg(test)]
@@ -257,5 +289,27 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn audit_uses_admission_total_and_separates_budget_from_peak_estimate() {
+        let (covers, violations) =
+            audit_latency_estimates(Some(1127), 1007, Some(1665), false, 256);
+        assert!(!covers);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("准入总延迟估算 1007"));
+
+        let (covers, violations) =
+            audit_latency_estimates(Some(1127), 1127, Some(1665), false, 256);
+        assert!(covers);
+        assert!(violations.is_empty());
+
+        let (_, violations) = audit_latency_estimates(Some(1127), 1127, Some(1100), false, 256);
+        assert_eq!(violations.len(), 2);
+        assert!(violations.iter().any(|v| v.contains("超过预算")));
+
+        let (_, violations) = audit_latency_estimates(Some(1127), 1127, None, true, 256);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("尾部") || violations[0].contains("末尾"));
     }
 }
