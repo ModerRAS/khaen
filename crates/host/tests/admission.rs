@@ -534,5 +534,11 @@ fn long_finite_response_extends_measurement_window_within_cap() {
         }
     }
     assert!(observed > 32_768, "晚峰应在默认窗口之外，实际 {observed}");
+    assert_eq!(
+        report.observed_max_peak_index,
+        Some(observed),
+        "报告必须在扩窗后的真实电输出中看到同一个晚峰"
+    );
+    assert_eq!(report.admission_latency_samples, observed as u64);
     assert_eq!(admitted.budget.latency_samples, observed as u64);
 }
