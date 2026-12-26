@@ -44,6 +44,7 @@ pub mod budget_report;
 pub mod crossover;
 pub mod export;
 pub mod hf_cal;
+pub mod hf_matrix_fir;
 pub mod hf_matrix_oracle;
 pub mod hf_mixed_phase;
 pub mod joint;
