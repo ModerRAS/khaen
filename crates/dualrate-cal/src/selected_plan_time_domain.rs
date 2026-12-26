@@ -1,9 +1,9 @@
-//! 被选预算解的参考位时域导出闸门（内部保守线，不是 Dirac 认证）。
+//! 被选预算解的参考位**声学合成链**离线核对（含 plant 传播，不是数字延迟或 Dirac 认证）。
 //!
-//! 用实际 `RationalResampler`、LR4、有限 LF/HF FIR 与 plant IR 卷积模拟参考位，
-//! 要求每个 HF 内容输入的完整时域主峰落在声明总延迟加重采样侧延迟上，且主峰前
-//! 一个配置时间窗（默认 48 kHz 下 96 samples=2 ms）的幅度/能量不超过内部线。
-//! 这里只做离线校验，不写设备、不把任何研究原型当成可执行方案。
+//! 用实际 `RationalResampler`、LR4、有限 LF/HF FIR 与 plant IR 卷积模拟参考位，量测
+//! 含现实传播/房间到达的总主峰与主峰前时间窗（默认 2 ms）幅度/能量。因为乘了 plant IR，
+//! 本模块**不能**用作数字总延迟预算、电输出对齐或导出强制闸门；这些必须用 host `PlanGraph`
+//! 的不含 plant 核对。这里只做离线研究，不写设备、不把任何研究原型当成可执行方案。
 use anyhow::{bail, ensure, Context, Result};
 use khaen_core::kernels::resample::RationalResampler;
 use serde::Serialize;
@@ -22,7 +22,7 @@ pub const DEFAULT_TIME_DOMAIN_IMPULSE_SAMPLES: usize = 1usize << 15;
 
 /// 时域导出闸门选项。阈值只是项目内部保守量化，不是 Dirac 标准。
 #[derive(Clone, Debug)]
-pub struct TimeDomainGateOptions {
+pub struct AcousticReferenceCheckOptions {
     /// 单位脉冲输入长度（48 kHz 样本）。
     pub impulse_samples: usize,
     /// 主峰之前排除在“窗外”之外的保护窗宽（48 kHz 样本）。
@@ -33,7 +33,7 @@ pub struct TimeDomainGateOptions {
     pub max_pre_energy_db: f64,
 }
 
-impl Default for TimeDomainGateOptions {
+impl Default for AcousticReferenceCheckOptions {
     fn default() -> Self {
         Self {
             impulse_samples: DEFAULT_TIME_DOMAIN_IMPULSE_SAMPLES,
@@ -44,7 +44,7 @@ impl Default for TimeDomainGateOptions {
     }
 }
 
-impl TimeDomainGateOptions {
+impl AcousticReferenceCheckOptions {
     /// 按配置采样率取 2 ms 峰前窗（48 kHz 为 96 samples），其余用默认内部线。
     pub fn for_config(cfg: &DualRateConfig) -> Self {
         let window = ((0.002 * cfg.fs).round() as usize).max(1);
@@ -92,7 +92,7 @@ pub struct TimeDomainChannelReport {
 
 /// 参考位时域核对汇总。
 #[derive(Clone, Debug, Serialize)]
-pub struct TimeDomainGateReport {
+pub struct AcousticReferenceReport {
     /// 被核对的位置 index。
     pub reference_position: usize,
     /// 输出主峰声明值（候选 D_sys + 重采样侧延迟）。
@@ -252,14 +252,14 @@ fn waveform_metrics(
 ///
 /// 该函数假定 `h` 是已按时间原点对齐的 plant 复频响（单位脉冲卷积后的直达主峰在
 /// 原点）；若实测 IR 带传播/对齐偏移，应先把参考直达峰对齐后再调用。
-pub fn verify_selected_plan_time_domain(
+pub fn verify_selected_plan_acoustic_reference(
     plants: &PlantSet,
     cfg: &DualRateConfig,
     xover: &Crossover,
     lf: &LfSolution,
     hf: &HfSolution,
-    options: &TimeDomainGateOptions,
-) -> Result<TimeDomainGateReport> {
+    options: &AcousticReferenceCheckOptions,
+) -> Result<AcousticReferenceReport> {
     plants.validate(cfg)?;
     if options.impulse_samples == 0 || options.impulse_samples > (1usize << 20) {
         bail!("impulse_samples 必须落在 1..=1048576");
@@ -324,7 +324,7 @@ pub fn verify_selected_plan_time_domain(
             pre_energy_db,
         });
     }
-    Ok(TimeDomainGateReport {
+    Ok(AcousticReferenceReport {
         reference_position: reference,
         expected_peak_sample: expected,
         resampler_side_delay_samples: side,

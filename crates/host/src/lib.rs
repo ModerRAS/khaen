@@ -11,6 +11,7 @@ pub mod alsa_backend;
 pub mod backend;
 pub mod capture;
 pub mod control;
+pub mod electrical_latency;
 pub mod engine;
 pub mod graph;
 pub mod input_latency;
@@ -37,6 +38,10 @@ pub use capture::{
     PcmCapture,
 };
 pub use control::{ControlError, ControlState, PROTOCOL_VERSION};
+pub use electrical_latency::{
+    measure_exported_plan_electrical_latency, ElectricalLatencyError, ElectricalLatencyOptions,
+    ElectricalLatencyReport, InputElectricalPeaks, OutputElectricalPeak,
+};
 pub use engine::{
     BlockEngine, EngineConfig, EngineError, EngineStats, GraphInfo, MuteReceipt, Passthrough,
     Processor, Silent, SlotEngine, DEFAULT_BLOCK_FRAMES, MAX_BLOCK_FRAMES,

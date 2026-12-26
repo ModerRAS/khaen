@@ -26,10 +26,7 @@ use crate::metrics::{evaluate_system, BandMetrics};
 use crate::model::{
     total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PlantSet, TargetCurve, Weights,
 };
-use crate::selected_plan_time_domain::{
-    resampler_side_delay_samples, verify_selected_plan_time_domain, TimeDomainGateOptions,
-    TimeDomainGateReport,
-};
+use crate::selected_plan_time_domain::resampler_side_delay_samples;
 use crate::system_budget::{
     optimize_system_hf_lf_alternating, SystemHfOptions, SystemJointOptimization,
 };
@@ -284,8 +281,6 @@ pub struct SystemBudgetSelectedPlan {
     pub config: DualRateConfig,
     /// 用被选 LF/HF 重新回代、再验得到的四频带内部保守质量门指标。
     pub metrics: Vec<BandMetrics>,
-    /// 实际多速率时域链在参考位的内部核对（总主峰、2 ms 峰前幅度/能量）。
-    pub time_domain: TimeDomainGateReport,
     /// ABI v3 分频支路 FIR 方案（含矩阵段对齐）；仅标量 HF 解，不支持跨扬声器矩阵。
     pub plan: Plan,
 }
@@ -294,13 +289,13 @@ pub struct SystemBudgetSelectedPlan {
 ///
 /// 不信任 outcome 中的缓存标签：必须有 `selected_index`、候选标记可用、且候选 `config`
 /// 的 `target_delay`/`hf_taps` 与候选字段一致；由 `chosen_lf`/`chosen_hf` 重新计算完整总响应
-/// 并跑 `evaluate_system` 质量门；目标幅度形状来自调用方，目标时延按候选配置
-/// `target_delay` 对齐（与搜索验收口径一致）。通过后再以实际多速率时域合成链求参考位
-/// 总主峰并量测默认 2 ms 峰前窗，要求主峰精确等于 `D_sys + 重采样侧延迟` 且窗外幅度/
-/// 能量通过内部线（`TimeDomainGateOptions::for_config`，不是 Dirac 认证）。任一环节不满足
-/// 都拒绝导出，不产生部分 Plan。
-/// 边界：这是保守内部导出闸门，不是 Dirac 合格；只导出对角标量 HF 方案，不把矩阵研究
-/// 原型或频域预言机伪装为可执行 ABI v3。
+/// 并跑 `evaluate_system` 内部频域质量门；目标幅度形状来自调用方，目标时延按候选配置
+/// `target_delay` 对齐（与搜索验收口径一致）。任一环节不满足都拒绝导出，不产生部分 Plan。
+/// 本函数**不做电数字延迟或含 plant 的声学预响应认证**：电数字延迟必须由 host `PlanGraph`
+/// 对导出字节核对（见 `khaen_host::measure_exported_plan_electrical_latency`）；旧
+/// `verify_selected_plan_acoustic_reference` 乘了 plant IR，含现实传播，不是数字预算依据。
+/// 边界：这是内部频率域质量门，不是 Dirac 合格，也不是数字延迟预算通过证明；只导出对角
+/// 标量 HF 方案，不把矩阵研究原型或频域预言机伪装为可执行 ABI v3。
 pub fn build_selected_system_budget_plan(
     outcome: &SystemBudgetSearchOutcome,
     plants: &PlantSet,
@@ -346,17 +341,12 @@ pub fn build_selected_system_budget_plan(
             gate.failures.join(" | ")
         );
     }
-    let time_domain_options = TimeDomainGateOptions::for_config(&cand.config);
-    let time_domain =
-        verify_selected_plan_time_domain(plants, &cand.config, xover, lf, hf, &time_domain_options)
-            .map_err(|e| anyhow::anyhow!("候选 {idx} 参考位时域导出闸门未通过，拒绝导出：{e}"))?;
     let plan = build_plan(&cand.config, xover, lf, hf, export_options)?;
     Ok(SystemBudgetSelectedPlan {
         candidate_index: idx,
         choice,
         config: cand.config.clone(),
         metrics,
-        time_domain,
         plan,
     })
 }
