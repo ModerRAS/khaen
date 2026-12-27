@@ -46,7 +46,7 @@ pub const SWEEP_S: f64 = 6.0;
 pub const DEFAULT_LEVEL_DBFS: f64 = -24.5;
 /// 多段布局的段电平散布告警门限（dB）：超过它说明有段基本是静音/尾巴，布局大概率不符。
 ///
-/// 为什么需要这个告警（2026-12-14）：T351 之后 seq 变成"一路一个文件、每文件只含 0 s 起
+/// 为什么需要这个告警（2026-12-14）：逐路标度改动 之后 seq 变成"一路一个文件、每文件只含 0 s 起
 /// 一段"，但 plant 仍按旧的 5 段偏移切。录音只有 12 s、偏移排到 26 s，后三段切到的是零填充
 /// 尾巴，静默产出全零 plant（lane4 段正好全零），设计/预测全部失真。段电平散布是最直接的
 /// "布局不符"信号：正常五段（同一房间、同一录音、同一电平）不会差 40 dB。
@@ -78,10 +78,10 @@ fn opt_str(args: &[String], name: &str, def: &str) -> String {
     opt(args, name).unwrap_or(def).to_string()
 }
 
-/// 严格取一个 f64 选项（T382）：**没出现** ⇒ None；出现了但**缺值**或**不是有限数** ⇒ Err。
+/// 严格取一个 f64 选项（唤醒前导修订）：**没出现** ⇒ None；出现了但**缺值**或**不是有限数** ⇒ Err。
 ///
 /// 与 `opt_f64` 的区别就是"不静默"：`opt_f64(rest, "--x", 0.0)` 会把 `--x abc` 悄悄当成默认值，
-/// 于是"我明明设了参数"与"根本没设"在产物里长得一模一样（T380 的 `--play-gain-db` 就是为此写了
+/// 于是"我明明设了参数"与"根本没设"在产物里长得一模一样（播放增益账本 的 `--play-gain-db` 就是为此写了
 /// 专用解析）。这里做成通用版：值以 `--` 开头一律当"缺值"报——`opt` 式解析会把下一个参数当值吃掉。
 /// 上层 `run()` 把 Err 映射成**退出码 2**（用法错误）。
 fn strict_f64_opt(args: &[String], name: &str) -> Result<Option<f64>> {
@@ -272,7 +272,7 @@ pub fn usage() -> String {
         "  khaen-sound lab stim --mode seq --version <id> [--solo | --cancel] [--level -24.5] [--sweep-s 6]",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
         "                        （五路同播：峰值需求/撞顶/预算余量，详见 lab stim --help）",
-        "  khaen-sound lab plant --wav <path> --tag <t> --single-lane <lane>        （T351 之后：一路一文件）",
+        "  khaen-sound lab plant --wav <path> --tag <t> --single-lane <lane>        （逐路标度改动 之后：一路一文件）",
         "  khaen-sound lab plant --wav <path> --tag <t> [--sweep <path>] [--offsets 0,6.5,13,19.5,26]（旧：5 段一份录音）",
         "        两种布局都可加 [--play-gain-db <dB>]：当次 measure 用的 --gain-db（负值=衰减，写进账本）",
         "  khaen-sound lab plant-diff --a <tagA> --b <tagB> [--band 45:230]",
@@ -1150,7 +1150,7 @@ fn wav_ceiling(v: f64) -> f64 {
 
 /// seq 激励的两种布局。
 ///
-/// 为什么要有两种（2026-12-14，T359）：T358 把每个 lane 文件按**目标通道**归一，目标通道的
+/// 为什么要有两种（2026-12-14，双布局对比）：逐目标通道归一 把每个 lane 文件按**目标通道**归一，目标通道的
 /// 扫频确实到了 -24.5 dBFS；可同一文件里替它抵消的那四路信号比目标高 +27..+31 dB，整文件峰值
 /// 需求 +2.5..+6.8 dBFS ⇒ WAV 被 io::write_wav24_multi 的 ±0.9999 夹断，khaen-sound play 的
 /// -24 dBFS 峰值闸门也会拒绝。「目标电平」与「可播」在 cancel 布局下互斥。
@@ -1161,7 +1161,7 @@ fn wav_ceiling(v: f64) -> f64 {
 enum StimLayout {
     /// 每个 lane{k}.wav 只有 LANE_PHYS[k] 发目标信号，其余 21 个声道逐样本为 0。
     Solo,
-    /// T358 布局：目标通道 + 另外四路的抵消信号。
+    /// 逐目标通道归一 布局：目标通道 + 另外四路的抵消信号。
     Cancel,
 }
 
@@ -1193,7 +1193,7 @@ fn parse_stim_layout(rest: &[String]) -> Result<StimLayout> {
 
 /// 一个 seq 文件的缩放账本：**按目标通道归一**（2026-12-14 修）。
 ///
-/// 为什么按目标通道、而不是整文件峰值：T351 让五个文件共用同一个 g，取的是**整文件**最大
+/// 为什么按目标通道、而不是整文件峰值：逐路标度改动 让五个文件共用同一个 g，取的是**整文件**最大
 /// 峰值；可 seq 文件里最响的通常不是被测的那一路，而是替它抵消的另外四路。实测
 /// （2026-12-14 真机，stim.json 的 scale 段）原始峰值 22.3..36.7，即抵消项比目标通道的扫频
 /// 高 +27..+31 dB ⇒ g 被压到 -55.8 dBFS：**每个文件里目标 lane 自己的扫频只有 -55.8 dBFS**，
@@ -1211,7 +1211,7 @@ fn parse_stim_layout(rest: &[String]) -> Result<StimLayout> {
 /// 所以账本同时记 required_peak_dbfs（夹断前）与 global_peak_dbfs（WAV 实测 = 夹断后），
 /// clipped 标出是否撞上 io::write_wav24_multi 的 ±0.9999。
 ///
-/// 两种布局共用本账本（2026-12-14，T359）：solo 布局里整文件峰值就等于目标通道峰值
+/// 两种布局共用本账本（2026-12-14，双布局对比）：solo 布局里整文件峰值就等于目标通道峰值
 /// （raw_file_peak == raw_target_peak ⇒ cancel_over_target_db = 0、永不夹断）；只有 cancel 布局
 /// 才会出现抵消项抬高整文件峰值。见 StimLayout。
 #[derive(Clone, Debug, PartialEq)]
@@ -1373,9 +1373,9 @@ impl StimLedger {
             .collect();
         // 两种布局的 note 必须说清「文件峰值为什么等于 / 不等于目标峰值」——这决定文件能不能播。
         let note = if self.layout.is_solo() {
-            "layout=solo（默认，2026-12-14 T359）：每个 lane{k}.wav 只有目标通道（phys = LANE_PHYS[k]）发声，其余 21 个声道逐样本为 0。于是文件峰值 = 目标通道测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS）⇒ 不会被 khaen-sound play 的 -24 dBFS 峰值闸门拒绝，也不会撞 WAV 夹断。plant 采集要的只是「第 k 只单独发声时麦克风听到什么」，不需要抵消通道。"
+            "layout=solo（默认，2026-12-14 双布局对比）：每个 lane{k}.wav 只有目标通道（phys = LANE_PHYS[k]）发声，其余 21 个声道逐样本为 0。于是文件峰值 = 目标通道测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS）⇒ 不会被 khaen-sound play 的 -24 dBFS 峰值闸门拒绝，也不会撞 WAV 夹断。plant 采集要的只是「第 k 只单独发声时麦克风听到什么」，不需要抵消通道。"
         } else {
-            "layout=cancel（--cancel，T358 布局）：每个 lane{k}.wav = 目标通道发目标信号 + 另外四路发扫频⊛c_{k,j} 抵消项。文件内所有声道乘同一个 g_k，使第 k 个通道（phys = LANE_PHYS[k]）的测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS），而不是整文件峰值（旧实现 T351 mode=common 按整文件峰值归一，抵消项比目标高 +27..+31 dB，把目标通道的激励压到 -55.8 dBFS，2026-12-14 真机 ch7 低音炮因此基本不出力）。代价：抵消项被同一个 g_k 一起抬起来，整文件峰值需求会超过 0 dBFS 并撞上 WAV 夹断——clipped=true 时本命令以退出码 5 报错，不再静默产出被夹断的激励文件。"
+            "layout=cancel（--cancel，逐目标通道归一 布局）：每个 lane{k}.wav = 目标通道发目标信号 + 另外四路发扫频⊛c_{k,j} 抵消项。文件内所有声道乘同一个 g_k，使第 k 个通道（phys = LANE_PHYS[k]）的测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS），而不是整文件峰值（旧实现 逐路标度改动 mode=common 按整文件峰值归一，抵消项比目标高 +27..+31 dB，把目标通道的激励压到 -55.8 dBFS，2026-12-14 真机 ch7 低音炮因此基本不出力）。代价：抵消项被同一个 g_k 一起抬起来，整文件峰值需求会超过 0 dBFS 并撞上 WAV 夹断——clipped=true 时本命令以退出码 5 报错，不再静默产出被夹断的激励文件。"
         };
         json!({
             "mode": "per_target_lane",
@@ -1604,9 +1604,9 @@ impl WakeLeadSpec {
     }
 }
 
-/// 解析三个 `--wake-lead-*` 覆盖项（T382，用户 2026-12-14 裁定）。
+/// 解析三个 `--wake-lead-*` 覆盖项（唤醒前导修订，用户 2026-12-14 裁定）。
 ///
-/// 规则（同 T380 的 `parse_play_gain_db`：**不静默**）：
+/// 规则（同 播放增益账本 的 `parse_play_gain_db`：**不静默**）：
 ///   1. 参数没出现 ⇒ 默认值（6 s / 100 Hz / −47.4 dB）；
 ///   2. 出现但没有值（在末尾，或后面紧跟另一个 `--xxx`）⇒ Err ⇒ 退出码 2；
 ///   3. 值不是有限数（`abc` / `NaN` / `inf`）⇒ Err ⇒ 退出码 2；
@@ -1674,7 +1674,7 @@ fn render_seq_stim(
     let mut scales: Vec<StimLaneScale> = Vec::with_capacity(nseg);
     let sub = LANE_PHYS[LANE_PHYS.len() - 1];
     // 唤醒前导送谁：solo 布局里每个文件只有目标通道，前导必须跟着目标通道走（否则会破坏
-    // 「非目标通道逐样本 0」）；cancel 布局沿用 T358：只送 ch7 低音炮。
+    // 「非目标通道逐样本 0」）；cancel 布局沿用 逐目标通道归一：只送 ch7 低音炮。
     let wake_ch = |lane: usize| {
         if layout.is_solo() {
             LANE_PHYS[lane]
@@ -1786,8 +1786,8 @@ fn cmd_stim(data_dir: &Path, rest: &[String]) -> Result<i32> {
 
 /// seq 模式：5 段分列测试，产物是 5 个 22 声道 WAV。
 ///
-/// 布局（2026-12-14，T359）：默认 --solo，每个文件只有目标通道发声（其余四路逐样本 0），
-/// 文件峰值 = 目标峰值，可播且不夹断；--cancel 是 T358 的「目标 + 四路抵消」，只用于 allsum 类
+/// 布局（2026-12-14，双布局对比）：默认 --solo，每个文件只有目标通道发声（其余四路逐样本 0），
+/// 文件峰值 = 目标峰值，可播且不夹断；--cancel 是 逐目标通道归一 的「目标 + 四路抵消」，只用于 allsum 类
 /// 联调，账本 clipped=true 时以退出码 5 报错（不再静默产出被夹断的文件）。
 fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let id = require_version(rest)?;
@@ -1816,7 +1816,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     // 逐列解的对角线是隐含的单位脉冲（播放原扫频）。
     let joint = v.get("metrics").and_then(|m| m.get("joint")).is_some();
     // solo 布局只播目标通道：非对角线的抵消系数一条都不读（plant 不需要抵消通道，
-    // 逐列解下连对角线都不需要）。cancel 布局沿用 T358：非对角线全读，联合解再读对角线。
+    // 逐列解下连对角线都不需要）。cancel 布局沿用 逐目标通道归一：非对角线全读，联合解再读对角线。
     let mut coeffs: Vec<Vec<Option<(Vec<f64>, String)>>> = Vec::with_capacity(nseg);
     for k in 0..nseg {
         let mut row: Vec<Option<(Vec<f64>, String)>> = vec![None; nseg];
@@ -1872,7 +1872,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "channels": N_CHANNELS,
         "bits": 24,
         "level_dbfs": level,
-        // 本次生成的布局（solo = 默认，只有目标通道；cancel = T358 的目标 + 四路抵消）。
+        // 本次生成的布局（solo = 默认，只有目标通道；cancel = 逐目标通道归一 的目标 + 四路抵消）。
         "layout": layout.as_str(),
         // 每个文件自己的 g_k + 实测峰值（目标通道/整文件）+ 测量段起点：plant 侧/复核脚本
         // 据此还原真实驱动电平，不再靠猜。scale.layout 与这里同值。
@@ -1885,16 +1885,16 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "segment_s": total as f64 / p.fs,
         // 测量段在**文件里**的起点（秒）：唤醒前导长度。plant 按这个切段，不靠猜。
         "measure_offset_s": ledger.measure_offset_s,
-        // 唤醒前导账本（T382）：freq_hz / dur_s / rel_db / level_dbfs（绝对 dBFS）/ predicted_spl_db
+        // 唤醒前导账本（唤醒前导修订）：freq_hz / dur_s / rel_db / level_dbfs（绝对 dBFS）/ predicted_spl_db
         // 全部落盘——生成出去的是什么就记什么，复核与预测都不必再从 --level 反推。
         "wake_lead": if wake.is_empty() { Value::Null } else {
             let mut m = wake_spec.to_json(level);
             let o = m.as_object_mut().expect("WakeLeadSpec::to_json 必须是对象");
-            // seconds = dur_s 的旧键（T358 起就有），保留给已有读者；
+            // seconds = dur_s 的旧键（逐目标通道归一 起就有），保留给已有读者；
             // 若 dur_s·fs 不是整数，落盘的真实时长以这里/measure_offset_s 为准。
             o.insert("seconds".into(), json!(ledger.measure_offset_s));
             // solo：前导跟着每个文件的目标通道走（channel 固定不了，记 null + on_target_lane）；
-            // cancel：T358 只送 ch7 低音炮。
+            // cancel：逐目标通道归一 只送 ch7 低音炮。
             o.insert("channel".into(), if layout.is_solo() { Value::Null } else { json!(LANE_PHYS[LANE_PHYS.len() - 1]) });
             o.insert("on_target_lane".into(), json!(layout.is_solo()));
             o.insert("file_len".into(), json!(wake.len() + total));
@@ -1947,7 +1947,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         if layout.is_solo() {
             "默认：每文件只有目标通道发声，文件峰值 = 目标峰值，可播、不夹断"
         } else {
-            "--cancel：T358 的目标 + 四路抵消，仅供 allsum 类联调"
+            "--cancel：逐目标通道归一 的目标 + 四路抵消，仅供 allsum 类联调"
         }
     );
     if wake.is_empty() {
@@ -2001,7 +2001,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         );
     }
     if ledger.any_clipped() {
-        // 夹断不是「提示」是「失败」（2026-12-14，T359）：被夹断的 WAV 会失真、khaen-sound play
+        // 夹断不是「提示」是「失败」（2026-12-14，双布局对比）：被夹断的 WAV 会失真、khaen-sound play
         // 也会拒，把它当成功返回等于把问题藏到测量结果里。账本已经写盘（便于诊断），退出码 5。
         let clipped = ledger.files.iter().filter(|f| f.clipped).count();
         outln!();
@@ -2465,7 +2465,7 @@ fn stim_usage() -> String {
         "      lane{k}.wav 里 ch=LANE_PHYS[k] 的测量段峰值 = --level（默认 -24.5 dBFS）。",
         "      --solo（默认）：只有目标通道发声，其余四路逐样本 0 ⇒ 文件峰值 = 目标峰值，可播、",
         "              不会被 play 的 -24 dBFS 峰值闸门拒绝、不会夹断。plant 采集用这个。",
-        "      --cancel：T358 布局（目标 + 其余四路抵消），抵消项比目标高 27..31 dB，整文件峰值会",
+        "      --cancel：逐目标通道归一 布局（目标 + 其余四路抵消），抵消项比目标高 27..31 dB，整文件峰值会",
         "              超过 0 dBFS 而夹断；仅供 allsum 类联调，账本 clipped=true 时退出码 5。",
         "      可选: --level <dBFS> 目标通道测量段峰值（默认 -24.5）  --sweep-s <秒>（默认 6）",
         "            --wake-lead-s <秒>（唤醒前导，默认 6；0=关。打开后文件内 measure_offset_s 起才是测量段）",
@@ -2770,7 +2770,7 @@ struct Measured {
 
 /// 一份录音分析出来的「共同时基 + 带通 IR」。
 ///
-/// 为什么单独拆出来（2026-12-14）：T351 之后 seq 是**一路一个文件、每文件只含 0 s 起一段**，
+/// 为什么单独拆出来（2026-12-14）：逐路标度改动 之后 seq 是**一路一个文件、每文件只含 0 s 起一段**，
 /// 而 plant 原来只认「一份录音里 5 段分列」。拆成"分析录音 → 切段"两步后，多段布局与单路
 /// 布局共用同一套反卷积/时基口径，不会出现两套数值行为。
 struct RecIr {
@@ -2890,7 +2890,7 @@ fn check_segments_fit(
         let off = ((off_s * fs) as usize).saturating_add(base);
         if off.saturating_add(seg) > rec_len {
             bail!(
-                "第 {} 段（偏移 {:.2} s + 基准 {:.3} s + 段长 {:.2} s）超出录音（只有 {:.2} s）：切出来只能是零填充尾巴。\n                   --offsets {:?} 是「一份录音里 5 段分列」的旧 seq 布局；T351 之后 seq 是**一路一个文件**\n                   （每个文件只含 0 s 起的一段），那种录音请加 --single-lane <lane>（0..{}）。",
+                "第 {} 段（偏移 {:.2} s + 基准 {:.3} s + 段长 {:.2} s）超出录音（只有 {:.2} s）：切出来只能是零填充尾巴。\n                   --offsets {:?} 是「一份录音里 5 段分列」的旧 seq 布局；逐路标度改动 之后 seq 是**一路一个文件**\n                   （每个文件只含 0 s 起的一段），那种录音请加 --single-lane <lane>（0..{}）。",
                 k,
                 off_s,
                 base as f64 / fs,
@@ -2979,7 +2979,7 @@ struct OneLane {
     level_db: f64,
 }
 
-/// 一路一文件（T351 之后）布局：录音只含一段测量段 + 可能存在的唤醒前导。
+/// 一路一文件（逐路标度改动 之后）布局：录音只含一段测量段 + 可能存在的唤醒前导。
 fn measure_one_lane(
     rec: &Path,
     sweep: &[f64],
@@ -3069,7 +3069,7 @@ fn plant_usage() -> String {
         "khaen-sound lab plant —— 从已有录音反卷积出被控对象（plant），只解析、不出声",
         "",
         "两种录音布局：",
-        "  1) 一路一文件（T351 之后 lab stim --mode seq 的布局，推荐）",
+        "  1) 一路一文件（逐路标度改动 之后 lab stim --mode seq 的布局，推荐）",
         "     每个文件只含一段：目标 lane 的扫频自 0 s 起。每路跑一次，写进同一个 --tag 目录：",
         "       khaen-sound lab plant --wav lane0.wav --tag mimo5 --single-lane 0",
         "       … 5 次之后该目录里 plant_0..4.f64 齐了，可直接 lab design --plants <dir>",
@@ -3081,7 +3081,7 @@ fn plant_usage() -> String {
         "           也可用 --measure-offset-s <秒> 直接指定；没账本按 0（2026-12-14 那次录音的布局）",
         "",
         "播放增益: [--play-gain-db <dB>]（默认 0.0，负值 = 衰减）。**必须与 measure 时用的 --gain-db 一致**。",
-        "           反卷积不除驱动电平，真实驱动电平 = target_peak_dbfs + play_gain_db；T379 的声压闸门",
+        "           反卷积不除驱动电平，真实驱动电平 = target_peak_dbfs + play_gain_db；声压闸门 的声压闸门",
         "           （预测 > 80 dB SPL 拒绝、退出码 6）之后，−24.5 dBFS 的 stim 文件在 --gain-db 0 下会被拒，",
         "           所以真实 plant 采集一律带负增益（现场用的 −37 ⇒ plant_scale.drive_dbfs ≈ −61.5）。",
         "           本参数只**记账**，不改 plant 的数值：写进 measure.json 的 plant_scale.play_gain_db /",
@@ -3113,19 +3113,19 @@ fn plant_usage() -> String {
 
 /// 解析 `--play-gain-db <dB>`：当次采集时播放端实际用的增益（负值 = 衰减）。
 ///
-/// 存在理由（2026-12-14，T379/T380 的缺口）：T379 的声压闸门（预测 > 80 dB SPL 即拒绝、退出码 6）
+/// 存在理由（2026-12-14，声压闸门/播放增益账本 的缺口）：声压闸门 的声压闸门（预测 > 80 dB SPL 即拒绝、退出码 6）
 /// 让**任何真实 plant 采集都必须带负增益**——−24.5 dBFS 的 stim 文件在 `--gain-db 0` 下预测
 /// 107.4 dB SPL，必被拒。而 `dsp::deconvolve` 只除掉扫频形状、**不除驱动电平**，于是 plant 的绝对
 /// 标度 = `target_peak_dbfs + play_gain_db` 这个**和**：只记 target 的话，归一公式只对上前半截，
 /// 剩下那半截（现场是 −37 dB）仍然留在 plant 里，跨会话照样不可比。
 ///
 /// 三种情况必须分开（不能用 `opt_f64(rest, "--play-gain-db", 0.0)` 一把糊过去）：
-///   1. 参数**没出现** ⇒ 0.0（旧脚本不加参数时账本仍写 0.0，与 T378 之前的产物同解）；
+///   1. 参数**没出现** ⇒ 0.0（旧脚本不加参数时账本仍写 0.0，与 旧账本口径 之前的产物同解）；
 ///   2. 参数出现但**没有值**（是最后一个 token，或后面紧跟另一个 `--xxx`）⇒ 报错，退出码 2；
 ///   3. 值不是有限数（`abc` / `NaN` / `inf`）⇒ 报错，退出码 2。
 ///
 /// 2、3 报错而不是默认 0.0：把 −37 dB 的采集静默记成 0 dB 会让"归一做过了"看起来成立、实际差 37 dB，
-/// 比不记账更难发现（这与 T378 的「不猜」同一条原则）。正的增益**允许**（不拦），但账本会如实写下，
+/// 比不记账更难发现（这与 旧账本口径 的「不猜」同一条原则）。正的增益**允许**（不拦），但账本会如实写下，
 /// 归一公式照样成立；本机不判安全，声压安全仍由 sound-tool 的闸门管。
 fn parse_play_gain_db(args: &[String]) -> Result<f64> {
     let Some(i) = args.iter().position(|a| a == "--play-gain-db") else {
@@ -3176,7 +3176,7 @@ struct PlantDrive {
     layout: Option<String>,
     /// per_column / joint_matrix_5x5（joint 的 plant 还含目标通道自己的对角 FIR）
     mode: Option<String>,
-    /// stim.json 的 scale.mode：per_target_lane（T358+，可用来读电平）/ common（T351/T357 旧口径，读不得）
+    /// stim.json 的 scale.mode：per_target_lane（逐目标通道归一+，可用来读电平）/ common（逐路标度改动/旧common口径 旧口径，读不得）
     scale_mode: Option<String>,
     /// 本 lane 文件的 g_k（只有 stim.json 的 scale 段有）
     g_k: Option<f64>,
@@ -3190,7 +3190,7 @@ impl PlantDrive {
     /// 目标通道的**真实驱动电平** = `target_peak_dbfs + play_gain_db`（dBFS，峰值口径）。
     ///
     /// 为什么是加法：`lab stim` 写进 WAV 的测量段峰值就是 `10^(target_peak_dbfs/20)`；
-    /// 播放端再乘 `10^(play_gain_db/20)`（负值 = 衰减，T379 声压闸门后是常态），录到的录音、
+    /// 播放端再乘 `10^(play_gain_db/20)`（负值 = 衰减，声压闸门 声压闸门后是常态），录到的录音、
     /// 进而反卷积出的 plant 都带着这个乘积。目标电平未知（老 stim / 没有 --version）时返回
     /// None——**不猜**，也不拿 0.0 冒充。
     fn drive_dbfs(&self) -> Option<f64> {
@@ -3200,7 +3200,7 @@ impl PlantDrive {
     fn to_json(&self) -> Value {
         json!({
             "target_peak_dbfs": self.target_peak_dbfs,
-            // 播放增益是驱动电平的后半截（2026-12-14，T380）：只记 target 的话，跨会话归一
+            // 播放增益是驱动电平的后半截（2026-12-14，播放增益账本）：只记 target 的话，跨会话归一
             // 只能归一前半截，后半截仍留在 plant 里。
             "play_gain_db": self.play_gain_db,
             "drive_dbfs": self.drive_dbfs(),
@@ -3221,11 +3221,11 @@ impl PlantDrive {
 /// 为什么把这几行字写进产物：12-12 的 7 dB 缺口不是算错的，是**口径没写下来**——谁看到
 /// `plant_4.f64` 都不会知道它带着 −24.5 dBFS 的激励刻度。字段只加不改，老读者不受影响。
 ///
-/// `play_gain_db` / `drive_dbfs`（2026-12-14，T380）：T379 的声压闸门让真实 plant 采集**必须**带负
+/// `play_gain_db` / `drive_dbfs`（2026-12-14，播放增益账本）：声压闸门 的声压闸门让真实 plant 采集**必须**带负
 /// 播放增益（−24.5 dBFS 的 stim 在 0 dB 下预测 107.4 dB SPL、退出码 6 拒绝），而 plant 的绝对标度
 /// 是 `target_peak_dbfs + play_gain_db` 这个**和**。只记 target 的话归一公式只对了一半——剩下那半截
 /// （现场是 −37 dB）仍然留在 plant 里，跨会话照样不可比。于是把两个数都落盘：`play_gain_db` 就是
-/// 本次 `--play-gain-db`（没给 = 0.0，与 T378 之前的行为同解），`drive_dbfs` = 两者之和（目标电平
+/// 本次 `--play-gain-db`（没给 = 0.0，与 旧账本口径 之前的行为同解），`drive_dbfs` = 两者之和（目标电平
 /// 未知时 null，不猜）。
 fn plant_scale_json(play_gain_db: f64, drive_dbfs: Option<f64>) -> Value {
     json!({
@@ -3237,7 +3237,7 @@ fn plant_scale_json(play_gain_db: f64, drive_dbfs: Option<f64>) -> Value {
         "play_gain_db": play_gain_db,
         "drive_dbfs": drive_dbfs,
         "cross_session": "跨会话比幅度前必须归一：plant_norm = plant × 10^(−(target_peak_dbfs + play_gain_db − REF_dbfs)/20) = plant × 10^(−(drive_dbfs − REF_dbfs)/20)（REF 任取，建议 −24.5）；并要求录音链增益不变、stim 的 mode/系数集相同（joint 解的 plant 还含目标通道自己的对角 FIR，换系数集就不可比）。play 增益**不再要求为 0**：它已随本次产物落盘（play_gain_db），但必须与 measure 时实际用的 --gain-db 一致，不一致就按两者之差修正后再归一",
-        "not_comparable": "T351 之前的 stim（逐文件按整文件峰值归一、g_k 从未落盘）与任何新集：逐路标度未知 ⇒ 不可比，只能重测。因此 stim.json 的 scale 段只认 mode=per_target_lane；T351/T357 的 mode=common 里 target_peak_dbfs 是**整文件峰值**（当年目标通道比它低 cancel_over_target，12-14 实测 +27..+31 dB），不是目标通道电平",
+        "not_comparable": "逐路标度改动 之前的 stim（逐文件按整文件峰值归一、g_k 从未落盘）与任何新集：逐路标度未知 ⇒ 不可比，只能重测。因此 stim.json 的 scale 段只认 mode=per_target_lane；逐路标度改动/旧common口径 的 mode=common 里 target_peak_dbfs 是**整文件峰值**（当年目标通道比它低 cancel_over_target，12-14 实测 +27..+31 dB），不是目标通道电平",
         "ab_note": "solo 与 cancel 两种布局里目标通道的驱动逐样本相同，所以两种布局测出的 plant 可以直接比（见 render_solo_lane 的注释）",
         // 顶层这两个数的**归属**必须写下来：single_lane_per_file 布局是 5 次独立运行 upsert 出来的，
         // 顶层只是"最后一次写入的那一路"（与 stim 段同口径）；跨会话归一必须逐 lane 用自己那份。
@@ -3252,7 +3252,7 @@ fn plant_scale_json(play_gain_db: f64, drive_dbfs: Option<f64>) -> Value {
 /// 优先级必须与旧行为一致：measure_offset_s 原来是「--measure-offset-s > stim.json > 0」。
 /// 账本缺失时 target_peak_dbfs 记 null + note，**不猜**（猜系数重标定正是 12-12 的教训）。
 ///
-/// 2026-12-14（T380）：多一个 `--play-gain-db`，它是**唯一**不能从 stim.json 抄到的半截驱动电平
+/// 2026-12-14（播放增益账本）：多一个 `--play-gain-db`，它是**唯一**不能从 stim.json 抄到的半截驱动电平
 /// （`measure --gain-db` 只出现在 sound-tool 的 stdout JSON 与审计行里，没有可读的账本文件），
 /// 所以只能显式给；非法值一律 Err（上层映射成退出码 2），绝不静默当 0。
 fn plant_drive(data_dir: &Path, rest: &[String], lane: Option<usize>) -> Result<PlantDrive> {
@@ -3281,8 +3281,8 @@ fn plant_drive(data_dir: &Path, rest: &[String], lane: Option<usize>) -> Result<
                     .and_then(|s| s.get("mode"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                // 只认 per_target_lane 口径（T358 起）：那时 scale.target_peak_dbfs 才是**目标通道**
-                // 的测量段峰值。T351/T357 的 scale 段是同名字段的旧口径（mode=common，target 是
+                // 只认 per_target_lane 口径（逐目标通道归一 起）：那时 scale.target_peak_dbfs 才是**目标通道**
+                // 的测量段峰值。逐路标度改动/旧common口径 的 scale 段是同名字段的旧口径（mode=common，target 是
                 // **整文件**峰值的目标），拿它当目标通道电平会差 cancel_over_target（12-14 实测
                 // +27..+31 dB）——比没记账更糟，所以宁可不采用、只记 null + note。
                 let per_target = d.scale_mode.as_deref() == Some("per_target_lane");
@@ -3347,7 +3347,7 @@ fn plant_drive(data_dir: &Path, rest: &[String], lane: Option<usize>) -> Result<
 
 /// 解释「plant 的绝对标度凭什么」的一行：先说电平与来源，再说跨会话怎么归一。
 ///
-/// 2026-12-14（T380）起三个数一起说：target（stim 写的）、play 增益（播放端衰减的）、以及两者
+/// 2026-12-14（播放增益账本）起三个数一起说：target（stim 写的）、play 增益（播放端衰减的）、以及两者
 /// 之和 = 真实驱动电平。只报 target 会让「−61.5 dB 的 plant」看起来像「−24.5 dB 的采集」。
 fn plant_drive_line(d: &PlantDrive) -> String {
     let level = match d.target_peak_dbfs {
@@ -3399,7 +3399,7 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let sweep = find_sweep(data_dir, rest)?;
     let p = LabParams::default();
 
-    // 一路一文件（T351 之后 lab stim --mode seq 的布局）：录音只含一段，段自 0 s 起。
+    // 一路一文件（逐路标度改动 之后 lab stim --mode seq 的布局）：录音只含一段，段自 0 s 起。
     // 每路跑一次、写进同一个 --tag 目录，凑成 design 需要的 plant_0..4.f64。
     if let Some(spec) = opt(rest, "--single-lane") {
         let k = parse_single_lane(spec)?;
@@ -3493,7 +3493,7 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
                 spread, hi, lo
             );
             outln!(
-                "  T351 之后 lab stim 是一路一个文件（每文件只含 0 s 起一段），这种录音请改用 --single-lane <lane>。"
+                "  逐路标度改动 之后 lab stim 是一路一个文件（每文件只含 0 s 起一段），这种录音请改用 --single-lane <lane>。"
             );
         }
     }
@@ -3585,7 +3585,7 @@ fn plant_single_lane(
         "ir_len": m.ir_len,
         "onset_ms": m.onset as f64 * 1e3 / p.fs,
         "level_dbfs": m.level_db,
-        // 播放在这一路产身上实际用的增益（T380）。单独放在 run 顶层（stim 里也有一份）是因为
+        // 播放在这一路产身上实际用的增益（播放增益账本）。单独放在 run 顶层（stim 里也有一份）是因为
         // lanes[] 是按 run 拼的：读 lanes[].play_gain_db 的人不必知道 stim 段的结构。
         "play_gain_db": drive.play_gain_db,
         // 绝对标度账本（只加不改）：这一路的 plant 带着当次激励电平 + 播放增益，跨会话比幅度必须按它归一。
@@ -3746,8 +3746,8 @@ fn upsert_lane_measure(
             "lane": r["lane"], "phys": r["phys"], "offset_s": 0.0,
             "onset_ms": r["onset_ms"], "level_dbfs": r["level_dbfs"],
             "recording": r["recording"],
-            // 每条 lane 自己的播放增益（T380）：同一 tag 目录是 5 次独立运行凑的，甚至可能来自
-            // 不同 stim 版本，所以**不假设**五路相同；T380 之前写的 run 没有这个字段 ⇒ null（不猜）。
+            // 每条 lane 自己的播放增益（播放增益账本）：同一 tag 目录是 5 次独立运行凑的，甚至可能来自
+            // 不同 stim 版本，所以**不假设**五路相同；播放增益账本 之前写的 run 没有这个字段 ⇒ null（不猜）。
             "play_gain_db": r.get("play_gain_db").cloned().unwrap_or(Value::Null),
         })).collect::<Vec<_>>(),
         "runs": runs,
@@ -4255,7 +4255,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 核心验收 4（T382，用户 2026-12-14 裁定）：唤醒前导 = **100 Hz、60 dB SPL**。
+    /// 核心验收 4（唤醒前导修订，用户 2026-12-14 裁定）：唤醒前导 = **100 Hz、60 dB SPL**。
     ///
     /// 一起守这些：
     ///   1. 默认 6 s / 100 Hz（过零率估频）/ 峰值 = 测量段 −47.4 dB（±0.1）= 绝对 −71.9 dBFS；
@@ -4263,7 +4263,7 @@ mod tests {
     ///   3. **前导不是文件里最响的部分**（lead_peak < measurement_peak）——直接守 2026-12-14
     ///      45 Hz 前导把 lane4 推到 90.5 dB SPL 的那次事故；
     ///   4. 五个 lane 文件（默认 solo）的前导段只在自己的目标通道上、其余 21 声道逐样本严格 0；
-    ///      另验 cancel 布局仍只送 ch7（T358 的形状不变）。
+    ///      另验 cancel 布局仍只送 ch7（逐目标通道归一 的形状不变）。
     ///
     /// `--wake-lead-s 0` 时没有前导、测量段自 0 s 起。
     #[test]
@@ -4375,7 +4375,7 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
 
-        // cancel 布局：T358 的形状不变——前导只送 ch7，其余声道前导段严格 0
+        // cancel 布局：逐目标通道归一 的形状不变——前导只送 ch7，其余声道前导段严格 0
         let dir_c = temp_stim_dir("wake-cancel");
         let (paths_c, ledger_c) = render_seq_stim(
             &dir_c,
@@ -4494,10 +4494,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 核心验收（T359）：默认 solo 布局下五个文件里**非目标通道逐样本严格 0**、目标通道测量段
+    /// 核心验收（双布局对比）：默认 solo 布局下五个文件里**非目标通道逐样本严格 0**、目标通道测量段
     /// 峰值 = -24.5±0.1 dBFS、文件峰值 = 目标峰值（因此可播、clipped=false）。
     ///
-    /// 这守的就是 T358 暴露的互斥：cancel 布局里抵消项比目标高 27..31 dB，按目标归一后整文件峰值
+    /// 这守的就是 逐目标通道归一 暴露的互斥：cancel 布局里抵消项比目标高 27..31 dB，按目标归一后整文件峰值
     /// 需求 +2.5..+6.8 dBFS ⇒ 夹断 + play 闸门拒。solo 把其余四路关掉，两件事同时成立。
     #[test]
     fn seq_solo_layout_is_playable_and_mutes_other_lanes() {
@@ -4576,7 +4576,7 @@ mod tests {
                 file_db <= PLAY_PEAK_CAP_DBFS,
                 "lane {k} 文件峰值 {file_db:.2} dBFS 超过 play 闸门 {PLAY_PEAK_CAP_DBFS:.0} dBFS，播不了"
             );
-            // 4) 唤醒前导仍在目标通道上（T382：100 Hz、比测量段低 47.4 dB）
+            // 4) 唤醒前导仍在目标通道上（唤醒前导修订：100 Hz、比测量段低 47.4 dB）
             let lead_db = peak_db(&chans[LANE_PHYS[k]][..offset]);
             assert!(
                 ((target_db - lead_db) - -WAKE_LEAD_REL_DB).abs() < 0.1,
@@ -4655,7 +4655,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 端到端（T359）：`lab stim --mode seq` 默认 solo 成功且账本 layout=solo；`--cancel` 在
+    /// 端到端（双布局对比）：`lab stim --mode seq` 默认 solo 成功且账本 layout=solo；`--cancel` 在
     /// 账本 clipped=true 时**以退出码 5 报错**（账本仍写盘），不再静默产出被夹断的激励文件。
     #[test]
     fn seq_stim_cli_defaults_to_solo_and_fails_loudly_when_cancel_clips() {
@@ -4774,7 +4774,7 @@ mod tests {
                     < row["required_peak_dbfs"].as_f64().unwrap(),
                 "夹断后 WAV 实测峰值必须低于夹断前需求"
             );
-            // 目标通道本身仍是目标电平（T358 行为不变）
+            // 目标通道本身仍是目标电平（逐目标通道归一 行为不变）
             assert!((row["target_peak_dbfs"].as_f64().unwrap() - DEFAULT_LEVEL_DBFS).abs() < 0.1);
         }
 
@@ -4786,7 +4786,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// T382 端到端：`lab stim --mode seq` 的 stim.json 记下用户裁定的唤醒前导
+    /// 唤醒前导修订 端到端：`lab stim --mode seq` 的 stim.json 记下用户裁定的唤醒前导
     /// （100 Hz / −47.4 dB / 60 dB SPL），且 `--wake-lead-freq-hz` / `--wake-lead-rel-db` 能覆盖。
     ///
     /// 为什么要在 CLI 层验一遍：单测验的是 `WakeLeadSpec`，而口径最终是**写进 stim.json 的那几个数**——
@@ -4913,10 +4913,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// T382：非法的 `--wake-lead-*` 必须是**退出码 2**（用法错误），不能静默取默认。
+    /// 唤醒前导修订：非法的 `--wake-lead-*` 必须是**退出码 2**（用法错误），不能静默取默认。
     ///
     /// 为什么这条重要：唤醒前导是唯一会额外朝着低音炮出声的信号。把 `--wake-lead-rel-db -40` 写成
-    /// `abc` 而静默回落默认，产物看起来"按我说的生成了"、实际是另一回事——与 T380 的
+    /// `abc` 而静默回落默认，产物看起来"按我说的生成了"、实际是另一回事——与 播放增益账本 的
     /// `--play-gain-db` 同一条"不静默"原则。频率越界（0 / 负数 / ≥fs/2）与"比测量段更响"（正值）
     /// 也必须拒，而不是夹一个值后照播。
     #[test]
@@ -5326,7 +5326,7 @@ mod tests {
         let p = LabParams::default();
         let dir = temp_plant_dir("upsert");
         io::write_f64(dir.join("plant_0.f64"), &[1.0, 2.0, 3.0]).unwrap();
-        // 本次运行用的账本：stim 写 −24.5 dBFS、播放端 −37 dB（T379 闸门后的真实形态）
+        // 本次运行用的账本：stim 写 −24.5 dBFS、播放端 −37 dB（声压闸门 闸门后的真实形态）
         let drive = PlantDrive {
             play_gain_db: -37.0,
             target_peak_dbfs: Some(-24.5),
@@ -5344,7 +5344,7 @@ mod tests {
         assert_eq!(meta["ready_lanes"], json!([0]));
         assert_eq!(meta["missing_lanes"], json!([1, 2, 3, 4]));
         assert_eq!(meta["layout"], "single_lane_per_file");
-        // 播放增益账本（T380）：顶层 plant_scale 与逐 lane 都要写
+        // 播放增益账本（播放增益账本）：顶层 plant_scale 与逐 lane 都要写
         assert_eq!(meta["plant_scale"]["play_gain_db"], json!(-37.0));
         assert_eq!(meta["plant_scale"]["drive_dbfs"], json!(-61.5));
         assert_eq!(meta["lanes"][0]["play_gain_db"], json!(-37.0));
@@ -5361,7 +5361,7 @@ mod tests {
         assert_eq!(meta["ready_lanes"], json!([0, 1]));
         assert_eq!(meta["missing_lanes"], json!([2, 3, 4]));
 
-        // T380 之前写的 run 没有 play_gain_db ⇒ lanes[] 记 null，不拿本次的值冒充
+        // 播放增益账本 之前写的 run 没有 play_gain_db ⇒ lanes[] 记 null，不拿本次的值冒充
         let old = json!({
             "lane": 2, "phys": LANE_PHYS[2], "recording": "old.wav",
             "onset_ms": 1.0, "level_dbfs": -100.0,
@@ -5459,7 +5459,7 @@ mod tests {
         );
     }
 
-    /// T380 验收：归一公式自洽——两次采集**只差 play_gain_db**（−24.5 dBFS 直采 vs −61.5 dBFS
+    /// 播放增益账本 验收：归一公式自洽——两次采集**只差 play_gain_db**（−24.5 dBFS 直采 vs −61.5 dBFS
     /// = 同一 stim 加 −37 dB 播放增益），按产物账本归一后 plant 峰值相对差 < 1e-9。
     ///
     /// 账本里的两个数不是手写的：`--play-gain-db` 与 stim.json 经 [`plant_drive`] 解析，再由
@@ -5490,7 +5490,7 @@ mod tests {
         )
         .expect("写 stim.json 失败");
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
-        // 两次采集的唯一差别：播放端增益（T379 闸门后真实采集的形态）
+        // 两次采集的唯一差别：播放端增益（声压闸门 闸门后真实采集的形态）
         let d0 = plant_drive(&dir, &s(&["--version", "v1"]), None).expect("plant_drive 失败");
         let d1 = plant_drive(
             &dir,
@@ -5565,7 +5565,7 @@ mod tests {
                 "level_dbfs": -24.5,
                 "measure_offset_s": 0.0,
                 "scale": {
-                    // T358 起的口径：target_peak_dbfs = 目标通道测量段峰值（读它才不差 30 dB）
+                    // 逐目标通道归一 起的口径：target_peak_dbfs = 目标通道测量段峰值（读它才不差 30 dB）
                     "mode": "per_target_lane",
                     "target_peak_dbfs": -24.5,
                     "measure_offset_s": 0.0,
@@ -5618,7 +5618,7 @@ mod tests {
         assert_eq!(j["stim"]["stim_version"], "v1");
         assert_eq!(j["stim"]["layout"], "solo");
         assert_eq!(j["stim"]["mode"], "per_column");
-        // 只认 per_target_lane 口径：T351/T357 的 scale 段同名字段是"整文件峰值"口径
+        // 只认 per_target_lane 口径：逐路标度改动/旧common口径 的 scale 段同名字段是"整文件峰值"口径
         assert_eq!(j["stim"]["scale_mode"], "per_target_lane");
         assert!((j["stim"]["g_k"].as_f64().unwrap() - 0.0596402).abs() < 1e-12);
         // 每路各自的账本也在（5 次运行可能来自不同 stim 版本）
@@ -5644,10 +5644,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// T380 验收：`--play-gain-db` 必须落进 measure.json 的账本，且**一个字节都不改 plant 数值**。
+    /// 播放增益账本 验收：`--play-gain-db` 必须落进 measure.json 的账本，且**一个字节都不改 plant 数值**。
     ///
-    /// 现场数字：stim 的 target 是 −24.5 dBFS，T379 的声压闸门逼出 −37 dB 播放增益 ⇒ 真实驱动
-    /// = −61.5 dBFS。T378 的账本只记了 target，归一公式只对上前半截，剩下 37 dB 仍留在 plant 里。
+    /// 现场数字：stim 的 target 是 −24.5 dBFS，声压闸门 的声压闸门逼出 −37 dB 播放增益 ⇒ 真实驱动
+    /// = −61.5 dBFS。旧账本口径 的账本只记了 target，归一公式只对上前半截，剩下 37 dB 仍留在 plant 里。
     #[test]
     fn plant_records_play_gain_and_drive_level_in_the_ledger() {
         let p = LabParams::default();
@@ -5734,7 +5734,7 @@ mod tests {
         let pg = j["plant_scale"]["play_gain_note"].as_str().unwrap();
         assert!(pg.contains("lanes[].play_gain_db"), "{pg}");
 
-        // 不给参数 ⇒ 0.0，drive 就是 target 本身（与 T378 的产物同解）
+        // 不给参数 ⇒ 0.0，drive 就是 target 本身（与 旧账本口径 的产物同解）
         let j0 = read("gain-0");
         assert_eq!(j0["plant_scale"]["play_gain_db"], json!(0.0));
         assert!(
@@ -5755,7 +5755,7 @@ mod tests {
     /// 非法 `--play-gain-db` 必须是**退出码 2**（用法错误），不能静默当 0 dB。
     ///
     /// 为什么这条重要：把 −37 dB 的采集记成 0 dB，产物看起来"有账本、可归一"，实际差 37 dB——
-    /// 比没记账更难发现（T378 的「不猜」同一原则）。所以非法值走 `bail!` ⇒ `run()` 的 2。
+    /// 比没记账更难发现（旧账本口径 的「不猜」同一原则）。所以非法值走 `bail!` ⇒ `run()` 的 2。
     #[test]
     fn bad_play_gain_db_exits_with_code_2() {
         let p = LabParams::default();
@@ -5975,7 +5975,7 @@ mod tests {
         );
         assert_eq!(d.source, "stim.json");
 
-        // 5) T351/T357 形态：scale 段有 mode=common + target_peak_dbfs，但那个数是**整文件峰值**
+        // 5) 逐路标度改动/旧common口径 形态：scale 段有 mode=common + target_peak_dbfs，但那个数是**整文件峰值**
         //    的目标（当年目标通道被压到 -55.8 dBFS）。拿它当目标通道电平会差 cancel_over_target
         //    （12-14 实测 +27..+31 dB）——比没记账更糟，所以必须拒绝。
         let vdir = dir.join("v4");
@@ -6005,8 +6005,8 @@ mod tests {
         let note = d.note.as_deref().unwrap();
         assert!(note.contains("旧口径") && note.contains("不可比"), "{note}");
 
-        // 6) 播放增益（T380）：--play-gain-db 与 target 相加才是真实驱动电平。
-        //    现场数字：stim 写 −24.5 dBFS、T379 闸门逼出的播放增益 −37 ⇒ drive = −61.5 dBFS。
+        // 6) 播放增益（播放增益账本）：--play-gain-db 与 target 相加才是真实驱动电平。
+        //    现场数字：stim 写 −24.5 dBFS、声压闸门 闸门逼出的播放增益 −37 ⇒ drive = −61.5 dBFS。
         let d = plant_drive(
             &dir,
             &s(&["--version", "v2", "--play-gain-db", "-37"]),
@@ -6058,7 +6058,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 唤醒前导（T382）：100 Hz、只送一个声道（cancel 布局是 ch7）；空前导不改变任何东西。
+    /// 唤醒前导（唤醒前导修订）：100 Hz、只送一个声道（cancel 布局是 ch7）；空前导不改变任何东西。
     #[test]
     fn wake_lead_is_quiet_100hz_on_sub_channel_only() {
         let fs = 48000.0;
