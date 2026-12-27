@@ -9,8 +9,8 @@
 //! B_k = 1/3 oct 带通；b = 由实测复 H 重建的基线 IR（band-limited，注明重建口径）。
 //!
 //! 两个口径分开报（不许混写）：
-//! - Diagonal: 只允许 g_ii（T66 P_post 对角 FIR 可表达）——生产可实现预测；
-//! - Full5x5: 允许 g_ji（j != i，交叉帽 -6 dB；diag +6 dB）——T51/T54 modal matrix 形态的**理想上界**，
+//! - Diagonal: 只允许 g_ii（运行期后级对角 FIR 可表达）——生产可实现预测；
+//! - Full5x5: 允许 g_ji（j != i，交叉帽 -6 dB；diag +6 dB）——求解/产物契约 modal matrix 形态的**理想上界**，
 //!   当前 khaen-cal measured 路径 G 注入 NOT_WIRED，不能落地。
 //!
 //! 诚实边界：PREDICTED / SINGLE_POINT_NOT_SPATIAL / NO_MEASUREMENT；未 apply、未实测 T20。
@@ -431,9 +431,9 @@ pub fn candidate_b_target_with_anchor(
 /// 修正矩阵口径。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MatrixMode {
-    /// 只 g_ii（T66 P_post 对角 FIR 可表达）。
+    /// 只 g_ii（运行期后级对角 FIR 可表达）。
     Diagonal,
-    /// 5x5 交叉（T51/T54 modal matrix 形态；理想上界，当前 NOT_WIRED）。
+    /// 5x5 交叉（求解/产物契约 modal matrix 形态；理想上界，当前 NOT_WIRED）。
     Full5x5,
 }
 
