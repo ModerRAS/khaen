@@ -351,6 +351,62 @@ pub fn build_selected_system_budget_plan(
     })
 }
 
+/// 将显式多点折中选出的真实研究解构造成 ABI v3 分频支路 FIR 方案（不要求旧内部硬门通过）。
+///
+/// 仅接受由同一 `outcome` 的 `select_compromise_hf_fir` 返回的产物；核对候选索引、来源、
+/// HF 抽头/系数与候选配置同源，然后用该解的 LF/HF 重新回代并返回频率域诊断指标。
+/// 因多点折中口径与旧门不同，旧门失败不阻止导出，必须由调用方保留逐座折中报告并继续
+/// host 纯电预算/声学时间窗验证；这不是生产准入或 Dirac 认证，不自动写文件或设备。
+pub fn build_compromise_system_budget_plan(
+    outcome: &SystemBudgetSearchOutcome,
+    chosen: &crate::multipoint_compromise::CompromiseHfFirArtifact,
+    plants: &PlantSet,
+    xover: &Crossover,
+    target: &TargetCurve,
+    export_options: &PlanExportOptions,
+) -> Result<SystemBudgetSelectedPlan> {
+    let idx = chosen.candidate_index;
+    let cand = outcome
+        .candidates
+        .get(idx)
+        .ok_or_else(|| anyhow::anyhow!("折中选解索引 {idx} 越界，拒绝导出"))?;
+    let (choice, lf, hf) = match chosen.source {
+        crate::multipoint_compromise::CompromiseSolutionSource::StandardJointBaseline => (
+            SystemBudgetCandidateChoice::StandardJointBaseline,
+            &cand.baseline_solution.lf,
+            &cand.baseline_solution.hf,
+        ),
+        crate::multipoint_compromise::CompromiseSolutionSource::RefinedBlocks => (
+            SystemBudgetCandidateChoice::RefinedBlocks,
+            &cand.refined.lf,
+            &cand.refined.hf,
+        ),
+    };
+    if cand.config.target_delay != cand.system_delay_samples
+        || chosen.system_delay_samples != cand.system_delay_samples
+        || cand.config.hf_taps != cand.hf_taps
+        || chosen.hf_taps != cand.hf_taps
+        || hf.fir != chosen.hf_fir
+        || lf.filters != chosen.lf_filters
+    {
+        bail!("折中选解产物与候选 {idx} 的真实滤波器组不同源，拒绝导出");
+    }
+    if hf.fir.len() != plants.n_hf_speakers {
+        bail!("折中候选 {idx} HF FIR 路数不等于 plant 卫星数，拒绝导出");
+    }
+    let total = total_response(plants, lf, hf, xover, &cand.config)?;
+    let verification_target = candidate_target_with_delay(target, cand.config.target_delay);
+    let metrics = evaluate_system(&cand.config, plants, &total, &verification_target);
+    let plan = build_plan(&cand.config, xover, lf, hf, export_options)?;
+    Ok(SystemBudgetSelectedPlan {
+        candidate_index: idx,
+        choice,
+        config: cand.config.clone(),
+        metrics,
+        plan,
+    })
+}
+
 /// 原子写出已复核的被选 ABI v3 `.plan`，返回写入字节数；质量门/构建失败时不创建文件。
 pub fn write_selected_system_budget_plan(
     path: &Path,

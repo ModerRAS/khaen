@@ -2,6 +2,7 @@
 //! 旧内部硬门结果原样保留作对照；另外逐座位评估并按显式折中权重排序。
 use anyhow::{Context, Result};
 use khaen_dualrate_cal::crossover::Crossover;
+use khaen_dualrate_cal::export::{write_plan, PlanExportOptions};
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
@@ -12,7 +13,7 @@ use khaen_dualrate_cal::multipoint_compromise::{
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::system_budget::SystemHfOptions;
 use khaen_dualrate_cal::system_budget_search::{
-    candidate_target_with_delay, SystemBudgetSearchOptions,
+    build_compromise_system_budget_plan, candidate_target_with_delay, SystemBudgetSearchOptions,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -192,7 +193,7 @@ fn main() -> Result<()> {
         }
     }
     if let Ok(path) = std::env::var("OUT_FIR") {
-        let chosen = chosen_artifact.context("无候选可输出 FIR")?;
+        let chosen = chosen_artifact.clone().context("无候选可输出 FIR")?;
         let fir = json!({
             "schema": "khaen-multipoint-weighted-fir-research/v3",
             "note": "synthetic five-seat research LF+HF filters selected by explicit compromise cost; not exported plan, not acoustic/Dirac/production certification",
@@ -210,8 +211,24 @@ fn main() -> Result<()> {
         std::fs::write(&path, serde_json::to_vec_pretty(&fir)?)
             .with_context(|| format!("写入 FIR 研究产物 {path}"))?;
     }
+    let mut exported_plan_bytes = None;
+    if let Ok(path) = std::env::var("OUT_PLAN") {
+        let chosen = chosen_artifact
+            .as_ref()
+            .context("无折中候选可导出研究方案")?;
+        let selected = build_compromise_system_budget_plan(
+            &search,
+            chosen,
+            &plants,
+            &xover,
+            &target,
+            &PlanExportOptions::default(),
+        )?;
+        exported_plan_bytes = Some(write_plan(std::path::Path::new(&path), &selected.plan)?);
+    }
     let report = json!({
         "schema": "khaen-multipoint-compromise-research/v1",
+        "exported_plan_bytes": exported_plan_bytes,
         "note": "synthetic five-seat research only; compromise ranking is not legacy eligibility, export, production, acoustic or Dirac certification",
         "setup": { "n_positions": npos, "position_names": plants.positions.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             "position_weights": plants.positions.iter().map(|p| p.weight).collect::<Vec<_>>(),
