@@ -4,13 +4,13 @@
 //! `tests/report_cases` 自注册测试，以及 crate 内与本文件互为对照的 `corrected`。
 //! 证据：`khaen_designer::report` 在 crate 外 0 命中；src 内 0 处 `crate::report` 引用。
 //! 处置：保留作参考实现，删除条件：确认设计器家族不再需要独立 oracle（数值对照）；
-//! 报告产物（T55）已不再被 calibration/daemon 消费。
+//! 报告产物（报告层）已不再被 calibration/daemon 消费。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! FIR 家族独立报告器：七类 FIR 预设家族 + nos 的独立 oracle、幅相/群延迟/前后振铃/支撑/预算报告。
 //!
 //! 功能归属：独立 FIR 报告器；写域仅本文件 + crates/designer/tests/report_cases +
-//! rt-stack/evidence/T55。权威契约：rt-stack/spec/fir-toolbox.md（v1.2-draft）§1.2/§1.3/§1.4/
+//! rt-stack/evidence/报告层。权威契约：rt-stack/spec/fir-toolbox.md（v1.2-draft）§1.2/§1.3/§1.4/
 //! §2.2/§2.3/§2.4/§3.1-§3.8/§7.2/§9。
 //!
 //! 独立性（本任务的 DoD 核心）：本模块不调用 linear/min_fast/min_slow/apodizing/brickwall/
@@ -1456,7 +1456,7 @@ pub fn estimate_costs(input: &CostInputs) -> CostEstimate {
 }
 
 // ===========================================================================
-// 测量网格（§1.2：T55 报告必须落盘网格定义与点数）
+// 测量网格（§1.2：报告层 报告必须落盘网格定义与点数）
 // ===========================================================================
 
 /// 测量网格（对数频率网格 20 Hz .. min(20 kHz, 0.499 fs)）。
@@ -1720,7 +1720,7 @@ pub struct BudgetReport {
     pub taps: usize,
     pub taps_profile: TapsProfile,
     pub requested_profile: RuntimeProfile,
-    /// taps/延迟/内存在该 profile 下可运行（不代表 deadline/热切准入，T56）。
+    /// taps/延迟/内存在该 profile 下可运行（不代表 deadline/热切准入，资源准入层）。
     pub fits_runtime_profile: bool,
     pub route_taps_cap: Option<usize>,
     pub ram_bytes_f32_per_route: usize,

@@ -6,7 +6,7 @@
 //! 运行期 host/calibration/daemon 从未使用本模块，删除不影响任何链路。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//! min_slow 最小相位慢滚降族（T34）——升余弦「f_p → Nyquist」平滑衰减 + 同态最小相位谱分解。
+//! min_slow 最小相位慢滚降族（min_slow）——升余弦「f_p → Nyquist」平滑衰减 + 同态最小相位谱分解。
 //!
 //! 权威契约（只读输入）：
 //! - rt-stack/spec/fir-toolbox.md §3.3（v1.2-draft）：参数、参考构造、规范性判据 1–6；
@@ -15,7 +15,7 @@
 //! - 早期重算向量脚本与 vector-results.json（可复现参考值；历史证据路径不再作为现行入口）；
 //! - 项目早期工作包文档中最小相位慢收敛家族的写域与证据纪律。
 //!
-//! 与 min_fast（T33）的家族区别（spec §3.3 判据 6 / §3.8）：
+//! 与 min_fast（min_fast）的家族区别（spec §3.3 判据 6 / §3.8）：
 //! 1. min_slow **没有独立阻带边 f_s**：幅度在 [20, f_p] 内为 1，从 f_p 到 fs/2 用升余弦平滑
 //!    衰减到 floor（默认 −120 dB），即 Nyquist 附近「平缓滚降」，不是 fast 的近 Nyquist 锐截止；
 //! 2. 独立参数是 `nyquist_attenuation_db`（20..60 dB，Nyquist 带 [0.49fs, 0.499fs] 的声明衰减），
@@ -460,7 +460,7 @@ impl Default for MinSlowParams {
 }
 
 impl MinSlowParams {
-    /// V17 参考构造（spec §9 V17 / evidence/T04）：L=1024、f_p=16k、升余弦到 Nyquist、
+    /// V17 参考构造（spec §9 V17 / evidence/历史参考）：L=1024、f_p=16k、升余弦到 Nyquist、
     /// floor −120 dB、β=8.96、N=32768（默认值即该参考构造；另声明 nyquist_attenuation_db=30）。
     pub fn v17_reference() -> Self {
         Self::default()
@@ -1240,7 +1240,7 @@ pub struct ReferenceReport {
     pub measured_gain_db: f64,
 }
 
-/// 幅度/相位/振铃/端点响应报告（对应 spec §2.2 response 子集，T55 消费）。
+/// 幅度/相位/振铃/端点响应报告（对应 spec §2.2 response 子集，报告层 消费）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseReport {
     pub grid_points: usize,

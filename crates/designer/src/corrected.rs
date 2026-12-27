@@ -30,7 +30,7 @@
 //!   报告必须写 magnitude_only 与 not-equivalent 声明；EquivalenceClaim 非 None 直接
 //!   E_FIR_EQUIV_CLAIM。模块内 min_phase_from_magnitude_table 只是**诊断/oracle**（用于测试
 //!   证明最小相位替代会违反相位门），不是设计家族输出，也不得被当成本家族结果。
-//! - 不生成 WAV / khaen-fir/v1 manifest / 20-20k Endpoint 报告文件（T55）；不导入目标文件（T11）；
+//! - 不生成 WAV / khaen-fir/v1 manifest / 20-20k Endpoint 报告文件（报告层）；不导入目标文件（目标导入层）；
 //!   不做 P/G 融合；不做运行期/板端/RT 路径；不判定整链预算（由独立集成层负责）。
 //! - 不做 target_sha256 加权（spec §3.6 的 weights: target_sha256 语义在 v1.2-draft 未定义，
 //!   显式 E_FIR_FAMILY 拒收，不静默猜一个）。
@@ -84,7 +84,7 @@ pub const FIR_SCHEMA: &str = "khaen-fir/v1";
 pub const MIN_TAPS: usize = 8;
 /// 规范 §2.1/§7.2：设计 taps 上限。
 pub const MAX_TAPS: usize = 16_384;
-/// 规范 §7.2：常规 profile 每路由有效支撑上限（仅事实常量，准入归 T56）。
+/// 规范 §7.2：常规 profile 每路由有效支撑上限（仅事实常量，准入归 资源准入层）。
 pub const REGULAR_PROFILE_TAPS_CAP: usize = 4_096;
 /// 规范 §7.2：extended profile 上限。
 pub const EXTENDED_PROFILE_TAPS_CAP: usize = 16_384;
@@ -1729,7 +1729,7 @@ pub struct DelayTradeoffEntry {
     pub meets_limits: bool,
 }
 
-/// 预算事实（§7.2；准入判定归 T56，本模块只报事实）。
+/// 预算事实（§7.2；准入判定归 资源准入层，本模块只报事实）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BudgetFacts {
     /// taps。
@@ -1750,7 +1750,7 @@ pub struct BudgetFacts {
     pub fits_regular: bool,
     /// 是否在 extended profile 上限内。
     pub fits_extended: bool,
-    /// 是否已判定 15/25/40 ms 整链预算（本模块 = false，归 T56）。
+    /// 是否已判定 15/25/40 ms 整链预算（本模块 = false，归 资源准入层）。
     pub latency_budget_evaluated: bool,
 }
 
@@ -1775,7 +1775,7 @@ pub struct EquivalenceReport {
     pub note: String,
 }
 
-/// corrected/lowdelay 设计产物（khaen-fir/v1 的系数/报告源；WAV/manifest 归 T55）。
+/// corrected/lowdelay 设计产物（khaen-fir/v1 的系数/报告源；WAV/manifest 归 报告层）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CorrectedDesign {
     /// 原参数。
@@ -2826,7 +2826,7 @@ fn budget_facts_inner(v: &ValidatedCorrectedSpec) -> BudgetFacts {
     }
 }
 
-/// 预算事实（§7.2；准入判定归 T56）。
+/// 预算事实（§7.2；准入判定归 资源准入层）。
 pub fn budget_facts(spec: &CorrectedSpec) -> Result<BudgetFacts, CorrectedError> {
     let v = validate_spec(spec)?;
     Ok(budget_facts_inner(&v))

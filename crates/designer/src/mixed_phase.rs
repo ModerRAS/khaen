@@ -1,6 +1,6 @@
 //! 混合相位离线设计核：实测 IR + 幅度目标 → 因果混合相位校正 FIR。
 //!
-//! 背景：T403（每输出声道混合相位 FIR 校准）需要把「测量 IR → 复频响 → 与目标配平 → 因果 FIR
+//! 背景：混合相位设计核（每输出声道混合相位 FIR 校准）需要把「测量 IR → 复频响 → 与目标配平 → 因果 FIR
 //! （含质量门/预测残差）」做成可复用设计核，而不是一次性 CLI。本模块从 `examples/mixed_phase_design.rs`
 //! 收敛出的库 API；当前实现复用 `crate::corrected`——corrected 已于 2026-12-16 解除废弃，作为
 //! 混合相位 FIR 设计核在用（见 `docs/OBSOLETE.md` §8）；`design_mixed_phase` 是它当前唯一已编译的直接

@@ -32,7 +32,7 @@
 //! 能力：
 //! - 参数：bypass=true、taps=1；构造器 NosSpec::delta(fs) / NosSpec::reference_preset_48k()；
 //!   任何 taps != 1、任何非显式 bypass、任何频带/窗参数 → E_FIR_NOS（§3.7 拒收）；
-//!   任何 declared_delay_samples != 0 → E_FIR_DELAY（§2.2 规则 nos=0；整数/分数 delay 归 T40，不在此冒充）。
+//!   任何 declared_delay_samples != 0 → E_FIR_DELAY（§2.2 规则 nos=0；整数/分数 delay 归 相位工具，不在此冒充）。
 //! - 构造：h=[1.0]（n=0 的 delta）、D=0、delay_ms=0、reference DC 0 dB、response 全 0 dB/0°；
 //!   同一输入同一版本两次 design 系数逐位一致（无随机数/时间戳）。
 //! - 独立验证：直接 DTFT 复算任意频点（不复用「h=[1] 所以一定 1」的假定）、20 Hz/20 kHz Endpoint、
@@ -52,9 +52,9 @@
 //! 本模块不擅自扩张 schema。同理「无重建 DAC 复刻承诺」属**报告/design 段**声明，不新增顶层未知字段。
 //!
 //! 明确非目标（不得由本模块冒充）：
-//! - 不写 WAV/manifest 文件（T55）、不做 target 文件导入（T11）、不做 integer/fractional delay 与
+//! - 不写 WAV/manifest 文件（报告层）、不做 target 文件导入（目标导入层）、不做 integer/fractional delay 与
 //!   polarity 设计、不实现 limiter/clip/ramp 本身、不做 P/G 融合、
-//!   不做 profile 资源准入（T56）；
+//!   不做 profile 资源准入（资源准入层）；
 //! - 不碰板端/ALSA/服务/RT（本文件零 RT 路径、零板端动作、零 git 操作）。
 //!
 //! 精度/确定性：设计 f64；同一输入同一版本两次 design 系数逐位一致（无随机数/时间戳）。
@@ -123,7 +123,7 @@ pub const FILTERING_NONE: &str = "none";
 /// 无重建 DAC 复刻承诺：报告必须写出的原句（§3.7）。
 pub const NO_DAC_REPLICATION_STATEMENT: &str = "本软件旁路，不改变/不模拟 MOTU DAC 内部重建滤波";
 
-/// 无重建 DAC 复刻承诺的补充句（WBS T38「记录无重建 DAC 复刻承诺」）。
+/// 无重建 DAC 复刻承诺的补充句（WBS NOS「记录无重建 DAC 复刻承诺」）。
 pub const NO_DAC_REPLICATION_COMMITMENT: &str =
     "不承诺复刻任何专有 DAC 的重建滤波器；NOS 只声明本软件旁路";
 
@@ -262,7 +262,7 @@ impl BypassReplacement {
     }
 }
 
-/// DAC 复刻声明（WBS T38「记录无重建 DAC 复刻承诺」）。
+/// DAC 复刻声明（WBS NOS「记录无重建 DAC 复刻承诺」）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DacReplicationClaim {
     /// 不复刻、不模拟任何专有 DAC 内部重建滤波。
@@ -908,7 +908,7 @@ pub struct NosSpec {
     pub bypass: bool,
     /// 支撑长度 L；NOS 必须 = 1。
     pub taps: usize,
-    /// 声明体延迟 D（samples）；NOS 必须 = 0（任何 delay 归 T40）。
+    /// 声明体延迟 D（samples）；NOS 必须 = 0（任何 delay 归 相位工具）。
     pub declared_delay_samples: f64,
     /// 显式携带的频带参数（None 才合法；Some → E_FIR_NOS）。
     pub requested_band: Option<NosBandParams>,
@@ -1076,7 +1076,7 @@ pub fn validate(spec: &NosSpec) -> Result<ValidatedNosSpec, NosError> {
     }
     if spec.declared_delay_samples != NOS_DELAY_SAMPLES {
         return Err(E::Delay(format!(
-            "NOS 的 delay_samples 必须=0（§2.2 家族规则 nos=0、§9 V18），实际 {}；整数/分数 delay 与极性由 T40（phase/delay/polarity）承担，不在 NOS 里冒充",
+            "NOS 的 delay_samples 必须=0（§2.2 家族规则 nos=0、§9 V18），实际 {}；整数/分数 delay 与极性由 相位工具（phase/delay/polarity）承担，不在 NOS 里冒充",
             spec.declared_delay_samples
         )));
     }

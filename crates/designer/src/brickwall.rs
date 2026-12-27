@@ -33,7 +33,7 @@
 //!   E_FIR_FAMILY 拒绝（不冒充等波纹），理由同 linear 家族对 least_squares 的处理：DoD 只要求
 //!   有限近似，伪造未实现方法的系数等于静默降级。
 //! - 不生成 WAV/manifest（khaen-fir/v1 产物与报告字段由报告层负责），不做 target 导入、
-//!   P/G 融合（T12）与 RT 运行（本文件零 RT 路径、零板端动作）。
+//!   P/G 融合（融合层）与 RT 运行（本文件零 RT 路径、零板端动作）。
 //! - 整链延迟预算与 profile 准入由报告/集成层负责：本模块只报 delay_ms 事实与 taps profile 分类，
 //!   不宣称“满足整链预算”。
 //! - 振铃只报告（§3.5 判据 6 无上限）；brickwall 与 apodizing 的互斥判定（§3.8）由报告层汇总，
@@ -168,7 +168,7 @@ impl fmt::Display for BrickwallMethod {
 pub enum BrickwallProfile {
     /// 常规 profile：<=4096 taps。
     Regular,
-    /// extended profile：4097..=16384 taps，需 RAM/最坏 deadline/延迟/热切峰值准入（T56）。
+    /// extended profile：4097..=16384 taps，需 RAM/最坏 deadline/延迟/热切峰值准入（资源准入层）。
     Extended,
     /// >16384：仅设计工具 offline 输出，runtime 不放行（本模块 design 直接 E_FIR_BUDGET）。
     OfflineOnly,
@@ -978,7 +978,7 @@ pub fn validate(spec: &BrickwallSpec) -> Result<ValidatedBrickwallSpec, Brickwal
 // 设计
 // ---------------------------------------------------------------------------
 
-/// brickwall 设计产物（khaen-fir/v1 manifest 的系数源；WAV/manifest 归 T55）。
+/// brickwall 设计产物（khaen-fir/v1 manifest 的系数源；WAV/manifest 归 报告层）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrickwallDesign {
     /// 原参数。
@@ -1299,7 +1299,7 @@ impl BrickwallVerification {
         self.checks.passed()
     }
 
-    /// 0.45fs 处 |H|（dB；§3.8 apodizing vs brickwall 互斥判定用，T55 引用）。
+    /// 0.45fs 处 |H|（dB；§3.8 apodizing vs brickwall 互斥判定用，报告层 引用）。
     pub fn mag_db_at_045_fs(coeffs: &[f64], fs: f64) -> f64 {
         magnitude_db_at(coeffs, fs, 0.45 * fs)
     }

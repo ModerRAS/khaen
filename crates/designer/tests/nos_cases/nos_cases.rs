@@ -144,7 +144,7 @@ fn rejects_window_params() {
 
 #[test]
 fn rejects_nonzero_delay() {
-    // §2.2 家族规则 nos=0：任何 delay（正/负/分数）都 E_FIR_DELAY，delay 归 T40。
+    // §2.2 家族规则 nos=0：任何 delay（正/负/分数）都 E_FIR_DELAY，delay 归相位工具。
     for delay in [0.5_f64, 1.0, -1.0, 1024.0] {
         let e = expect_code(
             validate(&delta_spec().with_declared_delay_samples(delay)),
@@ -156,8 +156,8 @@ fn rejects_nonzero_delay() {
             e.detail()
         );
         assert!(
-            e.detail().contains("T40"),
-            "detail 应指向 T40：{}",
+            e.detail().contains("相位工具"),
+            "detail 应指向相位工具：{}",
             e.detail()
         );
     }

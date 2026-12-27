@@ -49,7 +49,7 @@ use std::fmt;
 pub const MIN_TAPS: usize = 8;
 /// 规范 §2.1/§7.2：设计 taps 上限（>16384 只能由其它离线工具处理）。
 pub const MAX_TAPS: usize = 16_384;
-/// 规范 §7.2：常规 profile 每路由有效支撑上限（仅事实常量，准入归 T56）。
+/// 规范 §7.2：常规 profile 每路由有效支撑上限（仅事实常量，准入归 资源准入层）。
 pub const REGULAR_PROFILE_TAPS_CAP: usize = 4_096;
 /// 规范 §7.2：extended profile 上限（8192/16384 需准入；本模块不判定准入）。
 pub const EXTENDED_PROFILE_TAPS_CAP: usize = 16_384;
@@ -765,7 +765,7 @@ pub fn validate(spec: &LinearSpec) -> Result<ValidatedLinearSpec, LinearError> {
     })
 }
 
-/// linear 设计产物（khaen-fir/v1 manifest 的系数源；WAV/manifest 归 T55）。
+/// linear 设计产物（khaen-fir/v1 manifest 的系数源；WAV/manifest 归 报告层）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearDesign {
     /// 原参数。

@@ -1,7 +1,7 @@
-//! 输出 FIR crossover（T39） ——LR/BW 分频配置、有限幅相近似、两支合并/极性/相对 D 检查。
+//! 输出 FIR crossover（crossover） ——LR/BW 分频配置、有限幅相近似、两支合并/极性/相对 D 检查。
 //!
-//! 权威契约：rt-stack/spec/fir-toolbox.md v1.2-draft §4.1（输出 FIR 分频，T39）与 §3.1（linear 家族）、
-//! reference/SPEC.md §2.5（P_post 系数级语义）、WBS T39。
+//! 权威契约：rt-stack/spec/fir-toolbox.md v1.2-draft §4.1（输出 FIR 分频，crossover）与 §3.1（linear 家族）、
+//! reference/SPEC.md §2.5（P_post 系数级语义）、WBS crossover。
 //!
 //! # 本模块做什么
 //!
@@ -1354,7 +1354,7 @@ impl NormativeReport {
     }
 }
 
-/// crossover 设计产物（系数 + 判据 + 测量报告；WAV/manifest 导出归 T55）。
+/// crossover 设计产物（系数 + 判据 + 测量报告；WAV/manifest 导出归 报告层）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrossoverDesign {
     /// 原始参数。
@@ -1855,7 +1855,7 @@ pub fn design(spec: &CrossoverSpec) -> Result<CrossoverDesign, CrossoverError> {
     }
     if spec.taps > REGULAR_PROFILE_TAPS_CAP {
         warnings.push(format!(
-            "taps={} > 常规 profile 每路由 4096（§7.2）：需要 extended 准入（T56），本报告不代做 RAM/deadline 判定",
+            "taps={} > 常规 profile 每路由 4096（§7.2）：需要 extended 准入（资源准入层），本报告不代做 RAM/deadline 判定",
             spec.taps
         ));
     }

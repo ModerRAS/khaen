@@ -1,4 +1,4 @@
-//! 10 段模态 PEQ（T41；允许 IIR）——RBJ biquad 语义、shelf S/Q、系数导出与“原图比对”。
+//! 10 段模态 PEQ（modal PEQ；允许 IIR）——RBJ biquad 语义、shelf S/Q、系数导出与“原图比对”。
 //!
 //! 权威契约（只读输入）：
 //! - rt-stack/spec/fir-toolbox.md §5（v1.2-draft）：数据模型/界限、RBJ 公式、f64/f32 精度、

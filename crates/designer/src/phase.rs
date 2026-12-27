@@ -40,14 +40,14 @@
 //!    15/25/40 ms 整链预算的“事实”字段；准入判定归资源准入与报告层，本模块不宣称满足整链预算。
 //!
 //! 明确非目标（不得由本模块冒充）：
-//! - 不写 WAV/manifest 文件、不生成 sha256（T55）；不做 target 导入（T11）、不做 P/G 融合（T12）、
+//! - 不写 WAV/manifest 文件、不生成 sha256（报告层）；不做 target 导入（目标导入层）、不做 P/G 融合（融合层）、
 //!   不做 crossover、不做 modal PEQ、不做 IIR、不做 limiter/clip、
-//!   不做 profile 资源准入（T56）；
+//!   不做 profile 资源准入（资源准入层）；
 //! - 不碰板端/ALSA/CueMix/服务/模式/S1；不 git commit；不改 Cargo.toml/lib.rs/public_registration.rs。
 //!
 //! 登记（契约边界，不私自扩张 manifest schema）：
 //! - spec §1.7 的 family 只有七类，phase/delay/polarity 是 §4.2 相邻工具而非 family；本模块提供
-//!   FAMILY_NOTE / PhaseManifestDeclaration.family_note，T55 落 khaen-fir/v1 时必须把它写进
+//!   FAMILY_NOTE / PhaseManifestDeclaration.family_note，报告层 落 khaen-fir/v1 时必须把它写进
 //!   design/report 段（或先由规范维护方裁决新增字段），本模块不把 phase 冒充成七家族之一。
 //! - §4.2 的分数延迟判据文字覆盖 Kaiser/Hann 与 Lagrange；实测 Hann 63-tap 在 0.9·fs/2 的 GD 偏差
 //!   0.045 samples 超 0.02（Hann 127-tap 才 0.013），故本模块：
@@ -133,7 +133,7 @@ pub const RINGING_EXCLUSION_SECONDS: f64 = 0.000_333;
 /// §2.1 设计 taps 上限（>16384 只能由其它离线工具处理）。
 pub const MAX_TAPS: usize = 16_384;
 
-/// §7.2 常规 profile 每路由有效支撑上限（事实常量，准入归 T56）。
+/// §7.2 常规 profile 每路由有效支撑上限（事实常量，准入归 资源准入层）。
 pub const REGULAR_PROFILE_TAPS_CAP: usize = 4_096;
 
 /// §7.2 extended profile 上限（8192/16384 需准入；本模块不判定准入）。
@@ -1617,7 +1617,7 @@ impl PhaseDesign {
         ringing_stats(&self.coefficients, self.fs)
     }
 
-    /// 预算事实（§7.2；准入归 T56）。
+    /// 预算事实（§7.2；准入归 资源准入层）。
     pub fn budget_facts(&self) -> BudgetFacts {
         let taps = self.taps;
         let profile = if taps <= REGULAR_PROFILE_TAPS_CAP {
@@ -2695,7 +2695,7 @@ pub fn ringing_stats(coeffs: &[f64], fs: f64) -> RingingStats {
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（include! tests/T40；integrator 不要再注册进 public_registration.rs）
+// 私有测试（include! tests/相位工具；integrator 不要再注册进 public_registration.rs）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! T11：目标曲线导入（`khaen-target-draft/v1`）。
+//! 目标导入层：目标曲线导入（`khaen-target-draft/v1`）。
 //!
 //! 本模块是 rt-stack 设计器目标读取模块 `targets`（依赖 linear 与规范参考）。
 //! 目标曲线是**期望响应**（设计输入），不是实测 CSV；CSV 是 `freq_hz,mag_db[,phase_deg]`，
@@ -3420,8 +3420,8 @@ pub fn builtin_tilt10(options: &BuiltinOptions) -> Result<TargetCurve, TargetErr
 
 /// 非模态 solver / 设计器 / 报告器的目标读取接口（目标导入层只提供读取，不做设计）。
 ///
-/// 模态 solver 另走 T48–T54；本接口用于 1D（每 path 幅度/相位）目标逼近、PEQ fit（T64）、
-/// 报告 oracle（T55）：任意频率采样 + 原生网格 + 采样来源 + 相位语义。
+/// 模态 solver 另走 模态求解验证链；本接口用于 1D（每 path 幅度/相位）目标逼近、PEQ fit（PEQ拟合）、
+/// 报告 oracle（报告层）：任意频率采样 + 原生网格 + 采样来源 + 相位语义。
 pub trait NonModalTargetSource {
     /// 运行采样率（Hz）。
     fn target_fs(&self) -> f64;
@@ -3662,7 +3662,7 @@ impl TargetCurve {
             .collect()
     }
 
-    /// 供 T64（PEQ fit）/T55（报告器）直接消费的幅度点表 `[(freq, mag_db)]`。
+    /// 供 PEQ拟合（PEQ fit）/报告层（报告器）直接消费的幅度点表 `[(freq, mag_db)]`。
     pub fn modal_peq_curve_points(&self) -> Vec<(f64, f64)> {
         self.magnitude_curve()
     }
