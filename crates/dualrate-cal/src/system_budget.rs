@@ -367,8 +367,10 @@ impl LaneProblem<'_> {
             };
             for p in 0..np {
                 let y_time = self.fft.irfft(&y_by_bin[p]);
-                let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
-                pre_energy += self.pw[p] * energy;
+                if self.pre_response_weight > 0.0 {
+                    let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
+                    pre_energy += self.pw[p] * energy;
+                }
                 if self.pre_response_quartic_weight > 0.0 {
                     let fourth: f64 = y_time[..cut]
                         .iter()
