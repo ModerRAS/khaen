@@ -11,7 +11,8 @@ use khaen_dualrate_cal::multipoint_compromise::{
     BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::{
-    verify_selected_plan_acoustic_reference, AcousticReferenceCheckOptions,
+    verify_selected_plan_acoustic_positions, verify_selected_plan_acoustic_reference,
+    AcousticReferenceCheckOptions,
 };
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::system_budget::SystemHfOptions;
@@ -213,6 +214,35 @@ fn main() -> Result<()> {
         });
         std::fs::write(&path, serde_json::to_vec_pretty(&fir)?)
             .with_context(|| format!("写入 FIR 研究产物 {path}"))?;
+    }
+    if let Ok(path) = std::env::var("OUT_ACOUSTIC_POSITIONS") {
+        let chosen = chosen_artifact
+            .as_ref()
+            .context("无折中候选可做逐座位声学核对")?;
+        let candidate = search
+            .candidates
+            .get(chosen.candidate_index)
+            .context("候选索引越界")?;
+        let (lf, hf) = match chosen.source {
+            CompromiseSolutionSource::StandardJointBaseline => (
+                &candidate.baseline_solution.lf,
+                &candidate.baseline_solution.hf,
+            ),
+            CompromiseSolutionSource::RefinedBlocks => {
+                (&candidate.refined.lf, &candidate.refined.hf)
+            }
+        };
+        let options = AcousticReferenceCheckOptions::for_config(&candidate.config);
+        let all = verify_selected_plan_acoustic_positions(
+            &plants,
+            &candidate.config,
+            &xover,
+            lf,
+            hf,
+            &options,
+        )?;
+        std::fs::write(&path, serde_json::to_vec_pretty(&all)?)
+            .with_context(|| format!("写入逐座位声学参考报告 {path}"))?;
     }
     let mut exported_plan_bytes = None;
     if let Ok(path) = std::env::var("OUT_PLAN") {

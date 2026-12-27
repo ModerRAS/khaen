@@ -337,6 +337,33 @@ pub fn verify_selected_plan_acoustic_reference(
     })
 }
 
+/// 对每个测量位置分别作为参考座位做与单参考位完全同口径的合成声学时域核对。
+/// 仅改变“选哪个座位作为评估参考”，不会改滤波器、目标或plant；返回顺序与测量位置一致。
+/// 注意：这是合成声学风险展示，不是数字预算/真实多点/Dirac认证。
+pub fn verify_selected_plan_acoustic_positions(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    hf: &HfSolution,
+    options: &AcousticReferenceCheckOptions,
+) -> Result<Vec<AcousticReferenceReport>> {
+    ensure!(!plants.positions.is_empty(), "至少需要一个测量位置");
+    let mut reports = Vec::with_capacity(plants.positions.len());
+    for position in 0..plants.positions.len() {
+        let mut selected = plants.clone();
+        for (i, seat) in selected.positions.iter_mut().enumerate() {
+            seat.weight = if i == position { 1.0 } else { 0.0 };
+        }
+        let mut report =
+            verify_selected_plan_acoustic_reference(&selected, cfg, xover, lf, hf, options)
+                .with_context(|| format!("合成声学参考核对位置 {position} 失败"))?;
+        report.reference_position = position;
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
