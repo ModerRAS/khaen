@@ -12,8 +12,8 @@
 //! - rt-stack/spec/fir-toolbox.md §3.3（v1.2-draft）：参数、参考构造、规范性判据 1–6；
 //! - 同文件 §1.2/§1.3/§1.4/§1.5/§1.6、§2.2/§2.4、§3.8（家族互斥）与 §9 V17（可复现参考构造）；
 //! - 同文件 §3.2 判据 2/3（min_* 共用的最小相位 M2 与延迟报告口径）；
-//! - rt-stack/evidence/T04/recompute-vectors.mjs V17 与 vector-results.json（可复现参考值）；
-//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md T34 行与 §1/§7（写域/证据纪律）。
+//! - 早期重算向量脚本与 vector-results.json（可复现参考值；历史证据路径不再作为现行入口）；
+//! - 项目早期工作包文档中最小相位慢收敛家族的写域与证据纪律。
 //!
 //! 与 min_fast（T33）的家族区别（spec §3.3 判据 6 / §3.8）：
 //! 1. min_slow **没有独立阻带边 f_s**：幅度在 [20, f_p] 内为 1，从 f_p 到 fs/2 用升余弦平滑
@@ -28,13 +28,13 @@
 //! 但群延迟频变（低频约 0.23 samples，Nyquist 附近上升），必须报 GD min/max/mean/@1 kHz、
 //! onset、gd_max，禁止声称「零延迟/零群延迟」（spec §3.3 判据 5 / §3.2 判据 3 / §1.3）。
 //!
-//! T34 leaf 范围：本文件只实现 min_slow 一族的设计/复算/规范判据报告；WAV+manifest 落盘、
-//! 20/20k 端点报告的最终编排归 T55；资源准入/融合归 T12/T56。私有测试在
-//! crates/designer/tests/T34/min_slow_cases.rs，通过文末 include! 在 #[cfg(test)] 下编译执行
-//! （不改 integrator 独占的 public_registration.rs，见 tests/T34/README.md）。
+//! 功能范围：本文件只实现 min_slow 一族的设计/复算/规范判据报告；WAV+manifest 落盘、
+//! 20/20k 端点报告的最终编排由报告层负责；资源准入/融合由独立集成层负责。私有测试在
+//! crates/designer/tests/min_slow_cases/min_slow_cases.rs，通过文末 include! 在 #[cfg(test)] 下编译执行
+//! （不改共享的 public_registration.rs；测试归属见 tests/min_slow_cases/）。
 //!
-//! 状态：T34 实现 + 真实 cargo test -p khaen-designer min_slow 执行（见 evidence/T34/）。
-//! 未做：板端/ALSA/RT 实测、WAV 落盘导出、roots 分解、零点半径检查（spec MAY）、T55 报告（NOT_RUN）。
+//! 状态：功能实现 + 真实 cargo test -p khaen-designer min_slow 执行（见对应模块测试证据）。
+//! 未做：板端/ALSA/RT 实测、WAV 落盘导出、roots 分解、零点半径检查（spec MAY）、端点报告编排（NOT_RUN）。
 
 use std::fmt;
 
@@ -42,7 +42,7 @@ use std::fmt;
 pub const FAMILY: &str = "min_slow";
 /// 家族中文名（spec §1.7）。
 pub const FAMILY_CN: &str = "最小相位慢滚降";
-/// 系数产物 schema（本 leaf 不落盘，仅报告该常量供 T55 使用；spec §2.2）。
+/// 系数产物 schema（本 leaf 不落盘，仅报告该常量供报告层使用；spec §2.2）。
 pub const FIR_SCHEMA: &str = "khaen-fir/v1";
 
 /// 契约默认采样率（spec §2.2：manifest fs 只允许 48000/96000）。
@@ -1346,7 +1346,7 @@ impl NormativeReport {
     }
 }
 
-/// 设计产物（系数 + 规范判据报告；WAV/manifest 导出由 T55 完成）。
+/// 设计产物（系数 + 规范判据报告；WAV/manifest 导出由报告层完成）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinSlowDesign {
     pub params: MinSlowParams,
@@ -2056,7 +2056,7 @@ pub fn design_strict(params: &MinSlowParams) -> Result<MinSlowDesign, MinSlowErr
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T34 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/min_slow_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
