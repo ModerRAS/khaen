@@ -1,15 +1,15 @@
-//! T49 private integration tests — 公共时基/相位/ppm 重建（crate khaen-modal-design）.
+//! 时间轴重建 private integration tests — 公共时基/相位/ppm 重建（crate khaen-modal-design）.
 //!
 //! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test timebase
 //! 文件位置：crates/modal-design/tests/timebase/main.rs（leaf 私有测试；Cargo 自动发现为
 //! integration test target `timebase`；由 integrator 决定是否在 public_registration.rs 另注册）。
 //!
-//! 覆盖（T49 DoD）：
-//! - 已知夹具（delay=137.25 samples、ppm=+7.5、polarity=-1）独立解析：输入只有 T48
+//! 覆盖（时间轴重建 DoD）：
+//! - 已知夹具（delay=137.25 samples、ppm=+7.5、polarity=-1）独立解析：输入只有 ingest输入
 //!   primitives（render_frame_index/nominal_start/actual_start/repeat_starts/
 //!   analysis.delay/polarity/phase_ref/fr），断言由闭式解析量 e^{-j2πfτ/fs}、
 //!   1+ppm·1e-6、sign(-1) 独立导出，不把 producer 的答案当输入；
-//! - T6 FC-04 公共整数 D0（[CommonD0]）：去相位**只扣 D0 一次**，绝不扣 T48
+//! - T6 FC-04 公共整数 D0（[CommonD0]）：去相位**只扣 D0 一次**，绝不扣 ingest输入
 //!   measured delay；137.25 + 非零 D0（0/120）双扣夹具、per-participant residual
 //!   provenance、D0 相对相位不变性；P3：delay_coarse/delay_ms 与 delay_samples 自洽复校。
 //! - coarse/frac 分解（137 + 0.25）与 τ=0/137/411 线性；23 Hz–10 kHz 复响应 ≤1e-9；
@@ -21,7 +21,7 @@
 //! - MOTU 电学 reference 独立通道（device/independent/raw 声明一致性）与相对响应只除一次；
 //! - slot overlap/spacing/repeat spacing 非致命诊断；
 //! - 两 position 公共 session/epoch/graph + participants 一致性；
-//! - 真实 file-backed T48 ingest 端到端（JSON/SHA256SUMS/read_bundle）→ reconstruct_bundle；
+//! - 真实 file-backed ingest输入 ingest 端到端（JSON/SHA256SUMS/read_bundle）→ reconstruct_bundle；
 //! - 静态守卫：本模块无 I/O/进程/网络/线程；去相位旋转只有一处。
 //!
 //! 本文件只构造内存夹具与临时目录（测试二进制旁，可重建，不在仓库内）；不采音、不碰板端。
@@ -67,7 +67,7 @@ const PARTICIPANTS: [(&str, u32); 5] = [("FL", 0), ("FR", 1), ("SL", 2), ("SR", 
 const PHASE_REF_ALIGNED: &str =
     "aligned_segment(已去粗延迟); absolute_phase_deg = phase_deg - 360*f*delay_samples/fs";
 
-/// 已知夹具真值（T49 DoD 明确给出）：137.25 samples / +7.5 ppm / polarity -1。
+/// 已知夹具真值（时间轴重建 DoD 明确给出）：137.25 samples / +7.5 ppm / polarity -1。
 const KNOWN_DELAY: f64 = 137.25;
 const KNOWN_PPM: f64 = 7.5;
 const DECLARED_SIGMA: f64 = 4.0;
@@ -189,7 +189,7 @@ fn assert_complex_close(
 }
 
 // ===========================================================================
-// 夹具 spec / builders（直接构造 T48 强类型，不经过 JSON）
+// 夹具 spec / builders（直接构造 ingest输入 强类型，不经过 JSON）
 // ===========================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -769,7 +769,7 @@ fn timebase_known_fixture_137_25_delay_ppm_polarity() {
         .expect_err("second normalize");
     assert_eq!(second.code(), "E_TB_DOUBLE_POLARITY");
 
-    // --- 摘要（T50/T54/T63/T66 消费字段） ---
+    // --- 摘要（目标校验层/产物契约/多点层/应用层 消费字段） ---
     let summary = timebase.summary();
     assert_eq!(summary.label, "p01-mlp");
     assert_eq!(summary.role, "design");
@@ -1498,7 +1498,7 @@ fn timebase_common_d0_nonzero_137_25_no_double_subtraction() {
         assert!(
             (point.re - wrong_phase0.re).abs() > 1.0e-3
                 || (point.im - wrong_phase0.im).abs() > 1.0e-3,
-            "must NOT subtract the T48 measured delay on top of D0 (double de-phase)"
+            "must NOT subtract the ingest输入 measured delay on top of D0 (double de-phase)"
         );
         let wrong_double = double_d0[index];
         assert!(
@@ -1613,7 +1613,7 @@ fn timebase_rejects_inconsistent_delay_fields() {
     );
     assert!(DELAY_MS_ABSOLUTE_TOLERANCE_MS > 0.0);
 
-    // analysis 的 fs 与 session 不一致（T49 不允许跨 rate）。
+    // analysis 的 fs 与 session 不一致（时间轴重建 不允许跨 rate）。
     let mut fs_mismatch = make_position(&spec);
     fs_mismatch.measurements[0].analysis.meta.sample_rate_hz = 96_000;
     expect_error(
@@ -1784,7 +1784,7 @@ fn timebase_known_fixture_json_evidence() {
     let variants = [CommonD0::zero(), CommonD0::new(120).expect("D0=120")];
     let mut json = String::new();
     // 夹具声明（DoD 已知真值）+ 独立复算所需的 producer 输入点（raw phase/db），
-    // 供 evidence/T49/check_known_fixture.py 只从本 JSON 复算"只扣 D0 一次"，不读 Rust 源码。
+    // 供 evidence/时间轴重建/check_known_fixture.py 只从本 JSON 复算"只扣 D0 一次"，不读 Rust 源码。
     json.push_str(
         r#"{"fixture":{"delay_samples":137.25,"clock_ppm":7.5,"polarity":-1,"sample_rate_hz":48000},"raw_fr":["#,
     );
@@ -1877,7 +1877,7 @@ fn timebase_static_guards_no_io_and_single_dephase_site() {
         1,
         "exactly one de-phase rotation site expected"
     );
-    // 该唯一旋转点必须只扣公共整数 D0，不得再扣 T48 measured delay（FC-04）。
+    // 该唯一旋转点必须只扣公共整数 D0，不得再扣 ingest输入 measured delay（FC-04）。
     assert_eq!(
         source
             .matches("point.freq_hz * d0_samples / sample_rate")
@@ -1887,7 +1887,7 @@ fn timebase_static_guards_no_io_and_single_dephase_site() {
     );
     assert!(
         !source.contains("point.freq_hz * delay_samples / sample_rate"),
-        "de-phase must NOT use the T48 measured delay"
+        "de-phase must NOT use the ingest输入 measured delay"
     );
     assert!(
         !source.contains("point.freq_hz * analysis_delay_samples / sample_rate"),
@@ -1901,7 +1901,7 @@ fn timebase_static_guards_no_io_and_single_dephase_site() {
 }
 
 // ===========================================================================
-// 12) file-backed T48 ingest 端到端（JSON + SHA256SUMS + read_bundle）
+// 12) file-backed ingest输入 ingest 端到端（JSON + SHA256SUMS + read_bundle）
 // ===========================================================================
 
 fn json_session(session: &IngestSession) -> String {

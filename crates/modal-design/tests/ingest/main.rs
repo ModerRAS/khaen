@@ -1,4 +1,4 @@
-//! T48 private integration tests — solver ingest（raw/source/diag/position）.
+//! ingest输入 private integration tests — solver ingest（raw/source/diag/position）.
 //!
 //! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test ingest
 //! 文件位置：crates/modal-design/tests/ingest/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `ingest`；由 integrator 决定公共注册）。
@@ -412,7 +412,7 @@ fn session_json() -> J {
             ]),
         ),
         ("created_unix", J::n(1_794_725_000.0)),
-        ("claim", J::s("T48 integration fixture")),
+        ("claim", J::s("ingest输入 integration fixture")),
     ])
 }
 

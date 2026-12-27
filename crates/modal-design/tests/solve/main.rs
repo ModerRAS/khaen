@@ -1,9 +1,9 @@
-//! T51 private integration tests — 因果有限 FIR 模态 solver（crate khaen-modal-design）。
+//! solver private integration tests — 因果有限 FIR 模态 solver（crate khaen-modal-design）。
 //!
 //! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test solve
 //! 文件位置：crates/modal-design/tests/solve/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `solve`；不写 public_registration.rs）。
 //!
-//! 覆盖（WBS T51 DoD）：
+//! 覆盖（WBS solver DoD）：
 //! - 因果有限 FIR 最小算子：系数只有 t in [0,L_G)，完整 G=deltaD·I+g；自定义合成夹具
 //!   精确恢复已知算子（可恢复满秩，闭式 A^-1，远优于 <=1% 要求）；
 //! - 迭代解 CGLS：逐输入报告迭代/相对残差/收敛标记/停止原因；未收敛如实报告；
@@ -11,7 +11,7 @@
 //!   最小范数解不冒充可辨识；
 //! - 未收敛/资源上界：ResourceLimited 返回 solution=None 的结构化报告（未知量/行/工作量
 //!   三种超界），不 panic、不硬算；
-//! - 与 T50 target/planner/内核接口对齐：Preserve 期望 G=deltaD·I（D=0）、Reduced 目标
+//! - 与 目标校验层 target/planner/内核接口对齐：Preserve 期望 G=deltaD·I（D=0）、Reduced 目标
 //!   含声明 target delay（D 必须对齐）、完整 G 全部 cell、validate_solution 一致；
 //! - 不写“消全部驻波”式承诺：claims 明确 predicted-only/no guarantee；静态守卫无 I/O。
 //!
@@ -518,7 +518,7 @@ fn solve_adapter_preserve_rejects_nonzero_delay() {
         SolveErrorKind::Delay,
     );
     assert_eq!(error.code(), "E_SOLVE_DELAY_MISMATCH");
-    // preserve target 自带 target delay 属非法输入（T50 preserve 不含声明延迟）。
+    // preserve target 自带 target delay 属非法输入（目标校验层 preserve 不含声明延迟）。
     let baseline2 = make_baseline(&grid, participants.clone());
     let spec = TargetSpec::for_baseline(&baseline2, preserve_decay())
         .unwrap()
@@ -572,7 +572,7 @@ fn solve_adapter_reduced_exact_recoverable_full_rank() {
         "reduced solution must validate: {validation:?}"
     );
 
-    // 闭式对照：target_i = sqrt(mean_p H[p][i]^2)（T50 功率 RMS 聚合），
+    // 闭式对照：target_i = sqrt(mean_p H[p][i]^2)（目标校验层 功率 RMS 聚合），
     // H * G_col_i = target_i * ones  =>  G_col_i = target_i * H^{-1} ones。
     let h_flat: Vec<f64> = GAINS_5.iter().flat_map(|row| row.iter().copied()).collect();
     let h_inverse = mat_inverse(&h_flat, 5);
@@ -1718,7 +1718,7 @@ fn solve_adapter_requires_matching_baseline() {
         solve_from_target_plant(&target_a, &plant_b, &options(8)),
         SolveErrorKind::Baseline,
     );
-    // T50 自身也拒绝跨基线（这里用 T50 builder 复核，防 solver 静默复用）。
+    // 目标校验层 自身也拒绝跨基线（这里用 目标校验层 builder 复核，防 solver 静默复用）。
     let spec_b = TargetSpec::for_baseline(&baseline_b, reduced_decay(0.85)).unwrap();
     assert!(build_target_matrix(&baseline_a, &plant_b, &spec_b).is_err());
 }

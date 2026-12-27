@@ -1,9 +1,9 @@
-//! T52 private integration tests — 模态正则（crate khaen-modal-design）。
+//! 正则化层 private integration tests — 模态正则（crate khaen-modal-design）。
 //!
 //! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test regularize
 //! 文件位置：crates/modal-design/tests/regularize/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `regularize`；不写 public_registration.rs）。
 //!
-//! 覆盖（WBS T52 DoD）：
+//! 覆盖（WBS 正则化层 DoD）：
 //! - design 内 CV：LOO/k 折只使用 design positions，留出 design position 上预测残差；
 //!   P==M 时折训练集欠定 → CV 无效 → 明确回退；P<M 标记 not_applicable 且 deliverable=false；
 //! - 固定 3-4 白名单：DiagOnly/DiagAdjacent/DiagSub1/Full 结构定义与数据无关（同一 roles
@@ -186,7 +186,7 @@ fn make_problem(m: usize, positions: usize, grid: &[f64], gt: &[f64]) -> SolvePr
     make_problem_with_scale(m, positions, grid, gt, 1.0)
 }
 
-/// Preserve 问题：target 逐 position 恰为 H_eff（T51 Preserve 语义）。
+/// Preserve 问题：target 逐 position 恰为 H_eff（solver Preserve 语义）。
 fn make_preserve_problem(m: usize, positions: usize, grid: &[f64]) -> SolveProblem {
     let mut problem = make_problem(m, positions, grid, &gt_matrix(m, 0.2));
     problem.mode = SolveMode::Preserve;
@@ -490,7 +490,7 @@ impl<'a> JsonSyntax<'a> {
 }
 
 // ===========================================================================
-// T50 夹具（from_target_plant 桥接；合成数据，非实测）
+// 目标校验层 夹具（from_target_plant 桥接；合成数据，非实测）
 // ===========================================================================
 
 const GAINS_5: [[f64; 5]; 5] = [
@@ -1167,7 +1167,7 @@ fn regularize_prior_from_solution_roundtrip() {
     solve_options.max_iterations = 64;
     solve_options.rel_tolerance = 1.0e-8;
     let solved = solve(&problem, &solve_options).unwrap();
-    let base_solution = solved.solution.as_ref().expect("T51 solution");
+    let base_solution = solved.solution.as_ref().expect("solver solution");
     let prior = RegularizationPrior::from_solution(base_solution, &problem).unwrap();
     assert_eq!(prior.kind(), PriorKind::FrozenCoefficients);
     assert_eq!(prior.taps(), 1);
@@ -1333,7 +1333,7 @@ fn regularize_preserve_baseline() {
 }
 
 // ===========================================================================
-// 9. T50 桥接：from_target_plant（含 holdout label 自动加入、validate_solution）
+// 9. 目标校验层 桥接：from_target_plant（含 holdout label 自动加入、validate_solution）
 // ===========================================================================
 
 #[test]
@@ -1400,7 +1400,7 @@ fn regularize_from_target_plant_aligns_with_target_module() {
         .expect("from_target_plant must attach validate_solution summary");
     assert!(
         validation.passed,
-        "final G must pass T50 validate_solution: {validation:?}"
+        "final G must pass 目标校验层 validate_solution: {validation:?}"
     );
     assert_eq!(validation.profile, "multichannel_4_1_2_5");
     assert!(validation.residual_max_db.unwrap() < 12.0);
@@ -1711,7 +1711,7 @@ fn regularize_error_codes_stable() {
 }
 
 // ===========================================================================
-// 13. 已知夹具 dump（供 evidence/T52/check_regularize_fixture.py 独立复算）
+// 13. 已知夹具 dump（供 evidence/正则化层/check_regularize_fixture.py 独立复算）
 // ===========================================================================
 
 fn json_number(value: f64) -> String {
@@ -2104,8 +2104,8 @@ fn regularize_cv_tie_break_selects_simpler_candidate_first() {
 fn regularize_underdetermined_taps_fallback_not_deliverable() {
     let grid = bass_grid();
     let gt = gt_matrix(5, 0.2);
-    // T6 正式 P=6 > M=5，默认 taps=256（T51 DEFAULT_TAPS）。full 每 input 5*256=1280 未知量，
-    // 而每折（P-1=5）实方程 2*5*25=250 < 1280 → T51 判欠定 → 全部折不可用 → CV 无效；
+    // T6 正式 P=6 > M=5，默认 taps=256（solver DEFAULT_TAPS）。full 每 input 5*256=1280 未知量，
+    // 而每折（P-1=5）实方程 2*5*25=250 < 1280 → solver 判欠定 → 全部折不可用 → CV 无效；
     // 回退 L-curve 后全设计仍欠定（2*6*25=300 < 1280）→ deliverable=false，只返回 best-effort。
     let problem = make_problem(5, 6, &grid, &gt);
     let mut options = base_options(256);

@@ -1,15 +1,15 @@
-//! T50 private integration tests — 模态目标构建（crate khaen-modal-design）.
+//! 目标校验层 private integration tests — 模态目标构建（crate khaen-modal-design）.
 //!
 //! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test target
 //! 文件位置：crates/modal-design/tests/target/main.rs（leaf 私有测试；Cargo 自动发现为
 //! integration test target `target`；不写 public_registration.rs，由 integrator 决定注册方式）。
 //!
-//! 覆盖（WBS T50 DoD）：
-//! - participants 显式 5（FL/FR/SL/SR/SUB1 → DAC 0/1/2/3/7）；从 T48 session 显式声明构造并拒绝推断；
+//! 覆盖（WBS 目标校验层 DoD）：
+//! - participants 显式 5（FL/FR/SL/SR/SUB1 → DAC 0/1/2/3/7）；从 ingest输入 session 显式声明构造并拒绝推断；
 //! - 拟合后冻结 P：移动语义 freeze、hash 确定性/时间戳不入 hash、stale_reasons（fit/fs/tone/
 //!   participants/grid）、极性 ±1/delay/增益/带限/人工 delay/PEQ 契约拒收；
 //! - H_eff = H_raw x P：唯一复乘点、闭式独立复算、极性恰好归一化一次（double → E_TGT_POLARITY）、
-//!   网格/绑定/fs 不一致拒收、只扣 T49 D0（measured delay 只作 provenance，不双扣）；
+//!   网格/绑定/fs 不一致拒收、只扣 时间轴重建 D0（measured delay 只作 provenance，不双扣）；
 //! - 真实 5x5 目标：preserve（per-position = H_eff）与 reduce（position-invariant 功率平滑聚合、
 //!   T*_60 = ratio * 基线 T60、T20 >=15% 目标口径、软帽/硬帽状态、T6 §3.3 覆盖率）；
 //! - holdout 隔离：validation position 数据不参与目标（两份仅 holdout 不同的 plant → 同一 target hash）；
@@ -369,7 +369,7 @@ fn session(layout: &str, participants: Vec<&str>, speakers: Vec<SpeakerInfo>) ->
     }
 }
 
-// T49 集成夹具：闭式相位 + 137.25 sample 延迟 + -1 极性 + D0 去相位一次。
+// 时间轴重建 集成夹具：闭式相位 + 137.25 sample 延迟 + -1 极性 + D0 去相位一次。
 fn phase0_deg(freq_hz: f64) -> f64 {
     2.0 * (freq_hz / 100.0).sqrt()
 }
@@ -1200,12 +1200,12 @@ fn target_heff_from_slot_phases_common_d0_single_subtraction_and_polarity() {
     let grid = small_grid();
     let participants = ModalParticipants::p1_4_1_2();
     let slots = slot_phases(&participants, &grid, 137.25, -1);
-    // T49 v2 契约：aligned_segment 只扣公共整数 D0 一次（不扣 measured delay）。
+    // 时间轴重建 v2 契约：aligned_segment 只扣公共整数 D0 一次（不扣 measured delay）。
     assert_eq!(slots[0].absolute.delay_removed_samples(), D0_SAMPLES as f64);
     assert_eq!(slots[0].absolute.common_d0().samples(), D0_SAMPLES);
     assert!(
         slots[0].absolute.polarity().is_none(),
-        "T49 leaves polarity un-applied"
+        "时间轴重建 leaves polarity un-applied"
     );
 
     let position = RawPosition::from_slot_phases("P01", PositionRole::Design, 1.0, &slots).unwrap();
@@ -1226,7 +1226,7 @@ fn target_heff_from_slot_phases_common_d0_single_subtraction_and_polarity() {
             &fl.points[index],
             expected,
             1.0e-9,
-            &format!("T49 H_eff@{freq}"),
+            &format!("时间轴重建 H_eff@{freq}"),
         );
     }
     // 负向：若误再扣 measured delay（双去相位），相位会少 360 f 137.25/fs（1 kHz 约 1029°）。

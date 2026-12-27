@@ -1,12 +1,12 @@
-//! T54 private integration tests -- per-path modal artifact (WAV/manifest/hash/role/stale) --
-//! crate khaen-modal-design (WBS T54; task-150; owner rt-artifact2).
+//! 产物契约 private integration tests -- per-path modal artifact (WAV/manifest/hash/role/stale) --
+//! crate khaen-modal-design (WBS 产物契约; task-150; owner rt-artifact2).
 //!
 //! Run (from rt-stack/): cargo test -p khaen-modal-design --test artifact
 //! Location: crates/modal-design/tests/artifact/main.rs (leaf private tests; Cargo auto-discovers integration test target `artifact`; public_registration.rs untouched).
 //!
-//! Coverage (WBS T54 DoD):
+//! Coverage (WBS 产物契约 DoD):
 //! - per-path WAV: mono IEEE float32, fs = design fs, length = taps, no normalization, byte-reproducible;
-//!   decoded f32 coefficients must be bit-identical to T51/T52 solution coeffs_f32 (f64 design -> f32
+//!   decoded f32 coefficients must be bit-identical to solver/正则化层 solution coeffs_f32 (f64 design -> f32
 //!   export quantization error is recomputed and recorded);
 //! - manifest: schema/version/hash-algo, status + INCOMPLETE/FAIL codes, tool, identity hash chain
 //!   (target/baseline/P/plant/solution/holdout/provenance), 5x5 participants dense->DAC, stereo mask,
@@ -95,7 +95,7 @@ const HOLDOUT_ROWS: [[f64; 5]; 3] = [
 const STEREO_ROWS: [[f64; 2]; 3] = [[0.6, 0.4], [0.5, 0.5], [0.7, 0.3]];
 
 // ===========================================================================
-// fixture helpers (T50/T51/T52/T53 + overlay/tool/provenance)
+// fixture helpers (目标校验层/solver/正则化层/holdout判定层 + overlay/tool/provenance)
 // ===========================================================================
 
 fn octave_grid(lo: f64, hi: f64, divisions: i32) -> Vec<f64> {
@@ -417,7 +417,7 @@ fn holdout_report(
     validate_holdout(target, design_plant, holdout_plant, solution, &request).unwrap()
 }
 
-/// Resolved overlay binding (synthetic stand-in for the T57 parse result of the board overlay;
+/// Resolved overlay binding (synthetic stand-in for the 布局层 parse result of the board overlay;
 /// source hash is a fixture declaration).
 fn overlay_binding() -> OverlayDacBinding {
     let roles = vec![
@@ -784,7 +784,7 @@ impl<'a> JsonSyntax<'a> {
 }
 
 // ===========================================================================
-// 1. fixture smoke + READY manifest (main T54 path)
+// 1. fixture smoke + READY manifest (main 产物契约 path)
 // ===========================================================================
 
 #[test]
@@ -903,7 +903,7 @@ fn artifact_wav_per_path_roundtrip() {
             assert_eq!(wav.samples.len() as u64 * 4 + 44, file.bytes.len() as u64);
             assert_eq!(file.bytes.len() as u64, path.bytes);
             assert_eq!(sha256_hex(&file.bytes), path.sha256);
-            // WAV f32 must be bit-identical to the T52 solution coeffs_f32.
+            // WAV f32 must be bit-identical to the 正则化层 solution coeffs_f32.
             let offset = (out_dense * m + in_dense) * taps;
             for (index, sample) in wav.samples.iter().enumerate() {
                 assert_eq!(
@@ -931,7 +931,7 @@ fn artifact_wav_per_path_roundtrip() {
 }
 
 // ===========================================================================
-// 3. fs/precision and f32 quantization recomputation (WBS T54 "fs precision")
+// 3. fs/precision and f32 quantization recomputation (WBS 产物契约 "fs precision")
 // ===========================================================================
 
 #[test]
@@ -1029,7 +1029,7 @@ fn artifact_role_hash_and_overlay_dac() {
 }
 
 // ===========================================================================
-// 5. required manifest bindings (T50 section 9 list + P/decay/tone/curve/height/D)
+// 5. required manifest bindings (目标校验层 section 9 list + P/decay/tone/curve/height/D)
 // ===========================================================================
 
 #[test]

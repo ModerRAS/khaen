@@ -1,9 +1,9 @@
-//! T53 private integration tests — 模态 holdout 预测校验 + T20 质量窗（crate khaen-modal-design）。
+//! holdout判定层 private integration tests — 模态 holdout 预测校验 + T20 质量窗（crate khaen-modal-design）。
 //!
 //! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test validate
 //! 文件位置：crates/modal-design/tests/validate/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `validate`；不写 public_registration.rs）。
 //!
-//! 覆盖（WBS T53 DoD）：
+//! 覆盖（WBS holdout判定层 DoD）：
 //! - 设计内与未见 holdout 分开：只评估 independent holdout plant 的 validation 测点；
 //!   tuning labels 含 holdout → F-07；seal 不可证 → I-04；holdout hash 不符 → F-07；
 //! - 独立 plant 预测误差：63-250 Hz 改善带 E_off/E_on/I_raw/I_use、最差点/每 input/每测点最小值；
@@ -582,7 +582,7 @@ impl<'a> JsonSyntax<'a> {
 }
 
 // ===========================================================================
-// 夹具自检（smoke）：先证明 T50/T51 夹具可用
+// 夹具自检（smoke）：先证明 目标校验层/solver 夹具可用
 // ===========================================================================
 
 #[test]
@@ -603,7 +603,7 @@ fn holdout_fixture_smoke() {
         .count();
     assert_eq!(expected_1_24_oct_points(63.0, 250.0), 48);
     assert!(band_points >= min_improvement_band_points());
-    // T51 精确可达夹具：taps=1、D=0，CGLS 应收敛且设计残差很小。
+    // solver 精确可达夹具：taps=1、D=0，CGLS 应收敛且设计残差很小。
     let mut options = SolveOptions::default();
     options.taps = 1;
     options.delay_samples = 0;
@@ -620,7 +620,7 @@ fn holdout_fixture_smoke() {
 }
 
 // ===========================================================================
-// 完整夹具（含 T51 解）
+// 完整夹具（含 solver 解）
 // ===========================================================================
 
 struct Fixture {
@@ -1775,7 +1775,7 @@ fn holdout_static_guards() {
 }
 
 // ===========================================================================
-// 25. 已知夹具 dump（供 evidence/T53 独立复算；stdout 由证据脚本收集）
+// 25. 已知夹具 dump（供 evidence/holdout判定层 独立复算；stdout 由证据脚本收集）
 // ===========================================================================
 
 #[test]
@@ -1908,7 +1908,7 @@ fn holdout_known_fixture_dump() {
 }
 
 // ===========================================================================
-// 26. validate/holdout 契约复核（任务卡 cargo test ... validate 关键字 + T50 预测摘要一致性）
+// 26. validate/holdout 契约复核（任务卡 cargo test ... validate 关键字 + 目标校验层 预测摘要一致性）
 // ===========================================================================
 
 #[test]
@@ -1932,7 +1932,7 @@ fn validate_holdout_manifest_contract() {
     .unwrap();
     assert_eq!(report.schema, VALIDATE_REPORT_SCHEMA);
     assert_eq!(report.verdict, HoldoutVerdict::PredictedPass);
-    // design 预测摘要必须与 T50 validate_solution 独立调用一致（只是摘要，不作 holdout 门）。
+    // design 预测摘要必须与 目标校验层 validate_solution 独立调用一致（只是摘要，不作 holdout 门）。
     let design = khaen_modal_design::target::validate_solution(
         &fixture.target,
         &fixture.design_plant,
