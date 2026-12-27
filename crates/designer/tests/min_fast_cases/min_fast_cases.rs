@@ -1,13 +1,13 @@
-// T33 min_fast 私有测试（crates/designer/tests/T33/min_fast_cases.rs）
+// min_fast 最小相位快滚降族私有测试（crates/designer/tests/min_fast_cases/min_fast_cases.rs）
 //
-// 归属：WBS T33 / task-62，owner rt-fir-minfast；写域 leaf + tests/T33 + evidence/T33。
+// 归属：最小相位快滚降家族；写域本家族实现、对应测试与证据。
 // 本文件通过 src/min_fast.rs 末尾的 include! 进入 #[cfg(test)] 子模块执行：
 //
 //     cargo test -p khaen-designer min_fast
 //
 // 测试覆盖（对应 spec fir-toolbox.md v1.2 §3.2 判据 1–5、§3.1 判据 3–6、§1.3/§1.4/§1.5/§2.4）：
 // - 原语自检：FFT 往返/Parseval、Bessel I0、Kaiser 窗（独立于设计路径）；
-// - V17 参考复算：hilbert_consistency、GD 表、幅度守恒（对齐 evidence/T04 V17 期望值）；
+// - V17 参考复算：hilbert_consistency、GD 表、幅度守恒（对齐历史参考构造期望值）；
 // - 规范判据：默认参数全部 PASS + 独立 DFT 复算通带/阻带/过渡带；
 // - 最小相位：M2（65536/32768 两个尺寸）+ 幅度守恒 + 能量前置；
 // - 有限支撑/振铃/端点/参考归一化/确定性；
@@ -169,7 +169,7 @@ fn fft_bessel_kaiser_primitives() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. V17 参考复算（spec §9 V17；期望值来自 evidence/T04/vector-results.json）
+// 2. V17 参考复算（规范参考构造；期望值来自历史参考向量结果）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -893,7 +893,7 @@ fn rate_48k_96k_design_and_delay_scaling() {
 }
 
 // ---------------------------------------------------------------------------
-// 16. 严格设计与摘要（T55 消费接口自检）
+// 16. 严格设计与摘要（报告消费接口自检）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -912,7 +912,7 @@ fn design_strict_and_summary_lines() {
     assert!(joined.contains("NOT zero-delay"));
     assert!(joined.contains("stability: class=fir"));
     assert!(!joined.contains("FAIL"), "默认参数摘要不应出现 FAIL");
-    // 参数回显一致（T55 manifest design 段可直接取）
+    // 参数回显一致（报告 manifest design 段可直接取）
     assert_eq!(d.params, params);
     assert_eq!(d.family(), FAMILY);
     assert_eq!(d.response.grid_points, (8 * params.taps).max(8_192));

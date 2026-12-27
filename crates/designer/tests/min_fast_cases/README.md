@@ -1,6 +1,6 @@
-# tests/T33 —— T33（min_fast）私有独立响应测试
+# min_fast_cases —— 最小相位快滚降族独立响应测试
 
-- 归属：WBS T33 / task-62，owner rt-fir-minfast；写域仅 leaf 文件 + tests/T33 + evidence/T33。
+- 归属：最小相位快滚降家族；写域仅本家族实现、对应测试与证据。
 - 测试文件：min_fast_cases.rs（16 个 #[test]，函数名统一 t33_*）。
 - 运行：
 
@@ -8,20 +8,20 @@
   cargo test -p khaen-designer min_fast
 
   点时刻实测（2026-11-17）：16 passed / 0 failed / 80 filtered out，exit 0；见
-  rt-stack/evidence/T33/run-tests.log 与 test-list.txt（16 tests, 0 benchmarks）。
+  历史运行日志与测试清单记录（16 tests, 0 benchmarks）。
 
 ## 为什么用 include! 而不是 public_registration.rs
 
 rt-stack/README.md §3.1/§5 规定：tests/public_registration.rs 与公共注册只由 integrator 写；
-cargo 只把 tests/*.rs（顶层文件）当集成测试目标，不会自动发现 tests/T33/ 子目录。
+cargo 只把 tests/*.rs（顶层文件）当集成测试目标，不会自动发现 tests/min_fast_cases/ 子目录。
 
-因此 T33 采用与 T41 相同的合法方式：crates/designer/src/min_fast.rs 末尾
+因此本家族采用与同类设计模块相同的合法方式：crates/designer/src/min_fast.rs 末尾
 
     #[cfg(test)]
     mod min_fast_tests {
         use super::*;
 
-        include!("../tests/T33/min_fast_cases.rs");
+        include!("../tests/min_fast_cases/min_fast_cases.rs");
     }
 
 本文件因此参与 src/lib.rs 的单测构建，真实被 cargo test -p khaen-designer min_fast 执行
@@ -34,7 +34,7 @@ public_registration.rs（会重复注册/编译失败，因为文件按模块内
 1. t33_fft_bessel_kaiser_primitives：FFT delta/往返/Parseval、Bessel I0 已知值、Kaiser 窗
    对称与 β=0 全 1（原语自检，独立于设计路径）。
 2. t33_v17_min_fast_reference_reproduction：V17 参考复算——M2 hilbert_consistency、幅度守恒、
-   GD 表（50 Hz–18 kHz 七个频点）、DC 增益；期望值来自 evidence/T04/vector-results.json。
+   GD 表（50 Hz–18 kHz 七个频点）、DC 增益；期望值来自历史参考向量结果。
 3. t33_normative_criteria_all_pass_default：默认参数 10 条规范判据全 PASS + 各字段范围。
 4. t33_independent_response_passband_stopband_transition：独立直接 DFT 复算通带 p-p、阻带 max、
    −A_s 穿越点（不依赖被测谱插值/报告路径）。
@@ -63,12 +63,12 @@ public_registration.rs（会重复注册/编译失败，因为文件按模块内
 15. t33_48k_96k_design_and_delay_scaling：96 kHz 设计通过判据、20 kHz 端点可测、
     GD 样本标度随采样率变化、两个采样率下都频变/非零延迟。
 16. t33_design_strict_and_summary_lines：design_strict 成功；summary_lines 含 family/判据 PASS/
-    NOT zero-delay/stability 行，默认参数摘要无 FAIL；T55 可消费的字段自检。
+    NOT zero-delay/stability 行，默认参数摘要无 FAIL；报告可消费的字段自检。
 
 ## 独立性说明
 
 “独立复算”工具（t33_direct_resp / t33_direct_mag_db / t33_direct_gd / t33_direct_crossing）
 用最朴素的逐点 sin/cos 直接 DFT 与解析群延迟 Re(G/H)，不调用被测模块的 FFT/谱插值/报告路径。
 只有 M2 一致性调用公开函数 min_phase_consistency_deg（M2 本身就是规范判据定义），并用
-“原型↔最小相位幅度守恒 + 能量前置”作为独立交叉证据。V17 期望值来自 T04 可复现脚本
-evidence/T04/recompute-vectors.mjs（本测试不复用其代码）。
+“原型↔最小相位幅度守恒 + 能量前置”作为独立交叉证据。历史参考期望值来自早期可复现脚本
+历史参考向量脚本（本测试不复用其代码）。
