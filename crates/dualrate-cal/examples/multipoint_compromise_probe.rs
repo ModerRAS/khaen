@@ -7,8 +7,11 @@ use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     evaluate_positions_band, plants_with_position_weights, rank_budget_candidates_by_compromise,
-    solve_multipoint_compromise_hf_fir, CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT,
-    COMPROMISE_FULL_BAND_HZ,
+    solve_multipoint_compromise_hf_fir, CompromiseEmphasis, CompromiseSolutionSource,
+    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+};
+use khaen_dualrate_cal::selected_plan_time_domain::{
+    verify_selected_plan_acoustic_reference, AcousticReferenceCheckOptions,
 };
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::system_budget::SystemHfOptions;
@@ -225,6 +228,35 @@ fn main() -> Result<()> {
             &PlanExportOptions::default(),
         )?;
         exported_plan_bytes = Some(write_plan(std::path::Path::new(&path), &selected.plan)?);
+    }
+    if let Ok(path) = std::env::var("OUT_ACOUSTIC_REPORT") {
+        let chosen = chosen_artifact
+            .as_ref()
+            .context("无折中候选可做声学参考核对")?;
+        let candidate = search
+            .candidates
+            .get(chosen.candidate_index)
+            .context("候选索引越界")?;
+        let (lf, hf) = match chosen.source {
+            CompromiseSolutionSource::StandardJointBaseline => (
+                &candidate.baseline_solution.lf,
+                &candidate.baseline_solution.hf,
+            ),
+            CompromiseSolutionSource::RefinedBlocks => {
+                (&candidate.refined.lf, &candidate.refined.hf)
+            }
+        };
+        let options = AcousticReferenceCheckOptions::for_config(&candidate.config);
+        let acoustic = verify_selected_plan_acoustic_reference(
+            &plants,
+            &candidate.config,
+            &xover,
+            lf,
+            hf,
+            &options,
+        )?;
+        std::fs::write(&path, serde_json::to_vec_pretty(&acoustic)?)
+            .with_context(|| format!("写入声学参考研究报告 {path}"))?;
     }
     let report = json!({
         "schema": "khaen-multipoint-compromise-research/v1",
