@@ -1,13 +1,13 @@
-//! [NONRT] solver ingest（T48） ——WBS T48 写域。
+//! [NONRT] solver ingest——本模块负责域。
 //!
 //! 本模块是 P1 低频 MIMO 设计链的**只读数据入口**：把新校准 daemon 已经落盘的
-//! raw / source / diag / position 产物读成强类型、校验过的 [IngestBundle]，供 T49
-//! （timebase/相位重建）、T50（目标）、T51–T54（solver/regularize/validate/artifact）
-//! 与 T73/T6 证据链消费。本模块**不采音**（不打开任何音频设备、不 spawn 任何进程）、
-//! **不写盘**、**不做 timebase 数学**（coarse/frac/ppm 反演归 T49）、**不做解卷积**。
+//! raw / source / diag / position 产物读成强类型、校验过的 [IngestBundle]，供时间轴重建
+//! （timebase/相位重建）、目标读取、solver/regularize/validate/artifact
+//! 与集成证据链消费。本模块**不采音**（不打开任何音频设备、不 spawn 任何进程）、
+//! **不写盘**、**不做 timebase 数学**（coarse/frac/ppm 反演归时间轴重建模块）、**不做解卷积**。
 //!
 //! 权威输入（只读）：
-//! - WBS T48 行与 §1/§6/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
+//! - 早期工作包记录的工作范围与证据纪律；
 //! - DSP-HOST-DECISION §2.1–§2.3（新 daemon 保存 raw/source/slot/repeat/公共时轴；UMIK 独立 USB ADC 1ch；
 //!   MOTU 可选电学 reference 是另一独立通道；缺有效时轴不能产可应用矩阵）；
 //! - docs/MIMO-COEFF-PLAN.md §2.3（session/positions 目录与 position label/role/weight）与 §2.4a（相位语义）；
@@ -46,7 +46,7 @@
 //! - 同一 position 的全部 diag 必须共享同一个 capture_file、同一个 session_id/epoch_id/graph_id，
 //!   且 slot 覆盖 0..participants.len()、render_frame_index 与 capture_sample_index 随 slot 严格递增。
 //!   全部 position 必须共享同一 session_id/epoch_id/graph_id（公共 render frame 基准；跨 position
-//!   不复用 capture 属正常，时间轴重建由 T49 完成）。
+//!   不复用 capture 属正常，时间轴重建由独立时间轴模块完成）。
 //! - analysis.json：schema khaen-channel-measurement/v1 + meta schema khaen-calibration-meta/v1；
 //!   必须与 session 的 fs/设备/通道/sweep 参数一致，channel == speaker.out_index，FR 频点有限且严格递增，
 //!   freq_hz ∈ (0, fs/2]。onset_invalid=true / clock_ppm_ok=false / clock_ppm_significant=true 且
@@ -56,7 +56,7 @@
 //! - 未知字段只产生 warning（保留扩展性）；重复 JSON key、类型不符、越界、NaN/Inf（JSON 非法）、
 //!   重复 label/路径/participant/slot、schema 不符 → 拒绝。
 //!
-//! # 错误码（稳定，供 T49+ 与证据链引用）
+//! # 错误码（稳定，供对应算法与证据链引用）
 //!
 //! | code | kind | 语义 |
 //! | --- | --- | --- |
@@ -76,7 +76,7 @@
 //! - 只读：本文件不含任何写盘调用（单测静态守卫）。
 //! - 不采音：本文件不引用任何进程/音频设备 API（单测静态守卫）。
 //! - 仅 [NONRT] 控制面使用；可安全在 daemon 非 RT 线程调用，禁止在 RT 区调用。
-//! - 本文件不注册公共 mod/CLI、不改 Cargo.toml；由 T06 integrator 决定公共注册。
+//! - 本文件不注册公共 mod/CLI、不改 Cargo.toml；由集成维护者决定公共注册。
 
 #![forbid(unsafe_code)]
 
@@ -461,7 +461,7 @@ pub struct CaptureInfo {
     pub post_seconds: f64,
 }
 
-/// MOTU 可选电学 reference（T49 使用；必须是另一独立通道/设备，不是 UMIK）。
+/// MOTU 可选电学 reference（时间轴重建使用；必须是另一独立通道/设备，不是 UMIK）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReferenceInfo {
     /// ALSA 设备串（必须与 capture.device 不同）。
@@ -489,7 +489,7 @@ pub struct StimulusInfo {
     pub level_dbfs: f64,
     /// fade 时长（ms）。
     pub fade_ms: f64,
-    /// 每槽重复次数（1..=8；<3 给 warning，质量门由 T60/T63/T73 判定）。
+    /// 每槽重复次数（1..=8；<3 给 warning，质量门由对应质量与证据模块判定）。
     pub repeats: u32,
     /// 遍间静音（秒）。
     pub repeat_gap_seconds: f64,
@@ -509,7 +509,7 @@ pub struct ToolInfo {
 pub struct IngestSession {
     /// session 唯一 id（进入所有 diag/报告的公共时轴）。
     pub session_id: String,
-    /// 目标布局 id（如 4.1.2；与 layout-presets id 一致，实际解析归 T57）。
+    /// 目标布局 id（如 4.1.2；与 layout-presets id 一致，实际解析由布局模块负责）。
     pub layout: String,
     /// 采样率（48k/96k，来自 core-v1 §3.2）。
     pub sample_rate_hz: u32,
@@ -572,7 +572,7 @@ pub struct PositionMeta {
     pub name: String,
     /// 显式角色（design/validation）。
     pub role: PositionRole,
-    /// 设计/验证权重（有限、>0；归一化由 T52/T53 负责）。
+    /// 设计/验证权重（有限、>0；归一化由求解与验证模块负责）。
     pub weight: f64,
     /// 粗略坐标（米，可选；候选 B 目标不要求）。
     pub coordinates_m: Option<[f64; 3]>,
@@ -703,7 +703,7 @@ pub struct AnalysisPosition {
 pub struct SourceAnalysis {
     /// 播放设备通道号（= speaker.out_index）。
     pub channel: u32,
-    /// 实测传播延迟（样本，含尘埃项；T49 才做公共时轴/相位重建）。
+    /// 实测传播延迟（样本，含尘埃项；公共时轴/相位重建由时间轴模块完成）。
     pub delay_samples: f64,
     /// 实测传播延迟（ms）。
     pub delay_ms: f64,
@@ -721,7 +721,7 @@ pub struct SourceAnalysis {
     pub snr_band_db: Option<f64>,
     /// 带限频率范围（Hz，可选）。
     pub snr_band_hz: Option<(f64, f64)>,
-    /// 相位参考语义串（必须非空；T49 解释）。
+    /// 相位参考语义串（必须非空；由时间轴模块解释）。
     pub phase_ref: String,
     /// 实测 ppm（可选；diag 为准）。
     pub clock_ppm: Option<f64>,
