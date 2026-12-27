@@ -1,10 +1,10 @@
-//! [NONRT] 模态正则（WBS T52）—— design 内 CV / 固定 3-4 白名单 / lambda 扫描与 L-curve /
+//! [NONRT] 模态正则—— design 内 CV / 固定 3-4 白名单 / lambda 扫描与 L-curve /
 //! gain headroom 与先验 / P>=M 适用边界 / holdout 不调参。本文件写域。
 //!
 //! ## 权威契约（只读输入，禁止在本文件改写）
 //!
-//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md T52：design 内 CV、固定 3-4 白名单、lambda/gain
-//!   headroom 与先验、P>=M 适用边界标记、holdout 不调参；deps T51（solve）完成。
+//! - 项目早期工作包记录：design 内 CV、固定 3-4 白名单、lambda/gain
+//!   headroom 与先验、P>=M 适用边界标记、holdout 不调参；依赖 solver 完成。
 //! - scratch/lead/planner/DSP-HOST-DECISION.md §2.5：先冻结 P_post 基线，再以 H_eff 做真实 5x5
 //!   低频减尾/抑模态；**正则、design 内 CV、固定白名单/带限、因果 D/Delta、增益/相干和/时域峰值
 //!   与保护共同约束**；不是全带串扰反演，也不承诺消除全部驻波。
@@ -12,15 +12,15 @@
 //!   允许显式放宽至 <= +6 dB；由系数文件实算的每路径最大增益 <= 声明帽 + 2 dB）；holdout 是
 //!   **从未参与调参**的测点集合，禁止用于 lambda/CV、白名单/稀疏选择、Delta/D 选择、target/curve
 //!   设计、gain/limiter 调整、analysis 参数选择——任何一项违反即 FAIL-07。
-//! - crate::solve（T51）：SolveOptions 暴露 ridge（lambda）、path_mask（M*M 自由路径白名单）、
+//! - crate::solve（solver）：SolveOptions 暴露 ridge（lambda）、path_mask（M*M 自由路径白名单）、
 //!   frequency_weights（逐频权重）原语；SolveProblem 字段公开（positions/weights/target），可在
 //!   design 内做留出/CV 子集重解；ridge>0 时报告 lambda 有偏与 W_SOLVE_RIDGE_USED。
-//! - crate::target（T50）：TargetMatrix/EffectivePlant/ModalMatrix/validate_solution；T50 §9 接口
+//! - crate::target（目标校验层）：TargetMatrix/EffectivePlant/ModalMatrix/validate_solution；目标校验层 §9 接口
 //!   约定：只用 design positions/目标矩阵，不按 position 单独最佳对齐（T6 FC-04）。
-//! - rt-stack/README.md（T06）：leaf 只写本文件 + tests/regularize + evidence/T52；不写 Cargo.toml /
+//! - rt-stack/README.md（集成约定）：leaf 只写本文件 + tests/regularize；不写 Cargo.toml /
 //!   lib.rs / public_registration.rs / CLI；不新增第三方依赖。
 //!
-//! ## 本文件做什么（T52 DoD）
+//! ## 本文件做什么（完成定义）
 //!
 //! 1. **design 内 CV（不是 holdout）**：把 **design positions** 分成 k 折（默认留一法 LOO），
 //!    每折在 P-1 个 design positions 上重解、在留出的 design position 上计算预测相对残差 dB；
@@ -37,7 +37,7 @@
 //!    可行性回退（有界尝试次数），不可行则返回 best-effort 解 + 明确失败标记（不静默放行）。
 //!    先验 PriorKind::{ZeroCorrection, FrozenCoefficients}：零修正先验即 Tikhonov 收缩到
 //!    identity 基线（g=0）；冻结先验把上一次接受解作为 g_prior，通过 target' = d - H*g_prior
-//!    的等价变换在 T51 solver 上实现（lambda 越大越靠近先验），并报告到先验的距离。
+//!    的等价变换在 solver solver 上实现（lambda 越大越靠近先验），并报告到先验的距离。
 //! 5. **P>=M 适用边界标记**：ApplicabilityBoundary 显式标记 applicable（P>M）、
 //!    boundary_p_equals_m（P==M，全设计可辨识边界但 CV 折 P-1<M 欠定）、
 //!    not_applicable_p_below_m（P<M，欠定、最小范数解非唯一、不得交付）；每候选另报
@@ -50,14 +50,14 @@
 //! ## 本文件不做什么（明确非目标）
 //!
 //! - 不测量/不采音/不打开设备/不写文件/不启线程（纯计算；静态守卫测试保证）；
-//! - 不做 holdout 判定（T53）、不产 WAV/manifest（T54）、不编译/热切（T66）、不做 PEQ/delay
-//!   拟合（T64/T65）、不启 daemon job（T60）；不改变 T51 solver 语义（只调用其公开入口）；
+//! - 不做 holdout 判定（holdout判定层）、不产 WAV/manifest（产物层）、不编译/热切（应用层）、不做 PEQ/delay
+//!   拟合（PEQ/延迟拟合层）、不启 daemon job（daemon任务层）；不改变 solver solver 语义（只调用其公开入口）；
 //! - 不做数据驱动的路径选择/频带自动搜索（白名单与 lambda 网格固定枚举）；
 //! - 不声明"已应用/已实测/消除全部驻波/通用改善 X dB"。
 //!
 //! ## 算法细节（冻结语义）
 //!
-//! - **CV 有效性**：每折训练集（P - held_out）必须让 T51 判为可辨识（非 Underdetermined），
+//! - **CV 有效性**：每折训练集（P - held_out）必须让 solver 判为可辨识（非 Underdetermined），
 //!   否则该候选 CV 无效（不把欠定折的分数当泛化证据）。因此 P>M 时默认 LOO 折训练集=P-1>=M；
 //!   P==M 时折训练集 P-1<M 必然欠定 → CV 无效 → 选择回退 L-curve（并标记 boundary）。
 //! - **CV 评分**：每折在留出 design position 上按改善带 63-250 Hz 计算每 (position,input) 的
@@ -75,7 +75,7 @@
 //!   并标 deliverable=false（不静默放行）。
 //! - **lambda_scan 自洽**：lambda_scan.scan_whitelist 恒等于最终 selection.selected_whitelist；
 //!   headroom 回退把白名单改掉时按最终白名单重算扫描（L-curve 拐点仍只作诊断）。
-//! - **可用可辨识域（如实边界；不放宽 T51 契约）**：T51 判 underdetermined 的 FIR 必要条件为
+//! - **可用可辨识域（如实边界；不放宽 solver 契约）**：solver 判 underdetermined 的 FIR 必要条件为
 //!   paths_into_input_i * taps <= min(2*band_points*positions, unknowns_max)；design 内 CV 的每折
 //!   只用 P-1 个训练 position，故保守可用域为
 //!   `taps <= 2*(P-1)*band_points / free_paths`（free_paths 取候选总自由路径数是每 input 入路径
@@ -85,7 +85,7 @@
 //!   Underdetermined、deliverable=false（best-effort 返回），不得把 ridge 欠定解当可交付。
 //! - **确定性**：无时间戳/无随机数/固定迭代顺序；RegularizedSolution::hash 覆盖 problem hash、
 //!   先验 hash、base solve hash 与最终系数；同输入同输出。
-//! - **近零目标**：改善带内 |target|<NEAR_ZERO_MAGNITUDE 的点不参与相对残差统计（与 T51/T50
+//! - **近零目标**：改善带内 |target|<NEAR_ZERO_MAGNITUDE 的点不参与相对残差统计（与 solver/目标校验层
 //!   一致），只计数。
 //!
 //! ## 关键不变量（测试与静态守卫覆盖）
@@ -112,7 +112,7 @@ use khaen_core::rt::MAX_LOW_BAND_PARTICIPANTS;
 // 常量与 schema
 // ===========================================================================
 
-/// 正则产物 schema（T52 设计侧/离线产物；不是实测或已应用）。
+/// 正则产物 schema（正则化层 设计侧/离线产物；不是实测或已应用）。
 pub const REGULARIZE_SCHEMA: &str = "khaen-modal-regularize/v1";
 /// 正则产物 hash domain。
 pub const REGULARIZE_HASH_DOMAIN: &str = "khaen-modal-regularize/v1";
@@ -123,7 +123,7 @@ pub const REGULARIZE_PRIOR_HASH_DOMAIN: &str = "khaen-modal-regularize-prior/v1"
 pub const LAMBDA_GRID: [f64; 8] = [0.0, 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2, 1.0e-1, 1.0];
 /// lambda 网格最大点数（固定枚举，不允许大规模数据驱动扫描）。
 pub const MAX_LAMBDA_GRID_POINTS: usize = 16;
-/// lambda 网格硬上限（= T51 MAX_SOLVE_RIDGE；实际 lambda_used 还须 <= 该值）。
+/// lambda 网格硬上限（= solver MAX_SOLVE_RIDGE；实际 lambda_used 还须 <= 该值）。
 pub const MAX_LAMBDA: f64 = MAX_SOLVE_RIDGE;
 /// 默认 CV 折数（0 = leave-one-out；LOO 超过 MAX_CV_FOLDS 时按 MAX_CV_FOLDS 折截断）。
 pub const DEFAULT_CV_FOLDS: usize = 0;
@@ -182,7 +182,7 @@ pub const SELECTION_METHOD_L_CURVE: &str = "l_curve_fallback";
 pub const SELECTION_METHOD_PRESERVE: &str = "preserve_baseline";
 
 /// 应用边界说明（报告用，固定文本）。
-pub const APPLICABILITY_NOTE: &str = "P>=M is the full-matrix identifiability boundary (necessary condition; T51/MIMO-COEFF-PLAN). Design-internal CV needs each fold training set to remain identifiable; at P==M a leave-one-out fold has P-1<M positions and is underdetermined, so CV is invalid and selection falls back to the L-curve (marked). P<M is not applicable and must not be delivered.";
+pub const APPLICABILITY_NOTE: &str = "P>=M is the full-matrix identifiability boundary (necessary condition; solver/MIMO-COEFF-PLAN). Design-internal CV needs each fold training set to remain identifiable; at P==M a leave-one-out fold has P-1<M positions and is underdetermined, so CV is invalid and selection falls back to the L-curve (marked). P<M is not applicable and must not be delivered.";
 
 /// L-curve 说明（报告用，固定文本）。
 pub const L_CURVE_NOTE: &str = "L-curve (log10 design residual norm vs log10 solution norm) is a diagnostic only; the selected candidate comes from design-internal CV, and the L-curve corner is reported as a cross-check. The L-curve corner is used for lambda only when CV is invalid (marked as fallback).";
@@ -220,7 +220,7 @@ pub enum RegularizeErrorKind {
     Range,
     /// 缺失必需输入。
     Missing,
-    /// 上游 T51 solver / T50 校验错误。
+    /// 上游 solver solver / 目标校验层 校验错误。
     Upstream,
 }
 
@@ -401,7 +401,7 @@ fn push_warning(warnings: &mut Vec<RegularizeWarning>, code: &'static str, messa
 // 固定白名单（结构固定；与测量数据无关）
 // ===========================================================================
 
-/// 固定白名单候选（WBS T52 "固定 3-4 白名单"；**不按数据挑路径**）。
+/// 固定白名单候选（WBS 正则化层 "固定 3-4 白名单"；**不按数据挑路径**）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WhitelistKind {
     /// 仅对角路径（M 条；最强结构先验）。
@@ -535,7 +535,7 @@ impl PriorKind {
     }
 }
 
-/// 正则先验（零修正或冻结系数；冻结先验通过等价 target 变换实现，不改 T51 solver 语义）。
+/// 正则先验（零修正或冻结系数；冻结先验通过等价 target 变换实现，不改 solver solver 语义）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegularizationPrior {
     kind: PriorKind,
@@ -668,7 +668,7 @@ impl RegularizationPrior {
         })
     }
 
-    /// 从 T51 解构造冻结先验（须与 problem 的 roles/grid/taps 对齐）。
+    /// 从 solver 解构造冻结先验（须与 problem 的 roles/grid/taps 对齐）。
     pub fn from_solution(
         solution: &SolveSolution,
         problem: &SolveProblem,
@@ -703,7 +703,7 @@ impl RegularizationPrior {
         Ok(prior)
     }
 
-    /// 从 T52 正则解构造冻结先验（下游上一轮接受解作为先验）。
+    /// 从 正则化层 正则解构造冻结先验（下游上一轮接受解作为先验）。
     pub fn from_regularized(
         solution: &RegularizedSolution,
         problem: &SolveProblem,
@@ -899,7 +899,7 @@ impl HeadroomSpec {
 /// 正则选项（固定候选枚举；base 的 ridge/path_mask 由本模块独占）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegularizeOptions {
-    /// 基础 T51 solve 选项（taps/delay/fit band/迭代/资源上限/频带权重；ridge 与 path_mask 须留空）。
+    /// 基础 solver solve 选项（taps/delay/fit band/迭代/资源上限/频带权重；ridge 与 path_mask 须留空）。
     pub base: SolveOptions,
     /// lambda 候选网格（固定枚举；按 plant 尺度归一后使用）。
     pub lambda_grid: Vec<f64>,
@@ -1093,7 +1093,7 @@ impl RegularizeOptions {
 // 报告数据结构
 // ===========================================================================
 
-/// P>=M 适用边界标记（WBS T52 DoD）。
+/// P>=M 适用边界标记（正则化完成定义）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApplicabilityBoundary {
     /// M。
@@ -1138,11 +1138,11 @@ pub struct FoldReport {
     pub held_out_labels: Vec<String>,
     /// 训练集 design position 数。
     pub training_positions: usize,
-    /// T51 solve 状态字面值。
+    /// solver solve 状态字面值。
     pub solve_status: &'static str,
     /// 该折是否给出可用解且留出点有有效残差。
     pub usable: bool,
-    /// 该折训练问题是否被 T51 判为欠定。
+    /// 该折训练问题是否被 solver 判为欠定。
     pub underdetermined: bool,
     /// 迭代总数。
     pub iterations: usize,
@@ -1208,7 +1208,7 @@ pub struct LambdaPoint {
     pub improvement_band_max_db: f64,
     /// log-log 曲率（端点/退化 → None）。
     pub curvature: Option<f64>,
-    /// T51 solve 状态字面值。
+    /// solver solve 状态字面值。
     pub solve_status: &'static str,
     /// 该点解是否满足 headroom。
     pub headroom_feasible: bool,
@@ -1327,7 +1327,7 @@ pub struct DesignResidualReport {
     pub valid_points: usize,
 }
 
-/// T50 validate_solution 摘要（只有 from_target_plant 入口填充）。
+/// 目标校验层 validate_solution 摘要（只有 from_target_plant 入口填充）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolutionValidationSummary {
     /// profile 字面值。
@@ -1365,7 +1365,7 @@ impl SolutionValidationSummary {
 // 产物
 // ===========================================================================
 
-/// 正则解（最终 G 复响应 + 因果 FIR 系数；布局与 T07 kernel 对齐）。
+/// 正则解（最终 G 复响应 + 因果 FIR 系数；布局与 kernel kernel 对齐）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegularizedSolution {
     /// 最终 G（含 deltaD 基线 + 先验 + 修正）。
@@ -1376,9 +1376,9 @@ pub struct RegularizedSolution {
     pub coeffs_f32: Vec<f32>,
     /// 最终系数 f64 规范化文本的 sha256（正则域）。
     pub coeffs_sha256: String,
-    /// 正则解 hash（problem/prior/base solve/系数；供 T53/T54/T66 hash 链）。
+    /// 正则解 hash（problem/prior/base solve/系数；供 holdout判定层/产物层/应用层 hash 链）。
     pub hash: String,
-    /// 上游 T51 解 hash（无 → None）。
+    /// 上游 solver 解 hash（无 → None）。
     pub base_solve_hash: Option<String>,
     /// 先验 hash。
     pub prior_hash: String,
@@ -1448,11 +1448,11 @@ pub struct RegularizeReport {
     pub prior_distance_norm: f64,
     /// headroom 报告。
     pub headroom: HeadroomReport,
-    /// 最终 T51 solve 状态字面值。
+    /// 最终 solver solve 状态字面值。
     pub final_solve_status: &'static str,
     /// 最终设计残差（由最终 G 实算）。
     pub final_residual: DesignResidualReport,
-    /// T50 validate_solution 摘要（仅 from_target_plant 入口）。
+    /// 目标校验层 validate_solution 摘要（仅 from_target_plant 入口）。
     pub solution_validation: Option<SolutionValidationSummary>,
     /// CV 只使用 design positions（恒 true）。
     pub cv_uses_only_design_positions: bool,
@@ -1862,7 +1862,7 @@ fn subset_problem(
     })
 }
 
-/// 由 base 选项 + 候选 lambda/掩码构造 T51 solve 选项。
+/// 由 base 选项 + 候选 lambda/掩码构造 solver solve 选项。
 fn candidate_solve_options(base: &SolveOptions, lambda_used: f64, mask: &[bool]) -> SolveOptions {
     let mut options = base.clone();
     options.ridge = lambda_used;
@@ -2250,7 +2250,7 @@ fn full_candidate_cached(
             RegularizeErrorKind::Upstream,
             "regularize.solution",
             format!(
-                "T51 solve returned no solution (status={}); resource limits must be raised by the caller, not silently truncated",
+                "solver solve returned no solution (status={}); resource limits must be raised by the caller, not silently truncated",
                 outcome.report.status.as_str()
             ),
         )
@@ -2571,7 +2571,7 @@ pub fn regularize(
             RegularizeErrorKind::Lambda,
             "regularize.options.lambda_grid",
             format!(
-                "max lambda_used={max_lambda_used:.3e} exceeds T51 MAX_SOLVE_RIDGE={MAX_LAMBDA:.1e}; reduce the lambda grid or the plant scale is incompatible"
+                "max lambda_used={max_lambda_used:.3e} exceeds solver MAX_SOLVE_RIDGE={MAX_LAMBDA:.1e}; reduce the lambda grid or the plant scale is incompatible"
             ),
         ));
     }
@@ -3340,11 +3340,11 @@ fn regularize_preserve(
 }
 
 // ===========================================================================
-// 入口：regularize_from_target_plant（T50 桥接 + validate_solution）
+// 入口：regularize_from_target_plant（目标校验层 桥接 + validate_solution）
 // ===========================================================================
 
-/// 从 T50 产物（TargetMatrix + EffectivePlant）正则：自动把 validation/holdout label
-/// 加入 forbidden_tuning_labels，并在产出后用 T50 validate_solution 复核最终 G。
+/// 从 目标校验层 产物（TargetMatrix + EffectivePlant）正则：自动把 validation/holdout label
+/// 加入 forbidden_tuning_labels，并在产出后用 目标校验层 validate_solution 复核最终 G。
 pub fn regularize_from_target_plant(
     target: &TargetMatrix,
     plant: &EffectivePlant,
@@ -3375,7 +3375,7 @@ pub fn regularize_from_target_plant(
                 return Err(err(
                     RegularizeErrorKind::Upstream,
                     "regularize.solution_validation",
-                    format!("final G failed T50 validate_solution contract checks: {error}"),
+                    format!("final G failed 目标校验层 validate_solution contract checks: {error}"),
                 ));
             }
         }
