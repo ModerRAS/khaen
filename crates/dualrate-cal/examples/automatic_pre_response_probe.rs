@@ -5,7 +5,8 @@ use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     plants_with_position_weights, solve_automatic_pre_response_compromise_hf_fir,
-    CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    solve_automatic_pre_response_portfolio_hf_fir, CompromiseEmphasis,
+    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -55,7 +56,74 @@ fn main() -> Result<()> {
         worst_other: 1.0,
     };
     let acoustic = AcousticReferenceCheckOptions::for_config(&cfg);
+    let portfolio_strengths: Option<Vec<f64>> = std::env::var("PRE_RESPONSE_QUARTIC_WEIGHTS")
+        .ok()
+        .map(|raw| {
+            raw.split(",")
+                .map(|part| part.trim().parse::<f64>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     let started = std::time::Instant::now();
+    if let Some(strengths) = portfolio_strengths {
+        let result = solve_automatic_pre_response_portfolio_hf_fir(
+            &cfg,
+            &xover,
+            &target,
+            &plants,
+            &weights,
+            &joint,
+            &hf,
+            &budget,
+            None,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+            &strengths,
+            target_weight,
+            &acoustic,
+        )?;
+        let path = std::env::var("OUT_AUTO")
+            .unwrap_or_else(|_| "automatic-pre-response-portfolio.json".into());
+        let summary = json!({
+            "schema": "khaen.automatic-pre-response-portfolio.v1",
+            "sim_seed": sim.seed,
+            "requested_quartic_weights": strengths,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+            "note": "五座合成研究；非实测、非生产默认、非Dirac/声学合格认证",
+            "result": result,
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
+        let print_trial =
+            |t: &khaen_dualrate_cal::multipoint_compromise::PreResponseTrial| {
+                println!(
+                "stage={:?} penalty={:?} cost={:.9} worst_peak={:.6}@{:?} worst_energy={:.6}@{:?}",
+                t.stage, t.penalty, t.compromise.weighted_cost_db,
+                t.acoustic_audit.worst_pre_peak_db,
+                t.acoustic_audit.worst_pre_peak_positions,
+                t.acoustic_audit.worst_pre_energy_db,
+                t.acoustic_audit.worst_pre_energy_positions
+            );
+            };
+        print_trial(&result.baseline);
+        for (strength_index, attempt) in result.attempts.iter().enumerate() {
+            println!(
+                "strength_index={} quartic_weight={} regressed={:?}",
+                strength_index, attempt.quartic_weight, attempt.regressed_energy_positions
+            );
+            print_trial(&attempt.exploration);
+            if let Some(refinement) = &attempt.refinement {
+                print_trial(refinement);
+            }
+        }
+        println!(
+            "selected_strength_index={:?} selected={:?} elapsed_s={:.3} out={}",
+            result.selected_strength_index,
+            result.selected_stage,
+            started.elapsed().as_secs_f64(),
+            path
+        );
+        return Ok(());
+    }
     let result = solve_automatic_pre_response_compromise_hf_fir(
         &cfg,
         &xover,
