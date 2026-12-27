@@ -1,4 +1,4 @@
-//! 配置校验 / 通道与块语义 / 重置语义（T41 交付 3f）。
+//! 配置校验 / 通道与块语义 / 重置语义（交付项 3f：配置与重置）。
 
 use khaen_asrc::{Asrc, AsrcConfig, AsrcError, DriftController, Interpolation};
 

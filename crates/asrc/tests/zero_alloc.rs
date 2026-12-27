@@ -1,4 +1,4 @@
-//! RT 零分配门禁（T41 交付 3e）：ASRC process/update_fill/status 路径不分配堆内存。
+//! RT 零分配门禁（交付项 3e：实时零分配）：ASRC process/update_fill/status 路径不分配堆内存。
 //!
 //! 沿用 host 测试的线程局部计数分配器模式：只统计当前测试线程的分配，
 //! 其它测试线程/运行时的分配不会污染计量窗口。
