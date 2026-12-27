@@ -1080,6 +1080,125 @@ pub fn select_compromise_hf_fir(
     }))
 }
 
+/// 完整折中产物的逐座位声学时域审计；供展示真实风险，不是合格证或实测结论。
+#[derive(Clone, Debug, Serialize)]
+pub struct AcousticCompromiseAudit {
+    pub pre_window_samples: usize,
+    pub limit_pre_peak_db: f64,
+    pub limit_pre_energy_db: f64,
+    pub worst_pre_peak_db: f64,
+    pub worst_pre_peak_positions: Vec<usize>,
+    pub worst_pre_energy_db: f64,
+    pub worst_pre_energy_positions: Vec<usize>,
+    /// 内部参考上限减去全局最差峰前能量；负值表示至少一座超内部线。
+    pub energy_margin_db: f64,
+    /// 内部参考上限减去全局最差峰前峰值；负值表示至少一座超内部线。
+    pub peak_margin_db: f64,
+    pub all_positions_within_internal_limits: bool,
+    pub positions: Vec<crate::selected_plan_time_domain::AcousticReferenceReport>,
+}
+
+/// 对一份完整折中 FIR 产物逐座位实跑合成时域链，返回真实峰前幅度/能量而不是只检查是否过线。
+///
+/// 与早停式资格核对不同，本函数保留每个座位的实际指标，超内部参考线也返回完整报告，
+/// 供显式报告风险与后续训练反馈；只有结构/对齐/仿真失败才报错。阈值仍仅项目内部参考，
+/// 不是 Dirac 标准、真实多点或生产认证。
+pub fn audit_compromise_hf_fir_acoustically(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    plants: &PlantSet,
+    artifact: &CompromiseHfFirArtifact,
+    options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
+) -> Result<AcousticCompromiseAudit> {
+    ensure!(
+        options.max_pre_peak_db.is_finite() && options.max_pre_energy_db.is_finite(),
+        "声学审计内部参考阈值必须有限"
+    );
+    let mut candidate_cfg = cfg.clone();
+    candidate_cfg.target_delay = artifact.system_delay_samples;
+    candidate_cfg.hf_taps = artifact.hf_taps;
+    candidate_cfg.validate()?;
+    ensure!(
+        artifact.lf_taps > 0 && artifact.lf_filters.len() == plants.n_speakers,
+        "折中产物 LF taps/输出路数与测量集合不一致"
+    );
+    ensure!(
+        artifact.hf_fir.len() == plants.n_hf_speakers && artifact.hf_taps > 0,
+        "折中产物 HF FIR 路数/抽头数与测量集合不一致"
+    );
+    let lf = crate::model::LfSolution {
+        taps: artifact.lf_taps,
+        filters: artifact.lf_filters.clone(),
+    };
+    let hf = crate::model::HfSolution {
+        mode: crate::model::HfMode::Fir,
+        phase: crate::model::PhaseMode::Mixed,
+        fir: artifact.hf_fir.clone(),
+        peq: Vec::new(),
+    };
+    // 仅求仿真事实时用有限最大值关闭早停，不会因内部 −40 dB 参考线提前 Err
+    // 而丢失其它座位；报告最后恢复调用方阈值并按真实指标判定是否越线。
+    let mut measurement_options = options.clone();
+    measurement_options.max_pre_peak_db = f64::MAX;
+    measurement_options.max_pre_energy_db = f64::MAX;
+    let mut reports = crate::selected_plan_time_domain::verify_selected_plan_acoustic_positions(
+        plants,
+        &candidate_cfg,
+        xover,
+        &lf,
+        &hf,
+        &measurement_options,
+    )?;
+    let mut worst_pre_peak_db = f64::NEG_INFINITY;
+    let mut worst_pre_energy_db = f64::NEG_INFINITY;
+    let mut worst_pre_peak_positions = Vec::new();
+    let mut worst_pre_energy_positions = Vec::new();
+    for report in &mut reports {
+        report.limit_pre_peak_db = options.max_pre_peak_db;
+        report.limit_pre_energy_db = options.max_pre_energy_db;
+    }
+    for report in &reports {
+        let peak = report.max_pre_peak_db;
+        let energy = report.max_pre_energy_db;
+        ensure!(
+            peak.is_finite() && energy.is_finite(),
+            "声学时域核对返回非有限指标"
+        );
+        if peak > worst_pre_peak_db + 1e-12 {
+            worst_pre_peak_db = peak;
+            worst_pre_peak_positions.clear();
+            worst_pre_peak_positions.push(report.reference_position);
+        } else if (peak - worst_pre_peak_db).abs() <= 1e-12 {
+            worst_pre_peak_positions.push(report.reference_position);
+        }
+        if energy > worst_pre_energy_db + 1e-12 {
+            worst_pre_energy_db = energy;
+            worst_pre_energy_positions.clear();
+            worst_pre_energy_positions.push(report.reference_position);
+        } else if (energy - worst_pre_energy_db).abs() <= 1e-12 {
+            worst_pre_energy_positions.push(report.reference_position);
+        }
+    }
+    let all_positions_within_internal_limits = !reports.is_empty()
+        && reports.iter().all(|report| {
+            report.max_pre_peak_db <= options.max_pre_peak_db
+                && report.max_pre_energy_db <= options.max_pre_energy_db
+        });
+    Ok(AcousticCompromiseAudit {
+        pre_window_samples: options.pre_window_samples,
+        limit_pre_peak_db: options.max_pre_peak_db,
+        limit_pre_energy_db: options.max_pre_energy_db,
+        worst_pre_peak_db,
+        worst_pre_peak_positions,
+        worst_pre_energy_db,
+        worst_pre_energy_positions,
+        energy_margin_db: options.max_pre_energy_db - worst_pre_energy_db,
+        peak_margin_db: options.max_pre_peak_db - worst_pre_peak_db,
+        all_positions_within_internal_limits,
+        positions: reports,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

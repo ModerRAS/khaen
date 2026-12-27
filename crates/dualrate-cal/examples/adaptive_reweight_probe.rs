@@ -4,10 +4,11 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    plants_with_position_weights, solve_adaptively_reweighted_compromise_hf_fir,
-    CompromiseEmphasis, RobustSeatReweightOptions, BALANCED_PHASE_LOG_ABS_WEIGHT,
-    COMPROMISE_FULL_BAND_HZ,
+    audit_compromise_hf_fir_acoustically, plants_with_position_weights,
+    solve_adaptively_reweighted_compromise_hf_fir, CompromiseEmphasis, RobustSeatReweightOptions,
+    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
+use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::system_budget::SystemHfOptions;
 use khaen_dualrate_cal::system_budget_search::SystemBudgetSearchOptions;
@@ -72,11 +73,20 @@ fn main() -> Result<()> {
         &emphasis,
         &options,
     )?;
+    let audit_options = AcousticReferenceCheckOptions::for_config(&cfg);
+    let acoustic_audit = audit_compromise_hf_fir_acoustically(
+        &cfg,
+        &xover,
+        &plants,
+        &result.artifact,
+        &audit_options,
+    )?;
     let path = std::env::var("OUT_ROBUST").unwrap_or_else(|_| "adaptive-reweight.json".into());
     let summary = json!({
         "schema": "khaen.adaptive-seat-reweight.v1",
         "elapsed_seconds": started.elapsed().as_secs_f64(),
         "note": "合成五座位研究，非实测、非生产默认、非Dirac或声学合格认证",
+        "acoustic_audit": acoustic_audit,
         "result": result,
     });
     fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
@@ -94,5 +104,25 @@ fn main() -> Result<()> {
         started.elapsed().as_secs_f64(),
         path
     );
+    println!(
+        "acoustic_audit: worst_pre_peak_db={:.6}@{:?} worst_pre_energy_db={:.6}@{:?} energy_margin_db={:.6} peak_margin_db={:.6} all_within_internal_limits={}",
+        acoustic_audit.worst_pre_peak_db,
+        acoustic_audit.worst_pre_peak_positions,
+        acoustic_audit.worst_pre_energy_db,
+        acoustic_audit.worst_pre_energy_positions,
+        acoustic_audit.energy_margin_db,
+        acoustic_audit.peak_margin_db,
+        acoustic_audit.all_positions_within_internal_limits
+    );
+    for report in &acoustic_audit.positions {
+        println!(
+            "seat={} pre_peak_db={:.6} pre_energy_db={:.6} within={}",
+            report.reference_position,
+            report.max_pre_peak_db,
+            report.max_pre_energy_db,
+            report.max_pre_peak_db <= audit_options.max_pre_peak_db
+                && report.max_pre_energy_db <= audit_options.max_pre_energy_db
+        );
+    }
     Ok(())
 }
