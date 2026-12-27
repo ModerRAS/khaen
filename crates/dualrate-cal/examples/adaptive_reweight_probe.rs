@@ -111,6 +111,9 @@ fn main() -> Result<()> {
     let summary = json!({
         "schema": "khaen.adaptive-seat-reweight.v1",
         "guidance": guidance,
+        "pre_response_weight": hf.pre_response_weight,
+        "pre_response_quartic_weight": hf.pre_response_quartic_weight,
+        "hf_max_iterations": hf.max_iterations,
         "elapsed_seconds": started.elapsed().as_secs_f64(),
         "note": "合成五座位研究，非实测、非生产默认、非Dirac或声学合格认证",
         "acoustic_audit": acoustic_audit,
