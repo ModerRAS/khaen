@@ -207,7 +207,7 @@ fn structural_errors_are_reported_with_stable_codes() {
 
 #[test]
 fn late_peak_is_accepted_and_admission_latency_uses_worst_peak() {
-    // 声明 D=8；lane1 峰在 12（T403 低频/超低 lane 峰偏移同型）：builder 接受，
+    // 声明 D=8；lane1 峰在 12（混合相位设计低频/超低 lane 峰偏移同型）：builder 接受，
     // 准入/图延迟按最晚峰 12 计。
     let builder = builder_with(section(8, vec![(0, wave(8, 16)), (1, wave(12, 20))]));
     let plan = builder.build().expect("build");

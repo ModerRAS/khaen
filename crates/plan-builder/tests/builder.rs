@@ -1,6 +1,6 @@
 //! 正向测试：组装往返、确定性、host 准入与图编译、graph_id 语义。
 //!
-//! 覆盖任务 T32a 的验收点 a/b/c/e；错误码路径见 errors.rs。
+//! 覆盖规划构建验收点 a/b/c/e；错误码路径见 errors.rs。
 
 use khaen_core::plan::{
     ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, Plan, ProtectionEntry,
