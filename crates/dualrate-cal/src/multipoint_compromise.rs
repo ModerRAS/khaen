@@ -1604,9 +1604,43 @@ fn acoustic_audit_per_position_nonregression(
     true
 }
 
-/// 只在固定基线加权频率代价、全局最差峰前瞬时/能量以及**每个座位的**峰前瞬时/能量相对真实
-/// 基线均不回归的已实算阶段里选频率代价最低（并列保留较早阶段）。基线始终是安全回退，
-/// 不硬编码座位号/夹具。
+/// 皇帝位为频率折中的主锚：候选参考位必须恰好有一个且带有可辨的带内均值幅度误差与
+/// 复数RMS误差，两项均不得高于真实基线（固定1e-12数值容差）。其他座位的加权改善不能
+/// 抵消主锚自身的可辨退化；缺少/重复参考位或非有限值一律不合格。
+fn reference_frequency_nonregression(
+    base: &PreResponseTrial,
+    candidate: &PreResponseTrial,
+) -> bool {
+    fn reference_metrics(trial: &PreResponseTrial) -> Option<(f64, f64)> {
+        let mut references = trial
+            .compromise
+            .positions
+            .iter()
+            .filter(|position| position.is_reference);
+        let reference = references.next()?;
+        if references.next().is_some()
+            || reference.position_index != trial.compromise.reference_position
+            || !reference.magnitude_mean_abs_dev_db.is_finite()
+            || !reference.complex_rms_err_db.is_finite()
+        {
+            return None;
+        }
+        Some((
+            reference.magnitude_mean_abs_dev_db,
+            reference.complex_rms_err_db,
+        ))
+    }
+    let (Some((base_magnitude, base_complex)), Some((candidate_magnitude, candidate_complex))) =
+        (reference_metrics(base), reference_metrics(candidate))
+    else {
+        return false;
+    };
+    candidate_magnitude <= base_magnitude + 1e-12 && candidate_complex <= base_complex + 1e-12
+}
+
+/// 只在固定基线加权频率代价、全局最差峰前瞬时/能量、**每个座位的**峰前瞬时时域指标，以及
+/// **皇帝位的**均值幅度/复数RMS频率误差相对真实基线均不回归的已实算阶段里，选频率代价最低
+/// （并列保留较早阶段）。基线始终是安全回退，不硬编码座位号/夹具。
 fn select_pre_response_trial_index(trials: &[PreResponseTrial]) -> Result<usize> {
     ensure!(
         !trials.is_empty() && trials[0].stage == PreResponseTrialStage::Baseline,
@@ -1637,7 +1671,8 @@ fn select_pre_response_trial_index(trials: &[PreResponseTrial]) -> Result<usize>
             && acoustic_audit_per_position_nonregression(
                 &base.acoustic_audit,
                 &trial.acoustic_audit,
-            );
+            )
+            && reference_frequency_nonregression(base, trial);
         if eligible && cost < best_cost - 1e-12 {
             best_index = index;
             best_cost = cost;
@@ -2455,7 +2490,19 @@ mod automatic_pre_response_tests {
                     other_weighted_average: 1.0,
                     worst_other: 1.0,
                 },
-                positions: Vec::new(),
+                positions: vec![PositionBandEvaluation {
+                    position_index: 0,
+                    name: "皇帝位".into(),
+                    raw_weight: 1.0,
+                    normalized_weight: 1.0,
+                    is_reference: true,
+                    magnitude_mean_abs_dev_db: 0.05,
+                    magnitude_max_abs_dev_db: 10.0,
+                    magnitude_mean_signed_dev_db: 0.0,
+                    phase_rms_err_deg: 1.0,
+                    complex_rms_err_db: -20.0,
+                    magnitude_samples: 10,
+                }],
                 reference_error_db: 0.0,
                 other_weighted_average_error_db: 0.0,
                 worst_other_error_db: 0.0,
@@ -2630,6 +2677,52 @@ mod automatic_pre_response_tests {
         );
         assert_eq!(
             select_pre_response_trial_index(&[base, genuinely_better]).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn reference_anchor_rejects_either_reference_frequency_regression_even_if_total_cost_is_lower()
+    {
+        let base = trial(
+            PreResponseTrialStage::Baseline,
+            4.050091,
+            audit(&[-52.0, -52.0, -52.0], &[-44.0, -41.0, -42.0]),
+        );
+        let passing = || {
+            trial(
+                PreResponseTrialStage::TargetedRefinement,
+                4.040,
+                audit(&[-53.0, -53.0, -53.0], &[-44.1, -41.1, -42.1]),
+            )
+        };
+        // 皇帝位均值幅度误差从.05退到.0501：其他座/总cost/逐座时域再好也不选。
+        let mut magnitude_regressed = passing();
+        magnitude_regressed.compromise.positions[0].magnitude_mean_abs_dev_db = 0.0501;
+        assert_eq!(
+            select_pre_response_trial_index(&[base.clone(), magnitude_regressed]).unwrap(),
+            0
+        );
+        // 皇帝位复数RMS从-20退化到-19.99，同样拒绝。
+        let mut complex_regressed = passing();
+        complex_regressed.compromise.positions[0].complex_rms_err_db = -19.99;
+        assert_eq!(
+            select_pre_response_trial_index(&[base.clone(), complex_regressed]).unwrap(),
+            0
+        );
+        // 缺少主锚指标不能默认放行。
+        let mut missing_reference = passing();
+        missing_reference.compromise.positions.clear();
+        assert_eq!(
+            select_pre_response_trial_index(&[base.clone(), missing_reference]).unwrap(),
+            0
+        );
+        // 两项均改善且其余联合条件满足才可选。
+        let mut both_improved = passing();
+        both_improved.compromise.positions[0].magnitude_mean_abs_dev_db = 0.049;
+        both_improved.compromise.positions[0].complex_rms_err_db = -20.1;
+        assert_eq!(
+            select_pre_response_trial_index(&[base, both_improved]).unwrap(),
             1
         );
     }
