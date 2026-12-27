@@ -107,11 +107,11 @@ pub fn implements(sub: &str) -> bool {
 /// 执行一次命令行，返回退出码（0 成功 / 1 运行失败 / 2 用法错误 / 3 闸门拒绝 /
 /// 6 预测声压超过用户上限）。
 ///
-/// 3 与 6 分开（2026-12-14，T379/T379b）：3 = 时段 / 连续时长 / 日配额拒绝（等窗口或缩时长就行），
+/// 3 与 6 分开（2026-12-14，声压闸门/声压闸门修订）：3 = 时段 / 连续时长 / 日配额拒绝（等窗口或缩时长就行），
 /// 6 = 预测声压超过 80 dB SPL（只能降 `--gain-db`，或显式 `--allow-loud` 越权）。
 /// 脚本据此能分清「该等」还是「该改参数」，不必再靠人读输出。
 ///
-/// 0 / 1 / 2 / 3 与旧 `khaen-sound` bin 逐字一致；6 是 T379b 新增的声压闸门
+/// 0 / 1 / 2 / 3 与旧 `khaen-sound` bin 逐字一致；6 是 声压闸门修订 新增的声压闸门
 /// （不用 4：4 = 「未实现」，与「实现了但拒绝执行」语义相反；也不用 5：sound-lab 已占用）。
 /// 4 / 5 本工具从不返回。
 /// `khaen dev sound …` 需要的是 `i32`
@@ -189,20 +189,20 @@ const SPL_CEILING_DB: f64 = 80.0;
 /// 不放松判据：80.01 照样拒绝（见 `spl_ceiling_boundary_is_exactly_80`）。
 const SPL_EPS_DB: f64 = 1e-9;
 
-/// `--auto-gain` 的默认目标声压（dB SPL）。2026-12-14，T395。
+/// `--auto-gain` 的默认目标声压（dB SPL）。2026-12-14，分段增益口径修订。
 ///
 /// 为什么是 70：同一天三次手算事故里唯一「对」的那个值是事后手算的 **−40 dB**
 /// （−24.5 dBFS + (−40) + 131.9 = 67.4 dB SPL，SNR ≈ 25 dB）；70 与它同一档，
 /// 又比用户硬口径 80 低 10 dB——正好给标定自身的 ±5 dB 不确定度留一倍余量。
 ///
 /// 覆盖方式只有 `--spl-target`，而**目标本身仍受 [`SPL_CEILING_DB`] 管**：
-/// 按目标算出的预测 > 80 就按 T379b 的出口拒绝（[EXIT_SPL_CEILING]），
+/// 按目标算出的预测 > 80 就按 声压闸门修订 的出口拒绝（[EXIT_SPL_CEILING]），
 /// 不是把上限改大。见 [`solve_auto_gain`]。
 const DEFAULT_SPL_TARGET_DB: f64 = 70.0;
 
 /// 声压上限拒绝的退出码：**6**。
 ///
-/// 为什么是 6（2026-12-14 撞码裁决，T379b）：
+/// 为什么是 6（2026-12-14 撞码裁决，声压闸门修订）：
 /// - **4** 不能用：`khaen` CLI 的 `EXIT_NOT_IMPLEMENTED = 4` 是契约级常量
 ///   （`crates/cli/src/lib.rs`），上层（WebUI / daemon 的 unsupported 判定）看到 4 会理解成
 ///   「这个 op 没实现」；而声压拒绝恰恰是「实现了但拒绝执行」，语义相反。
@@ -389,14 +389,14 @@ fn classify_stimulus_presence(
     }
 }
 
-// ── 自动增益（2026-12-14，T395）──────────────────────────────────────────────
+// ── 自动增益（2026-12-14，分段增益口径修订）──────────────────────────────────────────────
 //
 // 为什么要有它——同一天三次事故全部来自「手算 --gain-db」：
 //   1. **−66 dB 事故**：给 −24.5 dBFS 的渲染文件配 `--gain-db -66`，实际播成 −90.5 dBFS，
 //      预测 41.4 dB SPL 低于房间底噪（40.9–44.8）⇒ 只录到噪底；`bench-compare` 把噪声
 //      当冲激响应，算出 EDC50 ≈ −1.8 dB 且**全程无报错**（见 MIN_STIMULUS_SNR_DB 的注释）。
 //   2. **107.4 dB 事故**：另一批文件漏了增益（默认 0），预测 107.4 dB SPL，远超 80 dB 口径
-//      （T379 闸门拦下，但那已经是「先算错、再被拦」）。
+//      （声压闸门 闸门拦下，但那已经是「先算错、再被拦」）。
 //   3. 正确值是我事后手算的 −40（预测 67.4 dB SPL，SNR ≈ 25 dB）——**手动挡本身就不可靠**。
 //
 // 所以增益不该由人算：`--auto-gain` 直接按目标声压反解，并把口径打印成一行账本
@@ -439,13 +439,13 @@ struct AutoGain {
 ///   令 预测 = 目标  ⇒  gain = 目标 − CHAIN_GAIN_DB − 峰值
 /// ```
 /// 代入上面三次事故：−24.5 dBFS、目标 70 ⇒ gain = 70 − 131.9 + 24.5 = **−37.4**；
-/// 若按用户硬口径 80 ⇒ −27.4（也就正好是 T379 拒绝时建议的那个值，两处口径自动自洽）。
+/// 若按用户硬口径 80 ⇒ −27.4（也就正好是 声压闸门 拒绝时建议的那个值，两处口径自动自洽）。
 ///
-/// 第二步是与 T381 的 SNR 闸门联动：底噪可得且「预测 − 底噪 < MIN_STIMULUS_SNR_DB」时，
+/// 第二步是与 SNR闸门 的 SNR 闸门联动：底噪可得且「预测 − 底噪 < MIN_STIMULUS_SNR_DB」时，
 /// 按 SNR 要求抬高 gain——但**绝不许把预测抬过 [`SPL_CEILING_DB`]**（安全上限永远优先于
-/// 信噪比；抬不动就如实报 `snr_ok = false`，让 T381 在测量后照旧判失败）。
+/// 信噪比；抬不动就如实报 `snr_ok = false`，让 SNR闸门 在测量后照旧判失败）。
 ///
-/// 这里**不做上限拒绝**：目标 > 80 是「该拒绝」而不是「算错」，由调用方按 T379b 的出口
+/// 这里**不做上限拒绝**：目标 > 80 是「该拒绝」而不是「算错」，由调用方按 声压闸门修订 的出口
 /// 处理（退出码 6 / `--allow-loud` 留痕），measure 与 play 因此共用同一条出口。
 fn solve_auto_gain(req: &AutoGainRequest, peak_dbfs: f64) -> AutoGain {
     let gain_db = req.spl_target_db - CHAIN_GAIN_DB - peak_dbfs;
@@ -491,7 +491,7 @@ fn auto_gain_ledger(a: &AutoGain, peak_label: &str, peak_dbfs: f64) -> String {
 /// SNR 那一步的说明：必须回答「抬了没有、抬高多少、还差多少」。
 fn auto_gain_snr_note(a: &AutoGain) -> String {
     let Some(noise) = a.noise_spl_db else {
-        return "auto-gain: 底噪不可得（没给 --noise-spl；上一次 measure 的 mic_noise_spl 就是它）→ 跳过 SNR 抬高（T381 仍会在录完后判 SNR）".to_string();
+        return "auto-gain: 底噪不可得（没给 --noise-spl；上一次 measure 的 mic_noise_spl 就是它）→ 跳过 SNR 抬高（SNR闸门 仍会在录完后判 SNR）".to_string();
     };
     let snr = a.predicted_spl_db - noise;
     if a.snr_lift_db > 0.0 && a.snr_ok {
@@ -537,7 +537,7 @@ fn auto_gain_json(a: &AutoGain) -> String {
     )
 }
 
-/// 目标本身越过硬上限时的拒绝说明（T379b 出口：退出码 6 / `--allow-loud` 越权）。
+/// 目标本身越过硬上限时的拒绝说明（声压闸门修订 出口：退出码 6 / `--allow-loud` 越权）。
 ///
 /// 必须说清四件事，否则用户只会看到「被拒」然后去手算（那就是今天三次事故的来源）：
 /// ① 目标多少；② 上限多少；③ 目标该填多少；④ 越权开关叫什么、会留什么痕。
@@ -568,9 +568,9 @@ struct AutoGainCtx<'a> {
 }
 
 impl AutoGainCtx<'_> {
-    /// 求解 → 打印账本 → 按 T379b 判硬上限；返回最终该用的 [`AutoGain`]。
+    /// 求解 → 打印账本 → 按 声压闸门修订 判硬上限；返回最终该用的 [`AutoGain`]。
     ///
-    /// 退出码语义（与 T379/T379b 完全一致，不新造码）：
+    /// 退出码语义（与 声压闸门/声压闸门修订 完全一致，不新造码）：
     /// * 目标算出 > 80 dB SPL 且没有 `--allow-loud` ⇒ **6**（[`EXIT_SPL_CEILING`]）；
     ///   `--dry-run` 打印同一判定（判定在 dry/真跑分叉之前）；
     /// * 有 `--allow-loud` ⇒ 照算、返回 Ok：下游主闸门会 WARN + 写审计「用户显式越权」，
@@ -584,7 +584,7 @@ impl AutoGainCtx<'_> {
         }
         let msg = auto_gain_ceiling_text(&a, self.peak_label, self.peak_dbfs);
         if self.allow_loud {
-            // 越权交给主闸门留痕（T379 的唯一越权口），这里不重复 WARN。
+            // 越权交给主闸门留痕（声压闸门 的唯一越权口），这里不重复 WARN。
             return Ok(a);
         }
         if self.dry {
@@ -778,7 +778,7 @@ fn json_number(text: &str, key: &str) -> Option<f64> {
 /// 只认 seq 的凭据是 sweep_len；allsum 文件的测量段从 start_s（6+3 s）起，
 /// 这里推不出来也不猜——宁可只报全文件口径，也不给一个错的口径。
 ///
-/// **测量段起点（2026-12-14，T359）**：T358 起 seq 文件默认带 6 s 唤醒前导，测量段不再自
+/// **测量段起点（2026-12-14，T359）**：seq前导修订 起 seq 文件默认带 6 s 唤醒前导，测量段不再自
 /// 0 s 起；stim.json 用 measure_offset_s 写明起点，这里优先读它。旧账本（没有该字段）按
 /// 0 s——那是 2026-12-14 之前的布局。`--measure-offset-s` 可以覆盖（人工确认过偏移时用），
 /// 覆盖值必须是不小于 0 的有限秒数。
@@ -1128,7 +1128,7 @@ fn cmd_play(args: &[String]) -> i32 {
 
 /// `play` 的实现：`now` 显式传入。
 ///
-/// 为什么时钟是参数（2026-12-14，T379）：闸门判定要能用**固定时刻**做单测，否则
+/// 为什么时钟是参数（2026-12-14，声压闸门）：闸门判定要能用**固定时刻**做单测，否则
 /// 「同一份文件在窗口内放行」这类断言会随跑测试的钟点漂移。生产入口 [`cmd_play`]
 /// 永远传 [`gate::now_epoch`]；没有任何环境变量或参数能改它——时钟只注入到测试里。
 fn play_inner(args: &[String], now: i64) -> i32 {
@@ -1143,7 +1143,7 @@ fn play_inner(args: &[String], now: i64) -> i32 {
     };
     let dev = opt(args, "--device").unwrap_or(DEFAULT_OUT_DEV);
     let dry = flag(args, "--dry-run");
-    // 增益参数（2026-12-14，T395）：互斥与缺参在**读文件、开设备之前**判掉（退出码 2）。
+    // 增益参数（2026-12-14，分段增益口径修订）：互斥与缺参在**读文件、开设备之前**判掉（退出码 2）。
     // play 从 v1 起就没有 --gain-db（它不衰减输入文件），所以这里只用 .auto；
     // 「--gain-db 单独给」的历史行为（被忽略）不改，只有和 --auto-gain 同给才按互斥报 2。
     let gain_args = match parse_gain_args(args) {
@@ -1186,7 +1186,7 @@ fn play_inner(args: &[String], now: i64) -> i32 {
         return 3;
     }
 
-    // ── 自动增益（2026-12-14，T395）──────────────────────────────────────────
+    // ── 自动增益（2026-12-14，分段增益口径修订）──────────────────────────────────────────
     // play 的口径从 v1 起就是全文件峰值（没有 --segment / stim.json 切段），
     // 所以反解用的也是全文件峰值，账本标签写「文件」，与 measure 的账本同一格式。
     let mut gain_db = 0.0;
@@ -1214,7 +1214,7 @@ fn play_inner(args: &[String], now: i64) -> i32 {
         outln!("播放增益 {gain_db:+.2} dB（--auto-gain 反解；播的是临时副本，原文件不动）");
     }
 
-    // ── 声压闸门（2026-12-14，T379）──────────────────────────────────────────
+    // ── 声压闸门（2026-12-14，声压闸门）──────────────────────────────────────────
     // MAX_PEAK_DBFS 只防削顶：−24 dBFS 的文件在这条链路上仍是 107.9 dB SPL。
     // 增益默认 0（play 没有 --gain-db），--auto-gain 会把它解成目标声压对应的衰减值；
     // 没有自动增益时要直接播放更响的文件，只能先按建议增益重新渲染。
@@ -1274,7 +1274,7 @@ fn play_inner(args: &[String], now: i64) -> i32 {
             run_s
         ),
     );
-    // 带增益播放（T395）：play 从不改输入文件，衰减只能落在临时副本上
+    // 带增益播放（分段增益口径修订）：play 从不改输入文件，衰减只能落在临时副本上
     // （measure 用 --out 目录下的 .gain_*.wav，这里没有输出目录，落到系统临时目录并在播完删掉）。
     let mut tmp_play: Option<std::path::PathBuf> = None;
     let play_src: String = if gain_db.abs() > 1e-9 {
@@ -1353,7 +1353,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
         eprintln!("缺 --tag");
         return 2;
     };
-    // 增益参数（2026-12-14，T395）：--auto-gain 按目标声压反解、--gain-db 是手算值，
+    // 增益参数（2026-12-14，分段增益口径修订）：--auto-gain 按目标声压反解、--gain-db 是手算值，
     // 两者互斥；缺参/非法/静默忽略一律在**读 WAV 之前**以退出码 2 拒掉（不开设备）。
     // 增益仍算在二进制里、不交给外部脚本——2026-12-12 用 Python 改文件既算错过也进不了审计。
     let gain_args = match parse_gain_args(args) {
@@ -1377,7 +1377,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
         None => None,
     };
     // 测量段起点覆盖（可选）：stim.json 的 measure_offset_s（唤醒前导长度）默认生效——
-    // T358 起 seq 文件开头有 6 s 前导，按 0 s 切会把前导当测量段。给了 --segment 就整体以它为准。
+    // seq前导修订 起 seq 文件开头有 6 s 前导，按 0 s 切会把前导当测量段。给了 --segment 就整体以它为准。
     let measure_offset_override = match opt(args, "--measure-offset-s") {
         Some(spec) => match parse_measure_offset(spec) {
             Ok(v) => Some(v),
@@ -1417,7 +1417,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
     // 测量段口径（2026-12-13）：全文件峰值可能落在唤醒前导 / 滤波尾巴上，拿它当测量段
     // 电平会把预测系统性抬高。能定位测量段就再报一行，并把两个口径的差写出来。
     //
-    // T395 起「先定段、再定增益」：--auto-gain 必须按**真正被听见的那一段**反解，
+    // 分段增益口径修订 起「先定段、再定增益」：--auto-gain 必须按**真正被听见的那一段**反解，
     // 否则前导/尾巴越响、解出来的增益越低（账本与闸门口径也会不一致）。
     let seg = match segment_spec {
         Some((s0, dur)) => Some((s0, dur, "--segment 显式指定".to_string())),
@@ -1437,7 +1437,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
     }
     let gain_peak_label = if seg.is_some() { "测量段" } else { "文件" };
 
-    // ── 增益：手算 --gain-db，或 --auto-gain 按目标声压反解（2026-12-14，T395）──
+    // ── 增益：手算 --gain-db，或 --auto-gain 按目标声压反解（2026-12-14，分段增益口径修订）──
     let allow_loud = flag(args, "--allow-loud");
     let mut gain_db = gain_args.gain_db;
     let auto_gain = match &gain_args.auto {
@@ -1475,7 +1475,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
         predict_spl(eff_peak_dbfs)
     );
     // 自动增益按测量段反解时，全文件峰值可能更高：前导/尾巴那一段的实际声压不由目标管。
-    // 这不是闸门口径的漏洞（T379 起闸门也按测量段判），但文件本身若已在 80 dB SPL 之上，
+    // 这不是闸门口径的漏洞（声压闸门 起闸门也按测量段判），但文件本身若已在 80 dB SPL 之上，
     // 播出去就是超口径——必须当场说清楚，别让人以为「目标 70」等于整段都 70。
     if auto_gain.is_some() && peak_abs_db > gate_peak_db + 1e-9 {
         let file_pred = predict_spl(eff_peak_dbfs);
@@ -1510,7 +1510,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
             "  预测声压 测量段 未知（没有 --segment，同目录也没有可用的 stim.json）→ 上面那行就是全文件口径；文件若含比测量段更响的前导/尾巴，预测会偏高"
         ),
     }
-    // ── 声压闸门（2026-12-14，T379）──────────────────────────────────────────
+    // ── 声压闸门（2026-12-14，声压闸门）──────────────────────────────────────────
     // 事故：--gain-db 默认 0.0 + CHAIN_GAIN_DB 131.9 ⇒ −24.5 dBFS 文件预测 107.4 dB SPL，
     // 而两个 15:00 窗口脚本都漏了这个参数。判定放在 dry / 真跑分叉**之前**，
     // 所以 --dry-run 与真跑给出的必然是同一个答案（退出码 6 / 放行）。
@@ -1748,7 +1748,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
                 ));
             }
         }
-        // 反方向的那一半（2026-12-14，T381）：预测本身就贴着底噪时，实测只会录到底噪，
+        // 反方向的那一半（2026-12-14，SNR闸门）：预测本身就贴着底噪时，实测只会录到底噪，
         // 上面那条「比预测低 15 dB」永远不会触发（实测反而更高）。这种录音不可能评出
         // 衰减尾巴，必须当场判失败并点名增益——否则下游会把它当成一次成功的测量。
         let snr = stimulus_snr_db(predicted_ref, noise_spl);
@@ -1785,7 +1785,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
         }
     }
     outln!("  \"gain_db\": {gain_db},");
-    // 自动增益账本（T395）：字段与 stdout 那行 auto-gain 是同一组数、同样精度。
+    // 自动增益账本（分段增益口径修订）：字段与 stdout 那行 auto-gain 是同一组数、同样精度。
     // 没开 --auto-gain 时给 null 而不是省略：JSON 的键集合不该随参数变（下游按字段名取值）。
     match &auto_gain {
         Some(a) => outln!("  \"auto_gain\": {},", auto_gain_json(a)),
@@ -3054,7 +3054,7 @@ mod tests {
         assert_eq!(json_text(&"x".repeat(500)).chars().count(), 240);
     }
 
-    // ──────────────────────────── 声压闸门（2026-12-14，T379）
+    // ──────────────────────────── 声压闸门（2026-12-14，声压闸门）
     //
     // 事故：−24.5 dBFS 的文件 + `--gain-db` 默认 0.0 ⇒ 预测 107.4 dB SPL（现场实测 102），
     // 用户口径是「最大 80 dB」。这组用例把「拒绝 / 放行 / 边界 / 越权留痕 / 干跑一致」
@@ -3326,7 +3326,7 @@ mod tests {
         assert_eq!(positional(&after), vec!["f.wav"]);
     }
 
-    // ──────────────────────────── 自动增益（2026-12-14，T395）
+    // ──────────────────────────── 自动增益（2026-12-14，分段增益口径修订）
     //
     // 需求来源就是同一天三次手算事故：−66 dB（播成 −90.5 dBFS、只录到噪底）、
     // 漏给增益（预测 107.4 dB SPL）、以及事后手算出来的 −40（预测 67.4）。
@@ -3389,7 +3389,7 @@ mod tests {
         );
         assert!(
             (at80.gain_db - -27.4).abs() < 1e-6,
-            "目标 80 ⇒ gain 应 −27.40（与 T379 的建议值同一个数），实际 {}",
+            "目标 80 ⇒ gain 应 −27.40（与 声压闸门 的建议值同一个数），实际 {}",
             at80.gain_db
         );
         assert!(
@@ -3426,7 +3426,7 @@ mod tests {
         }
     }
 
-    /// T381 联动：底噪高时按 SNR 抬高 gain，但绝不许把预测抬过 80；抬不动就如实说「仍不够」。
+    /// SNR闸门 联动：底噪高时按 SNR 抬高 gain，但绝不许把预测抬过 80；抬不动就如实说「仍不够」。
     #[test]
     fn auto_gain_lifts_for_snr_without_crossing_the_ceiling() {
         // −52 dBFS + 目标 70 ⇒ gain −9.90、预测 70.0；底噪 62.0 ⇒ SNR 8.0 < 判据 12
