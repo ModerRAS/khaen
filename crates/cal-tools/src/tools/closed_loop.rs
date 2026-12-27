@@ -18,7 +18,7 @@
 //! - 2 = 输入/用法错误（E_USAGE / E_INPUT / E_ALIGNMENT / E_CONFIG）
 //! - 1 = 写报告失败（E_WRITE）
 //!
-//! 本工具**不做测量、不碰设备**；实测电平由真机采集流程提供（T42 设备侧，NOT_RUN）。
+//! 本工具**不做测量、不碰设备**；实测电平由真机采集流程提供（真机设备侧，NOT_RUN）。
 
 use std::path::{Path, PathBuf};
 

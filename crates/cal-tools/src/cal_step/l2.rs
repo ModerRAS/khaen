@@ -7,7 +7,7 @@
 //!
 //! - --wav：现场录到的扫频（可以是带前置静音的整段录音，自动找激励起点）；
 //! - --ref-wav：可选，播放用的扫频 WAV（khaen-sweep 产物）。不给则按 --sweep-* 参数用
-//!   khaen-calibration 的 T61 时间轴合成同一条扫频当参考（与 khaen-sweep 同公式）。
+//!   khaen-calibration 的扫频时间轴合成同一条扫频当参考（与 khaen-sweep 同公式）。
 //!
 //! 判据：拟合后残差 RMS <= --residual-max-db（默认 1.5 dB）。
 //!

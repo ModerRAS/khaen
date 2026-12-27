@@ -14,7 +14,7 @@
 //! - 2 = 输入/用法/配置错误（E_USAGE / E_IO / E_INPUT / E_FIR_PLAN_*）
 //! - 1 = 写输出失败（E_WRITE）
 //!
-//! 只读 CSV、只写方案文件；不碰设备（真机测量/下发是 T42 设备侧流程，NOT_RUN）。
+//! 只读 CSV、只写方案文件；不碰设备（真机测量/下发是真机设备侧流程，NOT_RUN）。
 
 use std::path::PathBuf;
 

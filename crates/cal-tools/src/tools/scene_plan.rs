@@ -12,7 +12,7 @@
 //!       [--variant B3] [--block-size 128] [--channels N]
 //!
 //! 退出码：0 成功 / 2 输入或配置错误（E_USAGE / E_IO / E_INPUT / E_FIR_PLAN_*） / 1 写失败。
-//! 只读报告与 CSV、只写方案文件；不碰设备（真机测量/下发是 T42 设备侧流程，NOT_RUN）。
+//! 只读报告与 CSV、只写方案文件；不碰设备（真机测量/下发是真机设备侧流程，NOT_RUN）。
 
 use std::path::PathBuf;
 
