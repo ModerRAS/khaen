@@ -4,7 +4,7 @@
 - 公共注册文件 `public_registration.rs` 属 integrator 独占，**本任务没有改它**（也未改 Cargo.toml/lib.rs/CLI/README/ci/spec/reference）。
 - 载体：`target_import_cases.rs` 由 `crates/designer/src/targets.rs` 文末
   `#[cfg(test)] mod targets_tests { use super::*; include!("../tests/target_import_cases/target_import_cases.rs"); }`
-  在单测构建中编译执行（cargo 不自动发现 `tests/<子目录>/*.rs`；该 include! 模式与 T33/T35/T36/T38/T41 一致）。
+  在单测构建中编译执行（cargo 不自动发现 `tests/<子目录>/*.rs`；与其它滤波家族自注册测试模式一致）。
 - 运行：在 `rt-stack/` 下
   ```
   cargo test -p khaen-designer targets

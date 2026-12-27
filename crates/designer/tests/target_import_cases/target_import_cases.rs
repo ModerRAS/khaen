@@ -951,7 +951,7 @@ fn targets_phase_fs2_ruling() {
 #[ignore = "requires repo-external evidence; not shipped"]
 fn targets_phase_real_ownership() {
     // F-23(b)：E_TGT_PHASE_REAL 的后半句「相位无法由实系数因果 FIR 表示」静态层不可判，
-    // 责任层见 spec §6.6/§6.9 #19/§6.9.1（T37 设计层 + T55 报告层），本静态层只判 fs/2 子条件。
+    // 责任层见 spec §6.6/§6.9 #19/§6.9.1（corrected 设计层 + 报告层），本静态层只判 fs/2 子条件。
     //
     // 为何静态层不可判：任意有限点集 (f_k, H_k)（f_k ∈ (0, fs/2)）都可由足够长度（L ≥ 2N）的
     // 实系数 FIR 精确插值——未知数 L 个实 h[n]、方程 2N 个（每点实/虚各一），频点互异时线性系统
