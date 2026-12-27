@@ -633,6 +633,118 @@ pub fn select_acoustic_safe_compromise_hf_fir(
     Ok(None)
 }
 
+/// 某一精化迭代上限下真实求解并通过逐座声学筛选的结果摘要。
+#[derive(Clone, Debug, Serialize)]
+pub struct AcousticIterationTrial {
+    pub max_iterations: usize,
+    pub passed_all_positions: bool,
+    pub selected_iterations: Option<usize>,
+    pub selected_candidate: Option<usize>,
+    pub selected_source: Option<CompromiseSolutionSource>,
+    pub weighted_cost_db: Option<f64>,
+}
+
+/// 显式迭代上限候选组的真实筛选结果；只保留通过全座声学核验者中折中代价最低的完整产物。
+#[derive(Clone, Debug, Serialize)]
+pub struct AcousticIterationSweep {
+    pub trials: Vec<AcousticIterationTrial>,
+    pub safe_trials: usize,
+    pub best_iterations: Option<usize>,
+    pub best: Option<AcousticSafeCompromise>,
+}
+
+/// 在多个**求解器迭代上限**上实际重算滤波组，逐组做逐座合成声学时域核验，再按同一显式折中代价选最优。
+///
+/// 迭代上限不是延迟档，也不保证越少越安全；调用方必须给出至少一个正整数且不能重复。
+/// 每组的求解错误正常返回；被声学参考线拒绝的组如实记录为未通过。所有组失败时返回Ok且best为None。
+/// 仅研究/后续约束探索，不修改生产默认，也不认证真实房间或Dirac。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_acoustic_safe_iteration_frontier(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    log_abs_weight: Option<f64>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
+    iteration_limits: &[usize],
+) -> Result<AcousticIterationSweep> {
+    ensure!(!iteration_limits.is_empty(), "迭代上限列表不能为空");
+    let mut seen = std::collections::BTreeSet::new();
+    for &limit in iteration_limits {
+        ensure!(limit > 0, "迭代上限必须 > 0");
+        ensure!(seen.insert(limit), "迭代上限不能重复: {limit}");
+    }
+    let mut trials = Vec::with_capacity(iteration_limits.len());
+    let mut best: Option<(f64, usize, AcousticSafeCompromise)> = None;
+    for &limit in iteration_limits {
+        let mut trial_hf = hf.clone();
+        trial_hf.max_iterations = limit;
+        let (_search, safe) = solve_acoustic_safe_compromise_hf_fir(
+            cfg,
+            xover,
+            target,
+            plants,
+            weights,
+            joint,
+            &trial_hf,
+            budget,
+            position_weights,
+            log_abs_weight,
+            band_hz,
+            emphasis,
+            acoustic_options,
+        )?;
+        match safe {
+            Some(safe) => {
+                let cost = safe.artifact.compromise.weighted_cost_db;
+                trials.push(AcousticIterationTrial {
+                    max_iterations: limit,
+                    passed_all_positions: true,
+                    selected_iterations: Some(limit),
+                    selected_candidate: Some(safe.artifact.candidate_index),
+                    selected_source: Some(safe.artifact.source),
+                    weighted_cost_db: Some(cost),
+                });
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_cost, _, _)| cost < *best_cost)
+                {
+                    best = Some((cost, limit, safe));
+                }
+            }
+            None => trials.push(AcousticIterationTrial {
+                max_iterations: limit,
+                passed_all_positions: false,
+                selected_iterations: None,
+                selected_candidate: None,
+                selected_source: None,
+                weighted_cost_db: None,
+            }),
+        }
+    }
+    let safe_trials = trials
+        .iter()
+        .filter(|trial| trial.passed_all_positions)
+        .count();
+    let (best_iterations, best) = match best {
+        Some((_, limit, safe)) => (Some(limit), Some(safe)),
+        None => (None, None),
+    };
+    Ok(AcousticIterationSweep {
+        trials,
+        safe_trials,
+        best_iterations,
+        best,
+    })
+}
+
 /// 在同一预算搜索的所有真实基线/精化 HF FIR 中，按显式多点折中代价选出并返回系数。
 ///
 /// 与旧内部硬门资格无关：即使旧门拒绝，也能为离线研究/后续验证带回实际滤波器。
