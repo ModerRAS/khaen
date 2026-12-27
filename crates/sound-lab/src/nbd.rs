@@ -32,7 +32,7 @@
 //!
 //! * 本模块**不打开任何音频设备**（无 aplay / arecord / ALSA），不播放、不录音；
 //! * 出声必须先过 「khaen-sound」 的 gate（时段 / 连续时长 / 日配额 / **预测声压**）；
-//! * 声压自检与 T379 同一口径：peak_dbfs + gain_db + CHAIN_GAIN_DB(131.9)，
+//! * 声压自检与 声压上限口径 同一口径：peak_dbfs + gain_db + CHAIN_GAIN_DB(131.9)，
 //!   超过 80 dB SPL 直接**拒绝出文件**、退出码 [EXIT_SPL_CEILING]（6）。
 //!   CHAIN_GAIN_DB / SPL_CEILING_DB 在本 crate 里是**镜像常量**：依赖方向是
 //!   khaen-sound → khaen-sound-lab，反向引用会成环（与 sound-tool 镜像 khaen-cli 的
@@ -92,7 +92,7 @@ pub const MIN_SILENCE_S: f64 = 0.5;
 /// 默认播放增益（dB）。为什么是 **−40**（2026-12-14 现场口径；不是 −30，更不是 −66）：
 ///
 /// * 声压闸门：peak + gain + 131.9 ≤ 80，默认峰值 −24.5 dBFS ⇒ 允许的 gain ≥ −27.4 dB；
-/// * 信噪比闸门（T381，[MIN_STIMULUS_SNR_DB]）：预测声压 − 录音底噪 ≥ 12 dB。
+/// * 信噪比闸门（信噪比闸门，[MIN_STIMULUS_SNR_DB]）：预测声压 − 录音底噪 ≥ 12 dB。
 ///   2026-12-14 那次用 gain −66 把 −24.5 dBFS 播成 −90.5 dBFS：预测 41.4 dB SPL 还不如
 ///   前导底噪 41.7 dB SPL，麦克风录到**全是噪声**，而 bench-compare 照样算出 EDC50 ≈ −1.8 dB
 ///   且**全程无报错**——这是「没出声却像测成了」的一类假成功，必须硬闸门拦掉；
@@ -107,12 +107,12 @@ pub const MAX_LEVEL_DBFS: f64 = -24.0;
 /// 24 bit WAV 的顶端余量：峰值超过它就整体回退（与 bench 的 RENDER_PEAK_CAP 同一个数）。
 pub const PEAK_CAP: f64 = bench::RENDER_PEAK_CAP;
 
-/// 声压上限（dB SPL，麦克风峰值口径）——T379 用户硬口径：**最大 80 dB**。
+/// 声压上限（dB SPL，麦克风峰值口径）——声压上限口径 用户硬口径：**最大 80 dB**。
 pub const SPL_CEILING_DB: f64 = 80.0;
 /// 声压闸门的浮点容差：只吸收表示误差，让「恰好 80.0」稳定放行（80.01 照样拒）。
 pub const SPL_EPS_DB: f64 = 1e-9;
 
-/// 链路常数（镜像 T379 的 crates/sound-tool/src/cli.rs 里的 CHAIN_GAIN_DB）：
+/// 链路常数（镜像 声压上限口径 的 crates/sound-tool/src/cli.rs 里的 CHAIN_GAIN_DB）：
 /// 数字峰值 dBFS + 本常数 = 麦克风峰值 dB SPL。
 ///
 /// **本 crate 不能 use khaen_sound**：依赖方向是 khaen-sound → khaen-sound-lab，
@@ -128,7 +128,7 @@ pub const MEASURED_CHAIN_SPL_OFFSET: f64 = 112.2;
 /// 「khaen-sound decay」 / decay::analyse 里 band_spl_db 的同一个偏置。
 pub const BAND_SPL_BIAS_DB: f64 = 0.011;
 
-/// 声压上限拒绝的退出码：**6**（镜像 T379 的 EXIT_SPL_CEILING；不新造退出码）。
+/// 声压上限拒绝的退出码：**6**（镜像 声压上限口径 的 EXIT_SPL_CEILING；不新造退出码）。
 pub const EXIT_SPL_CEILING: i32 = 6;
 
 /// 「nbd-compare」：一条都没测到。与 「lab bench-compare」 的既有惯例一致（0/6/7），
@@ -137,13 +137,13 @@ pub const EXIT_NONE_MEASURED: i32 = 6;
 /// 「nbd-compare」：只测到一部分（缺录音或被拒）。
 pub const EXIT_PARTIAL: i32 = 7;
 
-/// 信噪比不足拒绝生成（T381 判据，见 [MIN_STIMULUS_SNR_DB]）。**8** 是 lab 家族里下一个空闲码：
+/// 信噪比不足拒绝生成（信噪比闸门 判据，见 [MIN_STIMULUS_SNR_DB]）。**8** 是 lab 家族里下一个空闲码：
 /// 6 已经被「声压超上限」占了，两个拒绝的处置方向相反（一个要降增益、一个要提增益），
 /// 合成一个码脚本就分不清「太响」和「太轻」。
 pub const EXIT_SNR_LOW: i32 = 8;
 
 /// 信噪比判据（dB）：**预测**声压相对录音底噪至少要高这么多（与
-/// crates/sound-tool/src/cli.rs 的 MIN_STIMULUS_SNR_DB、T381 判据逐字一致）。
+/// crates/sound-tool/src/cli.rs 的 MIN_STIMULUS_SNR_DB、信噪比闸门 判据逐字一致）。
 ///
 /// 为什么是「预测」而不是「实测」：预测声压与底噪在**播放前 / 录音后立刻**都可知，
 /// 而「实测比预测低 15 dB」只能事后发现，且对「预测本身就贴着底噪」反方向失效
@@ -152,7 +152,7 @@ pub const MIN_STIMULUS_SNR_DB: f64 = 12.0;
 
 /// 默认录音底噪（dBFS，UMIK 前导静音段的 RMS）。
 ///
-/// 2026-12-14 实测：前导底噪 −70.48 dBFS ≈ 41.7 dB SPL（T381 注释里的同一组数），
+/// 2026-12-14 实测：前导底噪 −70.48 dBFS ≈ 41.7 dB SPL（信噪比闸门 注释里的同一组数），
 /// 另一处记到 −69.57 dBFS ≈ 42.6 dB SPL。取 −70.5 dBFS 作默认值；
 /// 现场变了就显式给 [NbdParams] 的 --noise-floor-dbfs，别靠默认值猜。
 pub const DEFAULT_NOISE_FLOOR_DBFS: f64 = -70.5;
@@ -785,7 +785,7 @@ pub fn multichannel(drives: &[Vec<f64>], g: f64, n_total: usize) -> Result<Vec<V
     Ok(chans)
 }
 
-// ---------------------------------------------------------------- 声压自检（T379 口径）
+// ---------------------------------------------------------------- 声压自检（声压上限口径 口径）
 
 /// 声压闸门的判定结果（纯数据，便于单测）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -798,7 +798,7 @@ pub struct SplCheck {
     pub suggested_gain_db: f64,
 }
 
-/// 预测麦克风峰值：peak_dbfs + CHAIN_GAIN_DB（与 T379 的 predict_spl 同一口径）。
+/// 预测麦克风峰值：peak_dbfs + CHAIN_GAIN_DB（与 声压上限口径 的 predict_spl 同一口径）。
 pub fn predict_spl(peak_dbfs: f64) -> f64 {
     peak_dbfs + CHAIN_GAIN_DB
 }
@@ -813,7 +813,7 @@ pub fn spl_gate(peak_dbfs: f64, gain_db: f64) -> SplCheck {
     }
 }
 
-/// 声压超上限时给人看的完整说明（与 T379 拒绝文案同骨架）。
+/// 声压超上限时给人看的完整说明（与 声压上限口径 拒绝文案同骨架）。
 fn spl_refusal_text(peak_dbfs: f64, gain_db: f64, s: &SplCheck) -> String {
     let over = s.predicted_db - SPL_CEILING_DB;
     let (predicted, suggested) = if over.abs() < 0.05 {
@@ -833,13 +833,13 @@ fn spl_refusal_text(peak_dbfs: f64, gain_db: f64, s: &SplCheck) -> String {
     )
 }
 
-/// 录音底噪（dBFS）→ 底噪声压（dB SPL）：与 T381 的 dbfs_to_spl 逐字一致
+/// 录音底噪（dBFS）→ 底噪声压（dB SPL）：与 信噪比闸门 的 dbfs_to_spl 逐字一致
 /// （+112.2 − 0.011，UMIK SensFactor −0.011）。
 pub fn noise_floor_spl(noise_floor_dbfs: f64) -> f64 {
     noise_floor_dbfs + MEASURED_CHAIN_SPL_OFFSET - BAND_SPL_BIAS_DB
 }
 
-/// 信噪比（dB）= 预测声压 − 底噪声压（与 T381 的 stimulus_snr_db 同一式）。
+/// 信噪比（dB）= 预测声压 − 底噪声压（与 信噪比闸门 的 stimulus_snr_db 同一式）。
 ///
 /// **口径照抄既有实现，不在这里「修正」**：预测声压走 predict_spl（+131.9），
 /// 底噪走 +112.2，两者相差 19.7 dB，所以这条判据相对「同一常数」的折算偏乐观；
@@ -849,7 +849,7 @@ pub fn stimulus_snr_db(predicted_spl: f64, noise_spl: f64) -> f64 {
     predicted_spl - noise_spl
 }
 
-/// 信噪比够不够（T381 的 stimulus_snr_ok：NaN 一律不放行，恰好 12.0 放行）。
+/// 信噪比够不够（信噪比闸门 的 stimulus_snr_ok：NaN 一律不放行，恰好 12.0 放行）。
 pub fn stimulus_snr_ok(snr_db: f64) -> bool {
     snr_db.is_finite() && snr_db >= MIN_STIMULUS_SNR_DB
 }
@@ -863,7 +863,7 @@ fn snr_refusal_text(
     min_gain_db: f64,
 ) -> String {
     format!(
-        "信噪比不足：预测声压 {predicted_spl:.1} dB SPL 只比录音底噪 {noise_spl:.1} dB SPL 高 {snr_db:.1} dB（判据 {MIN_STIMULUS_SNR_DB:.0} dB，T381 口径）。本次增益 {gain_db:+.1} dB 把激励压到了底噪附近，录到的会是噪声而不是衰减尾巴（2026-12-14 的 -66 dB 就是这样：bench-compare 算出 EDC50 约 -1.8 dB 且全程不报错）。--gain-db 提到 {min_gain_db:+.1} dB 或更高再重跑。本次**没有写出任何文件**（闸门在落盘之前）。"
+        "信噪比不足：预测声压 {predicted_spl:.1} dB SPL 只比录音底噪 {noise_spl:.1} dB SPL 高 {snr_db:.1} dB（判据 {MIN_STIMULUS_SNR_DB:.0} dB，信噪比闸门 口径）。本次增益 {gain_db:+.1} dB 把激励压到了底噪附近，录到的会是噪声而不是衰减尾巴（2026-12-14 的 -66 dB 就是这样：bench-compare 算出 EDC50 约 -1.8 dB 且全程不报错）。--gain-db 提到 {min_gain_db:+.1} dB 或更高再重跑。本次**没有写出任何文件**（闸门在落盘之前）。"
     )
 }
 
@@ -1754,7 +1754,7 @@ fn nbd_usage() -> String {
     s.push_str("  4) 按 plant 卷积仿真出「麦克风会听到什么」，算预测 EDC20/EDC50/EDT；\n");
     s.push_str("  5) 写文件**之前**跑两道硬闸门：预测声压 > 80 dB SPL 拒绝（退出码 6）；\n");
     s.push_str(
-        "     预测声压 - 录音底噪 < 12 dB 也拒绝（T381 判据，退出码 8）——太轻只会录到噪声；\n",
+        "     预测声压 - 录音底噪 < 12 dB 也拒绝（信噪比闸门 判据，退出码 8）——太轻只会录到噪声；\n",
     );
     s.push_str("  6) 写 <out>/nbd.json / runsheet.json / nbd.md（含明天真机要怎么跑）；\n");
     s.push_str("     runsheet 按步骤 id 合并：同一个 --out 换 scheme 再跑**不覆盖**别的 scheme\n");
@@ -2026,7 +2026,7 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
         scale.backoff_db.max(scale_base.backoff_db)
     );
 
-    // ---- 5) 声压自检（**写文件之前**，T379 口径）----
+    // ---- 5) 声压自检（**写文件之前**，声压上限口径 口径）----
     let worst_peak = scale.actual_dbfs.max(scale_base.actual_dbfs);
     let spl = spl_gate(worst_peak, p.gain_db);
     outln!(
@@ -2050,7 +2050,7 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
         measured_peak_spl
     );
 
-    // ---- 5b) 信噪比闸门（T381 判据，**写文件之前**）----
+    // ---- 5b) 信噪比闸门（信噪比闸门 判据，**写文件之前**）----
     // 口径与 crates/sound-tool/src/cli.rs 逐字一致：预测声压走 predict_spl（+131.9 dB 链路），
     // 底噪走 dBFS + 112.2 - 0.011。两个常数差 19.7 dB，所以这条判据相对「同一常数折算」
     // 偏乐观；下面同时打印实测链路口径的余量，供现场判断（判据本身不改，必须与 measure 同答案）。
@@ -3467,7 +3467,7 @@ mod tests {
         );
     }
 
-    // ---- 6) 声压闸门的数与 T379 口径一致 ----
+    // ---- 6) 声压闸门的数与 声压上限口径 口径一致 ----
 
     #[test]
     fn spl_gate_matches_t379() {
@@ -3486,11 +3486,11 @@ mod tests {
         assert!(!spl_gate(at_ceiling + 0.01, 0.0).ok);
     }
 
-    // ---- 6b) 信噪比闸门（T381 判据）：−66 必须拒绝、−40 必须放行 ----
+    // ---- 6b) 信噪比闸门（信噪比闸门 判据）：−66 必须拒绝、−40 必须放行 ----
 
     #[test]
     fn snr_gate_matches_t381() {
-        // 底噪 −70.5 dBFS => 41.7 dB SPL（T381 注释里的同一组数）
+        // 底噪 −70.5 dBFS => 41.7 dB SPL（信噪比闸门 注释里的同一组数）
         let noise = noise_floor_spl(DEFAULT_NOISE_FLOOR_DBFS);
         assert!((noise - 41.689).abs() < 1e-3, "底噪折算 {noise}");
         // 2026-12-14 的 −66 事故：−24.5 −66 = −90.5 dBFS => 预测 41.4 dB SPL => SNR −0.3 dB（拒绝）
