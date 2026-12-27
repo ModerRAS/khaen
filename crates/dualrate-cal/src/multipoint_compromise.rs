@@ -403,6 +403,51 @@ pub fn rank_budget_candidates_by_compromise(
     })
 }
 
+/// 由折中排序选出的真实可复用 HF FIR；不是 ABI 可导出或声学合格认证。
+#[derive(Clone, Debug, Serialize)]
+pub struct CompromiseHfFirArtifact {
+    pub candidate_index: usize,
+    pub system_delay_samples: usize,
+    pub hf_taps: usize,
+    pub source: CompromiseSolutionSource,
+    /// 来自实际求解器解的 FIR 系数，不在评价器内重新拟合或合成。
+    pub hf_fir: Vec<Vec<f64>>,
+    pub compromise: MultipointCompromiseReport,
+}
+
+/// 在同一预算搜索的所有真实基线/精化 HF FIR 中，按显式多点折中代价选出并返回系数。
+///
+/// 与旧内部硬门资格无关：即使旧门拒绝，也能为离线研究/后续验证带回实际滤波器。
+/// 不修改搜索、不提升为可导出/生产；全部方案无有限评价时返回 `None`。
+pub fn select_compromise_hf_fir(
+    plants: &PlantSet,
+    search: &SystemBudgetSearchOutcome,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<Option<CompromiseHfFirArtifact>> {
+    let ranking = rank_budget_candidates_by_compromise(plants, search, target, band_hz, emphasis)?;
+    let Some(best) = ranking.best() else {
+        return Ok(None);
+    };
+    let candidate = search
+        .candidates
+        .get(best.candidate_index)
+        .ok_or_else(|| anyhow::anyhow!("折中最佳解引用越界候选 {}", best.candidate_index))?;
+    let hf = match best.source {
+        CompromiseSolutionSource::StandardJointBaseline => &candidate.baseline_solution.hf,
+        CompromiseSolutionSource::RefinedBlocks => &candidate.refined.hf,
+    };
+    Ok(Some(CompromiseHfFirArtifact {
+        candidate_index: best.candidate_index,
+        system_delay_samples: best.system_delay_samples,
+        hf_taps: best.hf_taps,
+        source: best.source,
+        hf_fir: hf.fir.clone(),
+        compromise: best.compromise.clone(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

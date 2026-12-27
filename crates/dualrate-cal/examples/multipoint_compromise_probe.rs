@@ -5,8 +5,8 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    evaluate_positions_band, rank_budget_candidates_by_compromise, CompromiseEmphasis,
-    COMPROMISE_FULL_BAND_HZ,
+    evaluate_positions_band, rank_budget_candidates_by_compromise, select_compromise_hf_fir,
+    CompromiseEmphasis, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::system_budget::SystemHfOptions;
@@ -175,15 +175,29 @@ fn main() -> Result<()> {
         }
     }
     if let Ok(path) = std::env::var("OUT_FIR") {
-        let candidate = search.candidates.first().context("无候选可输出 FIR")?;
+        let chosen = select_compromise_hf_fir(
+            &plants,
+            &search,
+            &target,
+            COMPROMISE_FULL_BAND_HZ,
+            &CompromiseEmphasis {
+                reference: 1.0,
+                other_weighted_average: 1.0,
+                worst_other: 1.0,
+            },
+        )?
+        .context("无候选可输出 FIR")?;
         let fir = json!({
-            "schema": "khaen-multipoint-weighted-fir-research/v1",
-            "note": "synthetic five-seat research FIR only; not exported plan, not acoustic/Dirac/production certification",
+            "schema": "khaen-multipoint-weighted-fir-research/v2",
+            "note": "synthetic five-seat research FIR selected by explicit compromise cost; not exported plan, not acoustic/Dirac/production certification",
             "position_weights": plants.positions.iter().map(|p| p.weight).collect::<Vec<_>>(),
             "log_abs_weight": hf.log_abs_weight,
-            "system_delay_samples": candidate.system_delay_samples,
-            "hf_taps": candidate.hf_taps,
-            "hf_fir": candidate.refined.hf.fir,
+            "candidate_index": chosen.candidate_index,
+            "source": chosen.source,
+            "system_delay_samples": chosen.system_delay_samples,
+            "hf_taps": chosen.hf_taps,
+            "compromise": chosen.compromise,
+            "hf_fir": chosen.hf_fir,
         });
         std::fs::write(&path, serde_json::to_vec_pretty(&fir)?)
             .with_context(|| format!("写入 FIR 研究产物 {path}"))?;
