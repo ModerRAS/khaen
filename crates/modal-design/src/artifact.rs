@@ -1,6 +1,6 @@
-//! [NONRT] 每 path WAV/manifest/version/hash 产物（T54） ——WBS T54 写域。
+//! [NONRT] 每 path WAV/manifest/version/hash 产物（产物契约） ——WBS 产物契约 写域。
 //!
-//! **状态：T54 leaf 实现（WBS T54）。** 本模块把 T51/T52 的完整 G 修正系数
+//! **状态：产物契约 leaf 实现（WBS 产物契约）。** 本模块把 solver/正则化层 的完整 G 修正系数
 //! （g[out][in][tap]，**不含** delta_D baseline；完整 G = delta_D*I + g，与
 //! khaen_core::compile::CompileInput.g 布局一致）冻结成一套**逐路径系数 artifact**：
 //! 每路径一个单声道 WAVE_FORMAT_IEEE_FLOAT（f32，fs = 设计 fs，长度 = taps，
@@ -8,17 +8,17 @@
 //!
 //! # 输入（只读 consumer；本模块不改上游语义）
 //!
-//! - T50 TargetMatrix：fs / layout / 显式 participants（dense->DAC）/ D0 / target delay /
+//! - 目标校验层 TargetMatrix：fs / layout / 显式 participants（dense->DAC）/ D0 / target delay /
 //!   decay 目标 / tone+curve 单次应用证明 / height scope / output scope / target hash 链；
-//! - T50 FrozenPostBaseline（P）：P 基线 hash / 每 role P_post 元数据（delay/polarity/gain/
+//! - 目标校验层 FrozenPostBaseline（P）：P 基线 hash / 每 role P_post 元数据（delay/polarity/gain/
 //!   band_limit/artificial delay/modal PEQ 存在性）——**P 只按 hash 绑定，不在此重做 P 阶段**；
-//! - T51 SolveOutcome 或 T52 RegularizeOutcome：完整 G + 因果 FIR 系数（f64/f32/hash）；
-//! - T57 已解析的 overlay 绑定（role->物理输出槽位 + overlay 源字节 sha256）：本 crate 不依赖
-//!   compat（依赖方向），T66/T57 适配器把解析结果转成 OverlayDacBinding 传入；
-//! - T53 HoldoutReport（可选）：设计侧预测/隔离/T20 证据；本模块只做**绑定一致性**检查并原样
+//! - solver SolveOutcome 或 正则化层 RegularizeOutcome：完整 G + 因果 FIR 系数（f64/f32/hash）；
+//! - 布局层 已解析的 overlay 绑定（role->物理输出槽位 + overlay 源字节 sha256）：本 crate 不依赖
+//!   compat（依赖方向），应用层/布局层 适配器把解析结果转成 OverlayDacBinding 传入；
+//! - holdout判定层 HoldoutReport（可选）：设计侧预测/隔离/T20 证据；本模块只做**绑定一致性**检查并原样
 //!   记录 verdict（**绝不**把 predicted 当实测）；
 //! - ArtifactProvenance：profile/P 文档 hash、measurement session hash、calibration IR hash、
-//!   tuning inputs hash（可选 host graph hash，编译期由 T66 回填）。
+//!   tuning inputs hash（可选 host graph hash，编译期由 应用层 回填）。
 //!
 //! # 产物（deterministic；同输入同输出逐字节一致）
 //!
@@ -39,27 +39,27 @@
 //! - created_unix（可选）只是 manifest 元数据，**不参与 artifact hash / 系数哈希**；不传时
 //!   manifest 逐字节确定。
 //!
-//! # INCOMPLETE / FAIL（WBS T54：真实数据缺失=INCOMPLETE）
+//! # INCOMPLETE / FAIL（WBS 产物契约：真实数据缺失=INCOMPLETE）
 //!
 //! manifest status 三态（优先级 FAIL > INCOMPLETE > READY）：
-//! - FAIL：target 明确不可行（TargetStatus::Infeasible）/ T53 PREDICTED_FAIL；
-//! - INCOMPLETE：无可用解、解不可交付、P 基线缺失、T53 holdout 报告缺失/INCOMPLETE/NOT_RUN、
+//! - FAIL：target 明确不可行（TargetStatus::Infeasible）/ holdout判定层 PREDICTED_FAIL；
+//! - INCOMPLETE：无可用解、解不可交付、P 基线缺失、holdout判定层 holdout 报告缺失/INCOMPLETE/NOT_RUN、
 //!   target 覆盖不足/部分可行、measurement/calibration provenance 缺失、tuning inputs 缺失；
 //! - READY：设计侧证据自洽（仍 **不是** applied/measured；必须 post-apply 复测）。
 //!
-//! READY 只表示"可送 T66 编译/热切换候选"，不表示 P1 校准完成；本文件不测量、不应用、
+//! READY 只表示"可送 应用层 编译/热切换候选"，不表示 P1 校准完成；本文件不测量、不应用、
 //! 不编译、不打开设备、不读时钟/环境变量。真实房间/UMIK/MOTU/ALSA、真实 5x5 系数、
-//! 应用后复测、独立 holdout、RT/xrun 均为 **NOT_RUN**（见 evidence/T54/MANIFEST.md）。
+//! 应用后复测、独立 holdout、RT/xrun 均为 **NOT_RUN**（见 evidence/产物契约/MANIFEST.md）。
 //!
-//! # stale（WBS §5 / T04 §7.4 / compat-matrix Y24）
+//! # stale（§5 / 规范文档 §7.4 / compat-matrix Y24）
 //!
 //! ArtifactBundle::stale_reasons 对当前设计/运行上下文（ArtifactCurrent）逐项比较
 //! fs/layout/participants/role_hash/overlay source/P 基线/profile/target/solution/prior/taps/D/
 //! holdout report hash；任一变化即该 artifact 失效（必须重设计，禁止复用旧系数）。
 //!
-//! # 与 T13 IR 草案的关系
+//! # 与 校准IR草案 IR 草案的关系
 //!
-//! 语义对齐 T13 的 khaen-cal-ir-draft/v1（version/hash/role/fs/taps/P/phase/D/stale）与
+//! 语义对齐 校准IR草案 的 khaen-cal-ir-draft/v1（version/hash/role/fs/taps/P/phase/D/stale）与
 //! compat-matrix Y16/Y24：artifact 带 hash/version/role/stale；G 只 modal residual（curve 只在
 //! target/P 侧绑一次，本模块不二次乘）；P 侧 detail 由 P 基线 hash 绑定而不复制/改写。
 
@@ -83,7 +83,7 @@ use crate::validate::HoldoutReport;
 // 契约常量（schema/版本/hash 算法/文件名/诚实 claim）
 // ===========================================================================
 
-/// artifact manifest schema（T54 冻结；T59/T66 消费）。
+/// artifact manifest schema（产物契约 冻结；已发布产物验证/应用层 消费）。
 pub const ARTIFACT_SCHEMA: &str = "khaen-modal-artifact/v1";
 /// artifact 整数版本（语义变更必须升版）。
 pub const ARTIFACT_VERSION: u32 = 1;
@@ -97,7 +97,7 @@ pub const ARTIFACT_MANIFEST_FILE: &str = "manifest.json";
 pub const ARTIFACT_COEFF_DIR: &str = "coeff";
 /// 系数 WAV 文件名前缀（p_<in_role>__<out_role>.wav）。
 pub const ARTIFACT_PATH_FILE_PREFIX: &str = "p_";
-/// 系数 WAV 格式字面值（T04 §2.1：单声道 IEEE float32，长度=taps，不归一化）。
+/// 系数 WAV 格式字面值（规范文档 §2.1：单声道 IEEE float32，长度=taps，不归一化）。
 pub const ARTIFACT_WAV_FORMAT: &str = "wav_f32_mono";
 /// WAV 采样位宽（f32）。
 pub const ARTIFACT_WAV_BITS: u16 = 32;
@@ -105,14 +105,14 @@ pub const ARTIFACT_WAV_BITS: u16 = 32;
 pub const ARTIFACT_WAV_HEADER_BYTES: u32 = 44;
 /// G 支撑/路径数量的硬上限（M<=8 -> 64 paths）。
 pub const ARTIFACT_MAX_PATHS: usize = MAX_LOW_BAND_PARTICIPANTS * MAX_LOW_BAND_PARTICIPANTS;
-/// T54 只接受 T51 的 G 设计支撑上限（TAPS_NORMAL_MAX=4096）；>4096 属 T56 扩展准入。
+/// 产物契约 只接受 solver 的 G 设计支撑上限（TAPS_NORMAL_MAX=4096）；>4096 属 扩展资源准入 扩展准入。
 pub const ARTIFACT_MAX_TAPS: u32 = TAPS_NORMAL_MAX;
 /// manifest 内 per-path 设计频带（模态校正带；不是运行期滤波）。
 pub const ARTIFACT_PATH_BAND_HZ: (f64, f64) = MODAL_CORRECTION_BAND_HZ;
 /// 诚实 claim（逐字写入 manifest；不得改写为实测改善）。
 pub const ARTIFACT_CLAIM: &str = "design-side per-path coefficient artifact only; not applied, not compiled, not measured, no runtime validation; evidence gaps are recorded as INCOMPLETE/FAIL; 3 dB / 15% remain pre-declared engineering gates; real post-apply remeasurement and independent holdout are mandatory and NOT provided by this artifact";
 
-/// status：设计侧证据自洽，可送 T66 编译（**不是** applied/measured）。
+/// status：设计侧证据自洽，可送 应用层 编译（**不是** applied/measured）。
 pub const STATUS_READY: &str = "READY";
 /// status：证据缺失/无效（不能签字；仍保留已产出的系数用于审计）。
 pub const STATUS_INCOMPLETE: &str = "INCOMPLETE";
@@ -122,7 +122,7 @@ pub const STATUS_FAIL: &str = "FAIL";
 // status 码（稳定；manifest/evidence 使用；顺序即记录顺序）
 /// FAIL：target 明确不可行（不得放宽帽伪装）。
 pub const F_TARGET_INFEASIBLE: &str = "F_TARGET_INFEASIBLE";
-/// FAIL：T53 holdout 预测门明确失败。
+/// FAIL：holdout判定层 holdout 预测门明确失败。
 pub const F_HOLDOUT_PREDICTED_FAIL: &str = "F_HOLDOUT_PREDICTED_FAIL";
 /// INCOMPLETE：上游没有可用解。
 pub const R_SOLUTION_MISSING: &str = "R_SOLUTION_MISSING";
@@ -130,11 +130,11 @@ pub const R_SOLUTION_MISSING: &str = "R_SOLUTION_MISSING";
 pub const R_SOLUTION_NOT_DELIVERABLE: &str = "R_SOLUTION_NOT_DELIVERABLE";
 /// INCOMPLETE：未提供冻结 P 基线（P detail 不可记录）。
 pub const R_POST_BASELINE_MISSING: &str = "R_POST_BASELINE_MISSING";
-/// INCOMPLETE：未提供 T53 holdout 报告。
+/// INCOMPLETE：未提供 holdout判定层 holdout 报告。
 pub const R_HOLDOUT_MISSING: &str = "R_HOLDOUT_MISSING";
-/// INCOMPLETE：T53 holdout 证据不足/无效。
+/// INCOMPLETE：holdout判定层 holdout 证据不足/无效。
 pub const R_HOLDOUT_INCOMPLETE: &str = "R_HOLDOUT_INCOMPLETE";
-/// INCOMPLETE：T53 holdout 未执行。
+/// INCOMPLETE：holdout判定层 holdout 未执行。
 pub const R_HOLDOUT_NOT_RUN: &str = "R_HOLDOUT_NOT_RUN";
 /// INCOMPLETE：target 覆盖/输入不足。
 pub const R_TARGET_INCOMPLETE: &str = "R_TARGET_INCOMPLETE";
@@ -167,7 +167,7 @@ pub enum ArtifactErrorKind {
     Schema,
     /// tool name/version 非法。
     Tool,
-    /// fs 不受支持（只接受 T50 设计 fs）。
+    /// fs 不受支持（只接受 目标校验层 设计 fs）。
     Fs,
     /// layout/身份非法。
     Layout,
@@ -287,7 +287,7 @@ fn err(
 }
 
 // ===========================================================================
-// WAV f32 mono 编解码（T04 §2.1：IEEE float32、mono、fs、长度=taps、不归一化）
+// WAV f32 mono 编解码（规范文档 §2.1：IEEE float32、mono、fs、长度=taps、不归一化）
 // ===========================================================================
 
 /// 解码后的单声道 f32 WAV。
@@ -364,7 +364,7 @@ pub fn encode_wav_f32_mono(sample_rate_hz: u32, samples: &[f32]) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// 严格解码单声道 f32 WAV（只接受 T04 §2.1 规范格式；任何偏差=错误，不尽力解析）。
+/// 严格解码单声道 f32 WAV（只接受 规范文档 §2.1 规范格式；任何偏差=错误，不尽力解析）。
 pub fn decode_wav_f32_mono(bytes: &[u8]) -> Result<WavF32Mono, ArtifactError> {
     if bytes.len() < ARTIFACT_WAV_HEADER_BYTES as usize {
         return Err(err(
@@ -490,7 +490,7 @@ pub fn decode_wav_f32_mono(bytes: &[u8]) -> Result<WavF32Mono, ArtifactError> {
 }
 
 // ===========================================================================
-// overlay 绑定（T57 解析结果的适配输入；本 crate 不依赖 compat）
+// overlay 绑定（布局层 解析结果的适配输入；本 crate 不依赖 compat）
 // ===========================================================================
 
 /// overlay 中一个 role 的物理输出槽位（首槽位 = 该 role 的 DAC index）。
@@ -747,15 +747,15 @@ impl ArtifactTool {
 /// 证据链 provenance（P/profile/measurement/calibration/tuning/host graph hash）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactProvenance {
-    /// profile/P 文档 hash（T57/channelmap profile；变化必须重算）。
+    /// profile/P 文档 hash（布局层/channelmap profile；变化必须重算）。
     pub profile_sha256: String,
-    /// T48/T49 measurement session hash（真实 raw 证据；缺失=INCOMPLETE）。
+    /// ingest输入/时间轴重建 measurement session hash（真实 raw 证据；缺失=INCOMPLETE）。
     pub measurement_sha256: Option<String>,
-    /// T13 calibration IR / 校准源 hash（缺失=INCOMPLETE）。
+    /// 校准IR草案 calibration IR / 校准源 hash（缺失=INCOMPLETE）。
     pub calibration_sha256: Option<String>,
-    /// tuning inputs hash（T53 声明；缺失=INCOMPLETE）。
+    /// tuning inputs hash（holdout判定层 声明；缺失=INCOMPLETE）。
     pub tuning_inputs_sha256: Option<String>,
-    /// 编译/图版本 hash（T66 在 compile 后回填；设计期为 None）。
+    /// 编译/图版本 hash（应用层 在 compile 后回填；设计期为 None）。
     pub host_graph_sha256: Option<String>,
 }
 
@@ -781,7 +781,7 @@ impl ArtifactProvenance {
         self
     }
 
-    /// 带 host graph hash（T66 编译后回填）。
+    /// 带 host graph hash（应用层 编译后回填）。
     pub fn with_host_graph(mut self, host_graph_sha256: impl Into<String>) -> Self {
         self.host_graph_sha256 = Some(host_graph_sha256.into());
         self
@@ -819,7 +819,7 @@ impl ArtifactProvenance {
 }
 
 // ===========================================================================
-// 公开产物结构（manifest 字段的强类型镜像；测试/T66/T59 直接消费）
+// 公开产物结构（manifest 字段的强类型镜像；测试/应用层/产物验证直接消费）
 // ===========================================================================
 
 /// artifact 状态（优先级 FAIL > INCOMPLETE > READY）。
@@ -896,7 +896,7 @@ pub struct ArtifactScope {
     pub participants: Vec<ArtifactParticipant>,
     /// dense -> DAC。
     pub dense_to_dac: Vec<u32>,
-    /// participants 绑定 hash（T50 canonical hash）。
+    /// participants 绑定 hash（目标校验层 canonical hash）。
     pub participants_binding_hash: String,
     /// 是否 stereo strict 受限 profile。
     pub stereo_strict: bool,
@@ -934,7 +934,7 @@ pub struct ArtifactPostRole {
 pub struct ArtifactPost {
     /// 是否提供冻结 P 基线（缺失 -> INCOMPLETE）。
     pub present: bool,
-    /// T50/P 基线 hash（= target.baseline_hash()）。
+    /// 目标校验层/P 基线 hash（= target.baseline_hash()）。
     pub baseline_hash: String,
     /// profile/P 文档 hash（provenance）。
     pub profile_sha256: String,
@@ -974,7 +974,7 @@ pub struct ArtifactDecay {
     pub ratio: f64,
     /// 目标下降百分比（声明）。
     pub reduction_percent: f64,
-    /// 是否满足 T6 T20 >=15% 目标口径（实测仍须 T53/T68）。
+    /// 是否满足 集成层 T20 >=15% 目标口径（实测仍须 holdout判定层/独立验证层）。
     pub meets_t20_gate: bool,
     /// 频带。
     pub bands: Vec<ArtifactDecayBand>,
@@ -1061,7 +1061,7 @@ pub struct ArtifactOutputScopeEntry {
     pub band_limit: &'static str,
 }
 
-/// T50 target 诊断（只报告，不冒充改善）。
+/// 目标校验层 target 诊断（只报告，不冒充改善）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactTargetDiagnostics {
     /// design position 数。
@@ -1093,7 +1093,7 @@ pub struct ArtifactDesign {
     pub grid_points: usize,
     /// 拟合带。
     pub fit_band_hz: (f64, f64),
-    /// 改善带（T6 63-250）。
+    /// 改善带（集成层 63-250）。
     pub improvement_band_hz: (f64, f64),
     /// 模态校正带（per-path 设计声明）。
     pub modal_band_hz: (f64, f64),
@@ -1117,7 +1117,7 @@ pub struct ArtifactDesign {
     pub target_warnings: Vec<&'static str>,
 }
 
-/// T52 selection 摘要（solve 变体为 None）。
+/// 正则化层 selection 摘要（solve 变体为 None）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactSelection {
     /// 选择方法。
@@ -1140,7 +1140,7 @@ pub struct ArtifactSelection {
     pub headroom_fallback_attempts: usize,
 }
 
-/// T52 headroom 摘要（PR-3；solve 变体为 None）。
+/// 正则化层 headroom 摘要（PR-3；solve 变体为 None）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactHeadroom {
     /// 是否全部通过。
@@ -1206,14 +1206,14 @@ pub struct ArtifactSolutionInfo {
     pub warning_codes: Vec<&'static str>,
 }
 
-/// T53 holdout 报告摘要（原样记录 verdict；不替代实测）。
+/// holdout判定层 holdout 报告摘要（原样记录 verdict；不替代实测）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactHoldout {
     /// 是否提供报告。
     pub present: bool,
     /// schema。
     pub schema: &'static str,
-    /// 报告内容 hash（T53 report_hash）。
+    /// 报告内容 hash（holdout判定层 report_hash）。
     pub report_hash: String,
     /// verdict。
     pub verdict: &'static str,
@@ -1239,7 +1239,7 @@ pub struct ArtifactHoldout {
     pub baseline_hash: String,
     /// design plant hash（须与 target 一致）。
     pub design_plant_hash: String,
-    /// T53 的 ModalMatrix 结构提示 hash（solution_hash_hint；**不是** T51/T52 官方
+    /// holdout判定层 的 ModalMatrix 结构提示 hash（solution_hash_hint；**不是** solver/正则化层 官方
     /// solve/regularize 解 hash，故不与 artifact solution.hash 强绑定）。
     pub solution_hash: Option<String>,
     /// holdout labels。
@@ -1295,7 +1295,7 @@ pub struct ArtifactPath {
     pub peak_abs: f64,
 }
 
-/// 精度/量化复算（fs 精度口径；WBS T54）。
+/// 精度/量化复算（fs 精度口径；WBS 产物契约）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactQuantization {
     /// WAV 采样格式字面值。
@@ -1312,7 +1312,7 @@ pub struct ArtifactQuantization {
     pub wav_aggregate_sha256: String,
 }
 
-/// 诚实字段（与 T51/T52/T53 同口径；恒不冒充 applied/measured）。
+/// 诚实字段（与 solver/正则化层/holdout判定层 同口径；恒不冒充 applied/measured）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactHonesty {
     /// 是否应用（恒 false）。
@@ -1333,14 +1333,14 @@ pub struct ArtifactHonesty {
     pub claims: &'static str,
 }
 
-/// manifest 身份/hash 链（T50/T51/T52/T53/provenance）。
+/// manifest 身份/hash 链（目标校验层/solver/正则化层/holdout判定层/provenance）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactIdentity {
     /// target schema。
     pub target_schema: &'static str,
     /// target id。
     pub target_id: String,
-    /// target 状态（T50 可行性口径，不是实测）。
+    /// target 状态（目标校验层 可行性口径，不是实测）。
     pub target_status: &'static str,
     /// target sha256。
     pub target_sha256: String,
@@ -1348,7 +1348,7 @@ pub struct ArtifactIdentity {
     pub baseline_hash: String,
     /// design-only H_eff plant hash（target 身份）。
     pub design_plant_hash: String,
-    /// design plant 实算 hash（T53 identity.design_plant_hash_observed；提供时强绑定）。
+    /// design plant 实算 hash（holdout判定层 identity.design_plant_hash_observed；提供时强绑定）。
     pub design_plant_hash_observed: Option<String>,
     /// H_eff plant hash（含 holdout；provenance）。
     pub plant_hash: String,
@@ -1356,7 +1356,7 @@ pub struct ArtifactIdentity {
     pub solution_hash: Option<String>,
     /// 解变体（solve/regularized）。
     pub solution_kind: &'static str,
-    /// T53 报告 hash（存在时）。
+    /// holdout判定层 报告 hash（存在时）。
     pub holdout_report_hash: Option<String>,
     /// profile/P 文档 hash。
     pub profile_sha256: String,
@@ -1366,7 +1366,7 @@ pub struct ArtifactIdentity {
     pub calibration_sha256: Option<String>,
     /// tuning inputs hash。
     pub tuning_inputs_sha256: Option<String>,
-    /// host graph hash（T66 编译后回填）。
+    /// host graph hash（应用层 编译后回填）。
     pub host_graph_sha256: Option<String>,
 }
 
@@ -1397,7 +1397,7 @@ pub struct ArtifactBundle {
     pub design: ArtifactDesign,
     /// 解摘要。
     pub solution: ArtifactSolutionInfo,
-    /// T53 摘要。
+    /// holdout判定层 摘要。
     pub holdout: ArtifactHoldout,
     /// per-path 记录。
     pub paths: Vec<ArtifactPath>,
@@ -1415,12 +1415,12 @@ pub struct ArtifactBundle {
     pub files: Vec<ArtifactFile>,
 }
 
-/// 上游解变体（T51 solve 或 T52 regularize；两者系数布局一致）。
+/// 上游解变体（solver solve 或 正则化层 regularize；两者系数布局一致）。
 #[derive(Clone, Copy, Debug)]
 pub enum ArtifactSolution<'a> {
-    /// T51 纯 solve 产物。
+    /// solver 纯 solve 产物。
     Solve(&'a SolveOutcome),
-    /// T52 正则化产物（生产路径）。
+    /// 正则化层 正则化产物（生产路径）。
     Regularized(&'a RegularizeOutcome),
 }
 
@@ -1560,7 +1560,7 @@ impl<'a> ArtifactSolution<'a> {
     }
 }
 
-/// 解视图（统一 T51/T52 的字段布局）。
+/// 解视图（统一 solver/正则化层 的字段布局）。
 #[derive(Clone, Copy)]
 struct SolutionView<'a> {
     modal: &'a ModalMatrix,
@@ -1573,7 +1573,7 @@ struct SolutionView<'a> {
     kind: &'static str,
 }
 
-/// report 摘要（统一 T51/T52 report 语义）。
+/// report 摘要（统一 solver/正则化层 report 语义）。
 #[derive(Clone)]
 struct DesignReport {
     kind: &'static str,
@@ -1602,17 +1602,17 @@ struct DesignReport {
 
 /// artifact 构建输入（全部只读借用；不做 I/O）。
 pub struct ArtifactInput<'a> {
-    /// T50 target。
+    /// 目标校验层 target。
     pub target: &'a TargetMatrix,
-    /// T50 冻结 P 基线（P detail；缺失 -> INCOMPLETE）。
+    /// 目标校验层 冻结 P 基线（P detail；缺失 -> INCOMPLETE）。
     pub post: Option<&'a FrozenPostBaseline>,
-    /// T51/T52 解。
+    /// solver/正则化层 解。
     pub solution: ArtifactSolution<'a>,
-    /// T53 holdout 报告（缺失 -> INCOMPLETE）。
+    /// holdout判定层 holdout 报告（缺失 -> INCOMPLETE）。
     pub holdout: Option<&'a HoldoutReport>,
-    /// design plant 实算 hash（可选；提供时强绑定 T53 identity.design_plant_hash_observed）。
+    /// design plant 实算 hash（可选；提供时强绑定 holdout判定层 identity.design_plant_hash_observed）。
     pub design_plant_hash: Option<&'a str>,
-    /// T57 overlay 绑定。
+    /// 布局层 overlay 绑定。
     pub overlay: &'a OverlayDacBinding,
     /// 证据链 provenance。
     pub provenance: ArtifactProvenance,
@@ -1650,13 +1650,13 @@ impl<'a> ArtifactInput<'a> {
         self
     }
 
-    /// 带 T53 报告。
+    /// 带 holdout判定层 报告。
     pub fn with_holdout(mut self, report: &'a HoldoutReport) -> Self {
         self.holdout = Some(report);
         self
     }
 
-    /// 带 design plant 实算 hash（强绑定 T53 observed hash）。
+    /// 带 design plant 实算 hash（强绑定 holdout判定层 observed hash）。
     pub fn with_design_plant_hash(mut self, design_plant_hash: &'a str) -> Self {
         self.design_plant_hash = Some(design_plant_hash);
         self
@@ -1904,7 +1904,7 @@ fn validate_report_binding(
             ArtifactErrorKind::Taps,
             "solution.taps",
             format!(
-                "taps {} outside 1..={} (G design support cap; >4096 is T56 extended admission)",
+                "taps {} outside 1..={} (G design support cap; >4096 is 扩展资源准入 extended admission)",
                 report.taps, ARTIFACT_MAX_TAPS
             ),
         ));
@@ -1924,7 +1924,7 @@ fn validate_report_binding(
             ArtifactErrorKind::Delay,
             "solution.delay_samples",
             format!(
-                "G baseline D={} != target.target_delay_samples()={} (T51/T52 requires alignment)",
+                "G baseline D={} != target.target_delay_samples()={} (solver/正则化层 requires alignment)",
                 report.delay_samples,
                 target.target_delay_samples()
             ),
@@ -2635,7 +2635,7 @@ fn build_design(
         return Err(err(
             ArtifactErrorKind::Target,
             "target.curve.applications",
-            format!("curve applied {curve_applications} times; curve must not double-apply (T13)"),
+            format!("curve applied {curve_applications} times; curve must not double-apply (校准IR草案)"),
         ));
     }
     Ok(ArtifactDesign {
@@ -2812,21 +2812,21 @@ fn build_holdout(
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.identity.target_sha256",
-            "T53 report was computed for a different target (hash mismatch)",
+            "holdout判定层 report was computed for a different target (hash mismatch)",
         ));
     }
     if identity.baseline_hash != target.baseline_hash() {
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.identity.baseline_hash",
-            "T53 report baseline hash differs from the frozen P baseline",
+            "holdout判定层 report baseline hash differs from the frozen P baseline",
         ));
     }
     if identity.design_plant_hash != target.plant_hash() {
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.identity.design_plant_hash",
-            "T53 report design plant provenance hash differs from target.plant_hash()",
+            "holdout判定层 report design plant provenance hash differs from target.plant_hash()",
         ));
     }
     if let Some(observed) = design_plant_hash_observed {
@@ -2834,7 +2834,7 @@ fn build_holdout(
             return Err(err(
                 ArtifactErrorKind::Holdout,
                 "holdout.identity.design_plant_hash_observed",
-                "T53 report observed design plant hash differs from the supplied design plant hash",
+                "holdout判定层 report observed design plant hash differs from the supplied design plant hash",
             ));
         }
     }
@@ -2842,7 +2842,11 @@ fn build_holdout(
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.identity.m",
-            format!("T53 report M={} != target M={}", identity.m, target.m()),
+            format!(
+                "holdout判定层 report M={} != target M={}",
+                identity.m,
+                target.m()
+            ),
         ));
     }
     let expected_roles: Vec<String> = target
@@ -2855,56 +2859,56 @@ fn build_holdout(
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.identity.participants",
-            "T53 report participants differ from target participants",
+            "holdout判定层 report participants differ from target participants",
         ));
     }
     if identity.sample_rate_hz != target.sample_rate_hz() {
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.identity.sample_rate_hz",
-            "T53 report fs differs from target fs",
+            "holdout判定层 report fs differs from target fs",
         ));
     }
     if identity.layout_id != target.layout_id() {
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.identity.layout_id",
-            "T53 report layout differs from target layout",
+            "holdout判定层 report layout differs from target layout",
         ));
     }
     if report.applied || report.measured {
         return Err(err(
             ArtifactErrorKind::Status,
             "holdout.applied",
-            "T53 report claims applied/measured; predicted-only contract violated",
+            "holdout判定层 report claims applied/measured; predicted-only contract violated",
         ));
     }
     if report.post_apply_measurement != "not_run" {
         return Err(err(
             ArtifactErrorKind::Status,
             "holdout.post_apply_measurement",
-            "T53 post_apply_measurement must be not_run",
+            "holdout判定层 post_apply_measurement must be not_run",
         ));
     }
     if report.holdout_used_for_tuning {
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.holdout_used_for_tuning",
-            "T53 report claims holdout used for tuning; artifact must never reuse holdout for tuning",
+            "holdout判定层 report claims holdout used for tuning; artifact must never reuse holdout for tuning",
         ));
     }
     if report.can_substitute_real_remeasurement {
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.can_substitute_real_remeasurement",
-            "T53 report must not substitute real remeasurement",
+            "holdout判定层 report must not substitute real remeasurement",
         ));
     }
     if !report.requires_post_apply_remeasurement {
         return Err(err(
             ArtifactErrorKind::Holdout,
             "holdout.requires_post_apply_remeasurement",
-            "T53 report must require post-apply remeasurement",
+            "holdout判定层 report must require post-apply remeasurement",
         ));
     }
     Ok(ArtifactHoldout {
@@ -3081,7 +3085,7 @@ fn build_paths(
 }
 
 // ===========================================================================
-// stale 上下文（当前设计/运行绑定；WBS §5 / T04 §7.4）
+// stale 上下文（当前设计/运行绑定；WBS §5 / 规范文档 §7.4）
 // ===========================================================================
 
 /// 当前设计/运行上下文（与 artifact 记录逐项比较判 stale）。
@@ -3111,7 +3115,7 @@ pub struct ArtifactCurrent {
     pub taps: u32,
     /// D。
     pub delay_samples: u32,
-    /// T53 report hash（存在时）。
+    /// holdout判定层 report hash（存在时）。
     pub holdout_report_hash: Option<String>,
 }
 
@@ -3177,7 +3181,7 @@ pub enum ArtifactStaleReason {
     Taps,
     /// D 变化。
     Delay,
-    /// T53 holdout 报告变化。
+    /// holdout判定层 holdout 报告变化。
     Holdout,
 }
 
@@ -4486,7 +4490,7 @@ impl ArtifactBundle {
 
     /// 写入目录（manifest + coeff WAV；返回实际路径）。
     ///
-    /// 生命周期（只增不改/current 选择/原子切换）归 T60/T66；本函数只做确定性落盘并回读校验。
+    /// 生命周期（只增不改/current 选择/原子切换）归 生命周期/应用层；本函数只做确定性落盘并回读校验。
     pub fn write_to_dir(
         &self,
         dir: impl AsRef<Path>,
@@ -4821,7 +4825,7 @@ fn json_pair(value: (f64, f64)) -> String {
     format!("[{},{}]", json_num(value.0), json_num(value.1))
 }
 
-/// 静态守卫文本（required 语义探针；evidence/T54 用）。
+/// 静态守卫文本（required 语义探针；evidence/产物契约 用）。
 pub fn artifact_source_text_for_guards() -> &'static str {
     "build_artifact;encode_wav_f32_mono;decode_wav_f32_mono;to_manifest_json;role_hash;stale_reasons;INCOMPLETE;PREDICTED_FAIL;holdout_used_for_tuning;wav_f32_mono;participants;stereo_mask;overlay"
 }
