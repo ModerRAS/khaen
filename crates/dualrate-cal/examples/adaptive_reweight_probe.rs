@@ -1,10 +1,11 @@
-//! 五座位合成研究：把逐座位偏差反馈到下一轮训练权重并实际重算 FIR（非生产/非实测）。
+//! 五座位合成研究：把逐座位频率偏差或实测声学前响应风险反馈到下一轮训练权重并实际重算 FIR（非生产/非实测）。
 use anyhow::Result;
 use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     audit_compromise_hf_fir_acoustically, plants_with_position_weights,
+    solve_acoustically_guided_reweighted_compromise_hf_fir,
     solve_adaptively_reweighted_compromise_hf_fir, CompromiseEmphasis, RobustSeatReweightOptions,
     BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
@@ -58,22 +59,41 @@ fn main() -> Result<()> {
         max_rounds,
         focus_per_db,
     };
-    let started = std::time::Instant::now();
-    let result = solve_adaptively_reweighted_compromise_hf_fir(
-        &cfg,
-        &xover,
-        &target,
-        &plants,
-        &weights,
-        &joint,
-        &hf,
-        &budget,
-        None,
-        COMPROMISE_FULL_BAND_HZ,
-        &emphasis,
-        &options,
-    )?;
+    let guidance = std::env::var("ROBUST_GUIDANCE").unwrap_or_else(|_| "frequency".into());
     let audit_options = AcousticReferenceCheckOptions::for_config(&cfg);
+    let started = std::time::Instant::now();
+    let result = match guidance.as_str() {
+        "frequency" => solve_adaptively_reweighted_compromise_hf_fir(
+            &cfg,
+            &xover,
+            &target,
+            &plants,
+            &weights,
+            &joint,
+            &hf,
+            &budget,
+            None,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+            &options,
+        )?,
+        "acoustic" => solve_acoustically_guided_reweighted_compromise_hf_fir(
+            &cfg,
+            &xover,
+            &target,
+            &plants,
+            &weights,
+            &joint,
+            &hf,
+            &budget,
+            None,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+            &options,
+            &audit_options,
+        )?,
+        other => anyhow::bail!("ROBUST_GUIDANCE={other} 不支持；仅 frequency 或 acoustic"),
+    };
     let acoustic_audit = audit_compromise_hf_fir_acoustically(
         &cfg,
         &xover,
@@ -84,6 +104,7 @@ fn main() -> Result<()> {
     let path = std::env::var("OUT_ROBUST").unwrap_or_else(|_| "adaptive-reweight.json".into());
     let summary = json!({
         "schema": "khaen.adaptive-seat-reweight.v1",
+        "guidance": guidance,
         "elapsed_seconds": started.elapsed().as_secs_f64(),
         "note": "合成五座位研究，非实测、非生产默认、非Dirac或声学合格认证",
         "acoustic_audit": acoustic_audit,
@@ -96,6 +117,19 @@ fn main() -> Result<()> {
             round.round, round.training_position_weights, c.weighted_cost_db, c.reference_error_db,
             c.other_weighted_average_error_db, c.worst_other_error_db, c.worst_other_position,
             round.candidate_index, round.source);
+        if let Some(audit) = &round.acoustic_audit {
+            println!(
+                "round_audit={} worst_pre_peak_db={:.6}@{:?} worst_pre_energy_db={:.6}@{:?} energy_margin_db={:.6} peak_margin_db={:.6} all_within_internal_limits={}",
+                round.round,
+                audit.worst_pre_peak_db,
+                audit.worst_pre_peak_positions,
+                audit.worst_pre_energy_db,
+                audit.worst_pre_energy_positions,
+                audit.energy_margin_db,
+                audit.peak_margin_db,
+                audit.all_positions_within_internal_limits
+            );
+        }
     }
     println!(
         "selected_round={} selected_candidate={} elapsed_s={:.3} out={}",

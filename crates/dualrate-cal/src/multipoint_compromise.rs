@@ -189,7 +189,8 @@ impl CompromiseEmphasis {
 pub struct RobustSeatReweightOptions {
     /// 包含基线候选在内的总训练轮数；每轮都用当轮有效权重实际重新求解。
     pub max_rounds: usize,
-    /// 非参考位相对其他非参考位加权平均偏差的增权斜率（每 dB；0=不重加权）。
+    /// 反馈信号相对其他非参考位加权平均值的增权斜率（每 dB；0=不重加权）。
+    /// 频率误差接口以幅度偏差 dB 为信号；声学引导接口以相对内部参考线的风险 dB 为信号。
     pub focus_per_db: f64,
 }
 
@@ -214,6 +215,8 @@ pub struct RobustCompromiseRound {
     pub hf_taps: usize,
     pub source: CompromiseSolutionSource,
     pub compromise: MultipointCompromiseReport,
+    /// 仅声学风险引导接口填写；频率误差接口为 None。
+    pub acoustic_audit: Option<AcousticCompromiseAudit>,
 }
 
 /// 逐轮实际重求解后的完整审计结果；最优轮按固定基线折中代价选择，不把训练权重偷换成评价权重。
@@ -225,18 +228,18 @@ pub struct RobustSeatCompromise {
     pub artifact: CompromiseHfFirArtifact,
 }
 
-/// 在不改变参考位权重和非参考位总权重的条件下，把训练注意力从偏差较小的非参考位
-/// 重分配给偏差较大的非参考位（围绕非参考位加权平均作线性倾斜并归一化）。
+/// 在不改变参考位权重和非参考位总权重的条件下，把训练注意力从信号较小的非参考位
+/// 重分配给信号较大的非参考位（围绕非参考位加权平均作线性倾斜并归一化）。
 /// 这样皇帝位主锚的场内占比不被整体推高或降低，所有非参考位仍保留正权重且不超过锚权重。
-fn reweight_from_position_errors(
+fn redistribute_other_weights_from_signal(
     base_weights: &[f64],
     reference_position: usize,
-    errors_db: &[f64],
+    signals: &[f64],
     focus_per_db: f64,
 ) -> Result<(Vec<f64>, bool)> {
     ensure!(
-        base_weights.len() >= 2 && base_weights.len() == errors_db.len(),
-        "稳健重加权需要至少两个座位且权重/误差数量一致"
+        base_weights.len() >= 2 && base_weights.len() == signals.len(),
+        "稳健重加权需要至少两个座位且权重/反馈信号数量一致"
     );
     ensure!(reference_position < base_weights.len(), "参考位索引越界");
     ensure!(
@@ -250,8 +253,8 @@ fn reweight_from_position_errors(
         "基础非参考位权重不得高于参考位"
     );
     ensure!(
-        errors_db.iter().all(|e| e.is_finite() && *e >= 0.0),
-        "逐座位幅度误差必须有限且非负"
+        signals.iter().all(|e| e.is_finite()),
+        "逐座位反馈信号必须有限"
     );
     ensure!(
         focus_per_db.is_finite() && focus_per_db >= 0.0,
@@ -267,14 +270,15 @@ fn reweight_from_position_errors(
         .map(|(_, w)| *w)
         .sum();
     ensure!(total_other_weight > 0.0, "至少一个非参考位权重需要 > 0");
-    let mean_other_error = base_weights
+    let mean_other_signal = base_weights
         .iter()
-        .zip(errors_db)
+        .zip(signals)
         .enumerate()
         .filter(|(p, _)| *p != reference_position)
         .map(|(_, (w, e))| w * e)
         .sum::<f64>()
         / total_other_weight;
+    ensure!(mean_other_signal.is_finite(), "稳健重加权平均信号非有限");
     let mut next = base_weights.to_vec();
     let mut changed = false;
     let mut raw = vec![0.0f64; base_weights.len()];
@@ -283,7 +287,7 @@ fn reweight_from_position_errors(
         if p == reference_position || base_weights[p] == 0.0 {
             continue;
         }
-        let delta = errors_db[p] - mean_other_error;
+        let delta = signals[p] - mean_other_signal;
         let gain = 1.0 + focus_per_db * delta;
         ensure!(
             gain.is_finite() && gain > 0.0,
@@ -306,6 +310,29 @@ fn reweight_from_position_errors(
         changed |= (next[p] - base_weights[p]).abs() > 1e-12;
     }
     Ok((next, changed))
+}
+
+/// 频率幅度误差接口：只允许有限非负逐座平均偏差，再交给有界重分配。
+fn reweight_from_position_errors(
+    base_weights: &[f64],
+    reference_position: usize,
+    errors_db: &[f64],
+    focus_per_db: f64,
+) -> Result<(Vec<f64>, bool)> {
+    ensure!(
+        errors_db.len() == base_weights.len(),
+        "稳健重加权需要至少两个座位且权重/误差数量一致"
+    );
+    ensure!(
+        errors_db.iter().all(|e| e.is_finite() && *e >= 0.0),
+        "逐座位幅度误差必须有限且非负"
+    );
+    redistribute_other_weights_from_signal(
+        base_weights,
+        reference_position,
+        errors_db,
+        focus_per_db,
+    )
 }
 
 /// 一整套折中评价：逐座位事实 + 汇总 + 越低越好的代价。
@@ -631,14 +658,17 @@ pub fn solve_multipoint_compromise_hf_fir(
     Ok((search, artifact))
 }
 
-/// 反复把真实逐座位偏差反馈为下一轮训练权重，并每轮实际重新运行预算搜索。
-///
-/// 与只在已有候选上重排不同：每轮的有效 PlantSet 权重改变，求解器实际重算 LF/HF；
-/// 非参考位训练权重最多增到参考位权重，参考位不降权，原本为 0 的排除项不重新启用。
-/// 每轮产物统一在调用方原始有效权重下评估并按显式折中代价选最佳，不把训练权重当评分权重。
-/// 新接口仍是合成/研究 API，不修改生产默认、旧质量门或宣称 Dirac/实测合格。
+type SeatFeedback<'a> = dyn FnMut(
+        &[f64],
+        usize,
+        &CompromiseHfFirArtifact,
+        f64,
+    ) -> Result<(Vec<f64>, bool, Option<AcousticCompromiseAudit>)>
+    + 'a;
+
+/// 重加权公共驱动：每轮真实重求解、固定基线评价，反馈闭包只决定下一轮权重和可选审计。
 #[allow(clippy::too_many_arguments)]
-pub fn solve_adaptively_reweighted_compromise_hf_fir(
+fn solve_reweighted_with_feedback(
     cfg: &DualRateConfig,
     xover: &Crossover,
     target: &TargetCurve,
@@ -651,6 +681,7 @@ pub fn solve_adaptively_reweighted_compromise_hf_fir(
     band_hz: (f64, f64),
     emphasis: &CompromiseEmphasis,
     robust: &RobustSeatReweightOptions,
+    feedback: &mut SeatFeedback<'_>,
 ) -> Result<RobustSeatCompromise> {
     robust.validate()?;
     emphasis.validate()?;
@@ -689,18 +720,17 @@ pub fn solve_adaptively_reweighted_compromise_hf_fir(
             bail!("稳健多点第 {round} 轮没有任何具有限折中代价的真实候选，拒绝返回半成品");
         };
         let reference_position = artifact.compromise.reference_position;
-        let mut errors_db = vec![f64::NAN; evaluation_plants.n_positions()];
-        for position in &artifact.compromise.positions {
-            if let Some(slot) = errors_db.get_mut(position.position_index) {
-                *slot = position.magnitude_mean_abs_dev_db;
-            }
-        }
-        let (next_weights, changed_from_base) = reweight_from_position_errors(
+        let (next_weights, changed_from_base, acoustic_audit) = feedback(
             &base_weights,
             reference_position,
-            &errors_db,
+            &artifact,
             robust.focus_per_db,
         )?;
+        ensure!(
+            next_weights.len() == base_weights.len()
+                && next_weights.iter().all(|w| w.is_finite() && *w >= 0.0),
+            "重加权反馈必须返回与原座位数相同的有限非负权重"
+        );
         let training_changed = next_weights
             .iter()
             .zip(&training_weights)
@@ -713,6 +743,7 @@ pub fn solve_adaptively_reweighted_compromise_hf_fir(
             hf_taps: artifact.hf_taps,
             source: artifact.source,
             compromise: artifact.compromise.clone(),
+            acoustic_audit,
         });
         artifacts.push(artifact);
         if !changed_from_base || !training_changed {
@@ -738,6 +769,156 @@ pub fn solve_adaptively_reweighted_compromise_hf_fir(
         selected_round,
         artifact,
     })
+}
+
+/// 由每座真实声学时域审计构造风险信号，再严格在非参考位间重分配权重。
+/// 每座风险取“峰前瞬时超出其内部参考线的 dB 余量”与“峰前能量超出其参考线的余量”
+/// 两者较大值（越接近 0/越正越危险）；两种量都相对各自内部线归一成裕度，避免数值较小的
+/// 瞬时 dB 永远被能量 dB 掩盖。该风险只决定下一轮训练权重，不改变固定基线选择指标。
+fn reweight_from_acoustic_audit(
+    base_weights: &[f64],
+    reference_position: usize,
+    audit: &AcousticCompromiseAudit,
+    focus_per_db: f64,
+) -> Result<(Vec<f64>, bool)> {
+    ensure!(
+        audit.limit_pre_peak_db.is_finite() && audit.limit_pre_energy_db.is_finite(),
+        "声学反馈参考线必须有限"
+    );
+    let mut risks_db = vec![f64::NAN; base_weights.len()];
+    for report in &audit.positions {
+        ensure!(
+            report.reference_position < base_weights.len(),
+            "声学审计座位索引越界"
+        );
+        ensure!(
+            risks_db[report.reference_position].is_nan(),
+            "声学审计存在重复座位索引"
+        );
+        let peak_excess = report.max_pre_peak_db - audit.limit_pre_peak_db;
+        let energy_excess = report.max_pre_energy_db - audit.limit_pre_energy_db;
+        ensure!(
+            peak_excess.is_finite() && energy_excess.is_finite(),
+            "声学审计逐座风险非有限"
+        );
+        risks_db[report.reference_position] = peak_excess.max(energy_excess);
+    }
+    ensure!(
+        risks_db.iter().all(|r| r.is_finite()),
+        "声学审计未覆盖全部座位"
+    );
+    redistribute_other_weights_from_signal(
+        base_weights,
+        reference_position,
+        &risks_db,
+        focus_per_db,
+    )
+}
+
+/// 频率幅度偏差驱动的自适应重加权；每轮实际重算 LF/HF，风险指标为固定基线折中代价。
+///
+/// 与只在已有候选上重排不同：每轮的有效 PlantSet 权重改变，求解器实际重算；
+/// 非参考位训练权重最多增到参考位权重，参考位不降权，原本为 0 的排除项不重新启用。
+/// 每轮产物统一在调用方原始有效权重下评估并按显式折中代价选最佳。仍是合成/研究 API，
+/// 不修改生产默认、旧质量门或宣称 Dirac/实测合格。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptively_reweighted_compromise_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    robust: &RobustSeatReweightOptions,
+) -> Result<RobustSeatCompromise> {
+    let mut feedback = |base_weights: &[f64],
+                        reference_position: usize,
+                        artifact: &CompromiseHfFirArtifact,
+                        focus_per_db: f64| {
+        let mut errors_db = vec![f64::NAN; base_weights.len()];
+        for position in &artifact.compromise.positions {
+            if let Some(slot) = errors_db.get_mut(position.position_index) {
+                *slot = position.magnitude_mean_abs_dev_db;
+            }
+        }
+        let (next, changed) = reweight_from_position_errors(
+            base_weights,
+            reference_position,
+            &errors_db,
+            focus_per_db,
+        )?;
+        Ok((next, changed, None))
+    };
+    solve_reweighted_with_feedback(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        hf,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        robust,
+        &mut feedback,
+    )
+}
+
+/// 声学风险驱动的自适应重加权研究入口：每轮重算 FIR 后实际合成时域链，逐座核对
+/// 峰前瞬时/能量并保存完整审计，再把两种指标相对各自内部参考线的较差裕度作为风险信号，
+/// 在不改变参考位原始权重及非参考位总权重的前提下，把下一轮训练注意力倾斜到风险更大的次座。
+///
+/// 这是实际“决策变量重算→声学测量→反馈训练”的闭环，不是只给频率结果贴风险标签，
+/// 也不是对时域波形直接求导的连续惩罚。最终仍按固定基线的显式频率折中代价选轮，
+/// 审计只作事实披露、不伪装成合格门；合成/研究 API，非生产默认、非真实测量或 Dirac 认证。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_acoustically_guided_reweighted_compromise_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    robust: &RobustSeatReweightOptions,
+    acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
+) -> Result<RobustSeatCompromise> {
+    let mut feedback = |base_weights: &[f64],
+                        reference_position: usize,
+                        artifact: &CompromiseHfFirArtifact,
+                        focus_per_db: f64| {
+        let audit =
+            audit_compromise_hf_fir_acoustically(cfg, xover, plants, artifact, acoustic_options)?;
+        let (next, changed) =
+            reweight_from_acoustic_audit(base_weights, reference_position, &audit, focus_per_db)?;
+        Ok((next, changed, Some(audit)))
+    };
+    solve_reweighted_with_feedback(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        hf,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        robust,
+        &mut feedback,
+    )
 }
 
 /// 一次调用完成真实加权折中搜索并只返回经**全部座位**合成声学预响应安全筛选的产物。
@@ -1488,5 +1669,86 @@ mod robust_reweight_tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn acoustic_headroom_signal_is_signed_and_redistributes_only_within_nonreference_seats() {
+        let base = [1.0, 0.7, 0.7, 0.6, 0.6];
+        let risks_db = [-4.666, -0.546, -2.416, -1.330, -2.200];
+        let (next, changed) =
+            redistribute_other_weights_from_signal(&base, 0, &risks_db, 0.25).unwrap();
+        assert!(changed);
+        assert_eq!(next[0], base[0]);
+        let other_sum: f64 = next[1..].iter().sum();
+        assert!((other_sum - 2.6).abs() < 1e-12);
+        assert!(next[1] > base[1], "最接近内部参考线的次座应增权");
+        assert!(next[2] < base[2] && next[4] < base[4]);
+        assert!(next[3] > base[3], "不仅最差，次差座也按风险倾斜");
+        assert!(next.iter().all(|w| *w <= next[0]));
+        assert!(redistribute_other_weights_from_signal(
+            &base,
+            0,
+            &[0.0, f64::NAN, 0.0, 0.0, 0.0],
+            0.25
+        )
+        .is_err());
+    }
+
+    fn acoustic_report(
+        index: usize,
+        peak_db: f64,
+        energy_db: f64,
+    ) -> crate::selected_plan_time_domain::AcousticReferenceReport {
+        crate::selected_plan_time_domain::AcousticReferenceReport {
+            reference_position: index,
+            expected_peak_sample: 0,
+            resampler_side_delay_samples: 0,
+            pre_window_samples: 96,
+            max_pre_peak_db: peak_db,
+            max_pre_energy_db: energy_db,
+            limit_pre_peak_db: -40.0,
+            limit_pre_energy_db: -40.0,
+            channels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn acoustic_feedback_uses_worst_normalized_headroom_of_peak_and_energy() {
+        let base = [1.0, 0.7, 0.7, 0.6, 0.6];
+        // 座位2峰前瞬时已越内部-40线；其风险+1dB应高于座位1的能量紧邻-.546dB。
+        let reports = vec![
+            acoustic_report(0, -53.0, -44.6),
+            acoustic_report(1, -52.0, -40.55),
+            acoustic_report(2, -39.0, -42.6),
+            acoustic_report(3, -51.0, -41.3),
+            acoustic_report(4, -51.1, -42.2),
+        ];
+        let audit = AcousticCompromiseAudit {
+            pre_window_samples: 96,
+            limit_pre_peak_db: -40.0,
+            limit_pre_energy_db: -40.0,
+            worst_pre_peak_db: -39.0,
+            worst_pre_peak_positions: vec![2],
+            worst_pre_energy_db: -40.55,
+            worst_pre_energy_positions: vec![1],
+            energy_margin_db: 0.55,
+            peak_margin_db: -1.0,
+            all_positions_within_internal_limits: false,
+            positions: reports,
+        };
+        let (next, changed) = reweight_from_acoustic_audit(&base, 0, &audit, 0.25).unwrap();
+        let direct =
+            redistribute_other_weights_from_signal(&base, 0, &[-4.6, -0.55, 1.0, -1.3, -2.2], 0.25)
+                .unwrap()
+                .0;
+        assert!(changed);
+        for (got, want) in next.iter().zip(&direct) {
+            assert!((got - want).abs() < 1e-12);
+        }
+        assert!(next[2] > base[2], "越线的峰前瞬时座应被优先增权");
+        assert!(next[1] > base[1], "能量紧邻参考线的座也增权");
+        assert!(next[3] < base[3] && next[4] < base[4]);
+        assert_eq!(next[0], base[0]);
+        assert!((next[1..].iter().sum::<f64>() - 2.6).abs() < 1e-12);
     }
 }
