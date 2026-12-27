@@ -656,6 +656,37 @@ pub struct AcousticIterationSweep {
     pub best: Option<AcousticSafeCompromise>,
 }
 
+impl AcousticIterationSweep {
+    /// 返回同时未被其它通过组在折中代价与最差声学余量上双双支配的迭代上限。
+    /// 代价越低、最差峰前能量越高（越负）越好；不引入新阈值或加权，仅暴露真实多目标取舍。
+    pub fn pareto_efficient_iterations(&self) -> Vec<usize> {
+        let feasible: Vec<_> = self
+            .trials
+            .iter()
+            .filter_map(|t| match (t.weighted_cost_db, t.worst_pre_energy_db) {
+                (Some(cost), Some(energy)) if cost.is_finite() && energy.is_finite() => {
+                    Some((t.max_iterations, cost, energy))
+                }
+                _ => None,
+            })
+            .collect();
+        feasible
+            .iter()
+            .filter(|(iter, cost, energy)| {
+                !feasible
+                    .iter()
+                    .any(|(other_iter, other_cost, other_energy)| {
+                        other_iter != iter
+                            && *other_cost <= *cost
+                            && *other_energy >= *energy
+                            && (*other_cost < *cost || *other_energy > *energy)
+                    })
+            })
+            .map(|(iter, _, _)| *iter)
+            .collect()
+    }
+}
+
 /// 在多个**求解器迭代上限**上实际重算滤波组，逐组做逐座合成声学时域核验，再按同一显式折中代价选最优。
 ///
 /// 迭代上限不是延迟档，也不保证越少越安全；调用方必须给出至少一个正整数且不能重复。
