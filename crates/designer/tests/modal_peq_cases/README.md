@@ -1,6 +1,6 @@
-# tests/T41 —— T41（modal-peq）私有测试
+# modal_peq_cases —— modal PEQ 私有测试
 
-- 归属：WBS T41 / task-59，owner rt-modal-peq；写域仅 leaf + tests/T41 + evidence/T41。
+- 归属：modal PEQ 设计；写域仅本模块实现、对应测试与证据。
 - 测试文件：\`modal_peq_cases.rs\`（32 个 #[test]，函数名统一 \`t41_*\`）。
 - 运行：
 
@@ -12,15 +12,15 @@ cargo test -p khaen-designer modal_peq
 ## 为什么用 include! 而不是 public_registration.rs
 
 rt-stack/README.md §3.1/§5 规定：\`tests/public_registration.rs\` 与公共注册**只由 integrator 写**；
-cargo 只把 \`tests/*.rs\`（顶层文件）当集成测试目标，**不会自动发现** \`tests/T41/\` 子目录。
+cargo 只把 \`tests/*.rs\`（顶层文件）当集成测试目标，**不会自动发现** \`tests/modal_peq_cases/\` 子目录。
 
-因此 T41 采用不碰公共注册的合法方式：\`crates/designer/src/modal_peq.rs\` 末尾
+因此 modal PEQ 采用不碰公共注册的合法方式：\`crates/designer/src/modal_peq.rs\` 末尾
 
 \`\`\`rust
 #[cfg(test)]
 mod modal_peq_tests {
     use super::*;
-    include!("../tests/T41/modal_peq_cases.rs");
+    include!("../tests/modal_peq_cases/modal_peq_cases.rs");
 }
 \`\`\`
 

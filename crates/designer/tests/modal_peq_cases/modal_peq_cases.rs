@@ -1,7 +1,7 @@
-// T41 私有测试：10 段模态 PEQ（IIR 允许、shelf S/Q、coeff 导出/原图比对、IIR 不硬截 FIR）。
+// modal PEQ 私有测试：10 段模态 PEQ（IIR 允许、shelf S/Q、coeff 导出/原图比对、IIR 不硬截 FIR）。
 //
 // 本文件由 crates/designer/src/modal_peq.rs 的 #[cfg(test)] 子模块通过 include! 编译执行
-// （见 tests/T41/README.md；不改 integrator 独占的 public_registration.rs）。
+// （见 tests/modal_peq_cases/README.md；不改共享的 public_registration.rs）。
 // 运行：cargo test -p khaen-designer modal_peq
 
 // use super::* 由外层 #[cfg(test)] 模块提供（include! 共享作用域）
