@@ -1,27 +1,27 @@
-//! [NONRT] 设计内 vs 未见 holdout 的预测校验 + T20 质量窗（WBS T53）—— 本文件写域。
+//! [NONRT] 设计内 vs 未见 holdout 的预测校验 + T20 质量窗（holdout判定层）—— 本文件写域。
 //!
 //! ## 权威契约（只读输入，禁止在本文件改写）
 //!
-//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md T53：设计内与未见 holdout 分开，独立 raw/IR
+//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md holdout判定层：设计内与未见 holdout 分开，独立 raw/IR
 //!   预测校验工具与 T20 质量窗；门 3 dB/15% 预声明，不能替代后续实际复测。
 //! - scratch/lead/planner/DSP-HOST-DECISION.md §2.7/§2.8：应用后复测是 P1 必需；holdout 从未用于
 //!   调参；有效集 63–250 Hz 逐点/最差/每输入误差改善 ≥3 dB、有效 T20 下降 ≥15% 是**工程起始门**
 //!   （预先冻结统计/有效窗，不是物理保证）；基线误差近零 N/A、T20 无窗、实测未达/缺重复均
 //!   INCOMPLETE 或 FAIL，不删点改门伪 PASS。
-//! - rt-stack/spec/mimo-t6.md（T73）：§3.2 design/holdout 分离与最少点数；§3.3 频率网格/判据带；
+//! - rt-stack/spec/mimo-t6.md（集成证据层）：§3.2 design/holdout 分离与最少点数；§3.3 频率网格/判据带；
 //!   §3.6 有效集最低要求；§4.3 误差/改善 I 与 I_use 定义；§4.4 近零基线 N/A；§4.5 T20 与
 //!   "有效 T20 窗" V1–V6；§5.1/§5.3 holdout 禁止用途与密封；§8 PASS/FAIL/INCOMPLETE/NOT_RUN；
 //!   §4.9 预测-实测一致性（本文件只产设计侧 predicted，不做实测）。
-//! - crates/modal-design/src/target.rs（T50）：TargetMatrix（仅 design positions 构建目标；
+//! - crates/modal-design/src/target.rs（目标校验层）：TargetMatrix（仅 design positions 构建目标；
 //!   validation labels reserved）、EffectivePlant（H_eff = H_raw·P；含 design/validation 标签）、
 //!   ModalMatrix（完整 G=deltaD·I+g）、validate_solution（design 结构/预测残差）。
-//! - crates/modal-design/src/solve.rs（T51）/regularize.rs（T52）：SolveSolution.modal /
+//! - crates/modal-design/src/solve.rs（solver）/regularize.rs（正则化层）：SolveSolution.modal /
 //!   RegularizedSolution.modal 是完整 G；本文件只校验其 holdout 预测，不改其语义。
 //!
-//! ## 本文件做什么（T53 DoD）
+//! ## 本文件做什么（holdout判定层 DoD）
 //!
 //! 1. **设计内与未见 holdout 分开**：输入为 (a) 用于构建目标的 design plant、(b) 只含未参与设计/
-//!    调参的 validation 测点的独立 holdout plant（允许同时携带 design 测点以便通过 T50 RawPlant
+//!    调参的 validation 测点的独立 holdout plant（允许同时携带 design 测点以便通过 目标校验层 RawPlant
 //!    构造，但本文件只对 validation 测点做预测评估）；TuningDeclaration 声明 design labels、
 //!    调参输入 hash 与 holdout labels/seal；任何 holdout label 出现在调参 labels、或 target 的
 //!    `validation_positions_reserved` 与本轮 holdout 清单不一致（事后增删/替换）→ F-07 失败。
@@ -60,12 +60,12 @@
 //! ## 本文件不做什么（明确非目标）
 //!
 //! - 不测量/不采音/不打开 ALSA/UMIK/MOTU/不写文件/不启线程（纯计算；静态守卫测试保证）；
-//! - 不做实际应用后复测、不产 checker 实测报告、不签 T6 PASS（T67/T68 的实测门由独立 checker
+//! - 不做实际应用后复测、不产 checker 实测报告、不签 T6 PASS（复测层/独立验证层 的实测门由独立 checker
 //!   从真实 raw 重算；本文件只能给 **PREDICTED** 结论）；
-//! - 不做 solver/正则/PEQ/delay 拟合（T51/T52/T64/T65）、不产 WAV/manifest（T54）、不编译/热切
+//! - 不做 solver/正则/PEQ/delay 拟合（solver/正则化层/PEQ/延迟拟合层/T65）、不产 WAV/manifest（T54）、不编译/热切
 //!   （T66）、不启 daemon job（T60）；
 //! - 不把 design 点结果当 holdout PASS 依据；不删点、不改门、不做"最佳对齐"/事后归一/平移；
-//! - 不改旧 calibration-spec/T73 spec 字段语义，不复制 legacy_s1 的上混/高度带限错误。
+//! - 不改旧 calibration-spec/集成证据层 spec 字段语义，不复制 legacy_s1 的上混/高度带限错误。
 //!
 //! ## σ 定义（冻结；测试覆盖公式与单调性）
 //!
@@ -111,7 +111,7 @@
 //!   任一必需 T20 band 门失败（F-02）。
 //! - INCOMPLETE：holdout 点数 <3（I-03）、有效集/N/A/覆盖不足（I-06/I-07）、缺重复噪声、缺 IR、
 //!   缺 target holdout 冻结（I-09）、seal 不可证（I-04）。
-//! - NOT_RUN：既无重复噪声也无 IR（未执行 T53 校验）。
+//! - NOT_RUN：既无重复噪声也无 IR（未执行 holdout判定层 校验）。
 //! - PREDICTED_PASS：隔离 Pass、预测改善门 Pass、T20 门 Pass；**仍不是实测 PASS**。
 //!
 //! ## 关键不变量（测试与静态守卫覆盖）
@@ -273,7 +273,7 @@ pub struct DeclaredGates {
     pub authority: &'static str,
 }
 
-/// 冻结的预声明门（T53 唯一门值来源；无放宽入口）。
+/// 冻结的预声明门（holdout判定层 唯一门值来源；无放宽入口）。
 pub const DECLARED_GATES: DeclaredGates = DeclaredGates {
     improvement_gate_db: IMPROVEMENT_GATE_DB,
     t20_reduction_gate_ratio: T20_REDUCTION_GATE_RATIO,
@@ -297,14 +297,15 @@ pub const DECLARED_GATES: DeclaredGates = DeclaredGates {
     t20_min_snr_db: T20_MIN_SNR_DB,
     t20_min_valid_positions: T20_MIN_VALID_POSITIONS,
     t20_min_valid_position_fraction: T20_MIN_VALID_POSITION_FRACTION,
-    authority: "WBS T53 + DSP-HOST-DECISION §2.7/§2.8 + mimo-t6 §3.2/§3.3/§3.6/§4.3/§4.4/§4.5/§8",
+    authority:
+        "holdout判定层 + DSP-HOST-DECISION §2.7/§2.8 + mimo-t6 §3.2/§3.3/§3.6/§4.3/§4.4/§4.5/§8",
 };
 
 // ===========================================================================
 // 错误
 // ===========================================================================
 
-/// T53 校验错误类别（输入/契约问题；不是判定结果）。
+/// holdout判定层 校验错误类别（输入/契约问题；不是判定结果）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidateErrorKind {
     /// 冻结基线 hash 不一致。
@@ -344,7 +345,7 @@ impl ValidateErrorKind {
     }
 }
 
-/// T53 输入/契约错误（结构化；不 panic）。
+/// holdout判定层 输入/契约错误（结构化；不 panic）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidateError {
     kind: ValidateErrorKind,
@@ -507,7 +508,7 @@ impl IrState {
 pub enum IrOrigin {
     /// 设计侧预测模型 IR（predicted-only）。
     PredictedModel,
-    /// 外部提供的带限 IR（如独立 checker 的测量分析产物；T53 仍只认证窗口，不签实测）。
+    /// 外部提供的带限 IR（如独立 checker 的测量分析产物；holdout判定层 仍只认证窗口，不签实测）。
     ExternalBandLimited,
 }
 
@@ -893,7 +894,7 @@ pub struct IsolationReport {
     pub sealed_before_design: bool,
 }
 
-/// 设计侧预测摘要（T50 validate_solution；只 design positions，不作 holdout 门）。
+/// 设计侧预测摘要（目标校验层 validate_solution；只 design positions，不作 holdout 门）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesignPredictionSummary {
     /// 结构校验是否全部通过（含 design 残差上限）。
@@ -919,7 +920,7 @@ pub struct ReportIdentity {
     pub target_schema: &'static str,
     /// target id。
     pub target_id: String,
-    /// target 状态（T50 可行性口径，不是实测）。
+    /// target 状态（目标校验层 可行性口径，不是实测）。
     pub target_status: &'static str,
     /// target sha256。
     pub target_sha256: String,
@@ -974,7 +975,7 @@ impl HoldoutVerdict {
     }
 }
 
-/// T53 校验报告（predicted-only；不可替代实际复测）。
+/// holdout判定层 校验报告（predicted-only；不可替代实际复测）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HoldoutReport {
     /// schema。
@@ -2697,7 +2698,7 @@ fn evaluate_prediction(
                 target_points,
                 &zone,
             );
-            // T50/T51 语义：单测量位置响应 y_pred(p,i,f) = Σ_j H_p,j(f)·G_{j,i}(f)，
+            // 目标校验层/solver 语义：单测量位置响应 y_pred(p,i,f) = Σ_j H_p,j(f)·G_{j,i}(f)，
             // 对角目标 D_{i,i}(f)（非对角结构零在声学求和后不单独建模）。
             let mut e_on = 0.0f64;
             let mut non_finite = false;
@@ -3059,11 +3060,11 @@ fn evaluate_prediction(
 // 主入口
 // ===========================================================================
 
-/// T53 holdout 预测校验主入口（设计侧 predicted-only；不替代实际复测）。
+/// holdout判定层 holdout 预测校验主入口（设计侧 predicted-only；不替代实际复测）。
 ///
-/// 输入：target（T50，只由 design positions 构建）、design_plant（**必须**是构建 target 的
+/// 输入：target（目标校验层，只由 design positions 构建）、design_plant（**必须**是构建 target 的
 /// 同一 plant，hash 绑定）、holdout_plant（独立 validation 测点；不得参与调参）、solution
-/// （T51/T52 的完整 G）、request（调参/密封声明 + 重复噪声 + T20 IR）。
+/// （solver/正则化层 的完整 G）、request（调参/密封声明 + 重复噪声 + T20 IR）。
 pub fn validate_holdout(
     target: &TargetMatrix,
     design_plant: &EffectivePlant,
