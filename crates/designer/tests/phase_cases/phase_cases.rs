@@ -1,4 +1,4 @@
-// T40 私有测试：phase / delay / polarity FIR 工具。
+// phase 工具私有测试：phase / delay / polarity FIR 工具。
 //
 // 本文件由 crates/designer/src/phase.rs 的 #[cfg(test)] 子模块通过 include! 编译执行
 // （cargo 不自动发现 tests/<Txx>/ 子目录；public_registration.rs 属 integrator，不改）。
@@ -1061,7 +1061,7 @@ fn unified_design_and_checked() {
     );
 }
 // ---------------------------------------------------------------------------
-// 证据用：打印 T40 可复算向量（cargo test ... -- --nocapture 时进日志）
+// 证据用：打印 phase 可复算向量（cargo test ... -- --nocapture 时进日志）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1072,47 +1072,47 @@ fn phase_evidence_vectors_print() {
     let v11_10k = d.verify_with(&VerifyOptions::band(fs, [20.0, 10_000.0]));
     let v11_20k = d.verify_with(&VerifyOptions::band(fs, [20.0, 20_000.0]));
     println!(
-        "T40-EVIDENCE V11 kaiser63 d=0.5 D=31.5 taps={} support_start={}",
+        "phase-evidence V11 kaiser63 d=0.5 D=31.5 taps={} support_start={}",
         d.taps, d.support_start
     );
     println!(
-        "T40-EVIDENCE V11 DC_measured_gain_db={:.9}",
+        "phase-evidence V11 DC_measured_gain_db={:.9}",
         d.reference_stats().measured_gain_db
     );
     println!(
-        "T40-EVIDENCE V11 mag_dev_max_20_20k_db={:.9}",
+        "phase-evidence V11 mag_dev_max_20_20k_db={:.9}",
         v11_20k.band.mag_max_abs_dev_db
     );
     println!(
-        "T40-EVIDENCE V11 GD_20_10k_min={:.9} max={:.9} dev_max={:.9} gd_1k={:.9}",
+        "phase-evidence V11 GD_20_10k_min={:.9} max={:.9} dev_max={:.9} gd_1k={:.9}",
         v11_10k.band.gd_min_samples,
         v11_10k.band.gd_max_samples,
         v11_10k.band.gd_max_abs_dev_samples,
         d.group_delay_at(1_000.0)
     );
     println!(
-        "T40-EVIDENCE V11 phase_1k_wrap_deg={:.9}",
+        "phase-evidence V11 phase_1k_wrap_deg={:.9}",
         d.response_at(1_000.0).phase_deg
     );
     println!(
-        "T40-EVIDENCE V11 full_band_passed={} spec_band_compliant={} grid={}",
+        "phase-evidence V11 full_band_passed={} spec_band_compliant={} grid={}",
         v11_full.passed(),
         v11_full.checks.spec_band_compliant,
         v11_full.grid_points
     );
-    println!("T40-EVIDENCE V11 ringing W={} peak={} pre_db={:?} post_db={:?} pre_energy_db={:?} post_energy_db={:?}",
+    println!("phase-evidence V11 ringing W={} peak={} pre_db={:?} post_db={:?} pre_energy_db={:?} post_energy_db={:?}",
         d.ringing().exclusion_samples, d.ringing().peak_index,
         d.ringing().pre_ring_db, d.ringing().post_ring_db,
         d.ringing().pre_ring_energy_db, d.ringing().post_ring_energy_db);
     let ep = d.endpoints();
     println!(
-        "T40-EVIDENCE V11 endpoints f20={:?} f20k={:?}",
+        "phase-evidence V11 endpoints f20={:?} f20k={:?}",
         ep.f20.measured(),
         ep.f20k.measured()
     );
     let di = integer(fs, 7);
     println!(
-        "T40-EVIDENCE INT7 taps={} delay_ms={:.9} GD_1k={:.9} phase_1k={:.9}",
+        "phase-evidence INT7 taps={} delay_ms={:.9} GD_1k={:.9} phase_1k={:.9}",
         di.taps,
         di.delay_ms,
         di.group_delay_at(1_000.0),
@@ -1126,7 +1126,7 @@ fn phase_evidence_vectors_print() {
     .unwrap()
     .verify();
     println!(
-        "T40-EVIDENCE HANN63 passed={} mag_dev={:.6} gd_dev={:.6}",
+        "phase-evidence HANN63 passed={} mag_dev={:.6} gd_dev={:.6}",
         hann63.passed(),
         hann63.band.mag_max_abs_dev_db,
         hann63.band.gd_max_abs_dev_samples
@@ -1139,7 +1139,7 @@ fn phase_evidence_vectors_print() {
     .unwrap()
     .verify();
     println!(
-        "T40-EVIDENCE HANN127 passed={} mag_dev={:.6} gd_dev={:.6}",
+        "phase-evidence HANN127 passed={} mag_dev={:.6} gd_dev={:.6}",
         hann127.passed(),
         hann127.band.mag_max_abs_dev_db,
         hann127.band.gd_max_abs_dev_samples
@@ -1150,7 +1150,7 @@ fn phase_evidence_vectors_print() {
     .unwrap()
     .verify();
     println!(
-        "T40-EVIDENCE LAGRANGE3 narrow_passed={} spec_band_compliant={} mag_dev={:.6} gd_dev={:.6}",
+        "phase-evidence LAGRANGE3 narrow_passed={} spec_band_compliant={} mag_dev={:.6} gd_dev={:.6}",
         lag.passed(),
         lag.checks.spec_band_compliant,
         lag.band.mag_max_abs_dev_db,
