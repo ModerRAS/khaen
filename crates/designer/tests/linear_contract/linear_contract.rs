@@ -1,6 +1,6 @@
-//! T10 private integration tests: 参数边界/E_FIR_* 失败码/确定性/f32 导出/支撑与 API 契约。
+//! linear private integration tests: 参数边界/E_FIR_* 失败码/确定性/f32 导出/支撑与 API 契约。
 //!
-//! 运行（integrator 注册前）：rustc --test 手工编译执行，见 evidence/T10/manifest。
+//! 运行（integrator 注册前）：rustc --test 手工编译执行，见 evidence/linear/manifest。
 
 use khaen_designer::linear::{
     delay_samples, design, design_checked, design_checked_with, effective_support, magnitude_db_at,

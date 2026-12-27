@@ -1,6 +1,6 @@
-//! T10 private integration tests: 规范 §3.1 判据 1–7 的独立响应验证（normative 网格，DoD 证据）。
+//! linear private integration tests: 规范 §3.1 判据 1–7 的独立响应验证（normative 网格，DoD 证据）。
 //!
-//! 运行（integrator 注册前）：rustc --test 手工编译执行，见 evidence/T10/manifest。
+//! 运行（integrator 注册前）：rustc --test 手工编译执行，见 evidence/linear/manifest。
 //! Lead 2026-11-17 裁决 A（HP 判据 5 镜像 + 整段阻带峰值 < −A_s）已在本文件断言中体现。
 
 use khaen_designer::linear::{
@@ -11,7 +11,7 @@ use khaen_designer::linear::{
 
 fn print_verification(tag: &str, v: &khaen_designer::linear::LinearVerification) {
     println!(
-        "[T10 {tag}] fs={} taps={} D={} ms={:.6} grid={} sym_err={:.3e} pass_ripple={:.6}dB \
+        "[linear {tag}] fs={} taps={} D={} ms={:.6} grid={} sym_err={:.3e} pass_ripple={:.6}dB \
          stop_max={:.3}dB gd=[{:.9},{:.9}] gd1k={:.9} trans_edge={:?} ref={:.9}dB nyq={:.3}dB \
          checks={:?}",
         v.fs,
