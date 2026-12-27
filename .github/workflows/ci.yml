@@ -76,6 +76,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # 文档与代码一致性：docs/CRATES.md 的 crate 清单 / 接线分类必须与 git 已提交的 workspace 一致。
+      # 新增 crate、加 bin 或改 normal 依赖后忘了改 CRATES.md，这一步会红（见 docs/CRATES.md §3）。
+      - name: Crate docs wiring check
+        run: python3 tools/check_crates_docs.py
       # RT 路径静态契约门禁（2026-12-12 T321 接进 CI）：ABI 布局、F-/D- 规则扫描、RT 模块清单覆盖。
       # root 必须限定：扫整棵 crates 会命中 crates/rt-check/fixtures/**/negative/（故意反例，12 条）。
       # coverage 读 crates/rt-check/rt-modules.txt：host/rt-host 下一个 .rs 未归类（或清单失效）即失败。

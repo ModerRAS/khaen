@@ -238,24 +238,24 @@ khaen dev cal-tools khaen-sweep --help    # 与 `sweep --help` 等价
 原语义）。全部是离线计算，**不打开声卡、不发声、不联网**；`cal-step l1 --cmd` 仅在显式给出时
 执行现场录音命令。
 
-### 3.4 还没收进 `khaen dev` 的 bin（诚实清单）
+### 3.4 还没收进 `khaen dev` 的可执行目标（诚实清单）
 
 D-040 的目标是「现有测试/实验工具**全部**收进 `khaen dev <name>`」。上表的 7 个名字现在全部
-已接入口（`sound` 17 个子命令；`cal-tools` 以组入口覆盖 13 个旧 CLI）。下面这些 bin 仍然只在
+已接入口（`sound` 17 个子命令；`cal-tools` 以组入口覆盖 13 个旧 CLI）。下面这些目标仍然只在
 工作区里、没有对应的 `khaen dev` 入口：
 
-| bin | 说明 |
+| 目标 | 说明 |
 | --- | --- |
-| `admm-parity` / `td-parity` / `mimo-parity` / `budget-parity` | 各设计算法与参考实现的对照测试 |
+| `khaen-admm-design --example admm-parity` / `khaen-td-design --example td-parity` / `khaen-mimo-controller --example mimo-parity` / `khaen-budget --example budget-parity` | 各设计算法与参考实现的**对照示例**（Cargo examples，不是 bin）。这四个 crate 是离线研究库，未接入任何 bin，接线与用法见 [CRATES.md](CRATES.md) |
 | `xtask` | `cargo xtask` 的构建辅助（如 `ui`），不是运行期工具 |
-| `khaen-bench` | 性能基线 bench（库目标，不是命令行工具） |
-| `khaen-sound-lab` | 库；它的能力通过 `khaen dev sound lab` 暴露 |
+| `khaen-bench` | 性能基线 **bin**（`khaen-bench [选项]`，见 [crates/khaen-bench/README.md](../crates/khaen-bench/README.md)）；未收进 `khaen dev`，不随发布件分发 |
+| `khaen-sound-lab` | 库（无 bin）；它的能力通过 `khaen dev sound lab` 暴露 |
 
 另外：D-040 正文举例的 `khaen dev sweep`、`khaen dev cal-step` 这种**逐个名字**的入口仍不存在，
 现在统一走 `khaen dev cal-tools sweep` / `khaen dev cal-tools cal-step`。这属于「还没做完」，不是「已经做完」。
 
 **核对结论：截至本文，`khaen dev` 下的 7 个工具（`sound` 17 个子命令；`cal-tools` 13 个旧 CLI）
-全部已接入口，没有 exit 4 占位；但 §3.4 表里的个别 parity/xtask 等 bin 仍只在工作区，且
+全部已接入口，没有 exit 4 占位；但 §3.4 表里的 parity 示例 / xtask / khaen-bench / khaen-sound-lab 等目标仍只在工作区，且
 `khaen dev sweep` 这类逐个短名入口尚未提供。**
 
 ## 4. 隐藏子命令（D-041）：`khaen measure-worker` —— 已实现真实测量（只录，不判）
