@@ -1,0 +1,103 @@
+//! 五座合成研究：基线→全局四次峰敏感→仅对实测能量回退座位定向二次，再联合非回归选择（非生产/非实测）。
+use anyhow::Result;
+use khaen_dualrate_cal::crossover::Crossover;
+use khaen_dualrate_cal::joint::JointOptions;
+use khaen_dualrate_cal::model::{DualRateConfig, Weights};
+use khaen_dualrate_cal::multipoint_compromise::{
+    plants_with_position_weights, solve_automatic_pre_response_compromise_hf_fir,
+    CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+};
+use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
+use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
+use khaen_dualrate_cal::system_budget::SystemHfOptions;
+use khaen_dualrate_cal::system_budget_search::SystemBudgetSearchOptions;
+use serde_json::json;
+use std::fs;
+
+fn main() -> Result<()> {
+    let cfg = DualRateConfig::default();
+    let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+    let mut sim = SimSpec {
+        n_positions: 5,
+        ..SimSpec::default()
+    };
+    if let Ok(raw) = std::env::var("SIM_SEED") {
+        sim.seed = raw.trim().parse()?;
+    }
+    let (plants, _) = synthetic_plants(&cfg, &sim)?;
+    let plants = plants_with_position_weights(&plants, None)?;
+    let target = synthetic_target(&cfg);
+    let weights = Weights::default_for(&cfg);
+    let mut joint = JointOptions::from_config(&cfg);
+    joint.joint_rounds = 2;
+    let hf = SystemHfOptions {
+        pre_window_samples: 96,
+        max_iterations: 160,
+        log_abs_weight: BALANCED_PHASE_LOG_ABS_WEIGHT,
+        log_mag_weight: 0.0,
+        mag_dispersion_weight: 0.0,
+        pre_response_quartic_weight: std::env::var("PRE_RESPONSE_QUARTIC_WEIGHT")
+            .unwrap_or_else(|_| "500000000".into())
+            .parse()?,
+        ..SystemHfOptions::default()
+    };
+    let target_weight: f64 = std::env::var("TARGET_QUADRATIC_WEIGHT")
+        .unwrap_or_else(|_| "2000".into())
+        .parse()?;
+    let mut budget = SystemBudgetSearchOptions::new(60.0, 20.0);
+    budget.candidate_system_delays_samples = vec![960];
+    budget.candidate_hf_taps = vec![1024];
+    budget.pre_window_samples = 96;
+    budget.max_outer_rounds = 3;
+    let emphasis = CompromiseEmphasis {
+        reference: 1.0,
+        other_weighted_average: 1.0,
+        worst_other: 1.0,
+    };
+    let acoustic = AcousticReferenceCheckOptions::for_config(&cfg);
+    let started = std::time::Instant::now();
+    let result = solve_automatic_pre_response_compromise_hf_fir(
+        &cfg,
+        &xover,
+        &target,
+        &plants,
+        &weights,
+        &joint,
+        &hf,
+        &budget,
+        None,
+        COMPROMISE_FULL_BAND_HZ,
+        &emphasis,
+        target_weight,
+        &acoustic,
+    )?;
+    let path = std::env::var("OUT_AUTO").unwrap_or_else(|_| "automatic-pre-response.json".into());
+    let summary = json!({
+        "schema": "khaen.automatic-pre-response.v1",
+        "sim_seed": sim.seed,
+        "elapsed_seconds": started.elapsed().as_secs_f64(),
+        "note": "五座合成研究；非实测、非生产默认、非Dirac/声学合格认证",
+        "result": result,
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
+    for t in &result.trials {
+        println!(
+            "stage={:?} penalty={:?} cost={:.9} worst_peak={:.6}@{:?} worst_energy={:.6}@{:?}",
+            t.stage,
+            t.penalty,
+            t.compromise.weighted_cost_db,
+            t.acoustic_audit.worst_pre_peak_db,
+            t.acoustic_audit.worst_pre_peak_positions,
+            t.acoustic_audit.worst_pre_energy_db,
+            t.acoustic_audit.worst_pre_energy_positions
+        );
+    }
+    println!(
+        "regressed={:?} selected={:?} elapsed_s={:.3} out={}",
+        result.regressed_energy_positions,
+        result.selected_stage,
+        started.elapsed().as_secs_f64(),
+        path
+    );
+    Ok(())
+}

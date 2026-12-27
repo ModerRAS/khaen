@@ -1449,6 +1449,241 @@ pub fn audit_compromise_hf_fir_acoustically(
     })
 }
 
+/// 自动直接时域整定的阶段：先无罚项基线、再全局峰敏感探索、最后仅对真实回退座定向补二次能量项。
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub enum PreResponseTrialStage {
+    Baseline,
+    Exploration,
+    TargetedRefinement,
+}
+
+/// 每轮实际使用的时域罚项设置快照（频率/声学原权重不改）。
+#[derive(Clone, Debug, Serialize)]
+pub struct PreResponsePenaltySetting {
+    pub pre_response_weight: f64,
+    pub pre_response_quartic_weight: f64,
+    pub pre_response_quadratic_seat_weights: Vec<f64>,
+}
+
+impl PreResponsePenaltySetting {
+    fn from_hf(hf: &SystemHfOptions) -> Self {
+        Self {
+            pre_response_weight: hf.pre_response_weight,
+            pre_response_quartic_weight: hf.pre_response_quartic_weight,
+            pre_response_quadratic_seat_weights: hf.pre_response_quadratic_seat_weights.clone(),
+        }
+    }
+}
+
+/// 一次真实重算的完整频率与逐座时域审计。
+#[derive(Clone, Debug, Serialize)]
+pub struct PreResponseTrial {
+    pub stage: PreResponseTrialStage,
+    pub penalty: PreResponsePenaltySetting,
+    pub candidate_index: usize,
+    pub system_delay_samples: usize,
+    pub hf_taps: usize,
+    pub compromise: MultipointCompromiseReport,
+    pub acoustic_audit: AcousticCompromiseAudit,
+}
+
+/// 按当前 PlantSet 的真实回退座位自动定向的结果；未通过联合非回归的任何探索轮都不会被选中。
+#[derive(Clone, Debug, Serialize)]
+pub struct AutomaticPreResponseResult {
+    pub regressed_energy_positions: Vec<usize>,
+    pub trials: Vec<PreResponseTrial>,
+    pub selected_stage: PreResponseTrialStage,
+    pub artifact: CompromiseHfFirArtifact,
+}
+
+/// 比较探索轮与真实基线的逐座峰前能量，返回任何可辨退化的座位（固定数值容差，不是用户门槛）。
+fn pre_response_energy_regressed_positions(
+    baseline: &AcousticCompromiseAudit,
+    exploration: &AcousticCompromiseAudit,
+) -> Result<Vec<usize>> {
+    ensure!(
+        baseline.positions.len() >= 2 && baseline.positions.len() == exploration.positions.len(),
+        "逐座回退检测要求两轮完整同座位数审计"
+    );
+    let count = baseline.positions.len();
+    let mut baseline_by_pos = vec![f64::NAN; count];
+    let mut exploration_by_pos = vec![f64::NAN; count];
+    for report in &baseline.positions {
+        ensure!(
+            report.reference_position < count
+                && baseline_by_pos[report.reference_position].is_nan(),
+            "基线审计座位索引越界或重复"
+        );
+        baseline_by_pos[report.reference_position] = report.max_pre_energy_db;
+    }
+    for report in &exploration.positions {
+        ensure!(
+            report.reference_position < count
+                && exploration_by_pos[report.reference_position].is_nan(),
+            "探索审计座位索引越界或重复"
+        );
+        exploration_by_pos[report.reference_position] = report.max_pre_energy_db;
+    }
+    ensure!(
+        baseline_by_pos.iter().all(|v| v.is_finite())
+            && exploration_by_pos.iter().all(|v| v.is_finite()),
+        "逐座回退检测的能量指标非有限或未覆盖全部座位"
+    );
+    Ok((0..count)
+        .filter(|&p| exploration_by_pos[p] > baseline_by_pos[p] + 1e-9)
+        .collect())
+}
+
+/// 只在固定基线加权频率代价、全局最差峰前瞬时、全局最差峰前能量相对真实基线均不回归的
+/// 已实算阶段里选频率代价最低（并列保留较早阶段）。基线始终是安全回退，不硬编码座位号/夹具。
+fn select_pre_response_trial(trials: &[PreResponseTrial]) -> Result<PreResponseTrialStage> {
+    ensure!(
+        !trials.is_empty() && trials[0].stage == PreResponseTrialStage::Baseline,
+        "自动时域整定必须以基线为首阶段"
+    );
+    let base = &trials[0];
+    let base_cost = base.compromise.weighted_cost_db;
+    let base_peak = base.acoustic_audit.worst_pre_peak_db;
+    let base_energy = base.acoustic_audit.worst_pre_energy_db;
+    ensure!(
+        base_cost.is_finite() && base_peak.is_finite() && base_energy.is_finite(),
+        "自动时域整定基线指标非有限"
+    );
+    let mut best = (PreResponseTrialStage::Baseline, base_cost);
+    for trial in &trials[1..] {
+        let (cost, peak, energy) = (
+            trial.compromise.weighted_cost_db,
+            trial.acoustic_audit.worst_pre_peak_db,
+            trial.acoustic_audit.worst_pre_energy_db,
+        );
+        if !cost.is_finite() || !peak.is_finite() || !energy.is_finite() {
+            continue;
+        }
+        let eligible =
+            cost <= base_cost + 1e-12 && peak <= base_peak + 1e-12 && energy <= base_energy + 1e-12;
+        if eligible && cost < best.1 - 1e-12 {
+            best = (trial.stage, cost);
+        }
+    }
+    Ok(best.0)
+}
+
+/// 自动研究闭环：①无时域罚项基线；②按调用方全局四次峰敏感配置真实重算并逐座审计；
+/// ③只把实际峰前能量回退的座位反馈为二次能量定向乘数1，其余0，再实际重算；
+/// ④仅接受相对基线联合不回归且频率折中代价更低的阶段，否则返回基线，不静默接受调参失败。
+///
+/// 每个阶段都真实重算 FIR 与完整时域。最终产物仍是合成/研究输出，不改生产默认，也不代表
+/// Dirac、真实房间或多随机种子稳健性。目标二次权重须有限正数；探索HF不得预置定向二次乘数。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_automatic_pre_response_compromise_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    targeted_quadratic_weight: f64,
+    acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
+) -> Result<AutomaticPreResponseResult> {
+    ensure!(
+        targeted_quadratic_weight.is_finite() && targeted_quadratic_weight > 0.0,
+        "定向二次时域权重必须有限且 > 0"
+    );
+    ensure!(
+        hf.pre_response_weight.is_finite()
+            && hf.pre_response_weight >= 0.0
+            && hf.pre_response_quartic_weight.is_finite()
+            && hf.pre_response_quartic_weight >= 0.0,
+        "探索时域罚项权重非法"
+    );
+    ensure!(
+        hf.pre_response_weight > 0.0 || hf.pre_response_quartic_weight > 0.0,
+        "自动整定需要探索配置启用至少一个全局时域罚项"
+    );
+    ensure!(
+        hf.pre_response_quadratic_seat_weights.is_empty(),
+        "探索配置不得预置定向二次座位乘数"
+    );
+    emphasis.validate()?;
+    let effective_plants = plants_with_position_weights(plants, position_weights)?;
+    let mut baseline_hf = hf.clone();
+    baseline_hf.pre_response_weight = 0.0;
+    baseline_hf.pre_response_quartic_weight = 0.0;
+    baseline_hf.pre_response_quadratic_seat_weights.clear();
+
+    let mut artifacts = Vec::new();
+    let mut trials = Vec::new();
+    let run = |stage: PreResponseTrialStage,
+               run_hf: &SystemHfOptions|
+     -> Result<(CompromiseHfFirArtifact, PreResponseTrial)> {
+        let search = search_system_budget(
+            &effective_plants,
+            cfg,
+            xover,
+            target,
+            weights,
+            joint,
+            run_hf,
+            budget,
+        )?;
+        let Some(artifact) =
+            select_compromise_hf_fir(&effective_plants, &search, target, band_hz, emphasis)?
+        else {
+            bail!("自动时域整定阶段 {stage:?} 没有有限折中代价候选");
+        };
+        let acoustic_audit =
+            audit_compromise_hf_fir_acoustically(cfg, xover, plants, &artifact, acoustic_options)?;
+        let trial = PreResponseTrial {
+            stage,
+            penalty: PreResponsePenaltySetting::from_hf(run_hf),
+            candidate_index: artifact.candidate_index,
+            system_delay_samples: artifact.system_delay_samples,
+            hf_taps: artifact.hf_taps,
+            compromise: artifact.compromise.clone(),
+            acoustic_audit,
+        };
+        Ok((artifact, trial))
+    };
+    let (artifact, trial) = run(PreResponseTrialStage::Baseline, &baseline_hf)?;
+    artifacts.push(artifact);
+    trials.push(trial);
+    let (artifact, trial) = run(PreResponseTrialStage::Exploration, hf)?;
+    artifacts.push(artifact);
+    trials.push(trial);
+    let regressed = pre_response_energy_regressed_positions(
+        &trials[0].acoustic_audit,
+        &trials[1].acoustic_audit,
+    )?;
+    if !regressed.is_empty() {
+        let mut mask = vec![0.0; effective_plants.n_positions()];
+        for &p in &regressed {
+            mask[p] = 1.0;
+        }
+        let mut refined_hf = hf.clone();
+        refined_hf.pre_response_weight = targeted_quadratic_weight;
+        refined_hf.pre_response_quadratic_seat_weights = mask;
+        let (artifact, trial) = run(PreResponseTrialStage::TargetedRefinement, &refined_hf)?;
+        artifacts.push(artifact);
+        trials.push(trial);
+    }
+    let selected_stage = select_pre_response_trial(&trials)?;
+    let selected_index = trials
+        .iter()
+        .position(|t| t.stage == selected_stage)
+        .ok_or_else(|| anyhow::anyhow!("选中的自动整定阶段缺失"))?;
+    Ok(AutomaticPreResponseResult {
+        regressed_energy_positions: regressed,
+        trials,
+        selected_stage,
+        artifact: artifacts[selected_index].clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1910,5 +2145,164 @@ mod robust_reweight_tests {
             &[None],
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod automatic_pre_response_tests {
+    use super::*;
+
+    fn report(
+        index: usize,
+        peak_db: f64,
+        energy_db: f64,
+    ) -> crate::selected_plan_time_domain::AcousticReferenceReport {
+        crate::selected_plan_time_domain::AcousticReferenceReport {
+            reference_position: index,
+            expected_peak_sample: 0,
+            resampler_side_delay_samples: 0,
+            pre_window_samples: 96,
+            max_pre_peak_db: peak_db,
+            max_pre_energy_db: energy_db,
+            limit_pre_peak_db: -40.0,
+            limit_pre_energy_db: -40.0,
+            channels: Vec::new(),
+        }
+    }
+
+    fn audit(peaks: &[f64], energies: &[f64]) -> AcousticCompromiseAudit {
+        let positions: Vec<_> = (0..peaks.len())
+            .map(|i| report(i, peaks[i], energies[i]))
+            .collect();
+        let worst_peak = positions
+            .iter()
+            .map(|p| p.max_pre_peak_db)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let worst_energy = positions
+            .iter()
+            .map(|p| p.max_pre_energy_db)
+            .fold(f64::NEG_INFINITY, f64::max);
+        AcousticCompromiseAudit {
+            pre_window_samples: 96,
+            limit_pre_peak_db: -40.0,
+            limit_pre_energy_db: -40.0,
+            worst_pre_peak_db: worst_peak,
+            worst_pre_peak_positions: vec![0],
+            worst_pre_energy_db: worst_energy,
+            worst_pre_energy_positions: vec![0],
+            energy_margin_db: -40.0 - worst_energy,
+            peak_margin_db: -40.0 - worst_peak,
+            all_positions_within_internal_limits: peaks.iter().all(|p| *p <= -40.0)
+                && energies.iter().all(|e| *e <= -40.0),
+            positions,
+        }
+    }
+
+    fn trial(
+        stage: PreResponseTrialStage,
+        cost: f64,
+        audit: AcousticCompromiseAudit,
+    ) -> PreResponseTrial {
+        PreResponseTrial {
+            stage,
+            penalty: PreResponsePenaltySetting {
+                pre_response_weight: 0.0,
+                pre_response_quartic_weight: 0.0,
+                pre_response_quadratic_seat_weights: Vec::new(),
+            },
+            candidate_index: 0,
+            system_delay_samples: 960,
+            hf_taps: 1024,
+            compromise: MultipointCompromiseReport {
+                band_hz: COMPROMISE_FULL_BAND_HZ,
+                reference_position: 0,
+                emphasis: CompromiseEmphasis {
+                    reference: 1.0,
+                    other_weighted_average: 1.0,
+                    worst_other: 1.0,
+                },
+                positions: Vec::new(),
+                reference_error_db: 0.0,
+                other_weighted_average_error_db: 0.0,
+                worst_other_error_db: 0.0,
+                worst_other_position: 0,
+                worst_other_excess_over_reference_db: 0.0,
+                weighted_cost_db: cost,
+            },
+            acoustic_audit: audit,
+        }
+    }
+
+    #[test]
+    fn detects_each_actually_regressing_energy_position_and_ignores_improving_peers() {
+        let baseline = audit(
+            &[-53.0, -52.0, -52.0, -52.0, -52.0],
+            &[-44.665, -40.545, -42.416, -41.332, -42.204],
+        );
+        let exploration = audit(
+            &[-57.0, -56.0, -56.0, -56.0, -56.0],
+            &[-45.2, -40.9, -42.44, -41.68, -41.95],
+        );
+        assert_eq!(
+            pre_response_energy_regressed_positions(&baseline, &exploration).unwrap(),
+            vec![4]
+        );
+        let mut missing = exploration.clone();
+        missing.positions.pop();
+        assert!(pre_response_energy_regressed_positions(&baseline, &missing).is_err());
+    }
+
+    #[test]
+    fn selects_only_stage_with_no_frequency_or_worst_acoustic_regression() {
+        let base_audit = audit(
+            &[-53.418, -52.156, -52.545, -52.426, -52.95],
+            &[-44.665, -40.545, -42.416, -41.332, -42.204],
+        );
+        // 默认夹具类型：探索轮能量座位4退/频率总代价升而不及格；定向轮全部核心门槛不回归且频率更低。
+        let exploration = trial(
+            PreResponseTrialStage::Exploration,
+            4.2056,
+            audit(
+                &[-57.6, -56.1, -55.5, -56.5, -57.1],
+                &[-45.24, -40.91, -42.44, -41.68, -41.94],
+            ),
+        );
+        let refined = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.1919,
+            audit(
+                &[-57.54, -55.56, -56.37, -55.99, -56.76],
+                &[-45.25, -40.88, -42.78, -41.68, -42.36],
+            ),
+        );
+        let mut trials = vec![
+            trial(
+                PreResponseTrialStage::Baseline,
+                4.192392,
+                base_audit.clone(),
+            ),
+            exploration,
+        ];
+        trials.push(refined);
+        assert_eq!(
+            select_pre_response_trial(&trials).unwrap(),
+            PreResponseTrialStage::TargetedRefinement
+        );
+        // 其它种子类型：即使某个峰瞬时变好，最差能量和频率总代价都退时不得选探索/定向轮。
+        let mut regressed = trials;
+        regressed[2].compromise.weighted_cost_db = 4.05883;
+        regressed[2].acoustic_audit = audit(
+            &[-57.4, -55.86, -57.1, -55.91, -56.73],
+            &[-44.74, -40.599, -42.69, -41.389, -42.35],
+        );
+        regressed[0].compromise.weighted_cost_db = 4.050091;
+        regressed[0].acoustic_audit = audit(
+            &[-51.47, -52.24, -50.93, -51.72, -51.81],
+            &[-44.803, -40.852, -42.711, -41.550, -42.123],
+        );
+        assert_eq!(
+            select_pre_response_trial(&regressed).unwrap(),
+            PreResponseTrialStage::Baseline
+        );
     }
 }
