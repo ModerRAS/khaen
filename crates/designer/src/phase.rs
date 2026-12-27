@@ -1,4 +1,4 @@
-//! [NONRT] phase / delay / polarity FIR 工具（WBS T40）—— T40 写域。
+//! [NONRT] phase / delay / polarity FIR 工具——本模块负责域。
 //!
 //! 本模块只实现 **phase / delay / polarity** 这一个相邻工具（spec/fir-toolbox.md v1.2-draft §4.2），
 //! 不把七家族（linear/min_fast/min_slow/apodizing/brickwall/corrected/nos）或 crossover/modal PEQ
@@ -12,7 +12,7 @@
 //!   §9 V10（零填充必要性）/V11（63-tap Kaiser beta 8.96、d=0.5 分数延迟参考值）；
 //! - scratch/lead/planner/DSP-HOST-DECISION.md §3（P=diag(p_j)、输入 delay/polarity 作用列、
 //!   输出作用行、phase 乘谱要 zero padding 实现线性卷积、不循环混叠）；
-//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md T40 行（phase/delay/polarity FIR 工具，输入/输出方向、
+//! - 项目早期工作包中本模块记录（phase/delay/polarity FIR 工具，输入/输出方向、
 //!   整数/分数 delay/taps 支撑与因果，独立解析向量）；
 //! - calibration-spec/CONTRACT.md §3.2（校准 invert 与设计极性 XOR，不得双乘）。
 //!
@@ -37,18 +37,18 @@
 //!    GD=Re(B/H)（B=Σn·h[n]e^{-jωn}，不是有限差分）；规范测量网格 N>=max(8192,8·L)；20 Hz/20 kHz
 //!    Endpoint 联合类型、振铃（W=ceil(0.000333·fs)）、参考归一化、确定性（两次设计逐位一致）。
 //! 7. 预算事实：taps/常规 4096/extended 16384/>16384 offline、f32 内存、FIR delay_ms 与
-//!    15/25/40 ms 整链预算的“事实”字段；准入判定归 T56/T55，本模块不宣称满足整链预算。
+//!    15/25/40 ms 整链预算的“事实”字段；准入判定归资源准入与报告层，本模块不宣称满足整链预算。
 //!
 //! 明确非目标（不得由本模块冒充）：
 //! - 不写 WAV/manifest 文件、不生成 sha256（T55）；不做 target 导入（T11）、不做 P/G 融合（T12）、
-//!   不做 crossover（T39）、不做 modal PEQ（T41）、不做 IIR、不做 limiter/clip（T21/T23）、
+//!   不做 crossover、不做 modal PEQ、不做 IIR、不做 limiter/clip、
 //!   不做 profile 资源准入（T56）；
 //! - 不碰板端/ALSA/CueMix/服务/模式/S1；不 git commit；不改 Cargo.toml/lib.rs/public_registration.rs。
 //!
 //! 登记（契约边界，不私自扩张 manifest schema）：
 //! - spec §1.7 的 family 只有七类，phase/delay/polarity 是 §4.2 相邻工具而非 family；本模块提供
 //!   FAMILY_NOTE / PhaseManifestDeclaration.family_note，T55 落 khaen-fir/v1 时必须把它写进
-//!   design/report 段（或先由 T04/Lead 裁决新增字段），本模块不把 phase 冒充成七家族之一。
+//!   design/report 段（或先由规范维护方裁决新增字段），本模块不把 phase 冒充成七家族之一。
 //! - §4.2 的分数延迟判据文字覆盖 Kaiser/Hann 与 Lagrange；实测 Hann 63-tap 在 0.9·fs/2 的 GD 偏差
 //!   0.045 samples 超 0.02（Hann 127-tap 才 0.013），故本模块：
 //!   (a) 窗函数 sinc 路径按 §4.2 全带判据强制，Hann 低 taps 会验证失败并由 design_checked 报 INFEASIBLE；
@@ -57,7 +57,7 @@
 //!
 //! 精度/确定性：设计 f64；同一输入同一版本两次设计系数逐位一致（无时间戳/随机数/未排序 map）。
 //!
-//! 私有测试：tests/T40/phase_cases.rs 由本文件末尾 #[cfg(test)] mod phase_tests 通过 include! 编译
+//! 私有测试：tests/phase_cases/phase_cases.rs 由本文件末尾 #[cfg(test)] mod phase_tests 通过 include! 编译
 //! 执行（cargo 不自动发现 tests/<Txx>/ 子目录；公共注册属 integrator，不改 public_registration.rs）。
 
 use std::f64::consts::PI;
@@ -70,11 +70,11 @@ use std::fmt;
 /// 工具标识：phase/delay/polarity 是 spec §4.2 相邻工具，不是七家族之一。
 pub const TOOL_KIND: &str = "phase-delay-polarity";
 
-/// 工具版本（同输入同版本确定性；不进系数哈希的 created_unix 由 T55 处理）。
+/// 工具版本（同输入同版本确定性；不进系数哈希的 created_unix 由报告层处理）。
 pub const TOOL_VERSION: &str = "0.1.0";
 
-/// §1.7 七家族之外的登记说明（T55 落 manifest 时不得冒充 family）。
-pub const FAMILY_NOTE: &str = "phase/delay/polarity 是 spec §4.2 相邻工具，不是七家族之一；khaen-fir/v1 manifest 的 family 字段未列此工具，T55 必须放入 design/report 段或先经 T04/Lead 裁决新增字段";
+/// §1.7 七家族之外的登记说明（报告层落 manifest 时不得冒充 family）。
+pub const FAMILY_NOTE: &str = "phase/delay/polarity 是 spec §4.2 相邻工具，不是七家族之一；khaen-fir/v1 manifest 的 family 字段未列此工具，报告层必须放入 design/report 段或先经规范维护方裁决新增字段";
 
 /// 分数延迟窗函数最小窗长（§4.2：taps >= 63）。
 pub const MIN_WINDOW_TAPS: usize = 63;
@@ -157,7 +157,7 @@ pub const DELAY_RESIDUAL_TOLERANCE: f64 = 0.01;
 /// delay_ms 报告一致性容差（ms）。
 pub const DELAY_MS_TOLERANCE: f64 = 1e-6;
 
-/// 整链附加延迟预算候选（ms；§1.1/主文：15/25/40，只报 FIR 事实，整链判定归 T55/T56）。
+/// 整链附加延迟预算候选（ms；§1.1/主文：15/25/40，只报 FIR 事实，整链判定归报告与资源准入层）。
 pub const DELAY_BUDGET_MS: [f64; 3] = [15.0, 25.0, 40.0];
 
 /// 极性 invert 的精确符号。
@@ -1317,7 +1317,7 @@ impl DelayAudit {
     }
 }
 
-/// taps/内存/延迟预算事实（§7.2；准入归 T56/T55）。
+/// taps/内存/延迟预算事实（§7.2；准入归资源准入与报告层）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TapsProfile {
     /// 常规 profile：<=4096 taps。
@@ -1360,7 +1360,7 @@ pub struct BudgetFacts {
     pub fits_extended_profile: bool,
     /// 15/25/40 ms 附加延迟预算。
     pub delay_budget_ms: [f64; 3],
-    /// 各预算是否覆盖 FIR delay_ms（整链还含 block/SRC/I-O，判定归 T55/T56）。
+    /// 各预算是否覆盖 FIR delay_ms（整链还含 block/SRC/I-O，判定归报告与资源准入层）。
     pub fits_delay_budget_ms: [bool; 3],
     /// 口径说明。
     pub note: String,
@@ -1647,7 +1647,7 @@ impl PhaseDesign {
             fits_extended_profile: taps <= EXTENDED_PROFILE_TAPS_CAP,
             delay_budget_ms: DELAY_BUDGET_MS,
             fits_delay_budget_ms: fits,
-            note: "只报 FIR delay_ms 与 taps 事实；15/25/40 ms 是整链附加预算（含 block/SRC/I-O），profile 准入与整链判定归 T55/T56".to_string(),
+            note: "只报 FIR delay_ms 与 taps 事实；15/25/40 ms 是整链附加预算（含 block/SRC/I-O），profile 准入与整链判定归报告与资源准入层".to_string(),
         }
     }
 
@@ -1881,7 +1881,7 @@ impl PhaseDesign {
         lines
     }
 
-    /// manifest 声明（T55 消费；family 字段未列此工具，见 FAMILY_NOTE）。
+    /// manifest 声明（报告层消费；family 字段未列此工具，见 FAMILY_NOTE）。
     pub fn manifest_declaration(&self) -> PhaseManifestDeclaration {
         let method = self.method();
         let window = method.and_then(|m| m.window());
@@ -1907,7 +1907,7 @@ impl PhaseDesign {
     }
 }
 
-/// manifest/报告声明（不扩 khaen-fir/v1 顶层 schema；T55 放入 design/report 段）。
+/// manifest/报告声明（不扩 khaen-fir/v1 顶层 schema；报告层放入 design/report 段）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhaseManifestDeclaration {
     /// 工具标识。
