@@ -658,7 +658,7 @@ pub struct AcousticIterationSweep {
 
 impl AcousticIterationSweep {
     /// 返回同时未被其它通过组在折中代价与最差声学余量上双双支配的迭代上限。
-    /// 代价越低、最差峰前能量越高（越负）越好；不引入新阈值或加权，仅暴露真实多目标取舍。
+    /// 代价越低、最差峰前能量越低（越负，峰前能量余量越大）越好；不引入新阈值或加权，仅暴露真实多目标取舍。
     pub fn pareto_efficient_iterations(&self) -> Vec<usize> {
         let feasible: Vec<_> = self
             .trials
