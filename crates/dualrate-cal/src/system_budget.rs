@@ -116,6 +116,7 @@ pub struct SystemHfOptions {
     pub pre_response_quartic_weight: f64,
     /// 可选：仅作用于二次时域能量项的逐座位乘数，长度须等于位置数且至少一项>0；
     /// 空 vec 等价全1。用于针对回退座位施加定向能量约束，不改变频率权重或四次项的位置权重。
+    /// 乘数0表示该座不参与二次项（仍受全局四次项约束），并非关闭其频率/声学评价。
     pub pre_response_quadratic_seat_weights: Vec<f64>,
 }
 
@@ -1277,6 +1278,18 @@ mod tests {
             )
             .is_err());
         }
+        let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+        let lf = zero_lf(&cfg, 2);
+        let initial = delayed_hf(&cfg, 2, 0.5);
+        let targeted = SystemHfOptions {
+            pre_response_weight: 2000.0,
+            pre_response_quadratic_seat_weights: vec![0.0, 1.0],
+            ..SystemHfOptions::default()
+        };
+        assert!(optimize_hf_system_response(
+            &plants, &cfg, &xover, &target, &weights, &lf, &initial, &targeted
+        )
+        .is_ok());
     }
 
     #[test]
