@@ -44,9 +44,9 @@ pub struct RunConfig {
     pub authority: AuthorityConfig,
     /// 4.4 安全钳位 + 三态输出（默认关闭 → 旧行为逐位一致）
     pub safety: SafetyConfig,
-    /// T97 延迟自由度层（默认关闭 → 旧行为逐位一致）
+    /// 延迟自由度实验 延迟自由度层（默认关闭 → 旧行为逐位一致）
     pub delay: crate::delay::DelayConfig,
-    /// T99 实现感知 FIR 设计层（默认关闭 → 旧行为逐位一致）
+    /// 实现感知重拟合 实现感知 FIR 设计层（默认关闭 → 旧行为逐位一致）
     pub impl_aware: crate::impl_aware::ImplAwareConfig,
 }
 
@@ -815,7 +815,7 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
     let b1_constraints =
         constraints::report_b1(&b1.params, b1.level_ratio_db, baseline::LEVEL_TOLERANCE_DB)?;
 
-    // ---- T97 延迟自由度层（默认关闭；开启时只影响 B2/B3 的设计植物，B0/B1 不动）----
+    // ---- 延迟自由度实验 延迟自由度层（默认关闭；开启时只影响 B2/B3 的设计植物，B0/B1 不动）----
     // 先在设计点上搜每源整数延迟（最大化设计点 × 频点的相干增益），再把延迟并入
     // 植物 H' = H·e^{−jωd_i} 供 B2/B3 求解；评价压力也用 H'（物理含义 = 延迟加在
     // 每源 FIR 之后）。关闭时什么都不做：h_scene/h_design_eff 直接借用原数据。
@@ -1142,7 +1142,7 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
             ]),
         ),
     ]);
-    // T99 实现感知设计报告（默认关闭时不出现 → 旧报告逐字段一致）
+    // 实现感知重拟合 实现感知设计报告（默认关闭时不出现 → 旧报告逐字段一致）
     if cfg.impl_aware.enabled {
         for (key, ia) in [
             ("B2", &outcome.b2.impl_aware),
@@ -1347,7 +1347,7 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
     }
     if let Some(search) = &delay_search {
         all_notes.push(format!(
-            "T97 delay layer: ON; per-source integer delays d_i in 0..={} samples ({:.1} ms max) searched on design points by maximizing mean coherent gain G (before {:.4} -> after {:.4}, {:+.3} dB, {} candidates); B2/B3 are designed and evaluated against H' = H*exp(-j*2*pi*f*d_i/fs); B0/B1 unchanged. The per-bin complex LS is gauge-invariant under source phase rotation (F -> F*exp(+j*w*d_i), pressure unchanged), so the delay layer cannot change the ideal target attainment; only FIR realization effects remain. FIR CSVs are designed for the delayed plant and require d_i applied after each source FIR (plan protection-delay stage; compiler integration NOT_RUN).",
+            "延迟自由度实验 delay layer: ON; per-source integer delays d_i in 0..={} samples ({:.1} ms max) searched on design points by maximizing mean coherent gain G (before {:.4} -> after {:.4}, {:+.3} dB, {} candidates); B2/B3 are designed and evaluated against H' = H*exp(-j*2*pi*f*d_i/fs); B0/B1 unchanged. The per-bin complex LS is gauge-invariant under source phase rotation (F -> F*exp(+j*w*d_i), pressure unchanged), so the delay layer cannot change the ideal target attainment; only FIR realization effects remain. FIR CSVs are designed for the delayed plant and require d_i applied after each source FIR (plan protection-delay stage; compiler integration NOT_RUN).",
             cfg.delay.max_delay_samples(fs),
             cfg.delay.max_delay_ms,
             search.coherence_before,
@@ -1540,7 +1540,7 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
             ),
         ));
     }
-    // ---- T97 延迟自由度层报告（默认关闭时不出现 → 旧报告逐字段一致）----
+    // ---- 延迟自由度实验 延迟自由度层报告（默认关闭时不出现 → 旧报告逐字段一致）----
     if let Some(search) = &delay_search {
         let a_target_t97 = target::build_target(&input.freqs_hz, &p_b0_design, cfg.target_beta);
         let ta_json = |p: &[Vec<Cx>], mics: &[usize]| -> Json {
@@ -1585,7 +1585,7 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
                         (
                             "note".to_string(),
                             Json::str(
-                                "T97 target attainment: level-normalized weighted RMS deviation of realized band levels vs target A(f) = beta * smoothed B0 design spatial RMS; per-band equal weight, per-point equal weight; level_offset_db is the overall offset removed by the normalization (negative = under-driven).",
+                                "延迟自由度实验 target attainment: level-normalized weighted RMS deviation of realized band levels vs target A(f) = beta * smoothed B0 design spatial RMS; per-band equal weight, per-point equal weight; level_offset_db is the overall offset removed by the normalization (negative = under-driven).",
                             ),
                         ),
                     ]),
@@ -1888,7 +1888,7 @@ struct FirVariantResult {
     pre_safety_metrics: Option<objective::ObjMetrics>,
     /// 安全钳位前的目标函数值（与 pre_safety_metrics 同源）
     pre_safety_objective_value: Option<f64>,
-    /// T99 实现感知重拟合报告（默认关闭时 None）
+    /// 实现感知重拟合 实现感知重拟合报告（默认关闭时 None）
     impl_aware: Option<Json>,
 }
 
@@ -1979,7 +1979,7 @@ fn predicted_status(
     "PREDICTED_PARTIAL"
 }
 
-/// T99：把已经解出的理想逐 bin F 用**加权最小二乘**重新实现成 FIR（方案 A），并可选地
+/// 实现感知重拟合：把已经解出的理想逐 bin F 用**加权最小二乘**重新实现成 FIR（方案 A），并可选地
 /// 再交替回代压力目标（方案 B）。默认关闭时原样返回，且不产生任何报告字段。
 ///
 /// 产物形制不变（taps / 公共设计延迟 / 实因果支撑），因此块边界生效语义不变；本函数只
