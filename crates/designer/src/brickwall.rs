@@ -6,7 +6,7 @@
 //! 运行期 host/calibration/daemon 从未使用本模块，删除不影响任何链路。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//! [NONRT] 有限 brickwall 近似族 FIR 设计（WBS T36）—— T36 写域。
+//! [NONRT] 有限 brickwall 近似族 FIR 设计——本模块负责域。
 //!
 //! 本模块只实现 brickwall 家族（Kaiser 窗 sinc 有限近似 + 独立响应验证 + 预算拒绝），
 //! 不把七家族藏进一个包：linear/min_fast/min_slow/apodizing/corrected/nos 各有独立 leaf。
@@ -14,7 +14,7 @@
 //! 权威契约：rt-stack/spec/fir-toolbox.md v1.2-draft §3.5（brickwall 参数/参考构造/规范性判据 1–8）、
 //! §1.2（响应测量程序）、§1.4（振铃口径）、§2.5（E_FIR_* 失败码）、§3.8（家族自洽表）、
 //! §7.2（运行准入边界：4096 / 8192 / 16384 / >16384 offline）、§9 V13（Kaiser L_req 表）、
-//! evidence/T04/recompute-vectors.mjs V16（brickwall 振铃参考构造）。
+//! 早期重算向量脚本（brickwall 振铃参考构造；历史证据路径不再作为现行入口）。
 //!
 //! 能力：
 //! - 参数：fs、taps、passband_hz=[20,f_p]、stopband_hz=[f_s,0.499fs]、ripple_db（默认 0.2）、
@@ -30,18 +30,18 @@
 //!
 //! 明确非目标（不得由本模块冒充）：
 //! - 不实现 least_squares/remez 方法：method 字段保留全枚举，但非 kaiser_windowed_sinc 一律显式
-//!   E_FIR_FAMILY 拒绝（不冒充等波纹），理由同 T10 对 linear 的 least_squares 处理：DoD 只要求
+//!   E_FIR_FAMILY 拒绝（不冒充等波纹），理由同 linear 家族对 least_squares 的处理：DoD 只要求
 //!   有限近似，伪造未实现方法的系数等于静默降级。
-//! - 不生成 WAV/manifest（khaen-fir/v1 产物与 T55 报告字段归 T55），不做 target 导入（T11）、
+//! - 不生成 WAV/manifest（khaen-fir/v1 产物与报告字段由报告层负责），不做 target 导入、
 //!   P/G 融合（T12）与 RT 运行（本文件零 RT 路径、零板端动作）。
-//! - 15/25/40 ms 整链延迟预算与 profile 准入归 T55/T56：本模块只报 delay_ms 事实与 taps profile 分类，
+//! - 整链延迟预算与 profile 准入由报告/集成层负责：本模块只报 delay_ms 事实与 taps profile 分类，
 //!   不宣称“满足整链预算”。
-//! - 振铃只报告（§3.5 判据 6 无上限）；brickwall 与 apodizing 的互斥判定（§3.8）由 T55 汇总，
+//! - 振铃只报告（§3.5 判据 6 无上限）；brickwall 与 apodizing 的互斥判定（§3.8）由报告层汇总，
 //!   本模块给出 0.45fs 阻带值供其引用。
 //!
 //! 精度/确定性：设计 f64；同一输入同一版本两次 design 系数逐位一致（无时间戳/随机数）。
 //!
-//! 私有测试：tests/T36/brickwall_cases.rs 由本文件末尾 #[cfg(test)] mod brickwall_tests
+//! 私有测试：tests/brickwall_cases/brickwall_cases.rs 由本文件末尾 #[cfg(test)] mod brickwall_tests
 //! 通过 include! 编译执行（cargo 不自动发现 tests/<Txx>/ 子目录；公共注册属 integrator）。
 
 use std::f64::consts::PI;
@@ -78,7 +78,7 @@ pub const DEFAULT_RIPPLE_DB: f64 = 0.2;
 /// 衰减默认（§3.5 参考构造示例按 80 dB）。
 pub const DEFAULT_ATTENUATION_DB: f64 = 80.0;
 
-/// 参考构造的 Kaiser beta 参考值（§3.5：默认 8.96 ≈ 80 dB；T04 V16 用该值复算）。
+/// 参考构造的 Kaiser beta 参考值（§3.5：默认 8.96 ≈ 80 dB；历史参考构造用该值复算）。
 pub const DEFAULT_KAISER_BETA: f64 = 8.96;
 
 /// Kaiser 可行性式常数（§3.5 判据 5 / §9 V13：14.357078 = 2.285·2π，评审 I11 修正）。
@@ -133,7 +133,7 @@ pub const REFERENCE_GAIN_DB: f64 = 0.0;
 /// brickwall 构造方法（§3.5 参数 method）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrickwallMethod {
-    /// Kaiser 窗 sinc（本 leaf 唯一实现；T04 V16 参考构造同法）。
+    /// Kaiser 窗 sinc（本模块唯一实现；历史参考构造同法）。
     KaiserWindowedSinc,
     /// 最小二乘（§3.5 允许声明，但本 leaf 未实现；显式拒绝，不冒充）。
     LeastSquares,
@@ -191,7 +191,7 @@ impl fmt::Display for BrickwallProfile {
     }
 }
 
-/// 预算分类（§7.2；T55 manifest limits 的字段来源）。
+/// 预算分类（§7.2；报告 manifest limits 的字段来源）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrickwallBudget {
     /// taps 所属 profile。
@@ -278,7 +278,7 @@ impl Endpoint {
     }
 }
 
-/// 20 Hz / 20 kHz 端点（§2.4；T55 response.endpoints 的字段来源）。
+/// 20 Hz / 20 kHz 端点（§2.4；报告 response.endpoints 的字段来源）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrickwallEndpoints {
     /// 20 Hz 端点。
@@ -350,7 +350,7 @@ impl BrickwallSpec {
         self
     }
 
-    /// 显式设置 Kaiser beta（用于复现参考构造，如 T04 V16 的 8.96）。
+    /// 显式设置 Kaiser beta（用于复现参考构造，如历史参考构造的 8.96）。
     pub fn with_kaiser_beta(mut self, beta: f64) -> Self {
         self.kaiser_beta = Some(beta);
         self
@@ -468,7 +468,7 @@ pub struct ValidatedBrickwallSpec {
 // 数学工具（自包含实现：构造与验证不共用同一实现，保证独立复算）
 // ---------------------------------------------------------------------------
 
-/// 规范化 sinc：sin(πx)/(πx)，|x|<1e-12 时 1（与 T04 V16 参考实现一致）。
+/// 规范化 sinc：sin(πx)/(πx)，|x|<1e-12 时 1（与历史参考实现一致）。
 pub fn sinc_normalized(x: f64) -> f64 {
     if x.abs() < 1e-12 {
         1.0
@@ -784,7 +784,7 @@ pub fn ringing_stats(coeffs: &[f64], fs: f64) -> RingingStats {
     }
     // 主峰位置 p：§1.4 规定 argmax。偶长精确对称（brickwall 恒线性相位）时主峰被两个
     // 等高样本平分，物理中心 p=(L−1)/2 才是对称的 argmax；取分数中心使 pre/post 关于
-    // 主峰对称，并与 T04 V16 参考实现（c=(L−1)/2）逐位一致。非对称/奇长时退回整数 argmax。
+    // 主峰对称，并与历史参考实现（c=(L−1)/2）逐位一致。非对称/奇长时退回整数 argmax。
     let sym_err = symmetry_error(coeffs);
     let symmetric = sym_err.is_finite() && sym_err <= 1e-9 * peak;
     let p = if symmetric {
@@ -1246,7 +1246,7 @@ impl BrickwallChecks {
     }
 }
 
-/// brickwall 独立响应验证报告（T55 报告器输入；不含 WAV/manifest 等 T55 字段）。
+/// brickwall 独立响应验证报告（报告器输入；不含 WAV/manifest 等导出字段）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrickwallVerification {
     /// 采样率。
@@ -1715,7 +1715,7 @@ pub fn design_checked_with(
     }
 }
 
-/// 把未通过判据分类到 E_FIR_* 码（T55/上层消费；失败集非空时使用）。
+/// 把未通过判据分类到 E_FIR_* 码（报告层/上层消费；失败集非空时使用）。
 pub fn criteria_to_error(v: &BrickwallVerification) -> BrickwallError {
     let detail = v.failures.join("；");
     if !v.checks.finite || !v.checks.symmetry || !v.checks.delay || !v.checks.group_delay {
@@ -1730,7 +1730,7 @@ pub fn criteria_to_error(v: &BrickwallVerification) -> BrickwallError {
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T36 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/brickwall_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
