@@ -27,6 +27,12 @@ fn env_usizes(name: &str, default: &str) -> Result<Vec<usize>> {
         .map(|x| Ok(x.trim().parse::<usize>()?))
         .collect()
 }
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 fn main() -> Result<()> {
     let out_plan = PathBuf::from(std::env::var("OUT_PLAN").context("必须设置 OUT_PLAN")?);
@@ -51,7 +57,9 @@ fn main() -> Result<()> {
         log_abs_weight: 0.2,
         ..SystemHfOptions::default()
     };
-    let mut opts = SystemBudgetSearchOptions::new(60.0, 20.0);
+    // 研究探针：预算与其他阶段延迟（仍是调用方输入）可配置，便于逐预算重跑并保留原报告字段。
+    let mut opts =
+        SystemBudgetSearchOptions::new(env_f64("TOTAL_MS", 60.0), env_f64("OTHER_MS", 20.0));
     opts.candidate_system_delays_samples = env_usizes("CAND_D", "960")?;
     opts.candidate_hf_taps = env_usizes("CAND_TAPS", "1024")?;
     opts.pre_window_samples = hf.pre_window_samples;
