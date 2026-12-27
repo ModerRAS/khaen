@@ -10,10 +10,16 @@
 use anyhow::{bail, ensure, Result};
 use serde::Serialize;
 
+use crate::crossover::Crossover;
+use crate::joint::JointOptions;
 use crate::metrics::{band_indices, reference_position};
-use crate::model::{input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse};
+use crate::model::{
+    input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights,
+};
+use crate::system_budget::SystemHfOptions;
 use crate::system_budget_search::{
-    candidate_target_with_delay, SystemBudgetCandidate, SystemBudgetSearchOutcome,
+    candidate_target_with_delay, search_system_budget, SystemBudgetCandidate,
+    SystemBudgetSearchOptions, SystemBudgetSearchOutcome,
 };
 
 /// 评价全频段：与用户 20 Hz–20 kHz 目标对齐，不沿用内部只统计到 16 kHz 的旧频带。
@@ -413,6 +419,69 @@ pub struct CompromiseHfFirArtifact {
     /// 来自实际求解器解的 FIR 系数，不在评价器内重新拟合或合成。
     pub hf_fir: Vec<Vec<f64>>,
     pub compromise: MultipointCompromiseReport,
+}
+
+/// 稳定的一次调用入口：可选覆盖座位权重与逐位置幅度保护权重，实际运行现有预算搜索，
+/// 再按显式折中代价返回被选真实 HF FIR 及完整搜索记录。旧门资格不改写、不等于可导出。
+///
+/// 提供 `position_weights` 时必须有限非负、总和>0，且参考位(索引0)权重要不小于其他座位，
+/// 防止无意把参考位换成别的座位；要改变参考位应先重建测量集合。返回搜索记录供审计。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_multipoint_compromise_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    log_abs_weight: Option<f64>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<(SystemBudgetSearchOutcome, Option<CompromiseHfFirArtifact>)> {
+    let mut effective_plants = plants.clone();
+    if let Some(ws) = position_weights {
+        ensure!(
+            ws.len() == effective_plants.positions.len(),
+            "座位权重数量 {} 与测量位置数 {} 不一致",
+            ws.len(),
+            effective_plants.positions.len()
+        );
+        ensure!(
+            ws.iter().all(|w| w.is_finite() && *w >= 0.0) && ws.iter().any(|w| *w > 0.0),
+            "座位权重必须有限非负且至少一项 > 0"
+        );
+        ensure!(
+            ws.first()
+                .is_some_and(|w| ws.iter().all(|other| w >= other)),
+            "参考位(索引0)权重必须不小于其他座位；不能借改权重悄悄更换参考位"
+        );
+        for (position, weight) in effective_plants.positions.iter_mut().zip(ws) {
+            position.weight = *weight;
+        }
+    }
+    let mut effective_hf = hf.clone();
+    if let Some(weight) = log_abs_weight {
+        ensure!(
+            weight.is_finite() && weight >= 0.0,
+            "逐位置幅度保护权重必须有限非负"
+        );
+        effective_hf.log_abs_weight = weight;
+    }
+    let search = search_system_budget(
+        &effective_plants,
+        cfg,
+        xover,
+        target,
+        weights,
+        joint,
+        &effective_hf,
+        budget,
+    )?;
+    let artifact = select_compromise_hf_fir(&effective_plants, &search, target, band_hz, emphasis)?;
+    Ok((search, artifact))
 }
 
 /// 在同一预算搜索的所有真实基线/精化 HF FIR 中，按显式多点折中代价选出并返回系数。

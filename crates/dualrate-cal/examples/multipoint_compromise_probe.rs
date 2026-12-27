@@ -5,13 +5,13 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    evaluate_positions_band, rank_budget_candidates_by_compromise, select_compromise_hf_fir,
-    CompromiseEmphasis, COMPROMISE_FULL_BAND_HZ,
+    evaluate_positions_band, rank_budget_candidates_by_compromise,
+    solve_multipoint_compromise_hf_fir, CompromiseEmphasis, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::system_budget::SystemHfOptions;
 use khaen_dualrate_cal::system_budget_search::{
-    candidate_target_with_delay, search_system_budget, SystemBudgetSearchOptions,
+    candidate_target_with_delay, SystemBudgetSearchOptions,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -65,28 +65,21 @@ fn main() -> Result<()> {
     let npos = env_usize("NPOS", 5);
     let cfg = DualRateConfig::default();
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-    let (mut plants, _) = synthetic_plants(
+    let (plants, _) = synthetic_plants(
         &cfg,
         &SimSpec {
             n_positions: npos,
             ..SimSpec::default()
         },
     )?;
-    if let Ok(raw) = std::env::var("POS_WEIGHTS") {
-        let weights_pos: Vec<f64> = raw
-            .split(',')
-            .map(|x| x.trim().parse::<f64>())
-            .collect::<std::result::Result<_, _>>()?;
-        anyhow::ensure!(
-            weights_pos.len() == plants.positions.len()
-                && weights_pos.iter().all(|w| w.is_finite() && *w >= 0.0)
-                && weights_pos.iter().any(|w| *w > 0.0),
-            "POS_WEIGHTS 必须与座位数相同、有限非负且不全零"
-        );
-        for (pos, w) in plants.positions.iter_mut().zip(weights_pos) {
-            pos.weight = w;
-        }
-    }
+    let position_weights: Option<Vec<f64>> = std::env::var("POS_WEIGHTS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|x| x.trim().parse::<f64>().map_err(|e| anyhow::anyhow!(e)))
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
     let target = synthetic_target(&cfg);
     let weights = Weights::default_for(&cfg);
     let mut joint = JointOptions::from_config(&cfg);
@@ -104,8 +97,28 @@ fn main() -> Result<()> {
     opts.pre_window_samples = hf.pre_window_samples;
     opts.max_outer_rounds = env_usize("OUTER", 3);
     let started = std::time::Instant::now();
-    let search =
-        search_system_budget(&plants, &cfg, &xover, &target, &weights, &joint, &hf, &opts)?;
+    let emphasis = CompromiseEmphasis {
+        reference: 1.0,
+        other_weighted_average: 1.0,
+        worst_other: 1.0,
+    };
+    let (search, chosen_artifact) = solve_multipoint_compromise_hf_fir(
+        &cfg,
+        &xover,
+        &target,
+        &plants,
+        &weights,
+        &joint,
+        &hf,
+        &opts,
+        position_weights.as_deref(),
+        std::env::var("LOG_ABS")
+            .ok()
+            .map(|x| x.parse::<f64>())
+            .transpose()?,
+        COMPROMISE_FULL_BAND_HZ,
+        &emphasis,
+    )?;
     let search_ms = started.elapsed().as_millis();
     let mut candidates = Vec::new();
     for c in &search.candidates {
@@ -175,18 +188,7 @@ fn main() -> Result<()> {
         }
     }
     if let Ok(path) = std::env::var("OUT_FIR") {
-        let chosen = select_compromise_hf_fir(
-            &plants,
-            &search,
-            &target,
-            COMPROMISE_FULL_BAND_HZ,
-            &CompromiseEmphasis {
-                reference: 1.0,
-                other_weighted_average: 1.0,
-                worst_other: 1.0,
-            },
-        )?
-        .context("无候选可输出 FIR")?;
+        let chosen = chosen_artifact.context("无候选可输出 FIR")?;
         let fir = json!({
             "schema": "khaen-multipoint-weighted-fir-research/v2",
             "note": "synthetic five-seat research FIR selected by explicit compromise cost; not exported plan, not acoustic/Dirac/production certification",
