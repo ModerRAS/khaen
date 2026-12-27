@@ -57,10 +57,16 @@ fn main() -> Result<()> {
     budget.candidate_hf_taps = vec![1024];
     budget.pre_window_samples = 96;
     budget.max_outer_rounds = 3;
+    let emphasis_weight = |name: &str| -> Result<f64> {
+        Ok(match std::env::var(name) {
+            Ok(raw) => raw.trim().parse()?,
+            Err(_) => 1.0,
+        })
+    };
     let emphasis = CompromiseEmphasis {
-        reference: 1.0,
-        other_weighted_average: 1.0,
-        worst_other: 1.0,
+        reference: emphasis_weight("COMPROMISE_REFERENCE_WEIGHT")?,
+        other_weighted_average: emphasis_weight("COMPROMISE_OTHER_WEIGHT")?,
+        worst_other: emphasis_weight("COMPROMISE_WORST_OTHER_WEIGHT")?,
     };
     let acoustic = AcousticReferenceCheckOptions::for_config(&cfg);
     let portfolio_strengths: Option<Vec<f64>> = std::env::var("PRE_RESPONSE_QUARTIC_WEIGHTS")
