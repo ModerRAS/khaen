@@ -19,13 +19,14 @@ use std::fs;
 fn main() -> Result<()> {
     let cfg = DualRateConfig::default();
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-    let (plants, _) = synthetic_plants(
-        &cfg,
-        &SimSpec {
-            n_positions: 5,
-            ..SimSpec::default()
-        },
-    )?;
+    let mut sim = SimSpec {
+        n_positions: 5,
+        ..SimSpec::default()
+    };
+    if let Ok(raw) = std::env::var("SIM_SEED") {
+        sim.seed = raw.trim().parse()?;
+    }
+    let (plants, _) = synthetic_plants(&cfg, &sim)?;
     let plants = plants_with_position_weights(&plants, None)?;
     let target = synthetic_target(&cfg);
     let weights = Weights::default_for(&cfg);
@@ -119,6 +120,7 @@ fn main() -> Result<()> {
     let summary = json!({
         "schema": "khaen.adaptive-seat-reweight.v1",
         "guidance": guidance,
+        "sim_seed": sim.seed,
         "pre_response_weight": hf.pre_response_weight,
         "pre_response_quartic_weight": hf.pre_response_quartic_weight,
         "pre_response_quadratic_seat_weights": hf.pre_response_quadratic_seat_weights,
