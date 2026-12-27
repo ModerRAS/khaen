@@ -1,10 +1,10 @@
-// T35 私有测试：apodizing 低前振铃族（可算窗/目标、前后振铃/阻带/相位量化、家族互斥）。
+// apodizing 私有测试：apodizing 低前振铃族（可算窗/目标、前后振铃/阻带/相位量化、家族互斥）。
 //
 // 本文件由 crates/designer/src/apodizing.rs 的 #[cfg(test)] 子模块通过 include! 编译执行
-// （见 tests/T35/README.md；不改 integrator 独占的 public_registration.rs）。
+// （见 tests/apodizing_cases/README.md；不改共享的 public_registration.rs）。
 // 运行：cargo test -p khaen-designer apodizing
 //
-// T04 参考向量：evidence/T04/recompute-vectors.mjs V16（apodizing/brickwall/边界）。
+// 历史参考向量：早期重算脚本（apodizing/brickwall/边界）。
 
 // use super::* 由外层 #[cfg(test)] 模块提供（include! 共享作用域）
 
@@ -52,7 +52,7 @@ fn direct_synthesis(target: &ApodizingTarget, taps: usize, window: &[f64], n: us
     h
 }
 
-/// brickwall 式对照构造（T04 V16 brickwall）：Kaiser 窗 sinc，fc=(通带边)，DC 归一。
+/// brickwall 式对照构造（历史参考 brickwall）：Kaiser 窗 sinc，fc=(通带边)，DC 归一。
 fn kaiser_sinc_lowpass(taps: usize, fc: f64, fs: f64, beta: f64) -> Vec<f64> {
     let d = (taps - 1) as f64 / 2.0;
     let w = kaiser_window_values(taps, beta);
@@ -111,7 +111,7 @@ fn reference_design_reproduces_v16_metrics() {
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps))
         .expect("verify");
     assert!(v.passed(), "failures: {:?}", v.failures);
-    // T04 V16 apodizing 参考值（pre/post -54.6360800281、pre_energy -55.4196553526、
+    // 历史参考 apodizing 参考值（pre/post -54.6360800281、pre_energy -55.4196553526、
     // Nyquist 带 -36.0084895582、GD 511.5、通带 ripple 5.7e-9）。
     assert_approx(
         v.ringing.pre_db.unwrap(),
@@ -175,7 +175,7 @@ fn v16_pre_ring_boundary_fp_085_and_090_nyquist() {
         let ring = ring_metrics(&coeffs, 48_000.0);
         pre.push(ring.pre_db.unwrap());
     }
-    // T04 V16 边界复算：0.85*Nyq -> -49.90 dB；0.90*Nyq -> -37.87 dB（> -45 → 不达 apodizing 门）
+    // 历史参考边界复算：0.85*Nyq -> -49.90 dB；0.90*Nyq -> -37.87 dB（> -45 → 不达 apodizing 门）
     assert_approx(
         pre[0],
         -49.896_040_212_934,
@@ -919,7 +919,7 @@ fn verify_checked_classifies_reference_failure() {
 }
 
 // ---------------------------------------------------------------------------
-// 诊断输出（--nocapture 时打印关键数值，供 evidence/T35 引用）
+// 诊断输出（--nocapture 时打印关键数值，供模块证据引用）
 // ---------------------------------------------------------------------------
 
 #[test]

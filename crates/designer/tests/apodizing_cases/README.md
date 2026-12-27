@@ -1,6 +1,6 @@
-# tests/T35 —— T35（fir-apodizing）私有测试
+# apodizing_cases —— apodizing 低前振铃族私有测试
 
-- 归属：WBS T35（deps T06/T04 已 PASS）；team task-64；owner「rt-fir-apodizing」。
+- 归属：apodizing 低前振铃族；依赖集成基线与规范参考已通过。
 - 测试文件：`apodizing_cases.rs`（39 个 `#[test]`，函数名统一 `t35_*`）。
 - 运行：
 
@@ -12,15 +12,15 @@ cargo test -p khaen-designer apodizing
 ## 为什么用 include! 而不是 public_registration.rs
 
 rt-stack/README.md §3.1/§5 规定：`tests/public_registration.rs` 与公共注册**只由 integrator 写**；
-cargo 只把 `tests/*.rs`（顶层文件）当集成测试目标，**不会自动发现** `tests/T35/` 子目录。
+cargo 只把 `tests/*.rs`（顶层文件）当集成测试目标，**不会自动发现** `tests/apodizing_cases/` 子目录。
 
-因此 T35 采用与 T41 相同的不碰公共注册的合法方式：`crates/designer/src/apodizing.rs` 末尾
+因此本家族采用与同类模块相同的不碰公共注册的合法方式：`crates/designer/src/apodizing.rs` 末尾
 
 ```rust
 #[cfg(test)]
 mod apodizing_tests {
     use super::*;
-    include!("../tests/T35/apodizing_cases.rs");
+    include!("../tests/apodizing_cases/apodizing_cases.rs");
 }
 ```
 
@@ -52,5 +52,5 @@ mod apodizing_tests {
 ## 明确未覆盖（NOT_RUN）
 
 - 不生成 WAV/manifest（khaen-fir/v1 与 20/20k Endpoint 落盘归 T55）；
-- 不做 target 文件导入（T11）、不做 P/G 融合/运行准入（T12/T56）、不做 RT/板端；
-- 未与 T55 报告器集成（接口已按 spec 提供）。
+- 不做 target 文件导入、不做 P/G 融合/运行准入、不做 RT/板端；
+- 未与独立响应验证报告器集成（接口已按 spec 提供）。
