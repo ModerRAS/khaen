@@ -1,13 +1,13 @@
-//! out.rs —— lab 全部 stdout 输出的**唯一**出口：写失败（EPIPE）优雅退出（T373/T376）。
+//! out.rs —— lab 全部 stdout 输出的**唯一**出口：写失败（EPIPE）优雅退出（输出收口后）。
 //!
 //! 为什么要这个模块：agent/CI 里几乎总会用 `| head` / `| tail` 截断输出。读端一关，
 //! `println!` / `print!` 就对写失败 unwrap，panic 成退出码 101，把一次正常调用变成
 //! 失败，还在 stderr 留一段 panic（2026-12-14 实测：`khaen-sound lab bench … | head -6`
-//! 打印 6 行后 panic）。T373 先在 `crates/sound-tool/src/cli.rs` 与 `sound-lab::bench`
-//! 各自收口；T376 把实现提到这里，crate 内**只留这一份**，bench / cli / 其它子命令共用。
+//! 打印 6 行后 panic）。早期输出收口改动先在 `crates/sound-tool/src/cli.rs` 与 `sound-lab::bench`
+//! 各自收口；后续把实现统一提到这里，crate 内**只留这一份**，bench / cli / 其它子命令共用。
 //! 复制第二份是明确禁止的：两份宏迟早各走各的退出码，收口就名存实亡。
 //!
-//! 收口规则（与 T373 的 bench 实现逐字节一致）：
+//! 收口规则（与早期 bench 输出收口实现逐字节一致）：
 //!
 //!   * 写失败且 `kind == BrokenPipe` ⇒ 立即 `std::process::exit(0)`：读端已经拿到它要的
 //!     前几行，等价 Unix 上 SIGPIPE 的效果（但不安装/依赖信号，Windows 同样成立；
