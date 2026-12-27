@@ -114,6 +114,9 @@ pub struct SystemHfOptions {
     /// 可选：同一前窗早期波形样本的平滑四次矩罚项权重，`Σ pw·Σ y[n]^4`；
     /// 相比平方能量更重视高峰值样本，是 L∞ 峰值的可微代理，不是硬峰值门或 Dirac 认证。
     pub pre_response_quartic_weight: f64,
+    /// 可选：仅作用于二次时域能量项的逐座位乘数，长度须等于位置数且至少一项>0；
+    /// 空 vec 等价全1。用于针对回退座位施加定向能量约束，不改变频率权重或四次项的位置权重。
+    pub pre_response_quadratic_seat_weights: Vec<f64>,
 }
 
 impl Default for SystemHfOptions {
@@ -129,6 +132,7 @@ impl Default for SystemHfOptions {
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
+            pre_response_quadratic_seat_weights: Vec::new(),
         }
     }
 }
@@ -189,6 +193,7 @@ struct LaneProblem<'a> {
     log_abs_weight: f64,
     pre_response_weight: f64,
     pre_response_quartic_weight: f64,
+    quadratic_position_weights: Vec<f64>,
     pre_response_cut: usize,
 }
 
@@ -369,7 +374,7 @@ impl LaneProblem<'_> {
                 let y_time = self.fft.irfft(&y_by_bin[p]);
                 if self.pre_response_weight > 0.0 {
                     let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
-                    pre_energy += self.pw[p] * energy;
+                    pre_energy += self.pw[p] * self.quadratic_position_weights[p] * energy;
                 }
                 if self.pre_response_quartic_weight > 0.0 {
                     let fourth: f64 = y_time[..cut]
@@ -381,7 +386,7 @@ impl LaneProblem<'_> {
                         .sum();
                     pre_quartic += self.pw[p] * fourth;
                 }
-                if quadratic_grad {
+                if quadratic_grad && self.quadratic_position_weights[p] > 0.0 {
                     let mut masked = vec![Cx::new(0.0, 0.0); self.nfft];
                     for (slot, value) in masked.iter_mut().zip(&y_time[..cut]) {
                         slot.re = *value;
@@ -396,7 +401,8 @@ impl LaneProblem<'_> {
                         } else {
                             2.0
                         };
-                        let scale = edge_factor * self.pw[p] / self.nfft as f64;
+                        let scale = edge_factor * self.pw[p] * self.quadratic_position_weights[p]
+                            / self.nfft as f64;
                         pre_grad[k] += self.a[p][k] * masked[k].conj() * scale;
                     }
                 }
@@ -545,6 +551,15 @@ pub fn optimize_hf_system_response(
     {
         bail!("pre_response_quartic_weight 必须为有限非负数");
     }
+    if !options.pre_response_quadratic_seat_weights.is_empty() {
+        let ws = &options.pre_response_quadratic_seat_weights;
+        if ws.len() != plants.n_positions()
+            || ws.iter().any(|w| !w.is_finite() || *w < 0.0)
+            || !ws.iter().any(|w| *w > 0.0)
+        {
+            bail!("pre_response_quadratic_seat_weights 长度须等于位置数、有限非负且至少一项>0");
+        }
+    }
     let taps = cfg.hf_taps;
     let d = cfg.target_delay;
     if d >= taps {
@@ -581,6 +596,11 @@ pub fn optimize_hf_system_response(
     let bins = freqs.len();
     let n_p = plants.n_positions();
     let pw = plants.position_weights();
+    let quadratic_position_weights = if options.pre_response_quadratic_seat_weights.is_empty() {
+        vec![1.0; n_p]
+    } else {
+        options.pre_response_quadratic_seat_weights.clone()
+    };
     let t_all = target.complex(cfg);
     // 与 `objective_from_total` 的分母保持一致：含全部输入（含只走 LF 的低音炮）的目标功率。
     let mut norm = 0.0f64;
@@ -664,6 +684,7 @@ pub fn optimize_hf_system_response(
             log_abs_weight: options.log_abs_weight,
             pre_response_weight: options.pre_response_weight,
             pre_response_quartic_weight: options.pre_response_quartic_weight,
+            quadratic_position_weights: quadratic_position_weights.clone(),
             pre_response_cut: cfg
                 .target_delay
                 .saturating_sub(options.pre_window_samples)
@@ -1120,6 +1141,7 @@ mod tests {
             pre_response_weight: 8.0,
             pre_response_quartic_weight: 100_000.0,
             pre_response_cut: 5,
+            quadratic_position_weights: vec![0.3, 0.9],
         };
         let x: Vec<f64> = (0..cfg.hf_taps)
             .map(|t| 0.07 * ((t as f64) * 0.9).sin())
@@ -1190,7 +1212,9 @@ mod tests {
                 .map(|k| problem.lf[p][k] + problem.a[p][k] * f[k])
                 .collect();
             let y_time = problem.fft.irfft(&half);
-            expected_square += pw[p] * y_time[..cut].iter().map(|v| v * v).sum::<f64>();
+            expected_square += pw[p]
+                * problem.quadratic_position_weights[p]
+                * y_time[..cut].iter().map(|v| v * v).sum::<f64>();
             expected_quartic += pw[p] * y_time[..cut].iter().map(|v| v * v * v * v).sum::<f64>();
         }
         let expected_tax = 8.0 * expected_square + 1.0e15 * expected_quartic;
@@ -1218,6 +1242,7 @@ mod tests {
             let options = SystemHfOptions {
                 pre_response_weight: pre,
                 pre_response_quartic_weight: quartic,
+                pre_response_quadratic_seat_weights: Vec::new(),
                 ..SystemHfOptions::default()
             };
             assert!(
@@ -1227,6 +1252,30 @@ mod tests {
                 .is_err(),
                 "pre={pre}, quartic={quartic} 应被拒绝"
             );
+        }
+    }
+
+    #[test]
+    fn quadratic_seat_weights_require_matching_positions_nonnegative_and_nonzero() {
+        for bad in [
+            vec![1.0],
+            vec![1.0, 2.0, 3.0],
+            vec![-0.1, 1.0],
+            vec![f64::NAN, 1.0],
+            vec![f64::INFINITY, 1.0],
+            vec![0.0, 0.0],
+        ] {
+            let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+            let lf = zero_lf(&cfg, 2);
+            let initial = delayed_hf(&cfg, 2, 0.5);
+            let options = SystemHfOptions {
+                pre_response_quadratic_seat_weights: bad,
+                ..SystemHfOptions::default()
+            };
+            assert!(optimize_hf_system_response(
+                &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options
+            )
+            .is_err());
         }
     }
 
@@ -1253,6 +1302,7 @@ mod tests {
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
+            pre_response_quadratic_seat_weights: Vec::new(),
         };
         let plain = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &base_opts,
@@ -1316,6 +1366,7 @@ mod tests {
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
+            pre_response_quadratic_seat_weights: Vec::new(),
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1362,6 +1413,7 @@ mod tests {
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
+            pre_response_quadratic_seat_weights: Vec::new(),
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1429,6 +1481,7 @@ mod tests {
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
+            pre_response_quadratic_seat_weights: Vec::new(),
         };
         let joint_opts = JointOptions {
             lf_taps: cfg.lf_taps,

@@ -45,6 +45,14 @@ fn main() -> Result<()> {
     hf.pre_response_quartic_weight = std::env::var("PRE_RESPONSE_QUARTIC_WEIGHT")
         .unwrap_or_else(|_| "0".into())
         .parse()?;
+    if let Ok(raw) = std::env::var("PRE_RESPONSE_QUADRATIC_SEATS") {
+        if !raw.trim().is_empty() {
+            for part in raw.split(',') {
+                hf.pre_response_quadratic_seat_weights
+                    .push(part.trim().parse()?);
+            }
+        }
+    }
     let mut budget = SystemBudgetSearchOptions::new(60.0, 20.0);
     budget.candidate_system_delays_samples = vec![960];
     budget.candidate_hf_taps = vec![1024];
@@ -113,6 +121,7 @@ fn main() -> Result<()> {
         "guidance": guidance,
         "pre_response_weight": hf.pre_response_weight,
         "pre_response_quartic_weight": hf.pre_response_quartic_weight,
+        "pre_response_quadratic_seat_weights": hf.pre_response_quadratic_seat_weights,
         "hf_max_iterations": hf.max_iterations,
         "elapsed_seconds": started.elapsed().as_secs_f64(),
         "note": "合成五座位研究，非实测、非生产默认、非Dirac或声学合格认证",
