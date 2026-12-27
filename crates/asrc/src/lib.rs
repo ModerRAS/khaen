@@ -1,4 +1,4 @@
-//! khaen AES67 输入 ASRC（T41）：rubato 5 异步重采样 + 抖动环漂移控制。
+//! khaen AES67 输入 ASRC：rubato 5 异步重采样 + 抖动环漂移控制。
 //!
 //! # 为什么放在独立 crate
 //!

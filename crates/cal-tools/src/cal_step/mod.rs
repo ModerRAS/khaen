@@ -1,7 +1,7 @@
 //! cal_step 共用骨架：报告 schema、产物落盘（写前打印路径 + sha256）、判据结构、
 //! CLI 参数解析与 stdout 判决输出。
 //!
-//! 落盘 JSON 统一 schema（T93，明早一键测量用）：
+//! 落盘 JSON 统一 schema（一键测量JSON，明早一键测量用）：
 //!
 //!   {"schema":"khaen-cal-step/v1","step":"l1|l2|l3","pass":bool,
 //!    "criteria":{...},"measurements":{...},"artifacts":[{"path":...,"sha256":...}]}

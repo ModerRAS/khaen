@@ -1,4 +1,4 @@
-//! 端到端离线验收（T32b）：plan-builder 组装 → host Runtime（假包源 + 假 PCM）→ S24_3LE。
+//! 端到端离线验收：plan-builder 组装 → host Runtime（假包源 + 假 PCM）→ S24_3LE。
 //!
 //! 只走平台无关部分：不碰 ALSA / 真实 UDP / 网络 / 设备，Windows 本机可跑。
 //! 真实 ALSA 出声音与真实 UDP 收包通路标 NOT_RUN（由 CI / 设备任务覆盖）。

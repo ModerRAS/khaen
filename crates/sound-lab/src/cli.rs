@@ -104,7 +104,7 @@ fn strict_f64_opt(args: &[String], name: &str) -> Result<Option<f64>> {
 //
 // `--band-cap <lo_hz>:<hi_hz>:<cap_db>`（可重复）是求解器
 // `Allocation::band_caps` 的唯一 CLI 入口。**解析只写这一份**，`lab design` 与
-// `lab bench` 都调它（T375）：两条链路必须同一口径，历史教训是 `--budget-dbfs`
+// `lab bench` 都调它：两条链路必须同一口径，历史教训是 `--budget-dbfs`
 // 在两边各解析一份，参数语义一漂移就再也对不上账。
 //
 // 语义由求解器定义，这里只做校验，不改写：
@@ -779,7 +779,7 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     p.pre_ms = opt_f64(rest, "--pre-ms", p.pre_ms);
     p.validate()?;
 
-    // 逐频段预算（T375）：在这里解析一次，joint 与非 joint 都经过同一处校验。
+    // 逐频段预算：在这里解析一次，joint 与非 joint 都经过同一处校验。
     // 非 joint 算法不过联合求解器，频段上限没有落点——必须报错，不能静默忽略
     // （命令行写着上限、解里却没有，是比报错更坏的失败）。
     let band_caps = parse_band_caps(rest)?;
@@ -6450,7 +6450,7 @@ mod tests {
     }
 }
 
-// ---------------------------------------------------------------- 逐频段预算判据（T375）
+// ---------------------------------------------------------------- 逐频段预算判据（逐频段预算）
 
 #[cfg(test)]
 mod band_cap_tests {

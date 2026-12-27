@@ -1774,9 +1774,9 @@ mod tests {
         assert_eq!(cfg.min_frames, BLOCK_FRAMES, "2 ms（96 帧）落在块网格外");
         assert_eq!(cfg.max_frames, 1_536, "32 ms，12 块整");
         assert_eq!(cfg.deadband_frames, BLOCK_FRAMES, "= MARGIN_BLOCKS 块");
-        // T25：默认起点 4 ms = 192 帧原样保留。
+        // 默认起点验收：默认起点 4 ms = 192 帧原样保留。
         assert_eq!(Controller::new(cfg, 192).target_frames(), 192);
-        // T27：低于一块的请求被抬到 128（块分辨率下限，不许低于它跑）。
+        // 块分辨率下限验收：低于一块的请求被抬到 128（块分辨率下限，不许低于它跑）。
         assert_eq!(Controller::new(cfg, 48).target_frames(), BLOCK_FRAMES);
         assert_eq!(Controller::new(cfg, 0).target_frames(), BLOCK_FRAMES);
     }

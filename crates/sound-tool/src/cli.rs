@@ -30,7 +30,7 @@ use crate::gate::{self, Audit, Deny};
 use crate::wav;
 use std::process::Command;
 
-// ── stdout 输出：BrokenPipe 安全（T373） ─────────────────────────────────────
+// ── stdout 输出：BrokenPipe 安全（标准输出管道安全） ─────────────────────────────────────
 //
 // 为什么不直接用 `println!`：agent/CI 里几乎总会 `| head` / `| tail` 截断输出。
 // 读端一关，`println!` 就对写失败 unwrap，panic 成退出码 101，把一次正常调用
@@ -778,7 +778,7 @@ fn json_number(text: &str, key: &str) -> Option<f64> {
 /// 只认 seq 的凭据是 sweep_len；allsum 文件的测量段从 start_s（6+3 s）起，
 /// 这里推不出来也不猜——宁可只报全文件口径，也不给一个错的口径。
 ///
-/// **测量段起点（2026-12-14，T359）**：seq前导修订 起 seq 文件默认带 6 s 唤醒前导，测量段不再自
+/// **测量段起点（2026-12-14 偏移修订）**：seq前导修订 起 seq 文件默认带 6 s 唤醒前导，测量段不再自
 /// 0 s 起；stim.json 用 measure_offset_s 写明起点，这里优先读它。旧账本（没有该字段）按
 /// 0 s——那是 2026-12-14 之前的布局。`--measure-offset-s` 可以覆盖（人工确认过偏移时用），
 /// 覆盖值必须是不小于 0 的有限秒数。
@@ -2836,7 +2836,7 @@ mod tests {
         assert!(stim_segment_from_json("not json", 6.6, None).is_none());
     }
 
-    // ------------------------------------- 测量段偏移（2026-12-14，T359）
+    // ------------------------------------- 测量段偏移（2026-12-14 修订）
 
     fn temp_case_dir(tag: &str) -> std::path::PathBuf {
         let dir =
@@ -2909,7 +2909,7 @@ mod tests {
         num / (da.sqrt() * db.sqrt())
     }
 
-    /// 验收（T359）：带 6 s 唤醒前导的 seq 文件必须按 stim.json 的 measure_offset_s 切段——
+    /// 验收：带 6 s 唤醒前导的 seq 文件必须按 stim.json 的 measure_offset_s 切段——
     /// 切出的样本与目标扫频相关 >0.99；忽略偏移（按 0 s 切）拿到的是前导，相关明显低。
     #[test]
     fn measure_segment_honours_stim_json_measure_offset() {

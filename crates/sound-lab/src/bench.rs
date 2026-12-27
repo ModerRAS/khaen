@@ -82,7 +82,7 @@ pub const CONTRACT_PLAN_ID: &str = "joint-pl-38db";
 /// 不设预算的方案：**不是可用配置**，只用来测量「不设预算时算法自己要多少增益」。
 ///
 /// 留在表里是为了让「逐列独立设计需要 +39.x dB、不可实现」这类硬口径有**我们自己的**
-/// 数据支撑，而不是引别人的数字（T393，见 HANDOFF/20261214-bench-scheme-naming/REPORT.md）。
+/// 数据支撑，而不是引别人的数字（方案命名与无预算需求标注，见 HANDOFF/20261214-bench-scheme-naming/REPORT.md）。
 pub const UNLIMITED_PLAN_ID: &str = "joint-pl-unlimited";
 
 /// `joint-pl-unlimited` 的预算（dB re 内容峰值）：120 dB 远大于任何真实需求，
@@ -250,7 +250,7 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
         _ => data_dir.join("bench"),
     };
     let render = rest.iter().any(|a| a == "--render");
-    // 逐频段预算（T375）：所有方案共用同一组上限，与 --only/--plants/--out/--render
+    // 逐频段预算：所有方案共用同一组上限，与 --only/--plants/--out/--render
     // 正交（只影响 Allocation，不影响别处的解析）。非法值在解析处就 bail → 退出码 2。
     let band_caps = parse_band_caps(rest)?;
     // --plan 只是给「这一次要跑哪套方案」一个显式名字，防止以后加第二套时混淆。
@@ -1316,7 +1316,7 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
             out.push(format!("【峰值保护】触发：{}。", guarded.join(" / ")));
         }
     }
-    // 不设预算那一行的需求（T393）已经紧贴在那张需求表下面打印（`unlimited_demand_table` +
+    // 不设预算那一行的需求（方案命名与无预算需求标注）已经紧贴在那张需求表下面打印（`unlimited_demand_table` +
     // `unlimited_demand_notes`），这里不再重复一遍——同一句话在报告里出现两次，读者会以为
     // 是两个不同的量。
     out.push(
@@ -1445,7 +1445,7 @@ fn row_json(r: &BenchRow, p: &LabParams) -> Value {
             "lane_peak_model": "max|H(f)|（正弦稳态最坏）",
             "lane_l1_peak_dbfs": r.lane_l1_peak_dbfs,
             "lane_l1_model": "Σ|h|（任意 |x|<=1 内容的硬上界）",
-            // 与预算无关的「该路需要多少增益」= 峰值增益 − 可达电平（T393）。
+            // 与预算无关的「该路需要多少增益」= 峰值增益 − 可达电平（方案命名与无预算需求标注）。
             // 预算一变 lane_gain_db 整列平移（电平顶到预算），所以「需求」必须减掉电平才可比。
             "budget_free": {
                 "note": "每路 20log10(峰值增益) − 可达电平 = 把该路响应整形成单位目标所需的峰值增益（与预算无关）",
@@ -2041,7 +2041,7 @@ struct Cand {
 /// 必须排除 `_motu`：measure 会同时写 `<tag>_motu.raw`（22 声道输出），当录音读进来会得到
 /// 完全错误的结果，而 'm' < 'u' 的字典序会让它排在前面——静默出错，宁可不给也不能给错。
 ///
-/// 重复录音（T385）走同一套匹配，只是额外的尾部序号被拆出来，供「按 i 配对」使用。
+/// 重复录音（重复测量）走同一套匹配，只是额外的尾部序号被拆出来，供「按 i 配对」使用。
 fn scan_recordings(dir: &Path, scheme: &str) -> Vec<Cand> {
     const EXTS: [&str; 3] = ["wav", "raw", "f64"];
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -2141,7 +2141,7 @@ fn only_motu_files(dir: &Path, scheme: &str) -> bool {
     has_motu && !has_mic
 }
 
-// ---------------------------------------------------------------- 重复测量统计（T385，D-56）
+// ---------------------------------------------------------------- 重复测量统计（重复测量，D-56）
 
 /// 显著性系数：只有 `|Δ均值| > SIGMA_FACTOR × 合并标准差` 才判「显著」（D-56 口径）。
 pub const SIGMA_FACTOR: f64 = 2.0;
@@ -2389,7 +2389,7 @@ fn compare_usage() -> String {
         "  读 lab bench 产出的 runsheet.json，逐方案读同名录音，给出 预测 / 实测 / 配对差；",
         "  缺录音的步骤标 NOT_RUN（不是通过），不因为某个重复次数缺失就整体失败。",
         "",
-        "  重复测量（T385，D-56）：同一方案录了多次时按序号命名 <scheme>_<i>.<ext>",
+        "  重复测量（重复测量，D-56）：同一方案录了多次时按序号命名 <scheme>_<i>.<ext>",
         "  （i 从 1 起，允许不连续），工具按序号 i 配对后再判显著；原有的单次命名",
         "  <scheme>.wav / <scheme>_umik.raw 继续支持（视为 N=1）。序号必须在主干末尾：",
         "  带 umik 后缀的写法是 <scheme>_umik_<i>。",
@@ -3301,7 +3301,7 @@ mod compare_tests {
     }
     /// 录音查找：必须选麦克风文件，绝不能把 measure 的 MOTU 输出当录音。
     /// 字典序 `_motu` < `_umik`，所以「直接取第一个」这种实现会静默读错文件。
-    /// 重复命名（T385）走同一套匹配：序号拆出来、同序号的 motu 变体排除、单次命名记 0。
+    /// 重复命名（重复测量）走同一套匹配：序号拆出来、同序号的 motu 变体排除、单次命名记 0。
     #[test]
     fn pick_recordings_prefers_mic_skips_motu_and_orders_repeats() {
         let dir = std::env::temp_dir().join("khaen_pick_rec_test");
@@ -4981,7 +4981,7 @@ mod mechanism_tests {
     }
 }
 
-/// T393：方案命名契约 + 「不设预算时需要多少增益」的量化。
+/// 方案命名与无预算需求标注：方案命名契约 + 「不设预算时需要多少增益」的量化。
 ///
 /// 这一组测试守三件事（**全部离线、合成 plant**，不出声、不碰设备、不依赖真机数据）：
 ///   1. 方案表里两个新方案的配置就是验收要求的样子，且**原有六个方案的配置一项没动**

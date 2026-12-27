@@ -1,4 +1,4 @@
-//! plantdiff.rs —— `lab plant-diff`：比较两次 `lab plant` 采集，判定 plant 复现性（T388，2026-12-15 真机窗口用）。
+//! plantdiff.rs —— `lab plant-diff`：比较两次 `lab plant` 采集，判定 plant 复现性（plant复现性，2026-12-15 真机窗口用）。
 //!
 //! 为什么要有这个子命令
 //! --------------------

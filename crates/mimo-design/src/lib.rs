@@ -16,7 +16,7 @@
 //! - authority：4.4 权威加权（正则项 Γ_s(f) = Γ0/|H_s(f)|²，默认关闭）；
 //! - limits：4.4 安全钳位（单段 +3 dB / 正向和 6 dB / 预测峰值 −1 dBFS）+ FULL/PARTIAL/NONE；
 //! - pipeline：场景级编排（B0/B1/B2/B3 + 3 折 design-only CV 选 λ + report.json）；
-//! - impl_aware：T99 实现感知 FIR 设计（加权最小二乘 / 交替优化，默认关闭）+ 目标可实现在性建议。
+//! - impl_aware：实现感知重拟合 实现感知 FIR 设计（加权最小二乘 / 交替优化，默认关闭）+ 目标可实现在性建议。
 //!
 //! 所有产物必须标注 SIMULATED / UNPROVEN；predicted 不得写成 PASS。指标口径以旧仓
 //! `rt-stack/spec/mimo-objective-v1.md` 为准（该 spec 未随 v2 迁入；历史实现见
