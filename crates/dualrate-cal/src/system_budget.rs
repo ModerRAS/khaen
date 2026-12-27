@@ -107,6 +107,10 @@ pub struct SystemHfOptions {
     /// 可选：按声学位置权重统计的逐位置平均绝对 dB 幅度偏差（平滑 L1）罚项权重。
     /// 这与系统质量门的 `mag_mean_abs_dev_db` 同口径；0.0 保持旧行为。
     pub log_abs_weight: f64,
+    /// 可选：直接压制逐输入、逐座位时域总输出在 `target_delay - pre_window_samples`
+    /// 之前的平方和（真实波形预响应，而非频率域替代量）。值只作为权重，0.0 保持旧行为。
+    /// 仅改变研究优化器的可微罚项，不把内部权重当作用户阈值或声学合格门。
+    pub pre_response_weight: f64,
 }
 
 impl Default for SystemHfOptions {
@@ -120,6 +124,7 @@ impl Default for SystemHfOptions {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            pre_response_weight: 0.0,
         }
     }
 }
@@ -178,6 +183,8 @@ struct LaneProblem<'a> {
     log_mag_weight: f64,
     mag_dispersion_weight: f64,
     log_abs_weight: f64,
+    pre_response_weight: f64,
+    pre_response_cut: usize,
 }
 
 impl LaneProblem<'_> {
@@ -207,7 +214,7 @@ impl LaneProblem<'_> {
             } else {
                 0.0
             };
-            if wk == 0.0 && wsk == 0.0 && gain_excess == 0.0 {
+            if wk == 0.0 && wsk == 0.0 && gain_excess == 0.0 && self.pre_response_weight == 0.0 {
                 continue;
             }
             for p in 0..np {
@@ -320,6 +327,40 @@ impl LaneProblem<'_> {
                 }
             }
         }
+        if self.pre_response_weight > 0.0 {
+            let cut = self.pre_response_cut.min(self.nfft);
+            let mut pre_energy = 0.0f64;
+            let mut pre_grad = if need_grad {
+                vec![Cx::new(0.0, 0.0); bins]
+            } else {
+                Vec::new()
+            };
+            for p in 0..np {
+                let y_time = self.fft.irfft(std::slice::from_ref(&y[p]));
+                let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
+                pre_energy += self.pw[p] * energy;
+                if need_grad {
+                    let mut masked = vec![Cx::new(0.0, 0.0); self.nfft];
+                    for (slot, value) in masked.iter_mut().zip(&y_time[..cut]) {
+                        slot.re = *value;
+                    }
+                    self.fft.forward(&mut masked);
+                    // P=Σ pw·Σ_{n<cut} y[n]²；对实系数 x 的梯度取自掩码时域
+                    // 相关 R=FFT(mask·y)，正半谱累加 2/N·pow·a·conj(R)。
+                    let scale = 2.0 * self.pw[p] / self.nfft as f64;
+                    for k in 0..bins {
+                        pre_grad[k] += self.a[p][k] * masked[k].conj() * scale;
+                    }
+                }
+            }
+            cost += self.pre_response_weight * self.inv_norm * pre_energy;
+            if need_grad {
+                let weight = self.pre_response_weight * self.inv_norm;
+                for k in 0..bins {
+                    d[k] += pre_grad[k] * weight;
+                }
+            }
+        }
         let x_sq: f64 = x.iter().map(|v| v * v).sum();
         cost += self.regularization * x_sq;
         if !need_grad {
@@ -423,6 +464,9 @@ pub fn optimize_hf_system_response(
     }
     if !options.log_abs_weight.is_finite() || options.log_abs_weight < 0.0 {
         bail!("log_abs_weight 必须为有限非负数");
+    }
+    if !options.pre_response_weight.is_finite() || options.pre_response_weight < 0.0 {
+        bail!("pre_response_weight 必须为有限非负数");
     }
     let taps = cfg.hf_taps;
     let d = cfg.target_delay;
@@ -541,6 +585,11 @@ pub fn optimize_hf_system_response(
             log_mag_weight: options.log_mag_weight,
             mag_dispersion_weight: options.mag_dispersion_weight,
             log_abs_weight: options.log_abs_weight,
+            pre_response_weight: options.pre_response_weight,
+            pre_response_cut: cfg
+                .target_delay
+                .saturating_sub(options.pre_window_samples)
+                .min(cfg.nfft),
         };
         let mut x = candidate_fir[i].clone();
         let (mut cost, mut g) = problem.evaluate(&x, true);
@@ -943,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn auxiliary_magnitude_penalty_gradient_matches_finite_difference() {
+    fn auxiliary_magnitude_and_time_penalty_gradients_match_finite_difference() {
         let cfg = DualRateConfig {
             nfft: 64,
             lf_factor: 16,
@@ -990,6 +1039,8 @@ mod tests {
             log_mag_weight: 0.7,
             mag_dispersion_weight: 0.2,
             log_abs_weight: 3.0,
+            pre_response_weight: 8.0,
+            pre_response_cut: 5,
         };
         let x: Vec<f64> = (0..cfg.hf_taps)
             .map(|t| 0.07 * ((t as f64) * 0.9).sin())
@@ -1036,6 +1087,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            pre_response_weight: 0.0,
         };
         let plain = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &base_opts,
@@ -1097,6 +1149,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            pre_response_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1141,6 +1194,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            pre_response_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1206,6 +1260,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            pre_response_weight: 0.0,
         };
         let joint_opts = JointOptions {
             lf_taps: cfg.lf_taps,

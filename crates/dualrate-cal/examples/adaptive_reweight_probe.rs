@@ -31,7 +31,7 @@ fn main() -> Result<()> {
     let weights = Weights::default_for(&cfg);
     let mut joint = JointOptions::from_config(&cfg);
     joint.joint_rounds = 2;
-    let hf = SystemHfOptions {
+    let mut hf = SystemHfOptions {
         pre_window_samples: 96,
         max_iterations: 160,
         log_abs_weight: BALANCED_PHASE_LOG_ABS_WEIGHT,
@@ -39,6 +39,9 @@ fn main() -> Result<()> {
         mag_dispersion_weight: 0.0,
         ..SystemHfOptions::default()
     };
+    hf.pre_response_weight = std::env::var("PRE_RESPONSE_WEIGHT")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
     let mut budget = SystemBudgetSearchOptions::new(60.0, 20.0);
     budget.candidate_system_delays_samples = vec![960];
     budget.candidate_hf_taps = vec![1024];
