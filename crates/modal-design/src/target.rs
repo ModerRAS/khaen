@@ -1,9 +1,9 @@
-//! [NONRT] 模态目标构建（WBS T50）—— 拟合后冻结 P、H_eff = H_raw·P、真实 5×5 减尾目标、
+//! [NONRT] 模态目标构建（WBS 目标校验层）—— 拟合后冻结 P、H_eff = H_raw·P、真实 5×5 减尾目标、
 //! baseline tone 只应用一次、高度全频 scope 分离、stereo strict 独立 profile 求解验证。
 //!
 //! ## 权威契约（只读输入，禁止在本文件改写）
 //!
-//! - `scratch/lead/planner/KHAEN-RT-STACK-WBS.md` T50：拟合后冻结 P、H_eff=H_raw*P 与真实 5×5
+//! - `scratch/lead/planner/KHAEN-RT-STACK-WBS.md` 目标校验层：拟合后冻结 P、H_eff=H_raw*P 与真实 5×5
 //!   damping 目标；baseline tone 不双叠；stereo strict 受限 profile 单独求解验证。
 //! - `scratch/lead/planner/DSP-HOST-DECISION.md` §0/§1/§2.5：高度普通全频（无 HP/LP/人工 18 ms），
 //!   `mimo_participants` 显式 FL/FR/SL/SR/SUB1（5）来自任务边界；`y_p = H_raw,p P_post G A_map x`、
@@ -19,24 +19,24 @@
 //!   与 height 显式 scope 排除；§4.4 近零基线 N/A；§4.5 T20 有效窗与 ≥15% 门是**实测**门（本文件
 //!   不测量、不签实测）。
 //! - `rt-stack/spec/core-v1.md`：T06 scaffold/RT 纪律、fs ∈ {44.1,48,88.2,96} kHz。
-//! - `crates/modal-design/src/{ingest,timebase}.rs`（T48/T49）：本文件消费其只读类型；T49
+//! - `crates/modal-design/src/{ingest,timebase}.rs`（ingest输入与时间轴重建）：本文件消费其只读类型；时间轴重建
 //!   `khaen-modal-timebase/v2` 的 `CommonD0` 是**唯一**去相位输入，`H_raw` 已按 D0 去相位一次。
 //!
-//! ## 本文件做什么（T50 DoD）
+//! ## 本文件做什么（目标校验层 DoD）
 //!
 //! 1. **拟合后冻结 P**：`PostRoleFit`（每输出角色的 P_post 复响应 + 延迟/极性/增益/带限/模态 PEQ
 //!    契约）经 [`FittedPostBaseline::freeze`] **移动语义**冻结为 [`FrozenPostBaseline`]（无任何
 //!    mutator；hash 确定；`stale_reasons` 对输入 hash/fs/tone/participants 变化报 stale）。
 //! 2. **H_eff = H_raw · P**：[`EffectivePlant::build`] 逐 position、逐 participant 做复乘
-//!    `H_eff[p][j](f) = H_raw[p][j](f) · P_j(f)`；`H_raw` 必须是 T49 已去相位（只扣 D0）且物理极性
+//!    `H_eff[p][j](f) = H_raw[p][j](f) · P_j(f)`；`H_raw` 必须是 时间轴重建 已去相位（只扣 D0）且物理极性
 //!    **恰好归一化一次**的复响应；本模块无第二次极性/去相位入口。
 //! 3. **真实 5×5 damping 目标**：[`build_target_matrix`] 只在 design position 上构建
 //!    `D_{j,i}(f)`（对角、非对角结构零），participants 显式 5（FL/FR/SL/SR/SUB1，dense→DAC
 //!    0/1/2/3/7）；衰减目标 [`DecayTarget`] 支持 `Preserve` 或 `T*_60 = ratio × T60_baseline`
-//!    （0.85/0.70/0.55 预设；T6 T20 ≥15% 门对应 ratio ≤0.85）。holdout/validation position 的
+//!    （0.85/0.70/0.55 预设；集成层 T20 ≥15% 门对应 ratio ≤0.85）。holdout/validation position 的
 //!    数据**绝不参与**目标构建（只记录 reserved 标签）。`Reduced` 目标的相位是**声明的附加目标延迟**
 //!    （`TargetSpec::target_delay_samples`，默认 0 = D0-removed 平面零多余相位），不把测量的
-//!    bulk/excess 相位直接平滑带进目标（避免把延迟当成模态修正；T51/T53 必须按声明 D 处理，禁止事后平移）。
+//!    bulk/excess 相位直接平滑带进目标（避免把延迟当成模态修正；solver/holdout判定层 必须按声明 D 处理，禁止事后平移）。
 //! 4. **baseline tone 只应用一次**：[`ToneBinding`] 记录冻结基线 tone（flat/tilt10；20 Hz 0 →
 //!    20 kHz −10 dB log-f，端点外固定）；[`ToneApplicationProof`] 强制 `(P_post, G, target) =
 //!    (1, 0, 0)`——G 与 target 对 tone 的应用次数必须为 0；[`TargetSpec`] 没有"target 再乘 tone"
@@ -46,14 +46,14 @@
 //!    人工 delay 一律 `E_TGT_SCOPE`；target 只含 5 个 participant 的 cells。
 //! 6. **stereo strict 单独求解验证**：`TargetProfile::StereoStrict2` 是独立 profile / 独立 hash
 //!    domain；[`build_stereo_strict_target`] 只产出 FL/FR 2×2 目标（`modal_support_to_other_outputs
-//!    = false`）；[`validate_solution`] 校验候选 G（T51 产物）尺寸/角色/输出集合，并给出预测残差；
+//!    = false`）；[`validate_solution`] 校验候选 G（solver 产物）尺寸/角色/输出集合，并给出预测残差；
 //!    把 5×5 目标/G 混入 stereo strict → `E_TGT_STEREO`。
 //!
 //! ## 本文件不做什么（明确非目标）
 //!
 //! - 不测量、不采音、不打开 ALSA/UMIK/MOTU、不写文件、不启线程（纯计算；静态守卫测试保证）；
-//! - 不设计/求 G（T51）、不正则（T52）、不做 holdout 判定（T53）、不写 artifact WAV（T54）、
-//!   不做 PEQ/delay 拟合（T64/T65）、不编译/热切（T66）、不启动 daemon job（T60）；
+//! - 不设计/求 G（solver）、不正则（T52）、不做 holdout 判定（holdout判定层）、不写 artifact WAV（产物层）、
+//!   不做 PEQ/delay 拟合（PEQ/延迟拟合层）、不编译/热切（应用层）、不启动 daemon job（daemon任务层）；
 //! - 不产生任何"实测改善"结论：`TargetStatus` 只表达**目标可行性/覆盖率**（PREDICTED_* /
 //!   INFEASIBLE / INCOMPLETE / PRESERVE），`applied=false`、`post_apply_measurement=not_requested`；
 //! - 不改旧 calibration v1/v1.1 契约、不改 `spec/`、不复制 legacy_s1 的错误（高度旧 HP1800/
@@ -64,7 +64,7 @@
 //! - **P 冻结后不可改**：`FrozenPostBaseline` 字段全私有、无 `&mut self` API；`freeze(self)` 消费
 //!   `FittedPostBaseline`；hash 对输入逐位确定（`-0.0` 归一、无时间戳进入 hash）。
 //! - **H_eff 只有一处复乘**：[compose_effective_response] 是唯一 `H_raw × P` 组合点；极性只能在
-//!   [RawResponse::normalize_polarity] 发生一次；去相位只能在 T49 `de_phase_analysis` 发生一次。
+//!   [RawResponse::normalize_polarity] 发生一次；去相位只能在 时间轴重建 `de_phase_analysis` 发生一次。
 //! - **tone 单次**：`ToneApplicationProof` 只接受 `(1,0,0)`；target 继承 tone 的 id/shape/hash，
 //!   不重算 tone；`TargetSpec` 不接受 target 侧 tone。
 //! - **participants 显式**：不从角色名/频响/HP 推断；4.1.2 必须恰为 5 个显式角色与 DAC 0/1/2/3/7。
@@ -87,7 +87,7 @@ use khaen_designer::modal_peq::{ChannelPeq, DesignMode, PeqLimits};
 // 常量
 // ===========================================================================
 
-/// 目标矩阵/诊断 schema（T50 产物；T51/T53/T54/T63/T66 消费）。
+/// 目标矩阵/诊断 schema（目标校验层 产物；solver/holdout判定层/产物层/多点层/应用层 消费）。
 pub const TARGET_SCHEMA: &str = "khaen-modal-target/v1";
 /// H_eff plant schema。
 pub const PLANT_SCHEMA: &str = "khaen-modal-plant/v1";
@@ -105,7 +105,7 @@ pub const STEREO_TARGET_HASH_DOMAIN: &str = "khaen-modal-stereo-strict-target/v1
 /// 目标曲线绑定 hash domain（curve_id 只绑定冻结基线）。
 pub const CURVE_BINDING_HASH_DOMAIN: &str = "khaen-modal-curve-binding/v1";
 
-/// P1 目标布局 id（唯一 overlay 预设语义；实际 role→DAC 由 T57 解析，本文件只消费显式映射）。
+/// P1 目标布局 id（唯一 overlay 预设语义；实际 role→DAC 由 布局层 解析，本文件只消费显式映射）。
 pub const P1_LAYOUT_4_1_2: &str = "4.1.2";
 /// P1 4.1.2 显式低带 MIMO participants（WBS/DEC 任务边界；不从角色名/HP1800 推断）。
 pub const P1_MIMO_PARTICIPANT_IDS: [&str; 5] = ["FL", "FR", "SL", "SR", "SUB1"];
@@ -121,15 +121,15 @@ pub const MAX_PARTICIPANTS: usize = 8;
 pub const SAMPLE_RATES_HZ: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
 /// 低频模态校正带（M1：默认 20–300 Hz；300–400 Hz 渐退另报）。
 pub const MODAL_CORRECTION_BAND_HZ: (f64, f64) = (20.0, 300.0);
-/// 改善判据带（T6 §3.3：63–250 Hz）。
+/// 改善判据带（集成层 §3.3：63–250 Hz）。
 pub const IMPROVEMENT_BAND_HZ: (f64, f64) = (63.0, 250.0);
 /// 过渡带（300–400 Hz；报告，不作本文件门）。
 pub const TRANSITION_BAND_HZ: (f64, f64) = (300.0, 400.0);
-/// T6 §3.3 必需 T20 判据频带（1/3 oct 中心）。
+/// 集成层 §3.3 必需 T20 判据频带（1/3 oct 中心）。
 pub const T20_REQUIRED_BANDS_HZ: [f64; 2] = [63.0, 125.0];
 /// 可选 T20 报告频带（40 Hz）。
 pub const T20_OPTIONAL_BAND_HZ: f64 = 40.0;
-/// T6 §4.5 T20 门：有效 T20 下降 ≥15% ⇔ 目标衰减比 ≤0.85。
+/// 集成层 §4.5 T20 门：有效 T20 下降 ≥15% ⇔ 目标衰减比 ≤0.85。
 pub const DECAY_GATE_MAX_RATIO: f64 = 0.85;
 /// M1 §1 探索的衰减比预设（0.85/0.70/0.55）。
 pub const DECAY_RATIO_PRESETS: [f64; 3] = [0.85, 0.70, 0.55];
@@ -141,11 +141,11 @@ pub const MIN_SMOOTHING_OCTAVE: f64 = 1.0 / 24.0;
 pub const MAX_SMOOTHING_OCTAVE: f64 = 1.0 / 2.0;
 /// 目标网格最少点数（复响应最低 2 点；目标构建要求更密，否则报覆盖率不足）。
 pub const MIN_TARGET_POINTS: usize = 8;
-/// 目标网格最多点数（与 T48 ingest MAX_FR_POINTS 对齐）。
+/// 目标网格最多点数（与 ingest输入 ingest MAX_FR_POINTS 对齐）。
 pub const MAX_TARGET_POINTS: usize = 8192;
-/// 判据网格分辨率（T6 §3.3：≥1/24 oct）。
+/// 判据网格分辨率（集成层 §3.3：≥1/24 oct）。
 pub const CRITERION_GRID_OCTAVE: f64 = 1.0 / 24.0;
-/// 改善带最低网格覆盖率（T6 §3.3 ≥80%）。
+/// 改善带最低网格覆盖率（集成层 §3.3 ≥80%）。
 pub const IMPROVEMENT_BAND_MIN_COVERAGE: f64 = 0.80;
 /// 频点一致性相对容差。
 pub const GRID_FREQ_REL_TOLERANCE: f64 = 1.0e-9;
@@ -171,9 +171,9 @@ pub const CORRECTION_HARD_CAP_DB: f64 = 12.0;
 pub const NEAR_ZERO_MAGNITUDE: f64 = 1.0e-6;
 /// 复数除法下界（避免除 0）。
 pub const COMPLEX_DIVISION_FLOOR: f64 = 1.0e-30;
-/// 基线 T60 有效范围（s；物理合理性 sanity，不是门）。
+/// 基线 daemon任务层 有效范围（s；物理合理性 sanity，不是门）。
 pub const T60_MIN_S: f64 = 0.05;
-/// 基线 T60 有效上限（s）。
+/// 基线 daemon任务层 有效上限（s）。
 pub const T60_MAX_S: f64 = 5.0;
 /// tilt10 参考下频（Hz；0 dB）。
 pub const TILT10_LO_HZ: f64 = 20.0;
@@ -211,7 +211,7 @@ pub enum TargetErrorKind {
     Tone,
     /// curve 绑定非法（应用点/次数/残留 curve）。
     Curve,
-    /// 衰减目标非法（比例/T60 频带缺失/越界）。
+    /// 衰减目标非法（比例/daemon任务层 频带缺失/越界）。
     Decay,
     /// 极性未知或重复归一化。
     Polarity,
@@ -350,7 +350,7 @@ impl TargetWarning {
     pub const NEAR_ZERO_BASELINE: &'static str = "W_TGT_NEAR_ZERO_BASELINE";
     /// 平滑窗宽于改善带/网格，目标可信度下降。
     pub const WIDE_SMOOTHING: &'static str = "W_TGT_WIDE_SMOOTHING";
-    /// design position 数少于 3（T6 正式 6+3 由 T67 保证）。
+    /// design position 数少于 3（集成层 正式 6+3 由 复测层 保证）。
     pub const FEW_DESIGN_POSITIONS: &'static str = "W_TGT_FEW_DESIGN_POSITIONS";
     /// 存在 validation/holdout position（本文件只记录 reserved，不使用）。
     pub const HOLDOUT_RESERVED: &'static str = "W_TGT_HOLDOUT_RESERVED";
@@ -843,7 +843,7 @@ impl ToneBinding {
         Ok(self)
     }
 
-    /// 绑定目标曲线内容 hash（T11 产物；64 lowercase hex）。
+    /// 绑定目标曲线内容 hash（目标导入层 产物；64 lowercase hex）。
     pub fn with_target_sha256(
         mut self,
         target_sha256: impl Into<String>,
@@ -913,7 +913,7 @@ impl ToneBinding {
 
 /// tone 应用次数声明（baseline tone 只应用一次；G 与 target 不得再应用）。
 ///
-/// 规则（T13 GResidualBinding / M1 §1 的同构本地实现）：P_post 恰好 1 次；low-band residual G 与
+/// 规则（相关质量层 GResidualBinding / M1 §1 的同构本地实现）：P_post 恰好 1 次；low-band residual G 与
 /// target 必须 0 次。declared 允许构造任意声明（用于解析外部 manifest 后显式拒收），validate 才判定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToneApplicationProof {
@@ -1307,7 +1307,7 @@ impl ModalParticipants {
         })
     }
 
-    /// 从 T48 ingest session 的显式声明构造（要求 4.1.2 恰 5 个、DAC 0/1/2/3/7；高度不在 participants）。
+    /// 从 ingest输入 ingest session 的显式声明构造（要求 4.1.2 恰 5 个、DAC 0/1/2/3/7；高度不在 participants）。
     pub fn from_session(session: &IngestSession) -> Result<Self, TargetError> {
         if session.layout != P1_LAYOUT_4_1_2 {
             return Err(err(
@@ -1543,7 +1543,7 @@ pub struct HeightRoleScope {
     pub p_low_band_max_db: f64,
 }
 
-/// 高度全频 scope（与低带 5×5 矩阵显式分开；WBS T57/DEC §0）。
+/// 高度全频 scope（与低带 5×5 矩阵显式分开；WBS 布局层/DEC §0）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FullRangeHeightScope {
     roles: Vec<HeightRoleScope>,
@@ -1758,7 +1758,7 @@ impl PostRoleFit {
 
     /// 解析构造：由显式 PEQ + 整数 delay + 极性 + gain 计算完整 P_post 复响应（测试/离线夹具）。
     ///
-    /// 这是"P = PEQ · z^-D · polarity · gain"的闭式实现；真实完整 P_post（含目标 FIR）由 T64/T65
+    /// 这是"P = PEQ · z^-D · polarity · gain"的闭式实现；真实完整 P_post（含目标 FIR）由 PEQ/延迟拟合层
     /// 拟合后经 [PostRoleFit::new] 以 points 传入，points 为权威值。
     #[allow(clippy::too_many_arguments)]
     pub fn analytic(
@@ -2106,9 +2106,9 @@ pub struct PostBaselineInput {
     pub curve: CurveBinding,
     /// tone 应用次数声明（必须 1/0/0）。
     pub tone_applications: ToneApplicationProof,
-    /// 拟合输入 hash（T64/T65 产物：测量/校准/目标/参数；64 hex）。
+    /// 拟合输入 hash（PEQ/延迟拟合层 产物：测量/校准/目标/参数；64 hex）。
     pub fit_inputs_sha256: String,
-    /// T6 FC-04 公共整数 D0（provenance；去相位已在 T49 完成）。
+    /// 集成层 FC-04 公共整数 D0（provenance；去相位已在 时间轴重建 完成）。
     pub common_d0: CommonD0,
     /// 共同频率网格（H_raw 与 P 同一网格）。
     pub grid_hz: Vec<f64>,
@@ -2372,7 +2372,7 @@ impl FrozenPostBaseline {
         &self.input.fit_inputs_sha256
     }
 
-    /// 公共整数 D0（T6 FC-04 provenance；去相位已在 T49 完成）。
+    /// 公共整数 D0（集成层 FC-04 provenance；去相位已在 时间轴重建 完成）。
     pub fn common_d0(&self) -> CommonD0 {
         self.input.common_d0
     }
@@ -2576,10 +2576,10 @@ impl StaleReason {
 }
 
 // ===========================================================================
-// H_raw（T48/T49 产物适配；极性恰好归一化一次）
+// H_raw（ingest输入与时间轴重建 产物适配；极性恰好归一化一次）
 // ===========================================================================
 
-/// 一个参与者在某测点的 H_raw 复响应（T49 已去相位一次；物理极性在此归一化一次）。
+/// 一个参与者在某测点的 H_raw 复响应（时间轴重建 已去相位一次；物理极性在此归一化一次）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawResponse {
     role_id: String,
@@ -2631,7 +2631,7 @@ impl RawResponse {
         })
     }
 
-    /// 从 T49 [AbsoluteResponse] 构造：克隆后恰好一次乘入已解析物理极性（第二次 → E_TGT_POLARITY）。
+    /// 从 时间轴重建 [AbsoluteResponse] 构造：克隆后恰好一次乘入已解析物理极性（第二次 → E_TGT_POLARITY）。
     pub fn from_absolute_response(
         role_id: impl Into<String>,
         out_index: u32,
@@ -2658,7 +2658,7 @@ impl RawResponse {
         Ok(raw)
     }
 
-    /// 从 T49 [SlotPhase]（公共相位结果）构造（角色/out_index/极性同源，极性只乘一次）。
+    /// 从 时间轴重建 [SlotPhase]（公共相位结果）构造（角色/out_index/极性同源，极性只乘一次）。
     pub fn from_slot_phase(slot: &SlotPhase) -> Result<Self, TargetError> {
         Self::from_absolute_response(
             slot.speaker.clone(),
@@ -2697,7 +2697,7 @@ impl RawResponse {
         self.out_index
     }
 
-    /// H_raw 复响应点（T49 已去相位；极性视是否归一化）。
+    /// H_raw 复响应点（时间轴重建 已去相位；极性视是否归一化）。
     pub fn points(&self) -> &[ComplexPoint] {
         &self.points
     }
@@ -2776,7 +2776,7 @@ impl RawPosition {
         })
     }
 
-    /// 从 T49 slots（[SlotPhase]）构造：按 slot 排序、slot 必须是 0..n-1、角色唯一。
+    /// 从 时间轴重建 slots（[SlotPhase]）构造：按 slot 排序、slot 必须是 0..n-1、角色唯一。
     pub fn from_slot_phases(
         label: impl Into<String>,
         role: PositionRole,
@@ -3096,7 +3096,7 @@ impl EffectivePosition {
     }
 }
 
-/// 一次 H_eff 构建结果（plant；T50/T51 的 plant 身份）。
+/// 一次 H_eff 构建结果（plant；目标校验层/solver 的 plant 身份）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectivePlant {
     sample_rate_hz: u32,
@@ -3394,16 +3394,16 @@ impl DecayMode {
     }
 }
 
-/// 一个 T20 判据频带的基线衰减（实测 T60；不发明）。
+/// 一个 T20 判据频带的基线衰减（实测 daemon任务层；不发明）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BandDecay {
     /// 1/3 oct 带中心（Hz；63/125 必需，40 可选）。
     pub band_hz: f64,
-    /// 基线实测 T60（s）。
+    /// 基线实测 daemon任务层（s）。
     pub baseline_t60_s: f64,
 }
 
-/// 衰减目标（T*_60 声明；T6 §4.5 的 >=15% 实测门由 T53/T68 判，本文件只声明目标）。
+/// 衰减目标（T*_60 声明；集成层 §4.5 的 >=15% 实测门由 holdout判定层/独立验证层 判，本文件只声明目标）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecayTarget {
     mode: DecayMode,
@@ -3411,7 +3411,7 @@ pub struct DecayTarget {
 }
 
 impl DecayTarget {
-    /// preserve 目标（目标 T60 = 基线 T60；不宣称改善）。
+    /// preserve 目标（目标 daemon任务层 = 基线 daemon任务层；不宣称改善）。
     pub fn preserve(bands: Vec<BandDecay>) -> Result<Self, TargetError> {
         let target = Self {
             mode: DecayMode::Preserve,
@@ -3439,13 +3439,13 @@ impl DecayTarget {
         Ok(target)
     }
 
-    /// 校验（bands 唯一/有限/T60 物理范围；63/125 必需；比例合法）。
+    /// 校验（bands 唯一/有限/daemon任务层 物理范围；63/125 必需；比例合法）。
     pub fn validate(&self) -> Result<(), TargetError> {
         if self.bands.is_empty() {
             return Err(err(
                 TargetErrorKind::Decay,
                 "decay.bands",
-                "decay target requires measured baseline T60 bands",
+                "decay target requires measured baseline daemon任务层 bands",
             ));
         }
         for (index, band) in self.bands.iter().enumerate() {
@@ -3481,7 +3481,7 @@ impl DecayTarget {
                     TargetErrorKind::Decay,
                     "decay.bands",
                     format!(
-                        "measured baseline T60 for {required} Hz band is required (T6 §3.3/§4.5); refusing to invent decay"
+                        "measured baseline daemon任务层 for {required} Hz band is required (集成层 §3.3/§4.5); refusing to invent decay"
                     ),
                 ));
             }
@@ -3524,7 +3524,7 @@ impl DecayTarget {
         self.mode == DecayMode::Preserve
     }
 
-    /// 指定频带基线 T60（s）。
+    /// 指定频带基线 daemon任务层（s）。
     pub fn baseline_t60_s(&self, band_hz: f64) -> Option<f64> {
         self.bands
             .iter()
@@ -3543,7 +3543,7 @@ impl DecayTarget {
         (1.0 - self.ratio()) * 100.0
     }
 
-    /// 目标口径是否满足 T6 T20 >=15% 门（实测仍须 T53/T68 复算）。
+    /// 目标口径是否满足 集成层 T20 >=15% 门（实测仍须 holdout判定层/独立验证层 复算）。
     pub fn meets_t20_gate(&self) -> bool {
         !self.is_preserve() && self.ratio() <= DECAY_GATE_MAX_RATIO
     }
@@ -3838,7 +3838,7 @@ impl TargetSpec {
         self.target_delay_samples
     }
 
-    /// 设置目标附加延迟（samples；上界在 validate 时按 P 基线 fs 复校，见 T6 FC-04/FC-09）。
+    /// 设置目标附加延迟（samples；上界在 validate 时按 P 基线 fs 复校，见 集成层 FC-04/FC-09）。
     pub fn with_target_delay_samples(mut self, target_delay_samples: u32) -> Self {
         self.target_delay_samples = target_delay_samples;
         self
@@ -3964,7 +3964,7 @@ impl TargetSpec {
                 TargetErrorKind::Baseline,
                 "target.common_d0",
                 format!(
-                    "target D0 {} differs from frozen baseline D0 {} (T6 FC-04 requires one common D0)",
+                    "target D0 {} differs from frozen baseline D0 {} (集成层 FC-04 requires one common D0)",
                     self.common_d0.samples(),
                     baseline.common_d0().samples()
                 ),
@@ -4015,7 +4015,7 @@ pub struct TargetDiagnostics {
     pub ripple_before_rms_db: f64,
     /// 改善带内最大偏差（dB）。
     pub ripple_before_max_db: f64,
-    /// 改善带网格覆盖率（T6 §3.3 >=80%）。
+    /// 改善带网格覆盖率（集成层 §3.3 >=80%）。
     pub improvement_band_coverage: f64,
     /// 模态校正带网格覆盖率。
     pub modal_band_coverage: f64,
@@ -4029,7 +4029,7 @@ pub struct TargetDiagnostics {
     pub near_zero_points: usize,
 }
 
-/// 目标矩阵 + 冻结绑定 + 诊断 + 状态（T50 唯一交付结构）。
+/// 目标矩阵 + 冻结绑定 + 诊断 + 状态（目标校验层 唯一交付结构）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TargetMatrix {
     schema: &'static str,
@@ -4470,7 +4470,7 @@ pub fn build_target_matrix(
             &mut warnings,
             TargetWarning::FEW_DESIGN_POSITIONS,
             format!(
-                "only {} design position(s); T6 formal design >=6 from T67, target is provisional",
+                "only {} design position(s); 集成层 formal design >=6 from 复测层, target is provisional",
                 design_positions.len()
             ),
         );
@@ -4523,7 +4523,7 @@ pub fn build_target_matrix(
             &mut warnings,
             TargetWarning::TRANSITION_BAND_GAP,
             format!(
-                "improvement band coverage {:.3} below {:.2} (T6 §3.3); target status becomes incomplete",
+                "improvement band coverage {:.3} below {:.2} (集成层 §3.3); target status becomes incomplete",
                 improvement_band_coverage, IMPROVEMENT_BAND_MIN_COVERAGE
             ),
         );
@@ -4797,7 +4797,7 @@ pub fn build_stereo_strict_target(
 }
 
 // ===========================================================================
-// 求解矩阵（T51 产物）与受限 profile 校验
+// 求解矩阵（solver 产物）与受限 profile 校验
 // ===========================================================================
 
 /// 一个求解 cell（G 的 row=output j / col=input i 复响应）。
@@ -4811,7 +4811,7 @@ pub struct ModalMatrixCell {
     pub points: Vec<ComplexPoint>,
 }
 
-/// 求解后的模态矩阵 G（T51 产物；本文件只做结构/受限 profile 校验，不解方程）。
+/// 求解后的模态矩阵 G（solver 产物；本文件只做结构/受限 profile 校验，不解方程）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModalMatrix {
     roles: Vec<String>,
