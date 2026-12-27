@@ -1,4 +1,4 @@
-// T36 私有测试：有限 brickwall 近似（Kaiser 窗 sinc）+ 判据 + 预算拒绝。
+// brickwall 私有测试：有限 brickwall 近似（Kaiser 窗 sinc）+ 判据 + 预算拒绝。
 //
 // 本文件由 crates/designer/src/brickwall.rs 的 #[cfg(test)] 子模块通过 include! 编译执行
 // （cargo 不自动发现 tests/<Txx>/ 子目录；public_registration.rs 属 integrator，不改）。
@@ -33,7 +33,7 @@ fn expect_code<T: std::fmt::Debug>(
     }
 }
 
-/// T04 V16 的 brickwall 参考构造：L=1024、f_p=19k、f_s=20.5k、fc=19750、Kaiser beta=8.96。
+/// 历史 brickwall 参考构造：L=1024、f_p=19k、f_s=20.5k、fc=19750、Kaiser beta=8.96。
 fn v16_spec() -> BrickwallSpec {
     BrickwallSpec::lowpass(48_000.0, 1024, 19_000.0, 20_500.0).with_kaiser_beta(8.96)
 }
@@ -464,7 +464,7 @@ fn endpoints_not_applicable_at_low_fs() {
 
 #[test]
 fn ringing_v16_matches_t04_reference() {
-    // T04 V16 参考构造：L=1024、fc=19750、beta=8.96、DC 归一：
+    // 历史参考构造：L=1024、fc=19750、beta=8.96、DC 归一：
     // pre_ring=−30.33 dB、pre_energy=−24.61 dB（spec §3.5/§9 V16；评审复算差 1–2 dB 内）。
     let spec = v16_spec();
     let d = design_of(&spec);
