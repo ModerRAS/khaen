@@ -7,8 +7,8 @@ use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     evaluate_positions_band, plants_with_position_weights, rank_budget_candidates_by_compromise,
-    solve_multipoint_compromise_hf_fir, CompromiseEmphasis, CompromiseSolutionSource,
-    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    select_acoustic_safe_compromise_hf_fir, solve_multipoint_compromise_hf_fir, CompromiseEmphasis,
+    CompromiseSolutionSource, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::{
     verify_selected_plan_acoustic_positions, verify_selected_plan_acoustic_reference,
@@ -111,7 +111,7 @@ fn main() -> Result<()> {
         other_weighted_average: 1.0,
         worst_other: 1.0,
     };
-    let (search, chosen_artifact) = solve_multipoint_compromise_hf_fir(
+    let (search, mut chosen_artifact) = solve_multipoint_compromise_hf_fir(
         &cfg,
         &xover,
         &target,
@@ -128,6 +128,19 @@ fn main() -> Result<()> {
         COMPROMISE_FULL_BAND_HZ,
         &emphasis,
     )?;
+    if std::env::var("ACOUSTIC_SCREENED").ok().as_deref() == Some("1") {
+        let acoustic_options = AcousticReferenceCheckOptions::for_config(&cfg);
+        let screened = select_acoustic_safe_compromise_hf_fir(
+            &plants,
+            &xover,
+            &search,
+            &target,
+            &acoustic_options,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )?;
+        chosen_artifact = screened.map(|s| s.artifact);
+    }
     let search_ms = started.elapsed().as_millis();
     let mut candidates = Vec::new();
     for c in &search.candidates {

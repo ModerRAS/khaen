@@ -503,6 +503,84 @@ pub fn solve_multipoint_compromise_hf_fir(
     Ok((search, artifact))
 }
 
+/// 带合成声学逐座预响应安全筛选的折中产物。
+#[derive(Clone, Debug, Serialize)]
+pub struct AcousticSafeCompromise {
+    pub artifact: CompromiseHfFirArtifact,
+    pub acoustic_by_position: Vec<crate::selected_plan_time_domain::AcousticReferenceReport>,
+}
+
+/// 按显式折中代价从低到高检查真实候选，返回首个在**每个座位**都满足调用方内部峰前幅度/能量参考线的解。
+/// 用既有合成声学时域模型作为候选约束，不修改训练或旧生产门；全不过返回None（绝不把失败声学当安全）。
+#[allow(clippy::too_many_arguments)]
+pub fn select_acoustic_safe_compromise_hf_fir(
+    plants: &PlantSet,
+    xover: &Crossover,
+    search: &SystemBudgetSearchOutcome,
+    target: &TargetCurve,
+    options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<Option<AcousticSafeCompromise>> {
+    let ranking = rank_budget_candidates_by_compromise(plants, search, target, band_hz, emphasis)?;
+    let mut ordered: Vec<&ScoredCompromiseSolution> = ranking.solutions.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.compromise
+            .weighted_cost_db
+            .total_cmp(&b.compromise.weighted_cost_db)
+            .then_with(|| {
+                (a.candidate_index, a.source.order()).cmp(&(b.candidate_index, b.source.order()))
+            })
+    });
+    for scored in ordered {
+        let Some(candidate) = search.candidates.get(scored.candidate_index) else {
+            continue;
+        };
+        let (lf, hf) = match scored.source {
+            CompromiseSolutionSource::StandardJointBaseline => (
+                &candidate.baseline_solution.lf,
+                &candidate.baseline_solution.hf,
+            ),
+            CompromiseSolutionSource::RefinedBlocks => {
+                (&candidate.refined.lf, &candidate.refined.hf)
+            }
+        };
+        // 该验证对超线/仿真错误返回 Err；筛选语义是“未证明安全就跳过”，
+        // 不让不合格候选阻断后续更安全的真实候选，全部失败则返回 Ok(None)。
+        let Ok(acoustic) =
+            crate::selected_plan_time_domain::verify_selected_plan_acoustic_positions(
+                plants,
+                &candidate.config,
+                xover,
+                lf,
+                hf,
+                options,
+            )
+        else {
+            continue;
+        };
+        let safe = acoustic.iter().all(|r| {
+            r.max_pre_peak_db <= r.limit_pre_peak_db && r.max_pre_energy_db <= r.limit_pre_energy_db
+        });
+        if safe {
+            return Ok(Some(AcousticSafeCompromise {
+                artifact: CompromiseHfFirArtifact {
+                    candidate_index: scored.candidate_index,
+                    system_delay_samples: scored.system_delay_samples,
+                    hf_taps: scored.hf_taps,
+                    source: scored.source,
+                    lf_taps: lf.taps,
+                    lf_filters: lf.filters.clone(),
+                    hf_fir: hf.fir.clone(),
+                    compromise: scored.compromise.clone(),
+                },
+                acoustic_by_position: acoustic,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// 在同一预算搜索的所有真实基线/精化 HF FIR 中，按显式多点折中代价选出并返回系数。
 ///
 /// 与旧内部硬门资格无关：即使旧门拒绝，也能为离线研究/后续验证带回实际滤波器。
