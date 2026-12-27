@@ -1,10 +1,10 @@
 //! T99：实现感知 FIR 设计（默认关闭）。
 //!
-//! 背景（T97 → HANDOFF/20261203-khaen-cal-mimo-validation/ART-DELAY.md §4.5）：
+//! 背景（早期实现层延迟实验 → HANDOFF/20261203-khaen-cal-mimo-validation/ART-DELAY.md §4.5）：
 //! 理想频域解（逐 bin 岭 LS，压力精确命中目标）在 evaluated 1/3 oct 带上的目标达成度
 //! TA ≈ 0.0 dB，但经 2048-tap 频域采样 FIR 实现后 TA 变成 2.66 dB（N=8）/ 2.58 dB（N=22），
 //! 比恒等基线 B0（0.17–0.29 dB）还差 2.4–2.7 dB。该实现损失不是 λ、不是延迟自由度
-//! （T97 已证伪），而是 log-f 线性插值 + 时域硬截断这套 FIR 构造方式对「稀疏控制点上任意
+//! （早期延迟归因已证伪），而是 log-f 线性插值 + 时域硬截断这套 FIR 构造方式对「稀疏控制点上任意
 //! 复响应」的表示损失。
 //!
 //! 本模块提供两条实现感知路径（都由 `impl_aware` 配置打开，默认关闭）：
@@ -180,7 +180,7 @@ impl ImplAwareConfig {
             (
                 "note",
                 Json::str(
-                    "T99 implementation-aware FIR design: after the per-bin ideal weights F(f_k) are solved, the FIR is fitted by weighted least squares (dual normal form with a Dirichlet closed-form Gram) instead of log-f interpolation + time-domain truncation. Product form unchanged (same taps, same common design delay, real causal FIR), so block-boundary semantics are identical to the legacy path.",
+                    "Implementation-aware FIR design: after the per-bin ideal weights F(f_k) are solved, the FIR is fitted by weighted least squares (dual normal form with a Dirichlet closed-form Gram) instead of log-f interpolation + time-domain truncation. Product form unchanged (same taps, same common design delay, real causal FIR), so block-boundary semantics are identical to the legacy path.",
                 ),
             ),
         ])
@@ -497,7 +497,7 @@ fn min_norm_solve(hk: &[Vec<Cx>], r: &[Cx]) -> Result<Vec<Cx>, String> {
 pub struct RefitStats {
     /// 实际执行的交替轮数（方案 A 为 0）。
     pub rounds: usize,
-    /// 逐源拟合残差（dB）：控制点上 `10·log10(Σ|G−C|²/Σ|C|²)`（未加权，与 T97 口径一致）。
+    /// 逐源拟合残差（dB）：控制点上 `10·log10(Σ|G−C|²/Σ|C|²)`（未加权，与早期实验口径一致）。
     pub fit_residual_db: Vec<f64>,
     /// 实现后压力相对目标的相对误差（dB），design 点 × 全部控制频点 RMS。
     pub pressure_error_db: f64,

@@ -4,12 +4,12 @@
 //! 只有 1 个测点（P=1）却有 5 个执行器（M=5），T66 P_post 只能给每个 role 一个对角 FIR。
 //! 本模块把同一条算法链（逐频点加权岭 LS + 每源 +6 dB 幅值帽 + 因果实 FIR + 实际 FIR
 //! 频响指标）搬到单点：每个输入通道 n 的 P_post 滤波器 F_n(f) 作用在它自己身上，
-//! 单点压力 P(f) = sum_n H_n(f)·F_n(f)（对角线模型，可在 T66 roles[].p_fir 内表达）。
+//! 单点压力 P(f) = sum_n H_n(f)·F_n(f)（对角线模型，可在运行角色的 roles[].p_fir 内表达）。
 //!
 //! 三种设计口径：
 //! 1. combined：目标 = 平滑(总和的实测复响应)，5 个 F 全自由 —— 用其它执行器当 donor 填总响应的谷；
 //! 2. only_i：目标 = sum_{j != i} H_j + 平滑(H_i)（只换通道 i 的 target，其它 preserve）——
-//!    T51/T52 单点实验中"逐通道 fill"的对角线版本；联合求解、donor 参与；
+//!    求解/正则化单点实验中"逐通道 fill"的对角线版本；联合求解、donor 参与；
 //! 3. diag_self_i：仅 F_i 自由、F_j=1 —— 只用本通道自己的 +6 dB 帽能填多少（口径无关参考）。
 //!
 //! 诚实边界：
@@ -599,7 +599,7 @@ pub fn evaluate_bands(
     rows
 }
 
-/// donor 判据行（T51/T52 口径：单 donor 在 -6 dB 修正帽下需比被填通道带内 RMS 高 +6 dB）。
+/// donor 判据行（求解/正则化口径：单 donor 在 -6 dB 修正帽下需比被填通道带内 RMS 高 +6 dB）。
 #[derive(Clone, Debug)]
 pub struct DonorRow {
     pub role: String,
