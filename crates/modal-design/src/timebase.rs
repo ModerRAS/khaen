@@ -1,14 +1,14 @@
-//! [NONRT] 公共时间轴/相位/ppm（T49） ——WBS T49 写域。
+//! [NONRT] 公共时间轴/相位/ppm——本模块负责域。
 //!
-//! 本模块是 P1 低频 MIMO 设计链的**时间轴/相位重建层**：把 T48 ingest
+//! 本模块是 P1 低频 MIMO 设计链的**时间轴/相位重建层**：把 ingest输入 ingest
 //! （`khaen-modal-design::ingest`，契约 `khaen-modal-ingest/v1`）已经校验过的
-//! raw/source/diag/position 产物读成**公共时间基准**，供 T50（target）/T52–T54
-//! （solver/validate/artifact）与 T63/T66/T67/T68（多点/编译应用/复测/独立
+//! raw/source/diag/position 产物读成**公共时间基准**，供 目标层（target）/求解/验证/产物层
+//! （solver/validate/artifact）与 多点/编译应用/复测/独立验证层（多点/编译应用/复测/独立
 //! checker）消费。本模块是纯计算：**不采音、不写盘、不做解卷积、不打开任何音频
-//! 设备/进程**；所有输入都来自 T48 的强类型结构（或真实 `read_bundle()` 结果）。
+//! 设备/进程**；所有输入都来自 ingest输入 的强类型结构（或真实 `read_bundle()` 结果）。
 //!
 //! 权威输入（只读）：
-//! - WBS T49 行与 §1/§6/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
+//! - 任务范围与证据纪律见项目工作计划；
 //! - DSP-HOST-DECISION §2.3（公共时间轴/clock_ppm：按实际 crop/coarse/frac/slot
 //!   恢复，不盲套 CSV 标签或**双扣 fractional delay**，避免**物理极性重复乘**）；
 //! - docs/MIMO-COEFF-PLAN.md §2.4a（fr.csv 相位语义：`absolute_phase_deg =
@@ -19,7 +19,7 @@
 //!   （只扣声明公共 D0；极性只依据声明字段，**不得在分析中再次乘极性**）、§4.2；
 //! - rt-stack/spec/core-v1.md §3.1/§3.2（容量/采样率常量）与 §12.1/§12.2（本 crate
 //!   无 RT 区，[NONRT]）；
-//! - rt-stack/README.md §3（写域纪律）与 evidence/T48/INPUT-FORMAT.md（输入契约）。
+//! - rt-stack/README.md §3（写域纪律）与 ingest输入格式契约（历史证据路径不再作为现行入口）。
 //!
 //! # 冻结的时基模型（khaen-modal-timebase/v1）
 //!
@@ -35,7 +35,7 @@
 //! 本模块要求 capture/analysis 采样率 == session 采样率（[validate_capture_file] 与
 //! [reconstruct_position] 复核），因此上式分母 ratio 恒为 1：
 //! `samples_per_frame = 1 + residual_ppm/1e6`（见 [ClockMap::samples_per_frame]）。保留
-//! 比值形式仅说明一般定义；跨 rate 重采样（如 96k capture vs 48k render）不在 T49 支持
+//! 比值形式仅说明一般定义；跨 rate 重采样（如 96k capture vs 48k render）不在 时间轴重建 支持
 //! 范围，ratio≠1 不得被误读成本模块已处理。`residual_ppm` 是**记录坐标里仍残留**的相对
 //! 时钟漂移，不是绝对采样率。
 //!
@@ -52,30 +52,30 @@
 //!   `correction=none` 表示坐标未校正 → 残差 ppm 必须与声明一致（本模块校验）。
 //! - `delay` 的三个独立表示（**去相位只扣公共整数 D0 一次**）：diag 的 `lag_samples =
 //!   actual_start − nominal_start`（槽栅格原点）、analysis 的 `delay_samples`（producer
-//!   逐 participant 实测传播延迟，含分数/距离/尘埃项）、以及 T6 FC-04 的**预声明整数公共
+//!   逐 participant 实测传播延迟，含分数/距离/尘埃项）、以及 集成层 FC-04 的**预声明整数公共
 //!   D0**（[CommonD0]）。diag lag 与 measured delay 只应差一个**常数原点**（pre-guard/
 //!   onset 偏差；逐 slot 相同）；本模块用中位数估计并检查残差 spread，`lag` **只用于**
 //!   槽对齐/一致性。去相位**只扣 D0 一次**；measured delay 只记录为
 //!   `analysis_delay_samples` 与 `per_participant_residual_delay_samples = measured − D0`
-//!   （provenance；不进入任何相位扣除，供 T6/T50 报告残余群延迟）。
+//!   （provenance；不进入任何相位扣除，供 集成层/目标层 报告残余群延迟）。
 //! - `fr` 相位：`phase_ref` 解析为 [PhaseBasis]：
 //!   `AlignedSegment`（测量相位含传播延迟；绝对相位 = phase − 360·f·D0/fs，**只减 D0 一次**）、
 //!   `Absolute`（已含总相位：**绝不能再扣** D0/delay，否则就是"双去相位"）、
 //!   `DelayRemoved`（v1 ingest 无可机读声明 D → 不支持，拒绝）。
 //!   [AbsoluteResponse] 只能由 [de_phase_analysis] 构造，类型层面不提供再次扣延迟的
 //!   入口；`delay_removed_samples` 记录本模块到底扣了多少（恒等于声明的 D0 或 0）。
-//! - 预声明方式：D0 不在 T48 ingest 文件里（FC-04 属冻结条件），由调用方以 [CommonD0]
-//!   显式传入；本模块把 D0 写进全部产物/摘要（`common_d0_samples`）供 T6 冻结清单对拍，
+//! - 预声明方式：D0 不在 ingest输入 ingest 文件里（FC-04 属冻结条件），由调用方以 [CommonD0]
+//!   显式传入；本模块把 D0 写进全部产物/摘要（`common_d0_samples`）供 集成层 冻结清单对拍，
 //!   并且**不接受**在相位重建后做逐通道/逐测点"最佳对齐"平移（FC-04 禁止事后平移）。
 //! - 极性：analysis.polarity ∈ {−1, 0, 1}；0=unknown → 拒（MIMO 不得猜极性）。
 //!   [AbsoluteResponse::normalize_polarity] 只允许乘一次（第二次 → `E_TB_DOUBLE_POLARITY`）；
 //!   `AbsoluteResponse::polarity()` 记录是否已归一（`None` = 仍为实测物理极性）。
 //! - MOTU 可选电学 reference：**另一独立通道/文件**（`session.reference` +
 //!   `position.reference`），不是 UMIK；只用于提供公共相位基准。`independent` 必须
-//!   true、设备必须 ≠ UMIK 采集设备；reference 的 analysis 由调用方提供（T62/复测层
+//!   true、设备必须 ≠ UMIK 采集设备；reference 的 analysis 由调用方提供（复测/质量层/复测层
 //!   产物），本模块只负责去相位一次并给出相对响应 [RelativeResponse]。
 //!
-//! # 错误码（稳定，供 T50+ 与证据链引用）
+//! # 错误码（稳定，供 目标层+ 与证据链引用）
 //!
 //! | code | 语义 |
 //! | --- | --- |
@@ -89,7 +89,7 @@
 //! | E_TB_DOUBLE_POLARITY | 同一响应第二次归一化极性（防双反相） |
 //! | E_TB_PHASE_GRID | 相对响应两侧频率网格不一致 |
 //! | E_TB_REFERENCE | reference 未声明/非独立/与 UMIK 同设备/raw 与声明不符/缺 reference analysis |
-//! | E_TB_COMMON_D | 公共整数 D0（T6 FC-04）越界/非法声明（|D0| > COMMON_D0_SANITY_SAMPLES） |
+//! | E_TB_COMMON_D | 公共整数 D0（集成层 FC-04）越界/非法声明（|D0| > COMMON_D0_SANITY_SAMPLES） |
 //! | E_TB_RANGE | 非有限值/越界/字段自洽性失败（delay_coarse/delay_ms 与 delay_samples 不一致）/数值下溢 |
 //! | E_TB_MISSING | 缺 position/measurement/必需时基信息 |
 //! | E_TB_UNSUPPORTED | 采样率/采集形态不符合 P1（48/96k、UMIK 1ch） |
@@ -98,13 +98,13 @@
 //!
 //! - 只读纯计算：本文件不含文件/网络/进程/线程/音频设备 API（单测静态守卫）。
 //! - 仅 [NONRT] 控制面使用；禁止在 RT 区调用。
-//! - 不注册公共 mod/CLI、不改 Cargo.toml；`timebase` 已由 T06 在 lib.rs 注册。
+//! - 不注册公共 mod/CLI、不改 Cargo.toml；`timebase` 已由 集成层 在 lib.rs 注册。
 //! - 确定性：同输入 → 同输出（无随机、无时间、无浮点顺序依赖以外的状态）。
 //!
 //! # 未测（NOT_RUN）
 //!
-//! 本模块只在合成夹具与 T48 契约结构上验证；**无真实 daemon 产物/板端采集/UMIK·MOTU
-//! 实测**；reference.raw 的声学/电学反卷积不在本模块（T62/T50）；不声明任何真实
+//! 本模块只在合成夹具与 ingest输入 契约结构上验证；**无真实 daemon 产物/板端采集/UMIK·MOTU
+//! 实测**；reference.raw 的声学/电学反卷积不在本模块（复测/质量层/目标层）；不声明任何真实
 //! room/clock 数值。
 
 #![forbid(unsafe_code)]
@@ -121,7 +121,7 @@ use khaen_core::rt::{
 // schema / 冻结常量
 // ===========================================================================
 
-/// 时基重建产物 schema（T50/T54/T63/T66 报告引用）。
+/// 时基重建产物 schema（目标层/产物层/T63/T66 报告引用）。
 pub const TIMEBASE_SCHEMA: &str = "khaen-modal-timebase/v2";
 
 /// 独立 ppm 估计之间允许的最大偏差（ppm；另有 3σ 项）。
@@ -151,9 +151,9 @@ pub const SLOT_SPACING_ABSOLUTE_TOLERANCE_FRAMES: f64 = 2.0;
 pub const DELAY_SANITY_FACTOR: f64 = 1.0;
 /// 复数除法分母下限（避免 0/极小参考响应）。
 pub const COMPLEX_DIVISION_FLOOR: f64 = 1.0e-30;
-/// T6 FC-04 公共整数 D0 的 sanity 上界（样本；±1e6 ≈ ±20.8 s @48k）。
+/// 集成层 FC-04 公共整数 D0 的 sanity 上界（样本；±1e6 ≈ ±20.8 s @48k）。
 ///
-/// 这只是防错声明/溢出的 sanity 上界，不是 T6 验收门；正常声明的 D0 远小于此。
+/// 这只是防错声明/溢出的 sanity 上界，不是 集成层 验收门；正常声明的 D0 远小于此。
 pub const COMMON_D0_SANITY_SAMPLES: i64 = 1_000_000;
 /// delay_ms 与 delay_samples/fs*1000 的绝对一致性容差（ms；1 ns，兼容 6 位小数 ms 记录）。
 pub const DELAY_MS_ABSOLUTE_TOLERANCE_MS: f64 = 1.0e-6;
@@ -187,7 +187,7 @@ pub enum TimebaseErrorKind {
     PhaseGrid,
     /// MOTU 电学 reference 通道声明/文件/分析不合法。
     Reference,
-    /// 公共整数 D0（T6 FC-04）声明越界/非法。
+    /// 公共整数 D0（集成层 FC-04）声明越界/非法。
     CommonDelay,
     /// 非有限值/越界/字段自洽性失败/数值下溢。
     Range,
@@ -419,14 +419,14 @@ impl std::fmt::Display for PhaseBasis {
 }
 
 // ===========================================================================
-// 公共整数 D0（T6 FC-04）
+// 公共整数 D0（集成层 FC-04）
 // ===========================================================================
 
-/// T6 FC-04 预声明的**公共整数 D0**（samples@fs）。
+/// 集成层 FC-04 预声明的**公共整数 D0**（samples@fs）。
 ///
 /// FC-04 要求 baseline/on/两轮使用同一个 D0，并且**只扣 D0**、不按测点/通道事后对齐。
 /// 本类型是 [de_phase_analysis]/[de_phase_reference] 的**唯一**去相位输入：`AlignedSegment`
-/// 相位只扣本值一次；T48 的逐 participant `analysis.delay_samples` 只作为 provenance /
+/// 相位只扣本值一次；ingest输入 的逐 participant `analysis.delay_samples` 只作为 provenance /
 /// residual 记录（见 `SlotTimebase::per_participant_residual_delay_samples`），绝不参与
 /// 相位扣除。D0 的预声明与跨轮冻结由 host/冻结清单负责（本模块只消费 + 回显）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,7 +437,7 @@ pub struct CommonD0 {
 impl CommonD0 {
     /// 从声明的整数样本数构造（samples@fs）。
     ///
-    /// `|samples| > COMMON_D0_SANITY_SAMPLES` → `E_TB_COMMON_D`（sanity 上界，不是 T6 门）。
+    /// `|samples| > COMMON_D0_SANITY_SAMPLES` → `E_TB_COMMON_D`（sanity 上界，不是 集成层 门）。
     pub fn new(samples: i64) -> Result<Self, TimebaseError> {
         if samples > COMMON_D0_SANITY_SAMPLES || samples < -COMMON_D0_SANITY_SAMPLES {
             return Err(TimebaseError::common_d(
@@ -504,7 +504,7 @@ impl Polarity {
             -1 => Ok(Polarity::Invert),
             0 => Err(TimebaseError::polarity_unknown(
                 "analysis.polarity",
-                "polarity=0 means unknown; MIMO design must not guess polarity (FC-08/T6 §3.5)",
+                "polarity=0 means unknown; MIMO design must not guess polarity (FC-08/集成层 §3.5)",
             )),
             other => Err(TimebaseError::polarity_unknown(
                 "analysis.polarity",
@@ -664,7 +664,7 @@ impl AbsoluteResponse {
         self.delay_removed_samples
     }
 
-    /// 本次响应使用的 T6 FC-04 公共整数 D0（`Absolute` 基准下仍记录声明值，只是未扣）。
+    /// 本次响应使用的 集成层 FC-04 公共整数 D0（`Absolute` 基准下仍记录声明值，只是未扣）。
     pub fn common_d0(&self) -> CommonD0 {
         self.common_d0
     }
@@ -790,11 +790,11 @@ impl RelativeResponse {
 /// **单次**去相位：把 analysis 的 FR 相位按 `phase_ref` 语义转成绝对复响应。
 ///
 /// - `AlignedSegment`：`φ_abs = φ_fr − 2π·f·**D0**/fs`——**只扣公共整数 D0 一次**；
-///   **不扣** T48 `analysis.delay_samples`（实测传播延迟，见 [CommonD0] 与模块文档）；
+///   **不扣** ingest输入 `analysis.delay_samples`（实测传播延迟，见 [CommonD0] 与模块文档）；
 /// - `Absolute`：不扣任何值（`delay_removed_samples=0`；仍记录声明的 D0 provenance）；
 /// - `DelayRemoved`：v1 ingest 无可机读声明 D → `E_TB_PHASE_REF`。
 ///
-/// 同时复校 T48 analysis 的 delay 三字段自洽（`delay_coarse_samples == floor(delay_samples)`、
+/// 同时复校 ingest输入 analysis 的 delay 三字段自洽（`delay_coarse_samples == floor(delay_samples)`、
 /// `delay_ms == delay_samples/fs*1000`，见 [validate_analysis_delay_fields]）。
 ///
 /// 本函数**不做**极性归一化（[AbsoluteResponse::normalize_polarity] 单独做一次），
@@ -812,7 +812,7 @@ pub fn de_phase_analysis(
             "at least 2 finite FR points are required for phase reconstruction",
         ));
     }
-    // T48 实测延迟只做 provenance + 字段自洽复校；绝不进入相位旋转。
+    // ingest输入 实测延迟只做 provenance + 字段自洽复校；绝不进入相位旋转。
     let _measured_delay_samples =
         validate_analysis_delay_fields(analysis, &format!("analysis.{label}"))?;
     let mut points = Vec::with_capacity(analysis.fr.len());
@@ -887,9 +887,9 @@ pub struct ReferenceChannel {
     pub sample_format: SampleFormat,
     /// 必须是独立通道（本栈只接受 true）。
     pub independent: bool,
-    /// 去相位使用的 T6 FC-04 公共整数 D0（与 participant 同一值）。
+    /// 去相位使用的 集成层 FC-04 公共整数 D0（与 participant 同一值）。
     pub common_d0: CommonD0,
-    /// reference 实测延迟（样本；provenance，**不参与**相位扣除；由 T62/复测层分析产物给出）。
+    /// reference 实测延迟（样本；provenance，**不参与**相位扣除；由 复测/质量层/复测层分析产物给出）。
     pub delay_samples: f64,
     /// reference 实测延迟相对公共 D0 的残差（样本；provenance，不参与相位扣除）。
     pub residual_delay_samples: f64,
@@ -901,7 +901,7 @@ pub struct ReferenceChannel {
 
 /// 解析/校验 MOTU 电学 reference 通道并构造其绝对响应（单次去相位）。
 ///
-/// 规则（DSP-HOST-DECISION §2.3 / WBS T49 DoD）：
+/// 规则（DSP-HOST-DECISION §2.3 / 本模块完成定义）：
 /// - `session.reference` 必须存在，`independent=true`，`device` ≠ `session.capture.device`；
 /// - `position.reference`（reference.raw）必须存在，且通道数/格式/采样率与声明一致；
 /// - `reference_analysis.polarity` 必须 ±1；`phase_ref` 按 v1 语义解析并**只扣公共整数
@@ -1014,7 +1014,7 @@ pub struct CommonPhase {
     pub position: String,
     /// 公共相位基准语义（全部 slot 必须一致）。
     pub basis: PhaseBasis,
-    /// 本 position 全部响应只扣一次的 T6 FC-04 公共整数 D0。
+    /// 本 position 全部响应只扣一次的 集成层 FC-04 公共整数 D0。
     pub common_d0: CommonD0,
     /// 按 slot 升序。
     pub slots: Vec<SlotPhase>,
@@ -1036,13 +1036,13 @@ impl CommonPhase {
 /// 公共相位重建：每个 participant **只按公共整数 D0 去相位一次**、解析极性（不乘）、
 /// 可选除以 MOTU 电学 reference **一次**（reference 同样只扣同一 D0）。
 ///
-/// D0 取自 `timebase.common_d0`（[reconstruct_position] 已记录并复校的 T6 FC-04 声明），
+/// D0 取自 `timebase.common_d0`（[reconstruct_position] 已记录并复校的 集成层 FC-04 声明），
 /// 逐 participant 的 measured delay **不**参与任何相位扣除，只在 SlotTimebase 里作
 /// provenance/residual。
 ///
 /// 前提：`timebase` 必须由 [reconstruct_position] 对同一 `position` 生成（用于 slot 顺序、
 /// 已解析的相位基准/极性与时间轴一致性）。`reference_analysis` 在 `session.reference`
-/// 声明时**必须**提供（T62/复测层产物），否则 `E_TB_REFERENCE`；未声明时提供则同样拒绝。
+/// 声明时**必须**提供（复测/质量层/复测层产物），否则 `E_TB_REFERENCE`；未声明时提供则同样拒绝。
 pub fn reconstruct_common_phase(
     timebase: &PositionTimebase,
     position: &IngestPosition,
@@ -1343,7 +1343,7 @@ fn finite_in_range(value: f64, min: f64, max: f64, context: &str) -> Result<f64,
     Ok(value)
 }
 
-/// 复校 T48 analysis 的延迟字段自洽性（T49 重新校验 ingest 不变量；P3-2）。
+/// 复校 ingest输入 analysis 的延迟字段自洽性（时间轴重建 重新校验 ingest 不变量；P3-2）。
 ///
 /// - `delay_samples` 有限；
 /// - `delay_coarse_samples == floor(delay_samples)`（producer 口径，整数样本）；
@@ -1901,7 +1901,7 @@ pub struct PositionTimebase {
     pub graph_id: String,
     /// 采样率（Hz）。
     pub sample_rate_hz: u32,
-    /// T6 FC-04 预声明公共整数 D0（samples@fs；全部 slot 共用同一值，去相位只扣它一次）。
+    /// 集成层 FC-04 预声明公共整数 D0（samples@fs；全部 slot 共用同一值，去相位只扣它一次）。
     pub common_d0: CommonD0,
     /// render↔capture 时钟映射。
     pub clock: ClockMap,
@@ -1940,7 +1940,7 @@ impl PositionTimebase {
             .collect()
     }
 
-    /// 生成可序列化摘要（T50/T54/T63/T66 报告引用）。
+    /// 生成可序列化摘要（目标层/产物层/T63/T66 报告引用）。
     pub fn summary(&self) -> PositionSummary {
         PositionSummary {
             label: self.label.clone(),
@@ -2012,7 +2012,7 @@ pub struct BundleTimebase {
     pub graph_id: String,
     /// 采样率（Hz）。
     pub sample_rate_hz: u32,
-    /// 整个 bundle（全部 position/轮次）共用的 T6 FC-04 公共整数 D0。
+    /// 整个 bundle（全部 position/轮次）共用的 集成层 FC-04 公共整数 D0。
     pub common_d0: CommonD0,
     /// 按 position label 顺序（= ingest bundle 顺序）。
     pub positions: Vec<PositionTimebase>,
@@ -2072,7 +2072,7 @@ pub struct TimebaseSummary {
     pub graph_id: String,
     /// 采样率（Hz）。
     pub sample_rate_hz: u32,
-    /// T6 FC-04 公共整数 D0（samples@fs；全部 position/轮次同一值）。
+    /// 集成层 FC-04 公共整数 D0（samples@fs；全部 position/轮次同一值）。
     pub common_d0_samples: i64,
     /// 各 position 摘要。
     pub positions: Vec<PositionSummary>,
@@ -2089,7 +2089,7 @@ pub struct PositionSummary {
     pub role: &'static str,
     /// 设计/验证权重。
     pub weight: f64,
-    /// T6 FC-04 公共整数 D0（samples@fs）。
+    /// 集成层 FC-04 公共整数 D0（samples@fs）。
     pub common_d0_samples: i64,
     /// 时钟摘要。
     pub clock: ClockSummary,
@@ -2446,13 +2446,13 @@ fn validate_slot_diag(
 
 /// 重建一个 position 的时间基（clock/slot/coarse-frac/极性/相位基准/公共 D0）。
 ///
-/// `common_d0` 是 T6 FC-04 预声明的**公共整数 D0**（samples@fs）：本函数把它写进
+/// `common_d0` 是 集成层 FC-04 预声明的**公共整数 D0**（samples@fs）：本函数把它写进
 /// [PositionTimebase::common_d0]，并对每个 slot 记录 `per_participant_residual_delay_samples
-/// = analysis.delay_samples − D0`（provenance；**不**参与去相位）。T48 measured delay 只有
+/// = analysis.delay_samples − D0`（provenance；**不**参与去相位）。ingest输入 measured delay 只有
 /// 在 [reconstruct_common_phase]/[de_phase_analysis] 之外作为时间轴一致性/provenance 使用。
 ///
-/// 纯计算；不读文件、不采音。输入必须是 T48 ingest 产出的结构（或同 schema 的直接构造，
-/// 用于 T49 自身负向单测）；所有 ingest 已校验的不变量在此**重新校验**（防直接构造绕过），
+/// 纯计算；不读文件、不采音。输入必须是 ingest输入 ingest 产出的结构（或同 schema 的直接构造，
+/// 用于 时间轴重建 自身负向单测）；所有 ingest 已校验的不变量在此**重新校验**（防直接构造绕过），
 /// 包括 analysis.delay_samples/delay_coarse_samples/delay_ms 自洽与 analysis fs == session fs。
 pub fn reconstruct_position(
     position: &IngestPosition,
@@ -2568,7 +2568,7 @@ pub fn reconstruct_position(
             return Err(TimebaseError::unsupported(
                 format!("{context}.analysis.meta.sample_rate"),
                 format!(
-                    "analysis sample rate {} != session {} (T49 requires equal capture/render rates)",
+                    "analysis sample rate {} != session {} (时间轴重建 requires equal capture/render rates)",
                     measurement.analysis.meta.sample_rate_hz, session.sample_rate_hz
                 ),
             ));
@@ -2743,7 +2743,7 @@ pub fn reconstruct_position(
 /// session_id/epoch_id/graph_id 必须一致（公共 render frame 基准）；participant 列表
 /// 必须一致（MIMO 需要跨 position 对齐同一组 role）。空 bundle → `E_TB_MISSING`。
 ///
-/// `common_d0` 是整个 bundle（全部 position/轮次）共用的 T6 FC-04 公共整数 D0；跨轮一致性
+/// `common_d0` 是整个 bundle（全部 position/轮次）共用的 集成层 FC-04 公共整数 D0；跨轮一致性
 /// 由 host/冻结清单保证（FC-04/FC-16），本函数只接受一个声明值并回显到每个 position。
 pub fn reconstruct_bundle(
     bundle: &IngestBundle,
