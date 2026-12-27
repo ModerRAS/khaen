@@ -5,7 +5,7 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    evaluate_positions_band, rank_budget_candidates_by_compromise,
+    evaluate_positions_band, plants_with_position_weights, rank_budget_candidates_by_compromise,
     solve_multipoint_compromise_hf_fir, CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT,
     COMPROMISE_FULL_BAND_HZ,
 };
@@ -81,6 +81,7 @@ fn main() -> Result<()> {
                 .collect::<Result<Vec<_>>>()
         })
         .transpose()?;
+    let plants = plants_with_position_weights(&plants, position_weights.as_deref())?;
     let target = synthetic_target(&cfg);
     let weights = Weights::default_for(&cfg);
     let mut joint = JointOptions::from_config(&cfg);
@@ -114,7 +115,7 @@ fn main() -> Result<()> {
         &joint,
         &hf,
         &opts,
-        position_weights.as_deref(),
+        None,
         std::env::var("LOG_ABS")
             .ok()
             .map(|x| x.parse::<f64>())

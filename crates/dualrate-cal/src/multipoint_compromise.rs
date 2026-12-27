@@ -425,6 +425,36 @@ pub struct CompromiseHfFirArtifact {
     pub compromise: MultipointCompromiseReport,
 }
 
+/// 返回应用了显式座位权重的测量集合副本；校验规则与求解入口一致（参考位索引0不能被悄悄替换）。
+/// 默认 `None` 返回原集合副本。报告、搜索和折中排序应共用这一份有效权重，避免各算各的。
+pub fn plants_with_position_weights(
+    plants: &PlantSet,
+    position_weights: Option<&[f64]>,
+) -> Result<PlantSet> {
+    let mut effective = plants.clone();
+    if let Some(ws) = position_weights {
+        ensure!(
+            ws.len() == effective.positions.len(),
+            "座位权重数量 {} 与测量位置数 {} 不一致",
+            ws.len(),
+            effective.positions.len()
+        );
+        ensure!(
+            ws.iter().all(|w| w.is_finite() && *w >= 0.0) && ws.iter().any(|w| *w > 0.0),
+            "座位权重必须有限非负且至少一项 > 0"
+        );
+        ensure!(
+            ws.first()
+                .is_some_and(|w| ws.iter().all(|other| w >= other)),
+            "参考位(索引0)权重必须不小于其他座位；不能借改权重悄悄更换参考位"
+        );
+        for (position, weight) in effective.positions.iter_mut().zip(ws) {
+            position.weight = *weight;
+        }
+    }
+    Ok(effective)
+}
+
 /// 稳定的一次调用入口：可选覆盖座位权重与逐位置幅度保护权重，实际运行现有预算搜索，
 /// 再按显式折中代价返回被选真实 HF FIR 及完整搜索记录。旧门资格不改写、不等于可导出。
 ///
@@ -445,27 +475,7 @@ pub fn solve_multipoint_compromise_hf_fir(
     band_hz: (f64, f64),
     emphasis: &CompromiseEmphasis,
 ) -> Result<(SystemBudgetSearchOutcome, Option<CompromiseHfFirArtifact>)> {
-    let mut effective_plants = plants.clone();
-    if let Some(ws) = position_weights {
-        ensure!(
-            ws.len() == effective_plants.positions.len(),
-            "座位权重数量 {} 与测量位置数 {} 不一致",
-            ws.len(),
-            effective_plants.positions.len()
-        );
-        ensure!(
-            ws.iter().all(|w| w.is_finite() && *w >= 0.0) && ws.iter().any(|w| *w > 0.0),
-            "座位权重必须有限非负且至少一项 > 0"
-        );
-        ensure!(
-            ws.first()
-                .is_some_and(|w| ws.iter().all(|other| w >= other)),
-            "参考位(索引0)权重必须不小于其他座位；不能借改权重悄悄更换参考位"
-        );
-        for (position, weight) in effective_plants.positions.iter_mut().zip(ws) {
-            position.weight = *weight;
-        }
-    }
+    let effective_plants = plants_with_position_weights(plants, position_weights)?;
     let mut effective_hf = hf.clone();
     if let Some(weight) = log_abs_weight {
         ensure!(
