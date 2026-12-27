@@ -1,14 +1,14 @@
-// T37 私有测试：corrected/lowdelay 显式幅相目标 + 因果约束 + 独立响应验证。
+// corrected/lowdelay 私有测试：corrected/lowdelay 显式幅相目标 + 因果约束 + 独立响应验证。
 //
 // 本文件由 crates/designer/src/corrected.rs 的 #[cfg(test)] 子模块通过 include! 编译执行
-// （不改 integrator 独占的 public_registration.rs；见 tests/T37/README.md）。
+// （不改共享的 public_registration.rs；见 tests/corrected_cases/README.md）。
 // 运行：cargo test -p khaen-designer corrected
 //
 // 独立 oracle 说明：
-// - 目标构造用 T11 import_json_bytes 真实导入（不是 mock 目标结构）；
+// - 目标构造用目标导入层 import_json_bytes 真实导入（不是 mock 目标结构）；
 // - 响应验证调用 corrected::verify（直接 DTFT + 解析 GD），不复用 LS 中间量；
 // - min-phase 替代反例用 min_phase_from_magnitude_table 独立构造，再用 verify 复算；
-// - 数值期望来自 evidence/T37（Python 原型与 Rust 实测交叉记录，非自证）。
+// - 数值期望来自模块历史证据（Python 原型与 Rust 实测交叉记录，非自证）。
 
 use crate::targets::{import_json_bytes, ImportOptions, TargetCurve};
 
@@ -117,7 +117,7 @@ fn build_target_json(
 }
 
 fn import_target(json: &str, fs: f64) -> TargetCurve {
-    import_json_bytes(json.as_bytes(), &ImportOptions::new(fs)).expect("T11 目标导入应成功")
+    import_json_bytes(json.as_bytes(), &ImportOptions::new(fs)).expect("目标导入应成功")
 }
 
 fn design_compact(
@@ -429,7 +429,7 @@ fn lowdelay_scan_reports_tradeoff() {
     );
     assert!(design.verification.checks.lowdelay_budget);
     // 证据用：--nocapture 时打印误差-延迟折中表。
-    println!("--- T37 lowdelay delay_scan (evidence) ---");
+    println!("--- corrected lowdelay delay_scan (evidence) ---");
     for entry in &design.delay_scan {
         println!(
             "delay_scan D={} applied={} within_delay_max={} max_mag_error={:.6} phase_error={} rms_error={:.6} meets_limits={}",
@@ -479,7 +479,7 @@ fn lowdelay_infeasible_reports_best_achieved() {
         .expect("applied entry");
     assert!(!applied.meets_limits);
     // 证据用：打印 INFEASIBLE 的 best achieved 摘要。
-    println!("--- T37 lowdelay INFEASIBLE summary (evidence) ---");
+    println!("--- corrected lowdelay INFEASIBLE summary (evidence) ---");
     for line in design.summary_lines() {
         if line.starts_with("delay_scan")
             || line.starts_with("failure")
@@ -823,7 +823,7 @@ fn summary_lines_contain_required_facts() {
         "通过设计不应有 failure: {summary}"
     );
     // 证据用：--nocapture 时打印实测摘要（不是断言，不影响 PASS/FAIL）。
-    println!("--- T37 summary_lines (evidence) ---");
+    println!("--- corrected summary_lines (evidence) ---");
     for line in design.summary_lines() {
         println!("{line}");
     }
@@ -835,7 +835,7 @@ fn summary_lines_contain_required_facts() {
 
 #[test]
 fn explicit_complex_target_design_path_accepted_finite_deterministic() {
-    // 调用方（T403 / dualrate-cal HF 设计）的路径：构造 phase_ref=absolute 的显式复目标
+    // 调用方（双速率校准高频设计）的路径：构造 phase_ref=absolute 的显式复目标
     // （幅度 shelf + 期望总相位 = −360·f·D/fs + wave10），T11 导入后直接调用
     // corrected::design / design_strict / verify。
     let phase: &dyn Fn(f64) -> f64 = &|f: f64| -360.0 * f * 64.0 / FS + wave10(f);
