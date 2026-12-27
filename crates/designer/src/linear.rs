@@ -2,13 +2,13 @@
 //!
 //! 现状：linear 家族设计 + 响应测量工具；家族本身已无任何生产调用方。
 //! 证据：`khaen_designer::linear` 在 crate 外 0 命中（src/tests 全仓 grep），唯一外部引用是本 crate 的冻结
-//! 数值测试 `tests/T10/*`（由 `tests/public_registration.rs` 注册）；crate 内 `src/crossover.rs:93` 仍引用
+//! 数值测试 `tests/linear_contract/*`（由 `tests/public_registration.rs` 注册）；crate 内 `src/crossover.rs:93` 仍引用
 //! `{group_delay_at, response_at, FreqResponse, WindowKind, MAGNITUDE_FLOOR}` 这 5 个测量项（非家族设计）。
 //! 处置：保留作参考实现，删除条件：先把这 5 个测量项抽到独立（非废弃）模块，再让 linear 家族与
-//! tests/T10 一起退役。**不要**在解耦前删除本模块（crossover 会编译失败）。
+//! tests/linear_contract 一起退役。**不要**在解耦前删除本模块（crossover 会编译失败）。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//! [NONRT] linear 相位 FIR 设计（WBS T10）—— T10 写域。
+//! [NONRT] linear 相位 FIR 设计——设计域。
 //!
 //! 本模块**只**实现 linear 家族（常数群延迟 D=(L−1)/2 的有限窗设计），不把七家族藏进一个包：
 //! min_fast/min_slow/apodizing/brickwall/corrected/nos/crossover/phase/modal_peq 各有独立 leaf。
@@ -29,16 +29,16 @@
 //!   V12（延迟预算表）、V13（Kaiser L_req 表）。
 //!
 //! 明确非目标（不得由本模块冒充）：
-//! - 不实现 least_squares 方法：规范 §3.1 的 window.type 列了它，但它不是有限窗；T10 DoD 是
-//!   “有限窗 + 独立响应验证”。需要 LS/Remez 由后续任务/裁决另行实现，本模块不给出假系数。
-//! - 不生成 WAV/manifest（khaen-fir/v1 产物与 20 Hz/20 kHz Endpoint 报告归 T55），不做 target 导入（T11）、
-//!   不做 P/G 融合（T12）、不做 RT 运行/板端（本文件零 RT 路径、零板端动作）。
-//! - 预算判定只报 delay_samples/delay_ms 事实；15/25/40 ms 整链预算与 profile 准入归 T55/T56，
+//! - 不实现 least_squares 方法：规范 §3.1 的 window.type 列了它，但它不是有限窗；本模块的验收目标是
+//!   “有限窗 + 独立响应验证”。需要 LS/Remez 由后续功能另行设计，本模块不给出假系数。
+//! - 不生成 WAV/manifest（khaen-fir/v1 产物与 20 Hz/20 kHz Endpoint 报告由独立报告器负责），不做 target 导入、
+//!   不做 P/G 融合、不做 RT 运行/板端（本文件零 RT 路径、零板端动作）。
+//! - 预算判定只报 delay_samples/delay_ms 事实；15/25/40 ms 整链预算与 profile 准入由报告与校准预算层负责，
 //!   本模块不宣称“满足预算”。
 //!
 //! 裁决（Lead 2026-11-17，A 镜像读法）：§3.1 判据 5 的 HP 侧原文“最后一次离开 <= f_s”是 spec 笔误；
 //! HP 应为“穿越点 >= f_s − tol”（衰减至少保持到 f_s，与 LP 的 <= f_s 镜像），且整段 [0, f_s] 阻带
-//! 纹波峰值必须 < −A_s（不能靠 0.5 dB 余量掩盖反弹）。T04 已另派 errata 修正；本实现按 A 裁决。
+//! 纹波峰值必须 < −A_s（不能靠 0.5 dB 余量掩盖反弹）。规范另有 errata 修正；本实现按当前裁决。
 //!
 //! 精度/确定性：设计 f64；同一输入同一版本两次 design 系数逐位一致（无时间戳/随机数）。
 
@@ -93,7 +93,7 @@ pub enum LinearMode {
     Highpass,
 }
 
-/// 有限窗类型（T10 只实现有限窗；least_squares 属非窗方法，见模块 docs 非目标）。
+/// 有限窗类型（本模块只实现有限窗；least_squares 属非窗方法，见模块 docs 非目标）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowKind {
     /// Kaiser 窗，beta 由 attenuation_db 标准公式选取（或显式 beta）。
@@ -1116,7 +1116,7 @@ impl LinearChecks {
     }
 }
 
-/// linear 独立响应验证报告（T55 报告器的输入；不含 WAV/manifest/Endpoint 等 T55 字段）。
+/// linear 独立响应验证报告（供报告器使用；不含 WAV/manifest/Endpoint 等报告字段）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearVerification {
     /// 采样率。
@@ -1311,7 +1311,7 @@ pub fn verify_linear_with(
     // 判据 5（§3.1）：LP 首次达到 −A_s 的频点必须 <= f_s（衰减在阻带边之前建立）；
     // HP 镜像口径：最后一次离开 −A_s 的频点必须 >= f_s（衰减保持到阻带边）。
     // 注：规范原文 HP 侧写作 "<= f_s"，与判据 4/通带定义自相矛盾（穿越必然发生在 (f_s,f_p) 内）；
-    // 这里按 §3.5 LP 的镜像口径实现，并已在 evidence/T10 记录待 Lead 裁决（UNRULED），不静默放宽。
+    // 这里按 §3.5 LP 的镜像口径实现，并已记录为待裁决口径（UNRULED），不静默放宽。
     // 裁决 A（Lead 2026-11-17）追加：HP 整段 [0,f_s] 阻带纹波峰值必须严格 < −A_s。
     let hp_stopband_below_att = stopband.points > 0
         && stopband.max_db.is_finite()
