@@ -6,7 +6,7 @@
 //! 运行期 host/calibration/daemon 从未使用本模块，删除不影响任何链路。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//! [NONRT] apodizing 低前振铃族 FIR 设计（WBS T35）—— T35 写域。
+//! [NONRT] apodizing 低前振铃族 FIR 设计——本模块负责域。
 //!
 //! 本模块**只**实现 apodizing 家族：可算目标（raised-cosine 幅度目标）+ 可算窗（Kaiser/Hann²）
 //! 的线性相位对称合成，以及前后振铃/“阻带”（Nyquist 带）/相位量化（常数群延迟 + f32 量化误差复算）
@@ -16,16 +16,16 @@
 //! - `rt-stack/spec/fir-toolbox.md` v1.2-draft §3.4（apodizing 参数/参考构造/判据 1–8）、
 //!   §3.8（与 brickwall 的家族互斥）、§1.2（响应测量程序）、§1.3（支撑/延迟）、
 //!   §1.4（前/后振铃排除窗）、§1.5（参考归一化）、§1.6（f32 量化误差必须复算）、§2.5（E_FIR_* 失败码）；
-//! - Lead fs/2 裁决 2026-11-17（`evidence/T04/RULING-fs2-2026-11-17.md`）：
+//! - 2026-11-17 关于 fs/2 的设计裁定：
 //!   magnitude-only 目标允许 `freq <= fs/2`；带 phase 的目标点才禁止等于 fs/2。
 //!   本模块的幅度目标是 **magnitude-only**（无 phase 列），所以合成时 Nyquist bin 取幅度下限
-//!   `floor=10^(−120/20)=1e-6`（与 T04 V16 参考构造一致）；相位/群延迟只在 `f < fs/2` 的报告网格上测量。
+//!   `floor=10^(−120/20)=1e-6`（与历史参考构造一致）；相位/群延迟只在 `f < fs/2` 的报告网格上测量。
 //!
 //! 能力：
 //! - 参数：`taps`、`passband_hz=[20, f_p]`（`f_p <= 0.85*fs/2`，违反 → `E_FIR_APO_FP`）、
 //!   `ripple_db`（默认 0.5）、`nyquist_attenuation_db`（>=30，默认 30）、
 //!   `apodizing_window: kaiser{beta?}|hann_squared`、`pre_ring_bound_db`（默认 −45，只允许更严，不得放宽）。
-//! - 参考构造（§3.4，可复算，T04 `evidence/T04/recompute-vectors.mjs` V16）：幅度目标 |H|=1 (f<=f_p)、
+//! - 参考构造（§3.4，可复算，源自早期重算向量参考脚本）：幅度目标 |H|=1 (f<=f_p)、
 //!   f_p..fs/2 升余弦 1→floor（−120 dB）；对称合成（N=32768、D=(L−1)/2）后乘 apodizing 窗
 //!   （Kaiser 默认 beta=8.96 / Hann²），DC 归一到 1；线性相位，不是砖墙，不做专有 DAC 复刻。
 //! - 独立验证（§1.2 网格）：对称/常数 GD、通带纹波、Nyquist 带（“阻带”）衰减、前后振铃 dB/能量、
@@ -36,7 +36,7 @@
 //!
 //! 明确非目标（不得由本模块冒充）：
 //! - 不生成 WAV/manifest（`khaen-fir/v1` 产物与 20/20k Endpoint 落盘归 T55）；不做 target 文件导入（T11）；
-//!   不做 P/G 融合/运行准入（T12/T56）；不做 RT/板端（本文件零 RT 路径、零板端动作）。
+//!   不做 P/G 融合/运行准入；不做 RT/板端（本文件零 RT 路径、零板端动作）。
 //! - 不复刻任何专有 DAC 的 apodizing 重建滤波器；本模块只给“可算窗/可算目标”的可复现构造。
 //! - 不把 apodizing 说成砖墙：0.45fs 处 ≤ −60 dB 的构造按 §3.4 判据 7/§3.8 必须改报 brickwall/linear。
 //!
@@ -71,13 +71,13 @@ pub const DEFAULT_NYQUIST_ATTENUATION_DB: f64 = 30.0;
 pub const NYQUIST_BAND_MARGIN_DB: f64 = 1.0;
 /// 规范 §3.4 判据 3 的 Nyquist 带下界比例（0.49·fs）。
 pub const NYQUIST_BAND_LO_FRACTION: f64 = 0.49;
-/// 规范 §3.4 参考构造默认 Kaiser beta（与 T04 V16 一致）。
+/// 规范 §3.4 参考构造默认 Kaiser beta（与历史参考构造一致）。
 pub const DEFAULT_KAISER_BETA: f64 = 8.96;
 /// 规范 §3.4 参考构造目标下限（dB）：floor = 10^(−120/20)。
 pub const MAG_FLOOR_DB: f64 = -120.0;
 /// 规范 §3.4 参考构造目标下限幅度：`10^(−120/20) = 1e-06`。
 pub const MAG_FLOOR_AMPLITUDE: f64 = 1e-6;
-/// 规范 §3.4 参考构造的对称合成点数 N（T04 V16 固定值）。
+/// 规范 §3.4 参考构造的对称合成点数 N（历史参考构造固定值）。
 pub const SYNTHESIS_POINTS: usize = 32_768;
 /// 合成点数工程上限（防误用；>16384 taps 的离线工具另有准入）。
 pub const MAX_SYNTHESIS_POINTS: usize = 1 << 20;
@@ -125,7 +125,7 @@ pub const NO_PROPRIETARY_DAC_STATEMENT: &str = "仅自研可算窗/目标，不�
 /// apodizing 窗类型（规范 §3.4 `apodizing_window.type`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApodizingWindowKind {
-    /// Kaiser 窗，beta 默认 `DEFAULT_KAISER_BETA`（8.96，与 T04 V16 一致）。
+    /// Kaiser 窗，beta 默认 `DEFAULT_KAISER_BETA`（8.96，与历史参考构造一致）。
     Kaiser,
     /// Hann² 窗：`w[n] = (0.5 − 0.5·cos(2πn/(L−1)))²`（对称、两端为 0）。
     HannSquared,
@@ -187,7 +187,7 @@ impl ApodizingSpec {
         }
     }
 
-    /// §3.4 参考构造预设（48k/1024 taps/f_p=18 kHz/Kaiser beta 8.96），与 T04 V16 完全一致。
+    /// §3.4 参考构造预设（48k/1024 taps/f_p=18 kHz/Kaiser beta 8.96），与历史参考构造完全一致。
     pub fn reference_preset_48k() -> Self {
         Self::new(48_000.0, 1_024, 18_000.0)
     }
@@ -315,7 +315,7 @@ impl std::error::Error for ApodizingError {}
 /// `|H|=1` for `f <= f_p`；`f_p..fs/2` 升余弦 1→floor（−120 dB）；`f=fs/2` 取 floor。
 ///
 /// **fs/2 说明（Lead 2026-11-17 裁决）**：本目标没有 phase 列，属 magnitude-only，允许包含
-/// `freq = fs/2`（合成时 Nyquist bin 取 floor）；带 phase 的目标点等于 fs/2 才必须拒收（T11 负责）。
+/// `freq = fs/2`（合成时 Nyquist bin 取 floor）；带 phase 的目标点等于 fs/2 才必须由输入校验拒收。
 /// 相位/群延迟报告只在 `f < fs/2` 的测量网格上做（Nyquist 处相位退化）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ApodizingTarget {
@@ -349,7 +349,7 @@ impl ApodizingTarget {
 
     /// 目标幅度 `|T(f)|`（对 f 取绝对值；非法输入 NaN）。
     ///
-    /// 与 T04 V16 `magRaisedCosine` 逐点同式：`f<=f_p → 1`；`f>=fs/2 → floor`；
+    /// 与历史参考 `magRaisedCosine` 逐点同式：`f<=f_p → 1`；`f>=fs/2 → floor`；
     /// 之间 `max(floor, 0.5*(1+cos(π(f−f_p)/(fs/2−f_p))))`。
     pub fn amplitude_at(&self, f_hz: f64) -> f64 {
         if !f_hz.is_finite() || !self.fs.is_finite() || self.fs <= 0.0 {
@@ -694,7 +694,7 @@ fn fft_in_place(re: &mut [f64], im: &mut [f64], inverse: bool) {
 
 /// §3.4 参考构造的“对称合成 + 可算窗 + DC 归一”（纯幅度目标，线性相位）。
 ///
-/// 步骤（与 T04 `recompute-vectors.mjs` 的 `synthSymmetric` 同式）：
+/// 步骤（与历史重算脚本的 `synthSymmetric` 同式）：
 /// 1. 在 N 点网格上取幅度目标 `M_k = |T(k·fs/N)|`（Nyquist bin 取 floor，符合 fs/2 裁决）；
 /// 2. 乘线性相位 `e^(−j2πkD/N)`（D=(L−1)/2，可为半整数）做 N 点 IFFT，取前 L 点为对称冲激响应；
 /// 3. 逐点乘 apodizing 窗（长度必须 = L）；
@@ -1065,7 +1065,7 @@ impl RingMetrics {
 /// 前/后振铃测量（§1.4：排除窗 W=ceil(0.000333·fs) samples，零填充线性卷积系数上测）。
 ///
 /// 对偶长对称 FIR，argmax|h| 有两个相等中心峰；为对齐 §1.4「主峰两侧」的对称排除意图
-/// 与 T04 V16 参考构造（`ringMetrics` 用 c=(L−1)/2），本函数以中心 c=(L−1)/2 计算排除窗，
+/// 与历史参考构造（`ringMetrics` 用 c=(L−1)/2），本函数以中心 c=(L−1)/2 计算排除窗，
 /// 并单列 `peak_index`（首个 argmax）供审计。若 c−W<0 / c+W>=L 则对应项写 None（n/a）。
 pub fn ring_metrics(coeffs: &[f64], fs: f64) -> RingMetrics {
     let l = coeffs.len();
@@ -1467,7 +1467,7 @@ impl ApodizingChecks {
     }
 }
 
-/// apodizing 独立响应验证报告（T55 报告器的输入；不含 WAV/manifest 落盘字段）。
+/// apodizing 独立响应验证报告（独立响应验证报告器的输入；不含 WAV/manifest 落盘字段）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApodizingVerification {
     /// 采样率。
