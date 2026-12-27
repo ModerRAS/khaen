@@ -88,6 +88,8 @@ fn main() -> Result<()> {
         max_iterations: env_usize("HF_ITERS", 160),
         pre_window_samples: env_usize("PRE", 96),
         log_abs_weight: env_f64("LOG_ABS", 0.2),
+        log_mag_weight: env_f64("LOG_MAG", 0.0),
+        mag_dispersion_weight: env_f64("MAG_DISP", 0.0),
         ..SystemHfOptions::default()
     };
     let mut opts =
