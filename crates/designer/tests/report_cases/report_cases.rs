@@ -1299,12 +1299,12 @@ fn determinism_and_no_hidden_gain() {
 }
 
 // ---------------------------------------------------------------------------
-// 5) 证据用：打印样例报告（cargo test -- --nocapture > evidence/T55/report-sample.txt）
+// 5) 证据用：打印样例报告（cargo test -- --nocapture > 历史样例报告文件）
 // ---------------------------------------------------------------------------
 
 #[test]
 fn emit_sample_report_summary() {
-    // 七族各出一条真实报告摘要，作为 evidence/T55/report-sample.txt 的可复算来源。
+    // 七族各出一条真实报告摘要，作为 历史样例报告文件 的可复算来源。
     let lspec = linear::LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let ldesign = linear::design_checked(&lspec).expect("linear design");
     let ldeclared = declared_linear(&lspec, &ldesign);
