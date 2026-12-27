@@ -709,7 +709,7 @@ pub struct SourceAnalysis {
     pub delay_ms: f64,
     /// 粗延迟（整数样本）。
     pub delay_coarse_samples: i64,
-    /// 实测极性（-1/0/1；0=unknown，T62 质量门决定是否可交付）。
+    /// 实测极性（-1/0/1；0=unknown，质量门决定是否可交付）。
     pub polarity: i32,
     /// 峰值电平（dB）。
     pub peak_db: f64,

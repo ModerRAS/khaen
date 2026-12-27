@@ -18,7 +18,7 @@
 //!   FC-04 公共整数 D0（只扣一次）、FC-07 电平/增益、FC-16 冻结后禁止事后改动；§3.1 参与集合
 //!   与 height 显式 scope 排除；§4.4 近零基线 N/A；§4.5 T20 有效窗与 ≥15% 门是**实测**门（本文件
 //!   不测量、不签实测）。
-//! - `rt-stack/spec/core-v1.md`：T06 scaffold/RT 纪律、fs ∈ {44.1,48,88.2,96} kHz。
+//! - `rt-stack/spec/core-v1.md`：集成基线与 RT 纪律、fs ∈ {44.1,48,88.2,96} kHz。
 //! - `crates/modal-design/src/{ingest,timebase}.rs`（ingest输入与时间轴重建）：本文件消费其只读类型；时间轴重建
 //!   `khaen-modal-timebase/v2` 的 `CommonD0` 是**唯一**去相位输入，`H_raw` 已按 D0 去相位一次。
 //!
@@ -52,7 +52,7 @@
 //! ## 本文件不做什么（明确非目标）
 //!
 //! - 不测量、不采音、不打开 ALSA/UMIK/MOTU、不写文件、不启线程（纯计算；静态守卫测试保证）；
-//! - 不设计/求 G（solver）、不正则（T52）、不做 holdout 判定（holdout判定层）、不写 artifact WAV（产物层）、
+//! - 不设计/求 G（solver）、不做正则化、不做 holdout 判定（holdout判定层）、不写 artifact WAV（产物层）、
 //!   不做 PEQ/delay 拟合（PEQ/延迟拟合层）、不编译/热切（应用层）、不启动 daemon job（daemon任务层）；
 //! - 不产生任何"实测改善"结论：`TargetStatus` 只表达**目标可行性/覆盖率**（PREDICTED_* /
 //!   INFEASIBLE / INCOMPLETE / PRESERVE），`applied=false`、`post_apply_measurement=not_requested`；

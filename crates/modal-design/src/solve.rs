@@ -10,10 +10,10 @@
 //! - docs/MIMO-COEFF-PLAN.md §3.1/§3.4/§5.1（求解数学与可辨识性依据，只读参考）：
 //!   每输入独立求解 min_g Sum_p w_p |H_p(f)·g_i(f) - (d_{p,i}(f) - b_{p,i}(f))|^2 + lambda*||g_i||^2，
 //!   P<M 时每频点欠定、最小范数解只保证设计点；P>=M 且良态时可恢复（F1 精确可恢复夹具）。
-//! - rt-stack/spec/core-v1.md / rt-stack/README.md：T06 scaffold/RT 纪律；fs 属于
+//! - rt-stack/spec/core-v1.md / rt-stack/README.md：集成基线与 RT 纪律；fs 属于
 //!   {44.1,48,88.2,96} kHz；G 支撑 L_G<=4096 与 kernel kernel 容量对齐。
 //! - crate::target（目标校验层）：TargetMatrix（对角目标，非对角结构零）/ EffectivePlant（design
-//!   position 的 H_eff）/ ModalMatrix（完整 G 复响应）；crate::timebase（T49）ComplexPoint。
+//!   position 的 H_eff）/ ModalMatrix（完整 G 复响应）；crate::timebase（时间轴重建）ComplexPoint。
 //!   目标校验层 §9 接口约定：只用 design positions/目标矩阵；不按 position 单独“最佳对齐”（集成层 FC-04）；
 //!   Preserve 期望 G=deltaD·I；Reduced 目标含声明 target delay；求解后必须声明完整 G（含对角）。
 //! - kernel core::direct：G 系数布局 g[out][in][tap]（m*m*l_g，row-major），完整

@@ -62,8 +62,8 @@
 //! - 不测量/不采音/不打开 ALSA/UMIK/MOTU/不写文件/不启线程（纯计算；静态守卫测试保证）；
 //! - 不做实际应用后复测、不产 checker 实测报告、不签 T6 PASS（复测层/独立验证层 的实测门由独立 checker
 //!   从真实 raw 重算；本文件只能给 **PREDICTED** 结论）；
-//! - 不做 solver/正则/PEQ/delay 拟合（solver/正则化层/PEQ/延迟拟合层/T65）、不产 WAV/manifest（T54）、不编译/热切
-//!   （T66）、不启 daemon job（T60）；
+//! - 不做 solver/正则/PEQ/delay 拟合（solver/正则化层/PEQ/延迟拟合层）、不产 WAV/manifest、不编译/热切
+//!   、不启 daemon job（T60）；
 //! - 不把 design 点结果当 holdout PASS 依据；不删点、不改门、不做"最佳对齐"/事后归一/平移；
 //! - 不改旧 calibration-spec/集成证据层 spec 字段语义，不复制 legacy_s1 的上混/高度带限错误。
 //!
