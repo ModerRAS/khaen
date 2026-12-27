@@ -1,6 +1,6 @@
-# tests/T34 —— T34（min_slow）私有独立响应测试
+# min_slow_cases —— 最小相位慢收敛族独立响应测试
 
-- 归属：WBS T34 / task-72，owner rt-fir-minslow；写域仅 leaf 文件 + tests/T34 + evidence/T34。
+- 归属：最小相位慢收敛家族；写域仅本家族实现、对应测试与证据。
 - 测试文件：min_slow_cases.rs（18 个 #[test]，函数名统一 t34_*）。
 - 运行：
 
@@ -8,20 +8,20 @@
   cargo test -p khaen-designer min_slow
 
   点时刻实测（2026-11-17）：18 passed / 0 failed / 227 filtered out，exit 0；见
-  rt-stack/evidence/T34/run-tests.log 与 test-list.txt（18 tests, 0 benchmarks）。
+  历史运行日志与测试清单记录（18 tests, 0 benchmarks）。
 
 ## 为什么用 include! 而不是 public_registration.rs
 
 rt-stack/README.md §3.1/§5 规定：tests/public_registration.rs 与公共注册只由 integrator 写；
-cargo 只把 tests/*.rs（顶层文件）当集成测试目标，不会自动发现 tests/T34/ 子目录。
+cargo 只把 tests/*.rs（顶层文件）当集成测试目标，不会自动发现 tests/min_slow_cases/ 子目录。
 
-因此 T34 采用与 T33/T41 相同的合法方式：crates/designer/src/min_slow.rs 末尾
+因此本家族采用与同类设计模块相同的合法方式：crates/designer/src/min_slow.rs 末尾
 
     #[cfg(test)]
     mod min_slow_tests {
         use super::*;
 
-        include!("../tests/T34/min_slow_cases.rs");
+        include!("../tests/min_slow_cases/min_slow_cases.rs");
     }
 
 本文件因此参与 src/lib.rs 的单测构建，真实被 cargo test -p khaen-designer min_slow 执行
@@ -82,7 +82,7 @@ cargo 只把 tests/*.rs（顶层文件）当集成测试目标，不会自动发
     无 NaN/Inf、逆因果诊断仅 MAY 诊断且有限、零点半径检查明确 not_run。
 18. t34_design_strict_and_summary_lines：design_strict 成功；summary_lines 含 family=min_slow/
     11 条判据 PASS/NOT zero-delay/slow (raised-cosine f_p->Nyquist)/stability 行，默认参数摘要
-    无 FAIL；T55 可消费字段自检。
+    无 FAIL；报告可消费字段自检。
 
 ## 独立性说明
 

@@ -1,6 +1,6 @@
-// T34 min_slow 私有测试（crates/designer/tests/T34/min_slow_cases.rs）
+// min_slow 最小相位慢收敛族私有测试（crates/designer/tests/min_slow_cases/min_slow_cases.rs）
 //
-// 归属：WBS T34 / task-72，owner rt-fir-minslow；写域 leaf + tests/T34 + evidence/T34。
+// 归属：最小相位慢收敛家族；写域本家族实现、对应测试与证据。
 // 本文件通过 src/min_slow.rs 末尾的 include! 进入 #[cfg(test)] 子模块执行：
 //
 //     cargo test -p khaen-designer min_slow
@@ -213,13 +213,13 @@ fn fft_bessel_kaiser_primitives() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. V17 参考复算（spec §9 V17 / evidence/T04/vector-results.json）
+// 2. 历史参考向量复算（规范参考构造）
 // ---------------------------------------------------------------------------
 
 #[test]
 fn v17_min_slow_reference_reproduction() {
     let p = MinSlowParams::v17_reference();
-    // V17 构造参数（spec §3.3 判据 7 / evidence/T04/recompute-vectors.mjs V17）
+    // 历史参考构造参数（规范判据 7）
     assert_eq!(p.fs, 48_000.0);
     assert_eq!(p.taps, 1_024);
     assert_eq!(p.passband_hz, [20.0, 16_000.0]);
@@ -1104,7 +1104,7 @@ fn stability_boundary_fir_poles_at_origin() {
 }
 
 // ---------------------------------------------------------------------------
-// 18. 严格设计与摘要（T55 消费接口自检）
+// 18. 严格设计与摘要（报告消费接口自检）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1130,7 +1130,7 @@ fn design_strict_and_summary_lines() {
     assert!(joined.contains("slow (raised-cosine f_p->Nyquist)"));
     assert!(joined.contains("stability: class=fir"));
     assert!(!joined.contains("FAIL"), "默认参数摘要不应出现 FAIL");
-    // 参数回显一致（T55 manifest design 段可直接取）
+    // 参数回显一致（报告 manifest design 段可直接取）
     assert_eq!(d.params, params);
     assert_eq!(d.family(), FAMILY);
     assert_eq!(d.response.grid_points, (8 * params.taps).max(8_192));
