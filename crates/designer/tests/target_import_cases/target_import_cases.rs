@@ -1,12 +1,12 @@
-// T11 私有测试：target CSV/JSON + sidecar 导入、28 拒收码、归一化/相位/端点/插值、
+// 目标导入私有测试：target CSV/JSON + sidecar 导入、28 拒收码、归一化/相位/端点/插值、
 // flat/tilt10 内置目标、非模态 solver 读取接口。
 //
 // 本文件由 crates/designer/src/targets.rs 的 #[cfg(test)] 子模块通过 include! 编译执行
-// （见 tests/T11/README.md；不改 integrator 独占的 public_registration.rs）。
+// （见 tests/target_import_cases/README.md；不改共享的 public_registration.rs）。
 // 运行：cargo test -p khaen-designer targets
 //
 // 独立 oracle 说明：sha256 已知向量（""/"abc"）与规范点序列哈希由 Node.js crypto 独立复算
-// （见 evidence/T11/MANIFEST.md §5），不是用本实现自证。
+// （见历史导入模块证据清单 §5），不是用本实现自证。
 
 // use super::* 由外层 #[cfg(test)] 模块提供（include! 共享作用域）
 
@@ -956,7 +956,7 @@ fn targets_phase_real_ownership() {
     // 为何静态层不可判：任意有限点集 (f_k, H_k)（f_k ∈ (0, fs/2)）都可由足够长度（L ≥ 2N）的
     // 实系数 FIR 精确插值——未知数 L 个实 h[n]、方程 2N 个（每点实/虚各一），频点互异时线性系统
     // 满秩；因此非 Nyquist 的任意有限相位点都不构成静态可判的实系数反例，静态层猜测会误拒。
-    // 可表示性只在给定 taps / D / 预算后才有意义，属设计期（T37 corrected：E_FIR_NONCAUSAL /
+    // 可表示性只在给定 taps / D / 预算后才有意义，属设计期（corrected：E_FIR_NONCAUSAL /
     // 相位误差判据 INCOMPLETE；T55：corrected_phase_target/corrected_complex_error + E_TGT_BUDGET）。
     let csv = csv_phase(&[(20.0, 0.0, 90.0), (1_000.0, 0.0, 0.0), (20_000.0, 0.0, 60.0)]);
     let curve = import_csv_ok(
@@ -1590,7 +1590,7 @@ fn targets_nonmodal_solver_interface() {
         1e-9,
         "octave 步长",
     );
-    // 幅度点表（T64/T55 消费）与最终幅度一致。
+    // 幅度点表（PEQ拟合/报告层消费）与最终幅度一致。
     let curve = tilt.magnitude_curve();
     assert_eq!(curve.len(), BUILTIN_GRID_POINTS);
     assert_eq!(tilt.modal_peq_curve_points(), curve);
@@ -1648,38 +1648,38 @@ fn targets_json_load_from_file() {
 }
 
 // ---------------------------------------------------------------------------
-// 证据样例输出（--nocapture 时打印，供 evidence/T11 从真实测试输出提取）
+// 证据样例输出（--nocapture 时打印，供历史证据从真实测试输出提取）
 // ---------------------------------------------------------------------------
 
 #[test]
 fn targets_evidence_samples() {
     let flat = builtin_flat(&BuiltinOptions::new(48_000.0)).expect("flat");
-    println!("## T11-SAMPLE flat-report begin");
+    println!("## target-sample flat-report begin");
     println!("{}", flat.to_json_report());
-    println!("## T11-SAMPLE flat-report end");
+    println!("## target-sample flat-report end");
     let tilt = builtin_tilt10(&BuiltinOptions::new(48_000.0)).expect("tilt10");
-    println!("## T11-SAMPLE tilt10-report begin");
+    println!("## target-sample tilt10-report begin");
     println!("{}", tilt.to_json_report());
-    println!("## T11-SAMPLE tilt10-report end");
+    println!("## target-sample tilt10-report end");
     println!(
-        "## T11-SAMPLE flat-sha256 {} points {}",
+        "## target-sample flat-sha256 {} points {}",
         flat.target_sha256(),
         flat.report().point_count
     );
     println!(
-        "## T11-SAMPLE tilt10-sha256 {} points {}",
+        "## target-sample tilt10-sha256 {} points {}",
         tilt.target_sha256(),
         tilt.report().point_count
     );
     for freq in [20.0, 100.0, 1_000.0, 10_000.0, 20_000.0] {
         println!(
-            "## T11-SAMPLE tilt10-point f={freq} mag@={:.12}",
+            "## target-sample tilt10-point f={freq} mag@={:.12}",
             tilt.mag_db_at(freq).expect("采样")
         );
     }
     // superseded 说明（旧 −3 dB@16k tilt 不是内置目标）。
     println!(
-        "## T11-SAMPLE superseded-note {}",
+        "## target-sample superseded-note {}",
         SUPERSEDED_LEGACY_TILT_NOTE
     );
 }
