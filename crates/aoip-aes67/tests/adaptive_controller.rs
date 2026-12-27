@@ -15,7 +15,7 @@
 //!
 //! 因此本文件里 `resync_blocks` / `not_due` 的每一次计数都可归因到某一条决策。
 //!
-//! ## T320a（第 1 步）之后的接线（本文件已按新语义驱动控制器）
+//! ## p2p偏差口径与欠载抬升修订（第 1 步）之后的接线（本文件已按新语义驱动控制器）
 //! 抬升**只**由欠载窗口触发（[`Controller::on_underrun_window`]）：上一块读到
 //! `BlockStatus::Underrun` 时，这一块的观测就是「欠载窗口」——那时停指针是免费的，
 //! 抬目标不额外产生缺口。正常播放期的窗口只喂「证据触发的下调判定」
@@ -26,7 +26,7 @@
 //! 那个自愈发生在**正常播放期**，正是新设计禁止的方向（升延迟只能在欠载窗口免费抬，
 //! 正常播放期抬必然多出一次缺口）。本文件现在钉的是「抬价搭在已经发生的欠载上」。
 //!
-//! ## T292 修了什么（本文件是验收，修前数字保留在注释里）
+//! ## 到达包与死区修正 修了什么（本文件是验收，修前数字保留在注释里）
 //! 1. 被丢弃的迟到包现在也进探针 ⇒ **常数偏移可被看见**。修前 4 ms 目标 + 10 ms
 //!    常数偏移：600 块里 598 次欠载、596 包 `Late`、`max_ns` 恒 0、零 Raise。
 //! 2. 死区只算一次 ⇒ 稳态落点从 2×死区（5.33 ms）回到 1×死区（2.67 ms），
@@ -90,7 +90,7 @@ struct Stream {
     published: u64,
     blocks: u64,
     decisions: Vec<Adjustment>,
-    /// 上一块是否欠载：为 `true` 时这次观测就是「欠载窗口」（T320a 的抬升触发条件）。
+    /// 上一块是否欠载：为 `true` 时这次观测就是「欠载窗口」（p2p偏差口径与欠载抬升修订 的抬升触发条件）。
     underrun: bool,
     /// 下调证据（场景显式给出；真实证据通道在第 3 步接）。
     evidence: DrainEvidence,
@@ -157,7 +157,7 @@ impl Stream {
             self.push_one(lateness(self.published));
         }
 
-        // T320a 的接线：欠载窗口抬目标（免费），其余窗口只做证据触发的下调判定。
+        // p2p偏差口径与欠载抬升修订 的接线：欠载窗口抬目标（免费），其余窗口只做证据触发的下调判定。
         // 生产链在块边界应用；这里等价地在这一块读之前落下。
         let now_ns = now - ORIGIN_NS;
         if let Some(window) = self.reader.take_probe_window() {
@@ -260,7 +260,7 @@ fn steady_synthetic_stream_never_skips_or_stalls() {
 #[test]
 fn each_lower_step_skips_exactly_one_block() {
     let mut s = Stream::new(16_000, controller_config());
-    // 下调必须有证据（T320a：证据触发，不周期盲探）；这里显式注入「p2p 已下降 >= 1 块」。
+    // 下调必须有证据（p2p偏差口径与欠载抬升修订：证据触发，不周期盲探）；这里显式注入「p2p 已下降 >= 1 块」。
     s.evidence.p2p_dropped = true;
     s.run(20_000, |_| 0);
 
@@ -533,7 +533,7 @@ fn late_burst_is_visible_and_raises_once() {
 
 /// 慢漂移（时钟偏差，不是阶跃）：每块 +2 µs（≈750 ppm），10.7 s 累计 8 ms。
 ///
-/// **T320a 改口径（名字也改了）**：旧测试叫 `slow_drift_heals_without_any_underrun`，
+/// **p2p偏差口径与欠载抬升修订 改口径（名字也改了）**：旧测试叫 `slow_drift_heals_without_any_underrun`，
 /// 承诺「探针先看到迟到 ⇒ 在第一个包被丢弃之前抬价 ⇒ 零欠载」。那条承诺依赖**正常播放期
 /// 也能升延迟**，而新设计明确禁止这个方向（正常播放期升延迟必然多出一次缺口）。
 /// 所以现在慢漂移的账变成：**积累 → 一次欠载 → 在缺口里一次抬到 p95 需要值**。

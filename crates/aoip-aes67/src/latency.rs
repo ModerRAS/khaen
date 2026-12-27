@@ -7,7 +7,7 @@
 //!   恰好一次 2.67 ms 的不连续（跳帧或 NotDue）。所以是「宽滞回、少调整」：
 //!   **上调一次到位，下调小步慢走**。
 //!
-//! ## 升延迟的两条路径（**并列读，别以为矛盾**，T320a）
+//! ## 升延迟的两条路径（**并列读，别以为矛盾**，p2p偏差口径与欠载抬升修订）
 //! 同一个动作（把目标延迟调大）在两种触发条件下的代价**完全不同**，必须并列写清：
 //! - **欠载窗口内抬 = 免费**：欠载时输出本来就在静音（缺口已经发生），此时把目标抬到
 //!   观测需要值只是**延长这一次停顿**，不额外产生任何缺口、不额外产生不连续。
@@ -18,7 +18,7 @@
 //! 正确结论是**正常播放期不升**，等下一次欠载窗口（或 reanchor）——只有那时才免费。
 //! 降延迟方向相反：正常播放期可以走慢 slew（第 3 步），欠载期不动指针。
 //!
-//! ## 死区与稳态（T292 定稿）
+//! ## 死区与稳态（到达包与死区修正 定稿）
 //! `deadband_frames` 只加一次（在 `needed_frames` 里），比较不再重复加减：
 //! - **稳态落点** = 迟到 + 死区（默认迟到 0 ⇒ 1 块 = 2.67 ms）；
 //! - **上调门槛** = 目标 − 死区：缓冲区被吃掉一块就抬价，**赶在欠载之前**；
@@ -27,7 +27,7 @@
 //! 修之前死区生效两次（落点 2×死区 = 5.33 ms、上调门槛 = 迟到 > 目标，即欠载之后
 //! 才反应），见 `tests/adaptive_controller.rs` 的实测对照。
 //!
-//! ## 决策即事件（T292）
+//! ## 决策即事件（到达包与死区修正）
 //! 上层按「一次调整 = 一次可听事件」计数，所以 `observe` **只在目标值真的变化时**
 //! 返回 `Some`：预热结束若 `needed <= target`，只切状态、不产决策（曾经无条件发
 //! 一条 `Startup` no-op，被算成一次调整，生产链还会多写一次 setpoint）。
@@ -35,12 +35,12 @@
 //! 目标函数：**给定抖动/丢包下，把欠载概率压到 < ε 的最小延迟**。
 //! 它不是 BBR 的「最大吞吐 + 最小 RTT」——两者不等价，写混会朝错的方向收敛。
 //!
-//! ## 偏差口径：p2p，不再单独用 max（T320a，取代 T292 的「只用 max」）
+//! ## 偏差口径：p2p，不再单独用 max（p2p偏差口径与欠载抬升修订，取代 到达包与死区修正 的「只用 max」）
 //! 探针窗口里的偏差是**相对首包锚点**的绝对量：首包到达时刻整体平移，窗口里所有值
 //! 同步平移。因此：
 //! - **只用 max 不够**：锚点平移直接混进 `max`，`max` 随锚点漂，目标跟着漂；
 //! - **p2p = max − min 才是平移不变量**：max 与 min 同步平移、差值不动，它才是
-//!   「窗口内抖动跨度」，与锚点无关。这正是 T292 那条理由反过来说明的事。
+//!   「窗口内抖动跨度」，与锚点无关。这正是 到达包与死区修正 那条理由反过来说明的事。
 //!
 //! 取整必须**先在 ns 域相减、再统一按块取整**：`ceil_div(max_ns − min_ns, block_ns)`。
 //! **禁止**分别取整再相加——两个舍入误差会叠起来，白多留一整块（+2.67 ms）。
@@ -53,11 +53,11 @@
 //!   消掉「锚点平移」对目标的影响（换块长 / 换锚点时不再跟着漂）。
 //!
 //! ### 变更记录（旧理由**不删**，只标注被谁取代）
-//! T292（2026-12-11）原文：
+//! 到达包与死区修正（2026-12-11）原文：
 //! > 偏差口径见 jitter 模块：绝对偏差被首包到达时刻整体平移过，所以这里只用
 //! > **窗口内最大偏差**作为「迟到多久」的上界，不用 min 去解释网络延迟。
 //!
-//! → 被 T320a（2026-12-12，设计 `HANDOFF/20261211-khaen-asrc-slew-design` §15.7.1）
+//! → 被 p2p偏差口径与欠载抬升修订（2026-12-12，设计 `HANDOFF/20261211-khaen-asrc-slew-design` §15.7.1）
 //! 取代。旧理由的前半句仍然成立（偏差确实被整体平移），但由它推出的「只用 max」不成立：
 //! 平移不变量是 **max − min**，不是 max。后半句也不受影响——本模块同样**不单独用 min**
 //! 去解释网络延迟（min 只用来与 max 相减，不作为「链路更快」的证据）。
@@ -67,7 +67,7 @@ use crate::jitter::ProbeWindow;
 /// 抬升/下调的余量（块）：1 块 = 2.67 ms。`deadband_frames` 配成 1 块就是它的帧数形式。
 ///
 /// 名字对齐设计（§14.10 的 `MARGIN_BLOCKS`）；实际生效值仍由
-/// `deadband_frames`（帧）按块向上取整得来，语义**不变**（T292）。
+/// `deadband_frames`（帧）按块向上取整得来，语义**不变**（到达包与死区修正）。
 pub const MARGIN_BLOCKS: u64 = 1;
 
 /// p95 近似的子窗口数：把一个探针窗口切成 20 段（jitter 侧每段只维护一个 max）。
@@ -81,7 +81,7 @@ pub const MIN_SUBWINDOW_SAMPLES: u64 = 100;
 /// 失败记忆只在**环境变化证据**下衰减，不按目标值定时衰减（§14.5/§14.6）。
 pub const FLOOR_STABLE_NS: u64 = 600_000_000_000;
 
-/// 抬升用的是哪一路统计量（T34：**必须如实上报**，不许在路径上静默切换）。
+/// 抬升用的是哪一路统计量（抬升统计字段：**必须如实上报**，不许在路径上静默切换）。
 ///
 /// 「不做半套」：要么有 p95，要么明确没有——没有时 `estimator` 必须说 `max`，
 /// 用户才能解释「为什么这次目标跳了 8 块而不是 2 块」。
@@ -104,11 +104,11 @@ impl Estimator {
     }
 }
 
-/// 控制器配置（**默认启用**，T320a；关闭时恒返回 None，行为与改造前逐位一致）。
+/// 控制器配置（**默认启用**，p2p偏差口径与欠载抬升修订；关闭时恒返回 None，行为与改造前逐位一致）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ControllerConfig {
     /// 显式开关。默认 **true**（自适应）；`false` = 固定模式，行为与改造前**逐位一致**
-    /// （T31 回归护栏：该承诺仍然成立，只是不再是默认值）。
+    /// （回归护栏 回归护栏：该承诺仍然成立，只是不再是默认值）。
     pub enabled: bool,
     /// 启动预热时长（ns）：这段时间内只测量、不决策。
     pub startup_ns: u64,
@@ -116,12 +116,12 @@ pub struct ControllerConfig {
     pub min_frames: u64,
     /// 目标上限（帧）。
     pub max_frames: u64,
-    /// 死区（帧）。按块**向上取整**并至少 1 块（T292）：传 ptime 级的值（如 48 帧）
+    /// 死区（帧）。按块**向上取整**并至少 1 块（到达包与死区修正）：传 ptime 级的值（如 48 帧）
     /// 也等于 1 块，不会因为按块对齐被整除掉。
     ///
     /// 它不是"防抖"——它是**与分辨率匹配**的取值：小于一块的调整可能完全不生效。
     ///
-    /// **只在 `needed_frames` 里加一次**（T292）：稳态落点 = 迟到 + 1 个死区，
+    /// **只在 `needed_frames` 里加一次**（到达包与死区修正）：稳态落点 = 迟到 + 1 个死区，
     /// 上调门槛 = 目标 − 1 个死区（欠载之前一块），下调门槛 = 目标 > 迟到 + 1 个死区。
     pub deadband_frames: u64,
     /// 连续多少个平静窗口后才允许下调。
@@ -134,7 +134,7 @@ impl ControllerConfig {
     /// 生效的目标上下界。`min_frames > max_frames`（配置写错）时收敛成单点，
     /// 不让 `clamp` panic——这个类型在接收链路上，宁可退化也不许崩。
     ///
-    /// **关闭时下限按 0 算**（T320a）：`enabled = false` 的承诺是「行为与改造前逐位
+    /// **关闭时下限按 0 算**（p2p偏差口径与欠载抬升修订）：`enabled = false` 的承诺是「行为与改造前逐位
     /// 一致」，而本次把默认 `min_frames` 从 0 改成 128（块分辨率下限，2 ms 物理不可达）。
     /// 若把 128 也施加到固定模式上，`latency_ms = 1`（48 帧）这类既有配置会被静默抬价
     /// ——那就不是逐位一致了。所以固定模式沿用改造前的界 `[0, max_frames]`。
@@ -147,7 +147,7 @@ impl ControllerConfig {
         }
     }
 
-    /// 观测需要的目标帧数（**纯函数**，T22 的属性断言直接调它）：
+    /// 观测需要的目标帧数（**纯函数**，目标阶梯验收 的属性断言直接调它）：
     ///
     /// ```text
     /// p2p_blocks = ceil_div(max_ns - min_ns, block_ns)          // 先在 ns 域相减
@@ -155,7 +155,7 @@ impl ControllerConfig {
     /// needed = clamp((p2p_blocks + deadband_blocks) * block_frames, min_frames, max_frames)
     /// ```
     ///
-    /// 注意死区按**块**向上取整并至少 1 块（T292；`MARGIN_BLOCKS` = 1 块）：块下的死区
+    /// 注意死区按**块**向上取整并至少 1 块（到达包与死区修正；`MARGIN_BLOCKS` = 1 块）：块下的死区
     /// 在按块对齐时会被整除掉（48 帧死区曾经与 0 完全等价），等于「配了但没生效」。
     pub fn needed_frames(&self, window: &ProbeWindow, block_frames: u64, block_ns: u64) -> u64 {
         if block_frames == 0 || block_ns == 0 {
@@ -173,7 +173,7 @@ impl ControllerConfig {
 }
 
 impl Default for ControllerConfig {
-    /// T320a 的默认值（设计 §15.7.4/§15.7.5；**相对 T319b 只改三项**）：
+    /// p2p偏差口径与欠载抬升修订 的默认值（设计 §15.7.4/§15.7.5；**相对 前一默认值基线 只改三项**）：
     /// - `enabled: true`——出厂即自适应；`mode: fixed` / `enabled = false` 可逐位回退；
     /// - `min_frames: 128`（1 块 = 2.67 ms）——2 ms（96 帧）落在块网格外，物理不可达；
     /// - `max_frames` / `deadband_frames` / `calm_windows` / `cooldown_ns` **不变**。
@@ -195,8 +195,8 @@ impl Default for ControllerConfig {
 pub enum Reason {
     /// 预热结束，按观测直接定初值。**只有目标真的变了才会发这一条**。
     Startup,
-    /// 抬升：欠载窗口内**一次到位**（`on_underrun_window`，T320a），或兼容路径
-    /// 的「迟到超出死区 ⇒ 一次跳到 needed」（`observe`，T292，第 3 步删除）。
+    /// 抬升：欠载窗口内**一次到位**（`on_underrun_window`，p2p偏差口径与欠载抬升修订），或兼容路径
+    /// 的「迟到超出死区 ⇒ 一次跳到 needed」（`observe`，到达包与死区修正，第 3 步删除）。
     Raise,
     /// 下调：证据触发的一次 1 块（第 3 步加慢 slew；本步只判定）。
     Lower,
@@ -226,7 +226,7 @@ pub struct Controller {
     config: ControllerConfig,
     phase: Phase,
     target_frames: u64,
-    /// 最近一次**欠载窗口抬升**用的统计量（T34：必须如实上报，不许静默切换）。
+    /// 最近一次**欠载窗口抬升**用的统计量（抬升统计字段：必须如实上报，不许静默切换）。
     estimator: Estimator,
     /// 曾有抬升被 `max_frames` 硬顶截住（到顶后不再增长，状态要能看出 `capped`）。
     capped: bool,
@@ -239,7 +239,7 @@ pub struct Controller {
 impl Controller {
     /// 新建。target_frames 是**当前实际目标**（固定模式下就是 4 ms 对应的帧数）。
     ///
-    /// 构造期就把目标夹进 `[min_frames, max_frames]`（T292）：调用方给的值可能是
+    /// 构造期就把目标夹进 `[min_frames, max_frames]`（到达包与死区修正）：调用方给的值可能是
     /// 旧配置、或上游 clamp 之前的残留。之前只在 `needed` 里夹、从不回头修
     /// `target_frames`，于是 `new(cfg, 4096)` + `max_frames = 1536` 会带着越界
     /// 目标长期运行，只能靠「每次 1 块」慢慢爬回来。
@@ -280,7 +280,7 @@ impl Controller {
         matches!(self.phase, Phase::Starting { .. })
     }
 
-    /// 最近一次欠载窗口抬升用的统计量（T34 状态字段；从未抬升 = `max`）。
+    /// 最近一次欠载窗口抬升用的统计量（抬升统计字段 状态字段；从未抬升 = `max`）。
     ///
     /// 「不做半套」（设计 §15.7.2 R1 裁决）：要么真有 p95，要么如实说 max；
     /// 不许在某些路径上偷偷用 max 却报 p95。
@@ -309,16 +309,16 @@ impl Controller {
         });
     }
 
-    /// 吃一个偏差窗口，必要时产出一条决策（**兼容路径**，T320a 时仍是 host 生产环的入口）。
+    /// 吃一个偏差窗口，必要时产出一条决策（**兼容路径**，p2p偏差口径与欠载抬升修订 时仍是 host 生产环的入口）。
     ///
     /// - window：非 RT 线程取走的窗口统计；为空返回 None（无样本不决策）。
     /// - now_ns：调用时刻（PTP 墙钟）。
     /// - block_frames / block_ns：一个 block 的帧数与时长，用来把延迟量化到块。
     ///
-    /// # 它不再是「抬升」的唯一入口（T320a）
+    /// # 它不再是「抬升」的唯一入口（p2p偏差口径与欠载抬升修订）
     /// 本步把抬升语义改成「**欠载窗口触发**的一次到位」（[`Controller::on_underrun_window`]），
     /// 因为只有欠载窗口里抬延迟是**免费**的；正常播放期抬必然多一次缺口。
-    /// 但欠载事件来自 jitter 环，而第 1 步**不碰 jitter**，所以这条路径暂时保留 T292
+    /// 但欠载事件来自 jitter 环，而第 1 步**不碰 jitter**，所以这条路径暂时保留 到达包与死区修正
     /// 的「迟到 > 目标就抬到 needed」触发（数字与改造前完全一致，供 host 的
     /// `adaptive: true` 生产环继续工作）。**第 3 步**由 jitter 侧欠载事件改接
     /// `on_underrun_window` 后，这里的上调分支整段删除。
@@ -357,7 +357,7 @@ impl Controller {
                     calm: 0,
                 };
                 if new_target == self.target_frames {
-                    // **数值没变 = 没有事件**（T292）：上层按「一次调整 = 一次可听
+                    // **数值没变 = 没有事件**（到达包与死区修正）：上层按「一次调整 = 一次可听
                     // 事件」计数，发一条 no-op 会把 0 变化算成一次调整；生产链还会
                     // 拿它写一次 setpoint。预热状态照样结束（上面已经切到 Steady）。
                     return None;
@@ -375,7 +375,7 @@ impl Controller {
             } => {
                 let mut calm = calm;
 
-                // 死区**只在 `needed_frames` 里加一次**（T292 修正）。
+                // 死区**只在 `needed_frames` 里加一次**（到达包与死区修正 修正）。
                 //
                 // 曾经这里再各加减一次死区（`needed > target + deadband`、
                 // `needed + deadband < target`），等于死区生效两次：稳态落点是
@@ -452,7 +452,7 @@ impl Controller {
         self.config.needed_frames(&window, block_frames, block_ns)
     }
 
-    /// **欠载窗口**里抬目标（T320a 的主入口；第 2/3 步由 jitter 侧接入）。
+    /// **欠载窗口**里抬目标（p2p偏差口径与欠载抬升修订 的主入口；第 2/3 步由 jitter 侧接入）。
     ///
     /// 语义（设计 §13.2 / §15.7.3）：欠载时输出本来就在静音，此时抬目标**不额外产生缺口**，
     /// 只是把这次停顿延长到新目标所需。公式：
@@ -464,10 +464,10 @@ impl Controller {
     /// - 每次欠载**必涨至少 1 块**（哪怕 p95 比当前目标还小）：这是「缓冲不够就扩」的
     ///   最小动作（§13.9b，不归因、不做丢包判定）。
     /// - `p95_ns = None` ⇒ 退化为窗口 [`ProbeWindow::max_ns`]，`estimator` 报
-    ///   [`Estimator::Max`]（样本不足就不装 p95，T34）。
+    ///   [`Estimator::Max`]（样本不足就不装 p95，抬升统计字段）。
     /// - 被 `max_frames` 截住时置 [`Controller::capped`]（32 ms 硬顶，不再增长）。
     ///
-    /// 返回 `None` = 目标没变（已在硬顶 / 配置关闭 / 块参数非法）——**数值没变不是事件**（T292）。
+    /// 返回 `None` = 目标没变（已在硬顶 / 配置关闭 / 块参数非法）——**数值没变不是事件**（到达包与死区修正）。
     pub fn on_underrun_window(
         &mut self,
         window: ProbeWindow,
@@ -487,7 +487,7 @@ impl Controller {
             block_ns,
             &self.config,
         );
-        // 估计量如实上报：本次用哪一路就报哪一路，不静默切换（T34）。
+        // 估计量如实上报：本次用哪一路就报哪一路，不静默切换（抬升统计字段）。
         self.estimator = estimator;
         self.capped |= capped;
         // 欠载窗口也是一次「时间线刚断过」的时刻：冷却从这里重新计时。
@@ -610,7 +610,7 @@ fn ceil_div(value: u64, divisor: u64) -> u64 {
 /// 窗口的峰峰值（ns）：**先在 ns 域相减**，再交给取整。
 ///
 /// 这是对首包锚点平移**不变**的抖动跨度：max 与 min 同步平移、差值不动
-/// （T320a；单独取 max 会把锚点平移量也算进迟到，见模块文档的变更记录）。
+/// （p2p偏差口径与欠载抬升修订；单独取 max 会把锚点平移量也算进迟到，见模块文档的变更记录）。
 pub fn p2p_ns(window: &ProbeWindow) -> u64 {
     window.max_ns.saturating_sub(window.min_ns).max(0) as u64
 }
@@ -632,7 +632,7 @@ pub fn p2p_blocks(window: &ProbeWindow, block_ns: u64) -> u64 {
 /// - `sub_max_ns`：已完成的子窗口 max（jitter 侧**跳过正在写的那个**，顺序无妨）；
 /// - `min_samples`：这些子窗口里**最少**那个的包数；
 /// - 返回 `None` = 样本不足 ⇒ 调用方**必须**退化为窗口 max，并把 `estimator` 报成
-///   `max`（不许在路径上静默切换，T34）。
+///   `max`（不许在路径上静默切换，抬升统计字段）。
 ///
 /// 判据（定死，两边不许各算一套）：已完成子窗口数 >= `P95_SUBWINDOWS − 1`
 /// （跳过正在写的那一个）且 `min_samples >= MIN_SUBWINDOW_SAMPLES`。
@@ -665,7 +665,7 @@ pub fn p95_subwindow(sub_max_ns: &[i64], min_samples: u64) -> Option<i64> {
     }
 }
 
-/// 欠载窗口抬升目标（**纯函数**，T22 属性断言与单测直接调它）：
+/// 欠载窗口抬升目标（**纯函数**，目标阶梯验收 属性断言与单测直接调它）：
 ///
 /// ```text
 /// target = clamp(max(target + 1 块, p95 + 1 块), min_frames, max_frames)
@@ -700,7 +700,7 @@ pub fn raise_target(
     (raw.clamp(low, high), estimator, capped)
 }
 
-/// 下调/探测的**证据**（非 RT 侧汇总后传进来；T320a 第 1 步只加接口与判定）。
+/// 下调/探测的**证据**（非 RT 侧汇总后传进来；p2p偏差口径与欠载抬升修订 第 1 步只加接口与判定）。
 ///
 /// 证据触发替代「定时盲探」（§14.6）：没有证据就不探，**不计时也不试**——
 /// 每次失败的探测都是一次可听静音，只有失败记忆（`unsafe_floor`）能把它压成一次性代价。
@@ -1064,7 +1064,7 @@ mod tests {
 
     // ---- 已发现缺陷：只钉现状，不在这里修 -------------------------------
 
-    /// 死区**只生效一次**（T292 修正，原缺陷已修）。
+    /// 死区**只生效一次**（到达包与死区修正 修正，原缺陷已修）。
     ///
     /// 修之前 `needed_frames` 加一次死区、两个比较再各加减一次：稳态落点 2×死区
     /// （默认 2 块 = 5.33 ms），上调门槛化简成「迟到 > 目标」，即**欠载已经发生
@@ -1110,7 +1110,7 @@ mod tests {
         );
     }
 
-    /// 预热结束**只在目标真的变化时**才发决策（T292 修正，原缺陷已修）。
+    /// 预热结束**只在目标真的变化时**才发决策（到达包与死区修正 修正，原缺陷已修）。
     ///
     /// 修之前无条件发一条 `Reason::Startup`：上层按「一次调整 = 一次可听事件」计数
     /// 会把 0 变化算成一次调整，生产链还会多写一次 setpoint。
@@ -1128,7 +1128,7 @@ mod tests {
         assert!(feed(&mut c, 0, 4_000_000_000).is_none());
     }
 
-    /// 构造期就把初始目标夹进 `[min_frames, max_frames]`（T292 修正，原缺陷已修）。
+    /// 构造期就把初始目标夹进 `[min_frames, max_frames]`（到达包与死区修正 修正，原缺陷已修）。
     ///
     /// 修之前 `Controller::new(cfg, 4096)` + `max_frames = 1536` 会带着越界目标
     /// 长期运行：预热那一行只有 `max()`，没有 `clamp()`，只能靠「每次 1 块」慢慢
@@ -1174,7 +1174,7 @@ mod tests {
         );
     }
 
-    /// 小于一块的 deadband 按**块向上取整并至少 1 块**（T292 修正，原缺陷已修）。
+    /// 小于一块的 deadband 按**块向上取整并至少 1 块**（到达包与死区修正 修正，原缺陷已修）。
     ///
     /// 修之前 `raw / block_frames * block_frames` 把不足一块的死区整除掉：照文档
     /// 「取 max(1 block, 1 ptime)」传 ptime = 48 帧时，死区实际等于 0，配了不生效。
@@ -1260,9 +1260,9 @@ mod tests {
         );
     }
 
-    // ==== T320a 第 1 步：p2p 口径 / 欠载窗口抬升 / 证据触发下调 / 默认值 ====
+    // ==== p2p偏差口径与欠载抬升修订 第 1 步：p2p 口径 / 欠载窗口抬升 / 证据触发下调 / 默认值 ====
 
-    /// 带 min 的窗口（T320a 之前所有测试的 min 都是 0，p2p 与 max 恰好同值）。
+    /// 带 min 的窗口（p2p偏差口径与欠载抬升修订 之前所有测试的 min 都是 0，p2p 与 max 恰好同值）。
     fn window_range(min_ns: i64, max_ns: i64) -> ProbeWindow {
         ProbeWindow {
             min_ns,
@@ -1292,7 +1292,7 @@ mod tests {
         c
     }
 
-    /// T26：当前实测数据下，**两种口径都得 3 块 = 384 帧**（这次改动数值零风险）。
+    /// 分步取整反例：当前实测数据下，**两种口径都得 3 块 = 384 帧**（这次改动数值零风险）。
     ///
     /// 这是「先算 ns 差值再取整」与「只用 max」在今天完全一致的原因；
     /// 口径分歧只在**换块长 / 换锚点**时才出现（见下一个反例测试）。
@@ -1313,7 +1313,7 @@ mod tests {
         assert_eq!(cfg.needed_frames(&w, BLOCK_FRAMES, BLOCK_NS), 384);
     }
 
-    /// T26 反例：**分别取整再相加会得 4 块 = 512 帧**（白多留一整块 = +2.67 ms）。
+    /// 分步取整反例 反例：**分别取整再相加会得 4 块 = 512 帧**（白多留一整块 = +2.67 ms）。
     ///
     /// 这条测试的用途是钉死「我们**不是**那样算的」——只断言正确值 384 挡不住有人把实现
     /// 改成 `ceil(max) + ceil(-min)`（那种写法常被 clamp 拉回 384 附近，数值偶尔撞上）。
@@ -1339,7 +1339,7 @@ mod tests {
 
     /// p2p 是**首包锚点平移不变量**：窗口整体平移 ±d，需要的目标一模一样。
     ///
-    /// 这正是 T320a 换口径的理由（旧 `max` 口径会跟着锚点漂）。旧理由保留在模块文档的
+    /// 这正是 p2p偏差口径与欠载抬升修订 换口径的理由（旧 `max` 口径会跟着锚点漂）。旧理由保留在模块文档的
     /// 「变更记录」里，不删。
     #[test]
     fn needed_is_invariant_to_the_first_packet_anchor() {
@@ -1362,7 +1362,7 @@ mod tests {
         );
     }
 
-    /// T22 ②：目标 == `ceil((p2p + MARGIN_BLOCKS × block_ns) / block_ns) × block_frames`。
+    /// 目标阶梯验收 ②：目标 == `ceil((p2p + MARGIN_BLOCKS × block_ns) / block_ns) × block_frames`。
     ///
     /// 两条写法（先加余量再取整 / 先 p2p 取整再加 1 块）在整数块网格上等价，
     /// 这里逐点断言，防止后人只改一边。
@@ -1390,7 +1390,7 @@ mod tests {
         }
     }
 
-    /// T22 ③：单调性——p2p 增大，目标不减；并且夹在 [min, max] 里。
+    /// 目标阶梯验收 ③：单调性——p2p 增大，目标不减；并且夹在 [min, max] 里。
     #[test]
     fn needed_is_monotone_in_p2p_and_clamped() {
         let cfg = config();
@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(t, 640);
     }
 
-    /// T30：p95 近似遇 **20 ms 单点离群**只涨到 p95 对应块数，不涨到 max 对应块数。
+    /// p95估计检验：p95 近似遇 **20 ms 单点离群**只涨到 p95 对应块数，不涨到 max 对应块数。
     #[test]
     fn p95_subwindow_filters_a_single_outlier() {
         // 19 个已完成子窗口，其中一个 20 ms 离群，其余 2.9 ms（≈ 实测 max）。
@@ -1482,7 +1482,7 @@ mod tests {
         );
     }
 
-    /// T34：估计量**如实上报**——喂 p95 就报 p95_subwindow，没喂就报 max，无静默切换。
+    /// 抬升统计字段：估计量**如实上报**——喂 p95 就报 p95_subwindow，没喂就报 max，无静默切换。
     #[test]
     fn estimator_is_reported_honestly() {
         let mut c = steady_controller(384);
@@ -1515,7 +1515,7 @@ mod tests {
         assert_eq!(c.estimator().as_str(), "max");
     }
 
-    /// 每次欠载**至少 +1 块**（哪怕 p95 比当前目标小），数值不变不发决策（T292）。
+    /// 每次欠载**至少 +1 块**（哪怕 p95 比当前目标小），数值不变不发决策（到达包与死区修正）。
     #[test]
     fn every_underrun_window_raises_by_at_least_one_block() {
         let mut c = steady_controller(384);
@@ -1530,7 +1530,7 @@ mod tests {
         assert_eq!(second.target_frames, 384 + 2 * BLOCK_FRAMES);
     }
 
-    /// 32 ms 硬顶：到顶后不再增长，`capped` 如实置位（T33 的状态前提）。
+    /// 32 ms 硬顶：到顶后不再增长，`capped` 如实置位（硬顶状态前提 的状态前提）。
     #[test]
     fn raise_stops_at_the_hard_ceiling_and_reports_capped() {
         let mut c = steady_controller(384);
@@ -1545,7 +1545,7 @@ mod tests {
             .expect("一跳到顶");
         assert_eq!(adj.target_frames, config().max_frames);
         assert!(c.capped(), "被 32 ms 硬顶截住必须置 capped");
-        // 已经在顶上：再欠载也没有数值变化 ⇒ **没有事件**（T292）。
+        // 已经在顶上：再欠载也没有数值变化 ⇒ **没有事件**（到达包与死区修正）。
         assert!(c
             .on_underrun_window(
                 window_range(0, 100_000_000),
@@ -1710,7 +1710,7 @@ mod tests {
         assert_eq!(decision, DrainDecision::Probe(896), "衰减后允许下探一档");
     }
 
-    /// T31 回归护栏：`enabled = false` 时**行为与改造前逐位一致**。
+    /// 回归护栏 回归护栏：`enabled = false` 时**行为与改造前逐位一致**。
     ///
     /// 「逐位一致」= ① 构造期仍按改造前的界 `[0, max_frames]` 夹（不施加新的 128 帧下限，
     /// 否则 `latency_ms = 1` 的既有配置会被静默抬价）；② 三个入口都恒返回「不动作」；
@@ -1766,11 +1766,11 @@ mod tests {
         assert_eq!(c.unsafe_floor(), None);
     }
 
-    /// T25/T27：默认值 = 自适应启用、下限 128 帧（2 ms 物理不可达）、上限 1536、死区 128。
+    /// 默认启用与下限约束：默认值 = 自适应启用、下限 128 帧（2 ms 物理不可达）、上限 1536、死区 128。
     #[test]
     fn defaults_are_adaptive_with_a_one_block_floor() {
         let cfg = ControllerConfig::default();
-        assert!(cfg.enabled, "T320a：出厂默认启用自适应");
+        assert!(cfg.enabled, "p2p偏差口径与欠载抬升修订：出厂默认启用自适应");
         assert_eq!(cfg.min_frames, BLOCK_FRAMES, "2 ms（96 帧）落在块网格外");
         assert_eq!(cfg.max_frames, 1_536, "32 ms，12 块整");
         assert_eq!(cfg.deadband_frames, BLOCK_FRAMES, "= MARGIN_BLOCKS 块");

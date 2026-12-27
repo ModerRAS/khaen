@@ -1,4 +1,4 @@
-//! T320a 第 1 步的**对外契约**验收：只用 `khaen_aoip_aes67::latency` 的公开 API，
+//! p2p偏差口径与欠载抬升修订 第 1 步的**对外契约**验收：只用 `khaen_aoip_aes67::latency` 的公开 API，
 //! 不碰 crate 内部（host / rt-host 将来接入时看到的就是这一套）。
 //!
 //! 钉四件事：
@@ -40,7 +40,7 @@ fn adaptive_config() -> ControllerConfig {
     ControllerConfig::default()
 }
 
-/// T26：两种口径都得 3 块 = 384 帧。
+/// 分步取整反例：两种口径都得 3 块 = 384 帧。
 #[test]
 fn measured_window_needs_three_blocks_in_both_readings() {
     let cfg = adaptive_config();
@@ -59,7 +59,7 @@ fn measured_window_needs_three_blocks_in_both_readings() {
     assert_ne!(cfg.needed_frames(&w, BLOCK_FRAMES, BLOCK_NS), 512);
 }
 
-/// T22：目标函数的三条性质（单调、ns 域公式、锚点平移不变）。
+/// 目标阶梯验收：目标函数的三条性质（单调、ns 域公式、锚点平移不变）。
 #[test]
 fn target_formula_properties() {
     let cfg = adaptive_config();
@@ -90,7 +90,7 @@ fn target_formula_properties() {
     }
 }
 
-/// T30 + T34：p95 过滤单点 20 ms 离群，且估计量如实上报。
+/// p95估计检验 + 抬升统计字段：p95 过滤单点 20 ms 离群，且估计量如实上报。
 #[test]
 fn p95_filters_a_single_outlier_and_is_reported() {
     let mut sub_max = [2_900_000i64; P95_SUBWINDOWS - 1];
@@ -223,7 +223,7 @@ fn drain_is_evidence_triggered_and_skips_unsafe_levels() {
     assert_eq!(c.unsafe_floor(), None);
 }
 
-/// T31 回归护栏（从 crate 外部看）：关闭时目标与状态逐位停在改造前。
+/// 回归护栏 回归护栏（从 crate 外部看）：关闭时目标与状态逐位停在改造前。
 #[test]
 fn disabled_config_is_a_bit_for_bit_rollback() {
     let disabled = ControllerConfig {
@@ -271,7 +271,7 @@ fn disabled_config_is_a_bit_for_bit_rollback() {
     assert!(!c.capped());
 }
 
-/// T25/T27：默认启用 + 128 帧下限；默认起点 4 ms = 192 帧。
+/// 默认启用与下限约束：默认启用 + 128 帧下限；默认起点 4 ms = 192 帧。
 #[test]
 fn defaults_are_adaptive_at_four_milliseconds() {
     let cfg = ControllerConfig::default();
