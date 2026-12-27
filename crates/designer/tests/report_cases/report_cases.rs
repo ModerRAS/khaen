@@ -1,10 +1,10 @@
-// T55 私有测试用例（通过 crates/designer/src/report.rs 末尾 #[cfg(test)] include! 编译执行）。
+// 报告器私有测试用例（通过 crates/designer/src/report.rs 末尾 #[cfg(test)] include! 编译执行）。
 //
-// 归属：WBS T55 / task-96，owner rt-fir-reporter2；写域 crates/designer/src/report.rs +
-// crates/designer/tests/T55 + rt-stack/evidence/T55。
+// 归属：独立 FIR 响应报告器；写域 crates/designer/src/report.rs +
+// crates/designer/tests/report_cases + 对应历史证据。
 //
 // 本文件只测试 report 模块的独立 oracle / 七族报告 / 端点 / 拒绝 / 互斥 / 预算；真实载体、板端、
-// ALSA/RT/soak、WAV/manifest 落盘均 NOT_RUN（见 evidence/T55/MANIFEST.md）。
+// ALSA/RT/soak、WAV/manifest 落盘均 NOT_RUN（见历史报告器清单）。
 //
 // 独立性：被测实现是 report.rs 自己的 direct DTFT + 解析 GD + 自带 FFT；线性/最小相位/砖墙/
 // apodizing/nos 模块的标量函数只作为【交叉对照】（两个独立实现互证），不参与被测报告路径。
@@ -397,7 +397,7 @@ fn report_linear_family_end_to_end() {
 #[test]
 fn report_linear_highpass_lead_ruling_a() {
     let spec = linear::LinearSpec::highpass(48_000.0, 513, 2_000.0, 2_500.0);
-    // 用 design() 构造（该 513-tap 702 设计在 T10 的 HP 严格判据下差 0.4 dB，本测试关注报告器
+    // 用 design() 构造（该 513-tap 702 设计在 linear 的 HP 严格判据下差 0.4 dB，本测试关注报告器
     // 的独立判定）；报告声明 A_s=78 dB（低于设计 80 dB，合法：实测优于声明）。
     let design = linear::design(&spec).expect("linear HP design");
     let mut declared = declared_linear(&spec, &design);
