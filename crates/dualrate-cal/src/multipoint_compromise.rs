@@ -219,10 +219,21 @@ pub struct RobustCompromiseRound {
     pub acoustic_audit: Option<AcousticCompromiseAudit>,
 }
 
-/// 逐轮实际重求解后的完整审计结果；最优轮按固定基线折中代价选择，不把训练权重偷换成评价权重。
+/// 多轮实际重求解的选轮规则；仅在返回的研究产物内生效，不是声学或 Dirac 合格门。
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub enum RobustRoundSelection {
+    /// 所有轮里选固定基线评估的频率折中代价最低者；只看该指标可能选中声学更差轮。
+    LowestFixedBaselineWeightedCost,
+    /// 只允许相对基线在固定基线频率代价、全局最差峰前瞬时、全局最差峰前能量三项均不回归的轮；
+    /// 在合格轮中取频率代价最低（并列取早轮）。这是相对非回归守卫，不是绝对声学阈值。
+    AcousticNonRegressionThenLowestCost,
+}
+
+/// 逐轮实际重求解后的完整审计结果；最优轮按显式选轮规则选择，不把训练权重偷换成评价权重。
 #[derive(Clone, Debug, Serialize)]
 pub struct RobustSeatCompromise {
     pub options: RobustSeatReweightOptions,
+    pub selection_policy: RobustRoundSelection,
     pub rounds: Vec<RobustCompromiseRound>,
     pub selected_round: usize,
     pub artifact: CompromiseHfFirArtifact,
@@ -658,6 +669,63 @@ pub fn solve_multipoint_compromise_hf_fir(
     Ok((search, artifact))
 }
 
+/// 从真实重算轮中选最终产物。声学守卫只在相对基线的三项不回归时允许换轮，且从不把
+/// 缺失/非有限的声学审计当成通过；基线自身总是候选但必须具有有限指标。
+fn select_robust_round(
+    policy: RobustRoundSelection,
+    costs: &[f64],
+    audits: &[Option<&AcousticCompromiseAudit>],
+) -> Result<usize> {
+    ensure!(
+        !costs.is_empty() && costs.len() == audits.len(),
+        "稳健选轮需要至少一轮且代价/审计数量一致"
+    );
+    ensure!(costs[0].is_finite(), "稳健基线折中代价非有限");
+    match policy {
+        RobustRoundSelection::LowestFixedBaselineWeightedCost => costs
+            .iter()
+            .enumerate()
+            .filter(|(_, cost)| cost.is_finite())
+            .min_by(|(ia, a), (ib, b)| a.total_cmp(b).then_with(|| ia.cmp(ib)))
+            .map(|(i, _)| i)
+            .ok_or_else(|| anyhow::anyhow!("稳健多点没有有限折中代价的可选轮")),
+        RobustRoundSelection::AcousticNonRegressionThenLowestCost => {
+            let baseline = audits[0]
+                .ok_or_else(|| anyhow::anyhow!("声学非回归守卫要求基线轮具有实际审计报告"))?;
+            ensure!(
+                baseline.worst_pre_peak_db.is_finite() && baseline.worst_pre_energy_db.is_finite(),
+                "声学守卫的基线最差峰前指标非有限"
+            );
+            let mut best: Option<(usize, f64)> = Some((0, costs[0]));
+            for (index, (&cost, audit)) in costs.iter().zip(audits).enumerate().skip(1) {
+                let Some(audit) = audit else {
+                    continue;
+                };
+                if !cost.is_finite()
+                    || !audit.worst_pre_peak_db.is_finite()
+                    || !audit.worst_pre_energy_db.is_finite()
+                {
+                    continue;
+                }
+                let cost_ok = cost <= costs[0] + 1e-12;
+                let peak_ok = audit.worst_pre_peak_db <= baseline.worst_pre_peak_db + 1e-12;
+                let energy_ok = audit.worst_pre_energy_db <= baseline.worst_pre_energy_db + 1e-12;
+                if cost_ok && peak_ok && energy_ok {
+                    let replace = match best {
+                        None => true,
+                        Some((_, best_cost)) => cost < best_cost - 1e-12,
+                    };
+                    if replace {
+                        best = Some((index, cost));
+                    }
+                }
+            }
+            best.map(|(i, _)| i)
+                .ok_or_else(|| anyhow::anyhow!("声学非回归守卫没有可选轮"))
+        }
+    }
+}
+
 type SeatFeedback<'a> = dyn FnMut(
         &[f64],
         usize,
@@ -681,6 +749,7 @@ fn solve_reweighted_with_feedback(
     band_hz: (f64, f64),
     emphasis: &CompromiseEmphasis,
     robust: &RobustSeatReweightOptions,
+    selection_policy: RobustRoundSelection,
     feedback: &mut SeatFeedback<'_>,
 ) -> Result<RobustSeatCompromise> {
     robust.validate()?;
@@ -751,20 +820,17 @@ fn solve_reweighted_with_feedback(
         }
         training_weights = next_weights;
     }
-    let selected_round = artifacts
+    let costs: Vec<f64> = artifacts
         .iter()
-        .enumerate()
-        .min_by(|(ia, a), (ib, b)| {
-            a.compromise
-                .weighted_cost_db
-                .total_cmp(&b.compromise.weighted_cost_db)
-                .then_with(|| ia.cmp(ib))
-        })
-        .map(|(i, _)| i)
-        .ok_or_else(|| anyhow::anyhow!("稳健多点重加权没有产生任何完整结果"))?;
+        .map(|a| a.compromise.weighted_cost_db)
+        .collect();
+    let audits: Vec<Option<&AcousticCompromiseAudit>> =
+        rounds.iter().map(|r| r.acoustic_audit.as_ref()).collect();
+    let selected_round = select_robust_round(selection_policy, &costs, &audits)?;
     let artifact = artifacts[selected_round].clone();
     Ok(RobustSeatCompromise {
         options: robust.clone(),
+        selection_policy,
         rounds,
         selected_round,
         artifact,
@@ -867,6 +933,7 @@ pub fn solve_adaptively_reweighted_compromise_hf_fir(
         band_hz,
         emphasis,
         robust,
+        RobustRoundSelection::LowestFixedBaselineWeightedCost,
         &mut feedback,
     )
 }
@@ -876,8 +943,9 @@ pub fn solve_adaptively_reweighted_compromise_hf_fir(
 /// 在不改变参考位原始权重及非参考位总权重的前提下，把下一轮训练注意力倾斜到风险更大的次座。
 ///
 /// 这是实际“决策变量重算→声学测量→反馈训练”的闭环，不是只给频率结果贴风险标签，
-/// 也不是对时域波形直接求导的连续惩罚。最终仍按固定基线的显式频率折中代价选轮，
-/// 审计只作事实披露、不伪装成合格门；合成/研究 API，非生产默认、非真实测量或 Dirac 认证。
+/// 也不是对时域波形直接求导的连续惩罚。选轮采用相对非回归守卫：相对基线，固定基线
+/// 频率折中代价、全局最差峰前瞬时和全局最差峰前能量三项都不得变差，再在其中取代价最低。
+/// 这是内部相对守卫，不是用户声学门槛或绝对合格证；即使全不回归仍不代表 Dirac/真实多点合格。
 #[allow(clippy::too_many_arguments)]
 pub fn solve_acoustically_guided_reweighted_compromise_hf_fir(
     cfg: &DualRateConfig,
@@ -917,6 +985,7 @@ pub fn solve_acoustically_guided_reweighted_compromise_hf_fir(
         band_hz,
         emphasis,
         robust,
+        RobustRoundSelection::AcousticNonRegressionThenLowestCost,
         &mut feedback,
     )
 }
@@ -1750,5 +1819,96 @@ mod robust_reweight_tests {
         assert!(next[3] < base[3] && next[4] < base[4]);
         assert_eq!(next[0], base[0]);
         assert!((next[1..].iter().sum::<f64>() - 2.6).abs() < 1e-12);
+    }
+
+    fn audit_with_worst(peak_db: f64, energy_db: f64) -> AcousticCompromiseAudit {
+        AcousticCompromiseAudit {
+            pre_window_samples: 96,
+            limit_pre_peak_db: -40.0,
+            limit_pre_energy_db: -40.0,
+            worst_pre_peak_db: peak_db,
+            worst_pre_peak_positions: vec![1],
+            worst_pre_energy_db: energy_db,
+            worst_pre_energy_positions: vec![1],
+            energy_margin_db: -40.0 - energy_db,
+            peak_margin_db: -40.0 - peak_db,
+            all_positions_within_internal_limits: peak_db <= -40.0 && energy_db <= -40.0,
+            positions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn acoustic_guard_rejects_lower_frequency_cost_trials_that_regress_either_worst_metric() {
+        let baseline = audit_with_worst(-52.156739, -40.545966);
+        let lower_cost_both_worse = audit_with_worst(-50.762258, -40.415649);
+        let costs = [4.192392193, 4.187049707];
+        let audits = [Some(&baseline), Some(&lower_cost_both_worse)];
+        assert_eq!(
+            select_robust_round(
+                RobustRoundSelection::LowestFixedBaselineWeightedCost,
+                &costs,
+                &audits
+            )
+            .unwrap(),
+            1,
+            "旧规则确实会选频域更低但两项声学都回退的轮"
+        );
+        assert_eq!(
+            select_robust_round(
+                RobustRoundSelection::AcousticNonRegressionThenLowestCost,
+                &costs,
+                &audits
+            )
+            .unwrap(),
+            0
+        );
+        // 能量变好但峰前瞬态恶化、且频域代价更高：仍不得被选。
+        let higher_cost_peak_worse = audit_with_worst(-48.449643, -40.955743);
+        let audits2 = [Some(&baseline), Some(&higher_cost_peak_worse)];
+        assert_eq!(
+            select_robust_round(
+                RobustRoundSelection::AcousticNonRegressionThenLowestCost,
+                &[4.192392193, 4.209596926],
+                &audits2
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn acoustic_guard_accepts_only_joint_nonregression_and_keeps_earliest_tie() {
+        let baseline = audit_with_worst(-52.156739, -40.545966);
+        let jointly_better = audit_with_worst(-52.200000, -40.900000);
+        let equal_frequency_better_acoustic = audit_with_worst(-53.000000, -41.000000);
+        let costs = [4.192392193, 4.180000000, 4.180000000];
+        let audits = [
+            Some(&baseline),
+            Some(&jointly_better),
+            Some(&equal_frequency_better_acoustic),
+        ];
+        assert_eq!(
+            select_robust_round(
+                RobustRoundSelection::AcousticNonRegressionThenLowestCost,
+                &costs,
+                &audits
+            )
+            .unwrap(),
+            1,
+            "三项均不回归且频域代价最低的最早轮"
+        );
+        // 缺失审计/非有限指标不能当合格轮。
+        let missing = select_robust_round(
+            RobustRoundSelection::AcousticNonRegressionThenLowestCost,
+            &[4.192392193, 1.0],
+            &[Some(&baseline), None],
+        );
+        assert_eq!(missing.unwrap(), 0);
+        assert!(select_robust_round(
+            RobustRoundSelection::AcousticNonRegressionThenLowestCost,
+            &[4.192392193],
+            &[None],
+        )
+        .is_err());
     }
 }
