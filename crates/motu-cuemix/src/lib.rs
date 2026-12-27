@@ -1,4 +1,4 @@
-//! MOTU UltraLite-mk5 / CueMix 5 control library and CLI (khaen T40).
+//! MOTU UltraLite-mk5 / CueMix 5 control library and CLI.
 //!
 //! Purpose: let the khaen daemon detect the device, read its state and make
 //! single-key changes (mute / main volume) over the USB-CDC control network,

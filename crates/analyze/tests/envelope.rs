@@ -26,7 +26,7 @@ const FRAMES: usize = FS as usize * 2;
 const GAP_START: usize = 38_400; // 0.8 s
 const GAP_END: usize = 48_000; // 1.0 s
 
-/// T63 回归用录音结构：2.5 s 前静音 + 4.0 s 指数扫频 + 2.5 s 后静音（静音 55.6% > 50%）。
+/// 包络检测回归用录音结构：2.5 s 前静音 + 4.0 s 指数扫频 + 2.5 s 后静音（静音 55.6% > 50%）。
 const MAJORITY_SILENCE_FRAMES: usize = FS as usize * 9;
 const MAJORITY_SWEEP_START: usize = FS as usize * 5 / 2; // 2.5 s
 const MAJORITY_SWEEP_END: usize = MAJORITY_SWEEP_START + FS as usize * 4; // 6.5 s
