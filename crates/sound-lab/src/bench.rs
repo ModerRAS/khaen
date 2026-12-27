@@ -15,7 +15,7 @@
 //! **全部是离线预测（predict），不是实测（measure）**：没有打开任何设备、
 //! 没有播放、没有录音。真机数字必须重新测（出声时段由 khaen-sound 的 gate 决定）。
 //!
-//! 表里第 3 行 `joint-pl-38db` 与最后一行 `joint-pl-unlimited` 是 T393 新加的：
+//! 表里第 3 行 `joint-pl-38db` 与最后一行 `joint-pl-unlimited` 是后续新增的：
 //!   * `joint-pl-38db`：**命名契约方案**，配置与 `joint-pl-100` 逐项相同（只换 id），
 //!     用来满足 objective 里「第 6 个方案必须叫这个名字」的写法；两边每路需求必须逐位相同。
 //!   * `joint-pl-unlimited`：**不是可用配置**，只用来量「不设预算时算法自己要多少增益」
@@ -43,7 +43,7 @@ use crate::metrics::{evaluate, Resp};
 use crate::report;
 
 // stdout 输出统一走 crate 级 outln!（唯一实现在 crates/sound-lab/src/out.rs）。
-// T373 曾在本文件内放一份同样的小实现；T376 把它提到 crate 级共享，这里不再留第二份
+// 早期本文件曾内嵌同样的小实现，后续将它提到 crate 级共享，这里不再留第二份
 // （两份实现迟早各走各的退出码）。语义不变：BrokenPipe ⇒ exit(0)，其它写失败 ⇒ exit(1)。
 
 // ---------------------------------------------------------------- 固定参数
@@ -88,7 +88,7 @@ pub const UNLIMITED_PLAN_ID: &str = "joint-pl-unlimited";
 /// `joint-pl-unlimited` 的预算（dB re 内容峰值）：120 dB 远大于任何真实需求，
 /// 每路上限不再构成约束。
 ///
-/// **读法（T393 实测，别读错）**：本求解器把电平顶到预算上限（`level_db = max_level_db`），
+/// **读法（后续实测，别读错）**：本求解器把电平顶到预算上限（`level_db = max_level_db`），
 /// 所以 120 dB 会原样出现在「峰值增益dB」列里（最紧那一路 = 预算本身）。
 /// 与预算无关的「算法自己要多少增益」要看 `budget_free_gain_db()`
 /// （= 峰值增益dB − 可达电平dB = 单位目标下该路的峰值增益需求）。
@@ -2005,7 +2005,7 @@ pub fn analyze_recording(
 /// 拆出重复录音的尾部序号：`<主干>_<i>` → `(i, 主干)`。
 ///
 /// 序号 0 = 单次命名（`<scheme>.wav`、`<scheme>_umik.raw` 都记 0）；`i >= 1` 才是
-/// 「第 i 次重复」（T385 / D-56 要求同一方案重复 ≥3 次交替测量）。序号必须在**主干末尾**，
+/// 「第 i 次重复」（重复测量设计 D-56 要求同一方案重复 ≥3 次交替测量）。序号必须在**主干末尾**，
 /// 所以带后缀的写法是 `<scheme>_umik_<i>`，不是 `<scheme>_<i>_umik`。
 fn split_repeat_index(stem: &str) -> (usize, &str) {
     let Some(pos) = stem.rfind('_') else {
@@ -3540,7 +3540,7 @@ mod compare_tests {
     }
 }
 
-/// 重复测量统计与显著性判据（T385 / D-56）：合成数据，不出声、不碰设备。
+/// 重复测量统计与显著性判据（重复测量设计 D-56）：合成数据，不出声、不碰设备。
 ///
 /// 这一组测试守的是「口径」而不是声学：判据、配对方式、n/sd 的语义、NOT_RUN 的行为、
 /// 以及 N=1 与改动前逐字段一致。真机数字仍须按 D-56 重新测（本文件里的都是合成值）。
@@ -5188,7 +5188,7 @@ mod plan_naming_tests {
         let base = solve(&plants, &p, plan_by_id("joint-pl-100"));
         let unl = solve(&plants, &p, plan_by_id(UNLIMITED_PLAN_ID));
 
-        // 现象（T393 实测）：求解器把电平顶到预算上限 ⇒ 最紧那一路的峰值增益 = 预算本身。
+        // 现象（后续实测）：求解器把电平顶到预算上限 ⇒ 最紧那一路的峰值增益 = 预算本身。
         // 这就是「读峰值增益会被预算带跑、必须减掉电平」的原因。
         let worst_base = worst(&base.lane_gain_db);
         assert!(
