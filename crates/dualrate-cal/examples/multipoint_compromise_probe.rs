@@ -65,13 +65,28 @@ fn main() -> Result<()> {
     let npos = env_usize("NPOS", 5);
     let cfg = DualRateConfig::default();
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-    let (plants, _) = synthetic_plants(
+    let (mut plants, _) = synthetic_plants(
         &cfg,
         &SimSpec {
             n_positions: npos,
             ..SimSpec::default()
         },
     )?;
+    if let Ok(raw) = std::env::var("POS_WEIGHTS") {
+        let weights_pos: Vec<f64> = raw
+            .split(',')
+            .map(|x| x.trim().parse::<f64>())
+            .collect::<std::result::Result<_, _>>()?;
+        anyhow::ensure!(
+            weights_pos.len() == plants.positions.len()
+                && weights_pos.iter().all(|w| w.is_finite() && *w >= 0.0)
+                && weights_pos.iter().any(|w| *w > 0.0),
+            "POS_WEIGHTS 必须与座位数相同、有限非负且不全零"
+        );
+        for (pos, w) in plants.positions.iter_mut().zip(weights_pos) {
+            pos.weight = w;
+        }
+    }
     let target = synthetic_target(&cfg);
     let weights = Weights::default_for(&cfg);
     let mut joint = JointOptions::from_config(&cfg);
@@ -158,6 +173,20 @@ fn main() -> Result<()> {
                 serde_json::to_value(&ranking)?,
             );
         }
+    }
+    if let Ok(path) = std::env::var("OUT_FIR") {
+        let candidate = search.candidates.first().context("无候选可输出 FIR")?;
+        let fir = json!({
+            "schema": "khaen-multipoint-weighted-fir-research/v1",
+            "note": "synthetic five-seat research FIR only; not exported plan, not acoustic/Dirac/production certification",
+            "position_weights": plants.positions.iter().map(|p| p.weight).collect::<Vec<_>>(),
+            "log_abs_weight": hf.log_abs_weight,
+            "system_delay_samples": candidate.system_delay_samples,
+            "hf_taps": candidate.hf_taps,
+            "hf_fir": candidate.refined.hf.fir,
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&fir)?)
+            .with_context(|| format!("写入 FIR 研究产物 {path}"))?;
     }
     let report = json!({
         "schema": "khaen-multipoint-compromise-research/v1",
