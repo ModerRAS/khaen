@@ -25,6 +25,10 @@ use crate::system_budget_search::{
 /// 评价全频段：与用户 20 Hz–20 kHz 目标对齐，不沿用内部只统计到 16 kHz 的旧频带。
 pub const COMPROMISE_FULL_BAND_HZ: (f64, f64) = (20.0, 20_000.0);
 
+/// 研究实验得到的等权五点起步的幅度/相位折中保护权重（非普适最优/非生产默认）。
+/// 相比1.0只小幅牺牲平均幅度，显著降低参考位与核心高频相位误差；滤波器仍须按实际测量重算。
+pub const BALANCED_PHASE_LOG_ABS_WEIGHT: f64 = 0.25;
+
 /// 单个座位在给定频带内的幅度/相位表现。
 #[derive(Clone, Debug, Serialize)]
 pub struct PositionBandEvaluation {

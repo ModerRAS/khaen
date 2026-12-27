@@ -6,7 +6,8 @@ use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     evaluate_positions_band, rank_budget_candidates_by_compromise,
-    solve_multipoint_compromise_hf_fir, CompromiseEmphasis, COMPROMISE_FULL_BAND_HZ,
+    solve_multipoint_compromise_hf_fir, CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT,
+    COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::system_budget::SystemHfOptions;
@@ -87,7 +88,7 @@ fn main() -> Result<()> {
     let hf = SystemHfOptions {
         max_iterations: env_usize("HF_ITERS", 160),
         pre_window_samples: env_usize("PRE", 96),
-        log_abs_weight: env_f64("LOG_ABS", 0.2),
+        log_abs_weight: env_f64("LOG_ABS", BALANCED_PHASE_LOG_ABS_WEIGHT),
         log_mag_weight: env_f64("LOG_MAG", 0.0),
         mag_dispersion_weight: env_f64("MAG_DISP", 0.0),
         ..SystemHfOptions::default()
