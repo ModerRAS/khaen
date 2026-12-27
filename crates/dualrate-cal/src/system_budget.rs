@@ -1201,6 +1201,34 @@ mod tests {
     }
 
     #[test]
+    fn direct_time_penalty_weights_require_finite_nonnegative_values() {
+        for (pre, quartic) in [
+            (-1.0, 0.0),
+            (0.0, -1.0),
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::INFINITY),
+        ] {
+            let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+            let lf = zero_lf(&cfg, 2);
+            let initial = delayed_hf(&cfg, 2, 0.5);
+            let options = SystemHfOptions {
+                pre_response_weight: pre,
+                pre_response_quartic_weight: quartic,
+                ..SystemHfOptions::default()
+            };
+            assert!(
+                optimize_hf_system_response(
+                    &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options
+                )
+                .is_err(),
+                "pre={pre}, quartic={quartic} 应被拒绝"
+            );
+        }
+    }
+
+    #[test]
     fn smoothed_log_absolute_penalty_lowers_positional_mean_absolute_deviation() {
         let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
         let mut plants = plants;
