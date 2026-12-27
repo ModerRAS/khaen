@@ -34,9 +34,18 @@ fn main() -> Result<()> {
     let hf = SystemHfOptions {
         pre_window_samples: 96,
         max_iterations: 160,
-        log_abs_weight: BALANCED_PHASE_LOG_ABS_WEIGHT,
-        log_mag_weight: 0.0,
-        mag_dispersion_weight: 0.0,
+        log_abs_weight: match std::env::var("HF_LOG_ABS_WEIGHT") {
+            Ok(raw) => raw.trim().parse()?,
+            Err(_) => BALANCED_PHASE_LOG_ABS_WEIGHT,
+        },
+        log_mag_weight: match std::env::var("HF_LOG_MAG_WEIGHT") {
+            Ok(raw) => raw.trim().parse()?,
+            Err(_) => 0.0,
+        },
+        mag_dispersion_weight: match std::env::var("HF_MAG_DISPERSION_WEIGHT") {
+            Ok(raw) => raw.trim().parse()?,
+            Err(_) => 0.0,
+        },
         pre_response_quartic_weight: std::env::var("PRE_RESPONSE_QUARTIC_WEIGHT")
             .unwrap_or_else(|_| "500000000".into())
             .parse()?,
