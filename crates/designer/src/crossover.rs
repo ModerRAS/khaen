@@ -48,7 +48,7 @@
 //! - LR4 两支同极性（§4.1）单列为判据；BW 奇数阶“需报告使用极性”由报告字段与
 //!   polarity_source = "analytic_filter_relation" 满足。
 //!
-//! # Lead 裁决（RULED 2026-11-17；全文见 evidence/T39/RULED-T39-2026-11-17.md）
+//! # 2026-11-17 设计裁定（历史记录见模块裁定清单）
 //!
 //! 1. **生产硬上限 fc ≤ 0.2·fs（=0.2fs 允许）**：0.2–0.225·fs 仅显式 experimental flag 可设计
 //!    （warning + 非生产，判据 xover_production_cap 失败，**不得 accepted**）；fc > 0.225·fs
@@ -60,11 +60,11 @@
 //! 3. **规范构造二选一 → 选 AnalyticPhase**（自洽：解析复频响 + 公共体延迟 + Nyquist fade，
 //!    能对 LR 全阶与 BW 奇数阶给出与家族极性判据一致的有限幅相近似）。LinearPhaseMagnitude
 //!    保留为**非规范对照**（判据 xover_normative_construction 失败、warning 明示），不得用于
-//!    §4.1 验收。此前“请裁决”的 spec 措辞矛盾随本裁决关闭；spec §4.1 文本更新属 T04/spec owner
+//!    §4.1 验收。此前“请裁决”的 spec 措辞矛盾随本裁决关闭；spec §4.1 文本同步由规范维护方负责
 //!    写域，不在本 leaf 修改。
 //!
 //! BW 偶数阶解析和本身不平坦（@fc +3.0103 dB，解析可证）：仍如实 INFEASIBLE（sum_flat 失败），
-//! 不因裁决而放宽 0.5 dB，也不冒充已裁决项。**任何失败都会在 criteria/warnings 与 evidence/T39
+//! 不因裁决而放宽 0.5 dB，也不冒充已裁决项。**任何失败都会在 criteria/warnings 与模块证据记录
 //! 中保留原始测量值，不静默 PASS。** BW 偶数阶的 `xover_family_polarity`/`xover_phase_at_fc`
 //! 为 NOT_APPLICABLE（只报告、不计 pass）；`design_strict` 对偶数阶只映射 E_FIR_XOVER_SUM
 //! （终审 errata C，F-24）。
@@ -84,8 +84,8 @@
 //!
 //! # 未测项（NOT_RUN，不得当已验证）
 //!
-//! 无板端/ALSA/CueMix/实时/soak；无 khaen-fir/v1 WAV/manifest 落盘（T55）；无与 T12 融合/T23 图
-//! 节点/T56 资源计划的集成；f32 运行期量化误差复算归 T55/T22；本文件只做 f64 离线设计。
+//! 无板端/ALSA/CueMix/实时/soak；无 khaen-fir/v1 WAV/manifest 落盘；无与融合层/图
+//! 节点及资源计划的集成；f32 运行期量化误差复算由报告/验证层负责；本文件只做 f64 离线设计。
 //!
 //! 测试（私有，include! 内联，integrator 无需注册）：
 //! cargo test -p khaen-designer crossover。
@@ -100,7 +100,7 @@ use std::fmt;
 /// 家族标识（与 fir-toolbox family 表并列的“工具”类，不冒充七类预设家族）。
 pub const FAMILY: &str = "crossover";
 
-/// 系数/manifest schema（T55 报告器消费，本模块不落盘）。
+/// 系数/manifest schema（报告器消费，本模块不落盘）。
 pub const FIR_SCHEMA: &str = "khaen-fir/v1";
 
 /// 默认运行采样率（spec §1.1）。
@@ -131,7 +131,7 @@ pub const MIN_TAPS: usize = 8;
 /// 支撑长度上限（taps，设计工具 16384）。
 pub const MAX_TAPS: usize = 16_384;
 
-/// 常规 profile 每路由支撑上限（spec §7.2；超出只 warning，由 T56 准入判定）。
+/// 常规 profile 每路由支撑上限（spec §7.2；超出只 warning，由资源准入层判定）。
 pub const REGULAR_PROFILE_TAPS_CAP: usize = 4_096;
 
 /// 默认窗设计衰减（dB）。
@@ -176,7 +176,7 @@ pub const RING_WINDOW_SEC: f64 = 0.000_333;
 /// 有效支撑 eps（spec §1.3）。
 pub const EFFECTIVE_SUPPORT_EPS: f64 = 1e-6;
 
-/// 设计自检网格点数（crossover 带线性网格；T55 规范网格另算）。
+/// 设计自检网格点数（crossover 带线性网格；报告规范网格另算）。
 pub const GRID_POINTS: usize = 256;
 
 /// 全带报告网格点数（对数网格；T55 规范网格另算）。
@@ -734,9 +734,9 @@ pub struct CrossoverSpec {
     pub fc_hz: f64,
     /// 两支支撑长度（同 L；[8, 16384]）。
     pub taps: usize,
-    /// 窗设计衰减（dB；T39 两种方法均为矩形截断，本字段只登记/校验，不参与系数构造）。
+    /// 窗设计衰减（dB；两种方法均为矩形截断，本字段只登记/校验，不参与系数构造）。
     pub attenuation_db: f64,
-    /// 有限窗类型（与 T10 linear 同一枚举；仅 LinearPhaseMagnitude 生效）。
+    /// 有限窗类型（与 linear 同一枚举；仅 LinearPhaseMagnitude 生效）。
     pub window: WindowKind,
     /// FIR 近似方法。
     pub method: CrossoverMethod,
@@ -1309,7 +1309,7 @@ pub struct MergeReport {
     pub theoretical_sum: &'static str,
 }
 
-/// 单条判据（与 T33/T55 报告口径一致）。
+/// 单条判据（与最小相位快滚降族及报告口径一致）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Criterion {
     /// 稳定 id。
@@ -1860,7 +1860,7 @@ pub fn design(spec: &CrossoverSpec) -> Result<CrossoverDesign, CrossoverError> {
         ));
     }
     warnings.push(format!(
-        "T39 两种方法都采用矩形截断（AnalyticPhase 另加 Nyquist fade；目标函数平滑时矩形主瓣比 Kaiser β=8.96 更窄，低 fc 更准）；window={:?} attenuation_db={} 只登记/参与参数校验，不参与本实现系数构造（需要窗函数设计另行裁决）",
+        "两种方法都采用矩形截断（AnalyticPhase 另加 Nyquist fade；目标函数平滑时矩形主瓣比 Kaiser β=8.96 更窄，低 fc 更准）；window={:?} attenuation_db={} 只登记/参与参数校验，不参与本实现系数构造（需要窗函数设计另行裁决）",
         spec.window, spec.attenuation_db
     ));
 
@@ -2060,7 +2060,7 @@ pub fn design(spec: &CrossoverSpec) -> Result<CrossoverDesign, CrossoverError> {
         "合并判据：|S| 在 [fc/2, 2fc] 相对 max 偏差 <= 0.5 dB（§4.1）",
         "P_post 语义：分频相位由系数本身决定（reference/SPEC §2.5）；本模块 FIR 已含声明体延迟 D=(taps−1)/2（两支相同，相对 D=0），不再额外加延迟",
         "AnalyticPhase 用公共体延迟 + Nyquist 护栏 fade（0.45fs–0.5fs 升余弦到 0）后矩形截断：fade 消除 fs/2 复相位跳变引起的 1/n 长尾；两种方法均不用 window/attenuation_db 构造系数（只登记/校验）",
-        "NOT_RUN：无板端/ALSA/CueMix/RT/soak；无 WAV/manifest 落盘（T55）；f32 运行期量化误差复算归 T55/T22",
+        "NOT_RUN：无板端/ALSA/CueMix/RT/soak；无 WAV/manifest 落盘；f32 运行期量化误差复算由报告/验证层负责",
     ];
 
     Ok(CrossoverDesign {
