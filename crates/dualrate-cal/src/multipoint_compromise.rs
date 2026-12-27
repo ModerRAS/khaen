@@ -1495,22 +1495,31 @@ pub struct AutomaticPreResponseResult {
     pub selected_stage: PreResponseTrialStage,
     pub artifact: CompromiseHfFirArtifact,
 }
-/// 一组全局四次探索强度中的一次真实试验；仅当本强度探索出现能量回退时才追加定向阶段。
+/// 同一回退座位掩码下的一次定向二次权重真实重算。
+#[derive(Clone, Debug, Serialize)]
+pub struct AutomaticPreResponseRefinement {
+    pub target_quadratic_weight: f64,
+    pub trial: PreResponseTrial,
+}
+
+/// 一组全局四次探索强度中的一次真实试验；仅当本强度探索出现能量回退时，才对调用方给定的
+/// 各个定向二次权重分别真实重算。不同二次权重可能以不同幅度牺牲参考位均值换取其他指标，故都保留。
 #[derive(Clone, Debug, Serialize)]
 pub struct AutomaticPreResponseSearchAttempt {
     pub quartic_weight: f64,
     pub regressed_energy_positions: Vec<usize>,
     pub exploration: PreResponseTrial,
-    pub refinement: Option<PreResponseTrial>,
+    pub refinements: Vec<AutomaticPreResponseRefinement>,
 }
 
-/// 在调用方显式给定的若干探索强度上分别实算、反馈、守卫选择的结果。不同强度在不同 PlantSet 上
-/// 可能产生不同回退座；`selected_strength_index=None` 表示安全回退基线的完整产物。
+/// 在调用方显式给定的若干探索强度及若干定向二次权重上分别实算、反馈、守卫选择的结果。
+/// `selected_strength_index=None` 或 `selected_target_weight_index=None` 分别表示选中基线或探索轮。
 #[derive(Clone, Debug, Serialize)]
 pub struct AutomaticPreResponseSearchResult {
     pub baseline: PreResponseTrial,
     pub attempts: Vec<AutomaticPreResponseSearchAttempt>,
     pub selected_strength_index: Option<usize>,
+    pub selected_target_weight_index: Option<usize>,
     pub selected_stage: PreResponseTrialStage,
     pub artifact: CompromiseHfFirArtifact,
 }
@@ -1709,11 +1718,11 @@ pub fn solve_automatic_pre_response_compromise_hf_fir(
         artifact: artifacts[selected_index].clone(),
     })
 }
-/// 自动多强度研究：一次无罚项基线，随后对调用方给定的每个四次权重分别真实探索并逐座审计；
-/// 每个强度只对其实际出现峰前能量回退的座位填定向二次 mask 并再真实重算（无回退不追加）。
-/// 最后把基线与全部强度/定向候选按同一联合非回归守卫选固定加权频率代价最低者；
-/// 都未改善则返回完整基线产物。基线复用一次，不对更好/更差强度做预判或硬编码座位；
-/// 强度列表仍由调用方提供：这是有限候选集的显式搜索，不宣称连续最优、通用稳健或实测合格。
+/// 自动多强度/多定向权重研究：一次无罚项基线，随后对调用方给定的每个四次权重分别真实探索并逐座审计；
+/// 每个强度只对其实际出现峰前能量回退的座位填定向二次 mask；若有回退，再对该固定 mask 的每个给定
+/// 二次权重分别真实重算（无回退不追加）。最后把基线与全部探索/定向候选按同一联合非回归守卫选固定
+/// 加权频率代价最低者；都未改善则返回完整基线产物。基线与探索均复用一次，不硬编码座位或预判权重优劣；
+/// 强度/定向权重列表由调用方提供：这是有限候选集的显式搜索，不宣称连续最优、通用稳健或实测合格。
 #[allow(clippy::too_many_arguments)]
 pub fn solve_automatic_pre_response_portfolio_hf_fir(
     cfg: &DualRateConfig,
@@ -1728,7 +1737,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
     band_hz: (f64, f64),
     emphasis: &CompromiseEmphasis,
     exploration_quartic_weights: &[f64],
-    targeted_quadratic_weight: f64,
+    targeted_quadratic_weights: &[f64],
     acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
 ) -> Result<AutomaticPreResponseSearchResult> {
     ensure!(
@@ -1739,8 +1748,11 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         "探索强度列表必须非空且全部为有限非负四次权重"
     );
     ensure!(
-        targeted_quadratic_weight.is_finite() && targeted_quadratic_weight > 0.0,
-        "定向二次时域权重必须有限且 > 0"
+        !targeted_quadratic_weights.is_empty()
+            && targeted_quadratic_weights
+                .iter()
+                .all(|weight| weight.is_finite() && *weight > 0.0),
+        "定向二次时域权重列表必须非空且全部为有限正数"
     );
     ensure!(
         hf.pre_response_weight.is_finite()
@@ -1803,6 +1815,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
     let mut artifacts = vec![baseline_artifact];
     let mut trials = vec![baseline_trial.clone()];
     let mut trial_strengths: Vec<Option<usize>> = vec![None];
+    let mut trial_targets: Vec<Option<usize>> = vec![None];
     let mut attempts = Vec::new();
     for (strength_index, &quartic_weight) in exploration_quartic_weights.iter().enumerate() {
         let mut exploration_hf = hf.clone();
@@ -1816,26 +1829,34 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         artifacts.push(artifact);
         trials.push(exploration_trial.clone());
         trial_strengths.push(Some(strength_index));
-        let mut refinement = None;
+        trial_targets.push(None);
+        let mut refinements = Vec::new();
         if !regressed.is_empty() {
             let mut mask = vec![0.0; effective_plants.n_positions()];
             for &p in &regressed {
                 mask[p] = 1.0;
             }
-            let mut refined_hf = exploration_hf.clone();
-            refined_hf.pre_response_weight = targeted_quadratic_weight;
-            refined_hf.pre_response_quadratic_seat_weights = mask;
-            let (artifact, trial) = run(PreResponseTrialStage::TargetedRefinement, &refined_hf)?;
-            artifacts.push(artifact);
-            trials.push(trial.clone());
-            trial_strengths.push(Some(strength_index));
-            refinement = Some(trial);
+            for (target_index, &target_weight) in targeted_quadratic_weights.iter().enumerate() {
+                let mut refined_hf = exploration_hf.clone();
+                refined_hf.pre_response_weight = target_weight;
+                refined_hf.pre_response_quadratic_seat_weights = mask.clone();
+                let (artifact, trial) =
+                    run(PreResponseTrialStage::TargetedRefinement, &refined_hf)?;
+                artifacts.push(artifact);
+                trials.push(trial.clone());
+                trial_strengths.push(Some(strength_index));
+                trial_targets.push(Some(target_index));
+                refinements.push(AutomaticPreResponseRefinement {
+                    target_quadratic_weight: target_weight,
+                    trial,
+                });
+            }
         }
         attempts.push(AutomaticPreResponseSearchAttempt {
             quartic_weight,
             regressed_energy_positions: regressed,
             exploration: exploration_trial,
-            refinement,
+            refinements,
         });
     }
     let selected_index = select_pre_response_trial_index(&trials)?;
@@ -1843,6 +1864,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         baseline: baseline_trial,
         attempts,
         selected_strength_index: trial_strengths[selected_index],
+        selected_target_weight_index: trial_targets[selected_index],
         selected_stage: trials[selected_index].stage,
         artifact: artifacts[selected_index].clone(),
     })

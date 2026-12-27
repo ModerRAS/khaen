@@ -45,6 +45,13 @@ fn main() -> Result<()> {
     let target_weight: f64 = std::env::var("TARGET_QUADRATIC_WEIGHT")
         .unwrap_or_else(|_| "2000".into())
         .parse()?;
+    let target_weights: Vec<f64> = match std::env::var("TARGET_QUADRATIC_WEIGHTS") {
+        Ok(raw) => raw
+            .split(",")
+            .map(|part| part.trim().parse::<f64>())
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        Err(_) => vec![target_weight],
+    };
     let mut budget = SystemBudgetSearchOptions::new(60.0, 20.0);
     budget.candidate_system_delays_samples = vec![960];
     budget.candidate_hf_taps = vec![1024];
@@ -79,15 +86,16 @@ fn main() -> Result<()> {
             COMPROMISE_FULL_BAND_HZ,
             &emphasis,
             &strengths,
-            target_weight,
+            &target_weights,
             &acoustic,
         )?;
         let path = std::env::var("OUT_AUTO")
             .unwrap_or_else(|_| "automatic-pre-response-portfolio.json".into());
         let summary = json!({
-            "schema": "khaen.automatic-pre-response-portfolio.v1",
+            "schema": "khaen.automatic-pre-response-portfolio.v2",
             "sim_seed": sim.seed,
             "requested_quartic_weights": strengths,
+            "requested_target_quadratic_weights": target_weights,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
             "note": "五座合成研究；非实测、非生产默认、非Dirac/声学合格认证",
             "result": result,
@@ -111,13 +119,18 @@ fn main() -> Result<()> {
                 strength_index, attempt.quartic_weight, attempt.regressed_energy_positions
             );
             print_trial(&attempt.exploration);
-            if let Some(refinement) = &attempt.refinement {
-                print_trial(refinement);
+            for (target_index, refinement) in attempt.refinements.iter().enumerate() {
+                println!(
+                    "target_index={} target_weight={}",
+                    target_index, refinement.target_quadratic_weight
+                );
+                print_trial(&refinement.trial);
             }
         }
         println!(
-            "selected_strength_index={:?} selected={:?} elapsed_s={:.3} out={}",
+            "selected_strength_index={:?} selected_target_weight_index={:?} selected={:?} elapsed_s={:.3} out={}",
             result.selected_strength_index,
+            result.selected_target_weight_index,
             result.selected_stage,
             started.elapsed().as_secs_f64(),
             path
