@@ -642,6 +642,9 @@ pub struct AcousticIterationTrial {
     pub selected_candidate: Option<usize>,
     pub selected_source: Option<CompromiseSolutionSource>,
     pub weighted_cost_db: Option<f64>,
+    /// 五个参考座各自最差输入中的全局最差峰前能量/瞬时幅度，单位 dB；仅合成验证。
+    pub worst_pre_energy_db: Option<f64>,
+    pub worst_pre_peak_db: Option<f64>,
 }
 
 /// 显式迭代上限候选组的真实筛选结果；只保留通过全座声学核验者中折中代价最低的完整产物。
@@ -704,6 +707,16 @@ pub fn solve_acoustic_safe_iteration_frontier(
         match safe {
             Some(safe) => {
                 let cost = safe.artifact.compromise.weighted_cost_db;
+                let worst_energy = safe
+                    .acoustic_by_position
+                    .iter()
+                    .map(|x| x.max_pre_energy_db)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let worst_peak = safe
+                    .acoustic_by_position
+                    .iter()
+                    .map(|x| x.max_pre_peak_db)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 trials.push(AcousticIterationTrial {
                     max_iterations: limit,
                     passed_all_positions: true,
@@ -711,6 +724,8 @@ pub fn solve_acoustic_safe_iteration_frontier(
                     selected_candidate: Some(safe.artifact.candidate_index),
                     selected_source: Some(safe.artifact.source),
                     weighted_cost_db: Some(cost),
+                    worst_pre_energy_db: Some(worst_energy),
+                    worst_pre_peak_db: Some(worst_peak),
                 });
                 if best
                     .as_ref()
@@ -726,6 +741,8 @@ pub fn solve_acoustic_safe_iteration_frontier(
                 selected_candidate: None,
                 selected_source: None,
                 weighted_cost_db: None,
+                worst_pre_energy_db: None,
+                worst_pre_peak_db: None,
             }),
         }
     }
