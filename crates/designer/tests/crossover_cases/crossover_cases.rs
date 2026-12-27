@@ -1,6 +1,6 @@
-// T39 crossover 私有测试（crates/designer/tests/T39/crossover_cases.rs）
+// crossover crossover 私有测试（crates/designer/tests/crossover/crossover_cases.rs）
 //
-// 归属：WBS T39 / task-75，owner rt-fir-crossover；写域 leaf + tests/T39 + evidence/T39。
+// 归属：crossover / 文件归属：交叉分频设计测试；写域 leaf + tests/crossover + evidence/crossover。
 // 本文件通过 src/crossover.rs 末尾的 include! 进入 #[cfg(test)] 子模块执行：
 //
 //     cargo test -p khaen-designer crossover
@@ -121,13 +121,13 @@ fn crossover_spec(kind: CrossoverType, fc: f64, taps: usize) -> CrossoverSpec {
 }
 
 fn print_report(tag: &str, d: &CrossoverDesign) {
-    println!("[T39 {tag}] ---- report ----");
+    println!("[crossover {tag}] ---- report ----");
     for line in d.summary_lines() {
-        println!("[T39 {tag}] {line}");
+        println!("[crossover {tag}] {line}");
     }
     for c in &d.criteria.criteria {
         println!(
-            "[T39 {tag}] criterion {} pass={} measured={:?} limit={:?} {}",
+            "[crossover {tag}] criterion {} pass={} measured={:?} limit={:?} {}",
             c.id, c.pass, c.measured, c.limit, c.unit
         );
     }
@@ -397,7 +397,7 @@ fn lr_orders_polarity_and_flat_sum() {
         CrossoverType::Lr6,
         CrossoverType::Lr8,
     ] {
-        // 低 fc 高阶 LR 的 ringing 更长：taps 按阶数放大（见 evidence/T39 的 taps 依据）
+        // 低 fc 高阶 LR 的 ringing 更长：taps 按阶数放大（见 evidence/crossover 的 taps 依据）
         let taps = match kind {
             CrossoverType::Lr2 | CrossoverType::Lr4 => 2_048usize,
             _ => 8_192usize,
@@ -405,7 +405,7 @@ fn lr_orders_polarity_and_flat_sum() {
         let spec = crossover_spec(kind, 80.0, taps);
         let d = design(&spec).expect("LR design");
         println!(
-            "[T39 LR] {} accepted={} pol=hp:{} dev={:.6} phase_err={:.6}",
+            "[crossover LR] {} accepted={} pol=hp:{} dev={:.6} phase_err={:.6}",
             kind.as_str(),
             d.accepted(),
             d.merge.polarity.highpass.as_str(),
@@ -482,7 +482,7 @@ fn bw_odd_design_allpass_sum() {
         let spec = crossover_spec(kind, 100.0, taps);
         let d = design(&spec).expect("BW odd design");
         println!(
-            "[T39 BWodd] {} accepted={} dev={:.6} phase={:.6} target={:.6}",
+            "[crossover BWodd] {} accepted={} dev={:.6} phase={:.6} target={:.6}",
             kind.as_str(),
             d.accepted(),
             d.merge.flat_max_deviation_db,
@@ -571,7 +571,7 @@ fn bw_even_honest_infeasible() {
         let spec = crossover_spec(kind, 100.0, taps);
         let d = design(&spec).expect("BW even design must still report");
         println!(
-            "[T39 BWeven] {} accepted={} flat_dev={:.6} analytic_dev={:.6} flat_pass={}",
+            "[crossover BWeven] {} accepted={} flat_dev={:.6} analytic_dev={:.6} flat_pass={}",
             kind.as_str(),
             d.accepted(),
             d.merge.flat_max_deviation_db,
@@ -864,7 +864,7 @@ fn insufficient_taps_infeasible() {
         let spec = crossover_spec(kind, fc, taps);
         let d = design(&spec).expect("design must return full report even if infeasible");
         println!(
-            "[T39 INFEASIBLE] {} taps={taps} accepted={} failed={:?} mag_err={:.4} sum_dev={:.4}",
+            "[crossover INFEASIBLE] {} taps={taps} accepted={} failed={:?} mag_err={:.4} sum_dev={:.4}",
             kind.as_str(),
             d.accepted(),
             d.failed_criteria(),
@@ -902,7 +902,7 @@ fn group_delay_ringing_support_reported() {
     let d = design(&spec).expect("design");
     for b in [&d.lowpass, &d.highpass] {
         println!(
-            "[T39 report] {} GD@fc={:.6} analytic={:.6} GD@1k={:.6} maxerr={:.6} ring pre={:?} post={:?} support eff={} peak={}",
+            "[crossover report] {} GD@fc={:.6} analytic={:.6} GD@1k={:.6} maxerr={:.6} ring pre={:?} post={:?} support eff={} peak={}",
             b.branch.as_str(),
             b.group_delay.at_fc_samples,
             b.group_delay.analytic_at_fc_samples,
@@ -1016,7 +1016,7 @@ fn rate_96k_and_window_variants() {
     let ratio = d96.lowpass.group_delay.physical_at_fc_samples
         / d48.lowpass.group_delay.physical_at_fc_samples;
     println!(
-        "[T39 96k] GD48={:.6} GD96={:.6} ratio={:.6}",
+        "[crossover 96k] GD48={:.6} GD96={:.6} ratio={:.6}",
         d48.lowpass.group_delay.at_fc_samples, d96.lowpass.group_delay.at_fc_samples, ratio
     );
     // 同一物理 fc 下 GD 秒数不变，samples = t·fs → 96k 约为 48k 的 2 倍
@@ -1049,7 +1049,7 @@ fn phase_approximation_analytic_vs_linear_phase() {
     let spec = crossover_spec(CrossoverType::Lr4, 200.0, 2_048);
     let d = design(&spec).expect("analytic design");
     println!(
-        "[T39 phase] analytic LP max={:.6} HP max={:.6} considered={}",
+        "[crossover phase] analytic LP max={:.6} HP max={:.6} considered={}",
         d.lowpass.phase.max_abs_err_deg,
         d.highpass.phase.max_abs_err_deg,
         d.lowpass.phase.considered_points
@@ -1065,7 +1065,7 @@ fn phase_approximation_analytic_vs_linear_phase() {
     )
     .expect("linear-phase design");
     println!(
-        "[T39 phase] linear-phase LP max={:.6} (report-only)",
+        "[crossover phase] linear-phase LP max={:.6} (report-only)",
         lp.lowpass.phase.max_abs_err_deg
     );
     assert!(lp.lowpass.phase.max_abs_err_deg > d.lowpass.phase.max_abs_err_deg);
@@ -1090,7 +1090,7 @@ fn fir_approximation_and_endpoints() {
         let d = design(&spec).expect("design");
         for b in [&d.lowpass, &d.highpass] {
             println!(
-                "[T39 approx] {} {} band_max={:.6} dB full_max={:.6} dB @ {:.1} Hz at_fc={:.6} dB",
+                "[crossover approx] {} {} band_max={:.6} dB full_max={:.6} dB @ {:.1} Hz at_fc={:.6} dB",
                 kind.as_str(),
                 b.branch.as_str(),
                 b.magnitude.max_abs_err_db,
@@ -1278,7 +1278,7 @@ fn xover_error_codes_align_spec() {
         assert_ne!(e.code(), "E_FIR_XOVER_BAND", "{label}: 撤销名不得再输出");
     }
     assert_eq!(E_FIR_BAND, "E_FIR_BAND");
-    // 布局码是独立码（不是参数域码），T39 在测且 spec 已登记。
+    // 布局码是独立码（不是参数域码），crossover 在测且 spec 已登记。
     assert_eq!(E_FIR_XOVER_LAYOUT, "E_FIR_XOVER_LAYOUT");
     let d = design(&crossover_spec(CrossoverType::Lr4, 80.0, 2_048)).expect("design");
     let e = plan_outputs(&d, 8, &[OutputAssignment::lowpass(8)]).expect_err("layout");

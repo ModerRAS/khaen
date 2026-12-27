@@ -1,7 +1,7 @@
-# tests/T39 —— T39（输出 FIR crossover LR/BW）私有测试
+# tests/crossover —— crossover（输出 FIR crossover LR/BW）私有测试
 
-- 归属：WBS T39 / task-75，owner rt-fir-crossover；写域仅
-  `crates/designer/src/crossover.rs` + `crates/designer/tests/T39/` + `rt-stack/evidence/T39/`。
+- 归属：crossover / 文件归属：交叉分频设计测试；写域仅
+  `crates/designer/src/crossover.rs` + `crates/designer/tests/crossover/` + `rt-stack/evidence/crossover/`。
 - 测试文件：`crossover_cases.rs`（**18 个** `#[test]`，函数名统一 `t39_*`）。
 - 运行：
 
@@ -11,12 +11,12 @@ cargo test -p khaen-designer crossover
 ```
 
 实测（2026-11-17，rt-stack；Cursor v0.9 终审修复组 A 后收尾）：**running 18 tests; 18 passed / 0 failed / 0 ignored**，exit 0；
-日志与 `--list` 见 `rt-stack/evidence/T39/`。
+日志与 `--list` 见 `rt-stack/evidence/crossover/`。
 
 ## 为什么用 include! 而不是 public_registration.rs
 
 rt-stack/README.md §测试约定：`tests/public_registration.rs` 与公共注册只由 integrator 写；
-cargo 只把 `tests/*.rs` 顶层文件当 integration test 目标，不会自动发现 `tests/T39/` 子目录。
+cargo 只把 `tests/*.rs` 顶层文件当 integration test 目标，不会自动发现 `tests/crossover/` 子目录。
 因此 `crates/designer/src/crossover.rs` 末尾：
 
 ```rust
@@ -24,7 +24,7 @@ cargo 只把 `tests/*.rs` 顶层文件当 integration test 目标，不会自动
 mod crossover_tests {
     use super::*;
 
-    include!("../tests/T39/crossover_cases.rs");
+    include!("../tests/crossover/crossover_cases.rs");
 }
 ```
 
@@ -95,7 +95,7 @@ mod crossover_tests {
 crossover 模块的 FFT/谱/报告路径；解析目标手算用闭合公式独立复算（`t39_analytic_mag`）；
 合并 |S| 偏差用独立 naive DFT 复算（`t39_independent_sum_dev`）。
 
-## 已知规范矛盾/限制（详见 `rt-stack/evidence/T39/MANIFEST.md`）
+## 已知规范矛盾/限制（详见 `rt-stack/evidence/crossover/MANIFEST.md`）
 
 - spec §4.1 旧稿"按解析幅度目标做线性相位设计"与"BW 相位不是线性、和仍应为全通"的矛盾已由
   Lead 裁决（RULED 2026-11-17，errata B）+ 终审 F-24 关闭：规范构造 = AnalyticPhase、
@@ -104,5 +104,5 @@ crossover 模块的 FFT/谱/报告路径；解析目标手算用闭合公式独�
 - AnalyticPhase 的 Nyquist fade 从 0.45fs 起：fc > 0.225fs 时 crossover 带上界进入 fade 区 →
   近似误差按判据失败（INFEASIBLE）；参数域仍以 0.45fs 表达 `E_FIR_BAND` 消息，但 >0.225fs 先由
   `E_FIR_XOVER_FC_INFEASIBLE` 拒绝（RULED 档位）。
-- 未测：板端/ALSA/CueMix/RT/soak；khaen-fir/v1 WAV/manifest 落盘（T55）；T12/T23/T56 集成；
-  f32 运行期量化误差复算（T55/T22）。
+- 未测：板端/ALSA/CueMix/RT/soak；khaen-fir/v1 WAV/manifest 落盘（报告层）；融合/图/资源准入层 集成；
+  f32 运行期量化误差复算（报告与验证层）。
