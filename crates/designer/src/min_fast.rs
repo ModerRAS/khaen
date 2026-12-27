@@ -6,13 +6,13 @@
 //! 运行期 host/calibration/daemon 从未使用本模块，删除不影响任何链路。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//! min_fast 最小相位快滚降族（T33）——升余弦幅度目标 + 同态最小相位谱分解。
+//! min_fast 最小相位快滚降族——升余弦幅度目标 + 同态最小相位谱分解。
 //!
 //! 权威契约（只读输入）：
 //! - rt-stack/spec/fir-toolbox.md §3.2（v1.2-draft，含 fs/2 裁决）：参数、参考构造、规范性判据 1–5；
 //! - 同文件 §1.2/§1.3/§1.4/§1.5/§1.6、§2.2/§2.4、§3.1 判据 3–6、§7.2（运行准入）；
-//! - rt-stack/evidence/T04/recompute-vectors.mjs V17：可复现参考构造与期望值（本文件测试复算）；
-//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md T33 行与 §1/§6/§7（写域/证据纪律）。
+//! - 早期重算向量脚本与参考值（可复现参考构造；历史证据路径不再作为现行入口，本文件测试复算）；
+//! - 项目早期工作包文档中最小相位快收敛家族的写域与证据纪律。
 //!
 //! 家族语义（spec §3.2）：
 //! 1. 幅度目标 |H|=1（f<=f_p），[f_p,f_s] 升余弦（或 linear）落到 floor=10^(mag_floor_db/20)，
@@ -25,13 +25,13 @@
 //! 但群延迟频变（低频约 1.6 samples、过渡带内快速上升），必须报 GD min/max/mean/@1kHz、onset、
 //! gd_max，禁止声称“零延迟/零群延迟”（spec §3.2 判据 3；§1.3 亦禁止把支撑长度说成固有群延迟）。
 //!
-//! T33 leaf 范围：本文件只实现 min_fast 一族的设计/复算/规范判据报告；WAV+manifest 落盘、
-//! 20/20k 端点报告的最终编排归 T55；资源准入/融合归 T12/T56。私有测试在
-//! crates/designer/tests/T33/min_fast_cases.rs，通过文末 include! 在 #[cfg(test)] 下
-//! 编译执行（不改 integrator 独占的 public_registration.rs，见 tests/T33/README.md）。
+//! 功能范围：本文件只实现 min_fast 一族的设计/复算/规范判据报告；WAV+manifest 落盘、
+//! 20/20k 端点报告的最终编排由报告层负责；资源准入/融合由独立集成层负责。私有测试在
+//! crates/designer/tests/min_fast_cases/min_fast_cases.rs，通过文末 include! 在 #[cfg(test)] 下
+//! 编译执行（不改共享的 public_registration.rs；测试归属见 tests/min_fast_cases/）。
 //!
-//! 状态：T33 实现 + 真实 cargo test -p khaen-designer min_fast 执行（见 evidence/T33/）。
-//! 未做：板端/ALSA/RT 实测、WAV 落盘导出、roots 分解、零点半径检查（spec MAY）、T55 报告（NOT_RUN）。
+//! 状态：功能实现 + 真实 cargo test -p khaen-designer min_fast 执行（见对应模块测试证据）。
+//! 未做：板端/ALSA/RT 实测、WAV 落盘导出、roots 分解、零点半径检查（spec MAY）、端点报告编排（NOT_RUN）。
 
 use std::fmt;
 
@@ -39,7 +39,7 @@ use std::fmt;
 pub const FAMILY: &str = "min_fast";
 /// 家族中文名（spec §1.7）。
 pub const FAMILY_CN: &str = "最小相位快滚降";
-/// 系数产物 schema（本 leaf 不落盘，仅报告该常量供 T55 使用；spec §2.2）。
+/// 系数产物 schema（本 leaf 不落盘，仅报告该常量供报告层使用；spec §2.2）。
 pub const FIR_SCHEMA: &str = "khaen-fir/v1";
 
 /// 契约默认采样率（spec §2.2：manifest fs 只允许 48000/96000）。
@@ -456,7 +456,7 @@ impl Default for MinFastParams {
 }
 
 impl MinFastParams {
-    /// V17 参考构造（spec §9 V17 / evidence/T04）：L=2048、f_p=16k、f_s=19k、β=8.96、
+    /// V17 参考构造（规范参考构造）：L=2048、f_p=16k、f_s=19k、β=8.96、
     /// N=32768；额外声明 attenuation_db=80（用于规范判据）。
     pub fn v17_reference() -> Self {
         Self::default()
@@ -1144,7 +1144,7 @@ pub struct ReferenceReport {
     pub measured_gain_db: f64,
 }
 
-/// 幅度/相位/振铃/端点响应报告（对应 spec §2.2 response 子集，T55 消费）。
+/// 幅度/相位/振铃/端点响应报告（对应 spec §2.2 response 子集，报告层消费）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseReport {
     pub grid_points: usize,
@@ -1249,7 +1249,7 @@ impl NormativeReport {
     }
 }
 
-/// 设计产物（系数 + 规范判据报告；WAV/manifest 导出由 T55 完成）。
+/// 设计产物（系数 + 规范判据报告；WAV/manifest 导出由报告层完成）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinFastDesign {
     pub params: MinFastParams,
@@ -1914,7 +1914,7 @@ pub fn design_strict(params: &MinFastParams) -> Result<MinFastDesign, MinFastErr
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T33 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/min_fast_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
