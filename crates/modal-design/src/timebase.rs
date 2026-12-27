@@ -121,7 +121,7 @@ use khaen_core::rt::{
 // schema / 冻结常量
 // ===========================================================================
 
-/// 时基重建产物 schema（目标层/产物层/T63/T66 报告引用）。
+/// 时基重建产物 schema（目标层/产物层/多点/复测 报告引用）。
 pub const TIMEBASE_SCHEMA: &str = "khaen-modal-timebase/v2";
 
 /// 独立 ppm 估计之间允许的最大偏差（ppm；另有 3σ 项）。
@@ -1940,7 +1940,7 @@ impl PositionTimebase {
             .collect()
     }
 
-    /// 生成可序列化摘要（目标层/产物层/T63/T66 报告引用）。
+    /// 生成可序列化摘要（目标层/产物层/多点/复测 报告引用）。
     pub fn summary(&self) -> PositionSummary {
         PositionSummary {
             label: self.label.clone(),
