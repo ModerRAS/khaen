@@ -1,36 +1,36 @@
-//! [NONRT] 真实 5x5 因果有限 FIR 模态 solver（WBS T51）—— 本文件写域。
+//! [NONRT] 真实 5x5 因果有限 FIR 模态 solver（WBS solver）—— 本文件写域。
 //!
 //! ## 权威契约（只读输入，禁止在本文件改写）
 //!
-//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md T51：因果有限 FIR 最小算子/迭代解与可恢复满秩
+//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md solver：因果有限 FIR 最小算子/迭代解与可恢复满秩
 //!   夹具，报告未收敛/资源上界，**不写通用“消全部驻波”式承诺**。
 //! - scratch/lead/planner/DSP-HOST-DECISION.md §2.5：先冻结 P_post 基线，再以 H_eff 求真实
-//!   5x5 低频减尾/抑模态目标；正则/design 内 CV/白名单/lambda/gain headroom 归 T52；不是全带
+//!   5x5 低频减尾/抑模态目标；正则/design 内 CV/白名单/lambda/gain headroom 归 正则化层；不是全带
 //!   串扰反演，也不承诺消除全部驻波。
 //! - docs/MIMO-COEFF-PLAN.md §3.1/§3.4/§5.1（求解数学与可辨识性依据，只读参考）：
 //!   每输入独立求解 min_g Sum_p w_p |H_p(f)·g_i(f) - (d_{p,i}(f) - b_{p,i}(f))|^2 + lambda*||g_i||^2，
 //!   P<M 时每频点欠定、最小范数解只保证设计点；P>=M 且良态时可恢复（F1 精确可恢复夹具）。
 //! - rt-stack/spec/core-v1.md / rt-stack/README.md：T06 scaffold/RT 纪律；fs 属于
-//!   {44.1,48,88.2,96} kHz；G 支撑 L_G<=4096 与 T07 kernel 容量对齐。
-//! - crate::target（T50）：TargetMatrix（对角目标，非对角结构零）/ EffectivePlant（design
+//!   {44.1,48,88.2,96} kHz；G 支撑 L_G<=4096 与 kernel kernel 容量对齐。
+//! - crate::target（目标校验层）：TargetMatrix（对角目标，非对角结构零）/ EffectivePlant（design
 //!   position 的 H_eff）/ ModalMatrix（完整 G 复响应）；crate::timebase（T49）ComplexPoint。
-//!   T50 §9 接口约定：只用 design positions/目标矩阵；不按 position 单独“最佳对齐”（T6 FC-04）；
+//!   目标校验层 §9 接口约定：只用 design positions/目标矩阵；不按 position 单独“最佳对齐”（集成层 FC-04）；
 //!   Preserve 期望 G=deltaD·I；Reduced 目标含声明 target delay；求解后必须声明完整 G（含对角）。
-//! - T07 core::direct：G 系数布局 g[out][in][tap]（m*m*l_g，row-major），完整
+//! - kernel core::direct：G 系数布局 g[out][in][tap]（m*m*l_g，row-major），完整
 //!   G = deltaD·I + g，L_G >= D+1、L_F=L_A+L_G+L_P-2<=4096；本 solver 产出的 g 直接按该布局
 //!   提供 f64/f32 数组，不写 kernel/plan ABI。
 //!
-//! ## 本文件做什么（T51 DoD）
+//! ## 本文件做什么（solver DoD）
 //!
 //! 1. **因果有限 FIR 最小算子**：未知量是每输入 i 的 M×L_G 个**实** FIR 系数
 //!    g[j][i][t]（t=0..L_G-1，因果、有限支撑），频域基 e^{-j2*pi*f*t/fs}；完整
 //!    G_{ji}(f) = delta_{ji}*e^{-j2*pi*D*f/fs} + Sum_t g_{ji}[t]*e^{-j2*pi*f*t/fs}。
 //!    不做 IFFT->加延迟->截断（会丢因果性/尾音），直接把目标写成带因果基的线性最小二乘。
-//! 2. **迭代解（CGLS）**：法方程 (A^H W A + lambda I) g = A^H W b（lambda 默认 0，T52 正则可
+//! 2. **迭代解（CGLS）**：法方程 (A^H W A + lambda I) g = A^H W b（lambda 默认 0，正则化层 正则可
 //!    复用），matrix-free 共轭梯度最小二乘；初值 0 ⇒ 欠定时收敛到**最小范数解**。逐输入独立
 //!    求解，每列报告迭代数/相对残差/收敛标记/停止原因。早停/最大迭代/退化都如实报告。
 //! 3. **可恢复满秩夹具**：SolveProblem 可直接用合成 H/target 构造（Custom 模式），并由
-//!    SolveProblem::from_target_plant 从 T50 产物构造（Preserve/Reduced 模式）。测试覆盖：
+//!    SolveProblem::from_target_plant 从 目标校验层 产物构造（Preserve/Reduced 模式）。测试覆盖：
 //!    良态满秩合成矩阵精确恢复已知算子（<=1%）、Preserve 恒等、Reduced 设计点拟合与
 //!    validate_solution 一致；并覆盖满秩/欠定两态。
 //! 4. **未收敛/资源上界报告**：SolveStatus::{PreserveBaseline,Converged,NonConverged,
@@ -40,17 +40,17 @@
 //! 5. **诚实边界**：applied=false、post_apply_measurement=not_requested、
 //!    engine_compatibility=not_validated、runtime_validation=not_run、
 //!    holdout_used_for_tuning=false；claims 明确 predicted-only、欠定最小范数解非唯一、
-//!    不保证消除全部驻波；不产任何“实测改善”结论。近零目标行（|d|<T50 NEAR_ZERO 且在
+//!    不保证消除全部驻波；不产任何“实测改善”结论。近零目标行（|d|<目标校验层 NEAR_ZERO 且在
 //!    拟合带内）不参与相对残差 dB 统计（相对误差在零目标上无定义），只计入
 //!    SolveReport::near_zero_target_points，绝不把 100+ dB 数值伪装成拟合失败。
 //!
 //! ## 本文件不做什么（明确非目标）
 //!
 //! - 不测量/不采音/不打开设备/不写文件/不启线程（纯计算；静态守卫测试保证）；
-//! - 不做正则/lambda 选择/CV/白名单策略/增益帽（T52；本文件只暴露 ridge/path_mask/
-//!   frequency_weights 原语供其调用）、不做 holdout 判定（T53）、不产 WAV/manifest（T54）、
-//!   不编译/热切（T66）、不做 PEQ/delay 拟合（T64/T65）；
-//! - 不改 T50 目标语义（非对角结构零）；不把目标矩阵改成全带串扰反演；
+//! - 不做正则/lambda 选择/CV/白名单策略/增益帽（正则化层；本文件只暴露 ridge/path_mask/
+//!   frequency_weights 原语供其调用）、不做 holdout 判定（holdout判定层）、不产 WAV/manifest（产物层）、
+//!   不编译/热切（应用层）、不做 PEQ/delay 拟合（PEQ/延迟拟合层）；
+//! - 不改 目标校验层 目标语义（非对角结构零）；不把目标矩阵改成全带串扰反演；
 //! - 不声明“已应用/已实测/消除全部驻波/通用改善 X dB”。
 //!
 //! ## 算法细节（冻结语义）
@@ -65,11 +65,11 @@
 //!   行按 sqrt(position_weight * frequency_weight) 加权（加权最小二乘）。
 //! - **拟合带**：默认 20-300 Hz（MIMO 修正带；MIMO-COEFF-PLAN §1.2），可用
 //!   SolveOptions::fit_band_hz 收窄；带宽外不受约束（报告明确）。D 由
-//!   SolveOptions::delay_samples 声明并与 T50 target_delay_samples 对齐（见 validate）。
+//!   SolveOptions::delay_samples 声明并与 目标校验层 target_delay_samples 对齐（见 validate）。
 //! - **Preserve**：目标 = H_eff，D=0，期望 g=0、G=I；本模块直接给恒等基线并断言
 //!   target==H_eff（容差内），不假装“求了修正”。
 //! - **确定性**：无时间戳/无随机数/固定迭代顺序；SolveProblem::hash 与
-//!   SolveSolution::hash 对输入与解逐位确定（-0.0 归一），供 T53/T54/T66 做 stale/hash 链。
+//!   SolveSolution::hash 对输入与解逐位确定（-0.0 归一），供 holdout判定层/产物层/应用层 做 stale/hash 链。
 //!
 //! ## 关键不变量（测试与静态守卫覆盖）
 //!
@@ -78,7 +78,7 @@
 //!   只拟合 design 点，**不作任何泛化/实测承诺**。
 //! - 未收敛/资源上界如实报告：NonConverged 保留 best-effort 解与每列停止原因；
 //!   ResourceLimited 返回 solution=None 与超界维度，不 panic、不截断硬算。
-//! - 只消费 T50 公开产物：design positions + 对角目标；validation/holdout 永不进入求解。
+//! - 只消费 目标校验层 公开产物：design positions + 对角目标；validation/holdout 永不进入求解。
 //! - 无 I/O/线程/环境/序列化/不安全代码依赖；不写 kernel/plan ABI。
 
 use crate::ingest::sha256_hex;
@@ -93,7 +93,7 @@ use khaen_core::rt::{MAX_LOW_BAND_PARTICIPANTS, TAPS_NORMAL_MAX};
 // 常量与 schema
 // ===========================================================================
 
-/// solver 产物 schema（T51 设计侧/离线产物；不是实测或已应用）。
+/// solver 产物 schema（solver 设计侧/离线产物；不是实测或已应用）。
 pub const SOLVE_SCHEMA: &str = "khaen-modal-solve/v1";
 /// solver 输出 hash domain。
 pub const SOLVE_HASH_DOMAIN: &str = "khaen-modal-solve/v1";
@@ -102,7 +102,7 @@ pub const SOLVE_PROBLEM_HASH_DOMAIN: &str = "khaen-modal-solve-problem/v1";
 
 /// 默认拟合带（Hz；MIMO 修正带，MIMO-COEFF-PLAN §1.2）。
 pub const DEFAULT_FIT_BAND_HZ: (f64, f64) = (20.0, 300.0);
-/// 默认 FIR 支撑 L_G（设计侧保守默认；生产由 T66/资源规划显式声明）。
+/// 默认 FIR 支撑 L_G（设计侧保守默认；生产由 应用层/资源规划显式声明）。
 pub const DEFAULT_TAPS: usize = 256;
 /// 默认 CGLS 最大迭代数。
 pub const DEFAULT_MAX_ITERATIONS: usize = 128;
@@ -114,20 +114,20 @@ pub const DEFAULT_MAX_UNKNOWNS: usize = 16_384;
 pub const DEFAULT_MAX_ROWS: usize = 262_144;
 /// 默认工作量上限（单位：复数乘加，含正/伴随变换与响应评估上界）。
 pub const DEFAULT_MAX_WORK: u64 = 2_000_000_000;
-/// 默认 ridge（T52 会用自己的 lambda 覆盖；0 = 纯最小二乘）。
+/// 默认 ridge（正则化层 会用自己的 lambda 覆盖；0 = 纯最小二乘）。
 pub const DEFAULT_RIDGE: f64 = 0.0;
 
 /// 单次 solve 的 design position 硬上限。
 pub const MAX_SOLVE_POSITIONS: usize = 32;
-/// 频率网格点硬上限（与 T50 MAX_TARGET_POINTS 对齐）。
+/// 频率网格点硬上限（与 目标校验层 MAX_TARGET_POINTS 对齐）。
 pub const MAX_SOLVE_GRID_POINTS: usize = 8192;
 /// CGLS 最大迭代数硬上限（报告资源上界用）。
 pub const MAX_SOLVE_ITERATIONS: usize = 4096;
-/// ridge 硬上限（lambda 属 T52，本文件只接受有限非负且不超此值）。
+/// ridge 硬上限（lambda 属 正则化层，本文件只接受有限非负且不超此值）。
 pub const MAX_SOLVE_RIDGE: f64 = 1.0e2;
 /// 相对收敛门硬上限（不允许把“收敛”放宽到无意义）。
 pub const MAX_SOLVE_REL_TOLERANCE: f64 = 1.0e-2;
-/// G 支撑硬上限（= core-v1 TAPS_NORMAL_MAX；fused L_F 另由 T07/T66 校验）。
+/// G 支撑硬上限（= core-v1 TAPS_NORMAL_MAX；fused L_F 另由 kernel/应用层 校验）。
 pub const MAX_SOLVE_TAPS: usize = TAPS_NORMAL_MAX as usize;
 /// unknown 上限硬上界（= M_MAX × L_G_MAX）。
 pub const MAX_SOLVE_UNKNOWNS_HARD: usize = MAX_LOW_BAND_PARTICIPANTS * MAX_SOLVE_TAPS;
@@ -141,12 +141,12 @@ pub const SOLVE_GRID_REL_TOLERANCE: f64 = 1.0e-9;
 pub const RANK_ZERO_REL: f64 = 1.0e-6;
 /// 高条件数告警阈值（MIMO-COEFF-PLAN §3.1：约束 cond<=100）。
 pub const HIGH_CONDITION_WARN: f64 = 100.0;
-/// 幅度 sanity 上限（与 T50 一致；防非有限/离谱输入）。
+/// 幅度 sanity 上限（与 目标校验层 一致；防非有限/离谱输入）。
 pub const SOLVE_MAGNITUDE_SANITY: f64 = 1.0e6;
 /// dB 比值下界（避免 log(0)）。
 pub const SOLVE_DB_FLOOR: f64 = 1.0e-12;
 
-/// 诚实 claim（不进任何实测结论；T51 DoD 明确不写通用“消全部驻波”式承诺）。
+/// 诚实 claim（不进任何实测结论；solver DoD 明确不写通用“消全部驻波”式承诺）。
 pub const SOLVE_CLAIM: &str = "causal finite-FIR least-squares solve at design positions only; predicted-only, not applied, not measured; holdout never used for tuning; minimum-norm solution on rank-deficient systems is non-unique; no guarantee that all standing waves are eliminated";
 
 // ===========================================================================
@@ -291,7 +291,7 @@ impl SolveWarning {
     pub const NON_CONVERGED: &'static str = "W_SOLVE_NON_CONVERGED";
     /// 资源上界（未知量/行数/工作量）拒绝硬算。
     pub const RESOURCE_BOUND: &'static str = "W_SOLVE_RESOURCE_BOUND";
-    /// 使用了非零 ridge（T52 正则；解有偏、残差不趋零）。
+    /// 使用了非零 ridge（正则化层 正则；解有偏、残差不趋零）。
     pub const RIDGE_USED: &'static str = "W_SOLVE_RIDGE_USED";
     /// 频率域条件数超工程建议（cond>100）。
     pub const HIGH_CONDITION: &'static str = "W_SOLVE_HIGH_CONDITION";
@@ -535,9 +535,9 @@ fn hermitian_eigenvalues(gram: &[C], m: usize) -> Vec<f64> {
 /// 求解模式（由上游目标模式派生；Custom 供合成夹具/离线原型）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolveMode {
-    /// T50 Preserve：目标=实测 H_eff，期望 G=deltaD·I（D=0）。
+    /// 目标校验层 Preserve：目标=实测 H_eff，期望 G=deltaD·I（D=0）。
     Preserve,
-    /// T50 Reduced：目标=声明的更短衰减目标，求模态残余修正 g。
+    /// 目标校验层 Reduced：目标=声明的更短衰减目标，求模态残余修正 g。
     Reduced,
     /// 自定义合成夹具：H/target/D 由调用方显式给出（本文件不做目标合法性推断）。
     Custom,
@@ -587,7 +587,7 @@ impl SolveStatus {
     }
 }
 
-/// 输入来源（T50 产物 hash 链；Custom 合成夹具为 None）。
+/// 输入来源（目标校验层 产物 hash 链；Custom 合成夹具为 None）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolveProvenance {
     /// 冻结 P 基线 hash。
@@ -611,10 +611,10 @@ pub struct SolveProvenance {
 /// 一个 design position：每 participant 的 H_eff 行向量 + 每输入的对角目标响应。
 ///
 /// h_eff[j] 是输出/participant dense 索引 j 的复响应（MIMO 行 H_{p,j}(·)）；
-/// target[i] 是输入 dense 索引 i 的对角目标 d_{p,i}(·)（T50 非对角结构零）。
+/// target[i] 是输入 dense 索引 i 的对角目标 d_{p,i}(·)（目标校验层 非对角结构零）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolvePosition {
-    /// position label（T50 design position label）。
+    /// position label（目标校验层 design position label）。
     pub label: String,
     /// 位置权重（>0；加权最小二乘）。
     pub weight: f64,
@@ -637,11 +637,11 @@ pub struct SolveProblem {
     pub positions: Vec<SolvePosition>,
     /// 求解模式。
     pub mode: SolveMode,
-    /// 目标是否 per-position（T50 preserve=true；reduced=false）。
+    /// 目标是否 per-position（目标校验层 preserve=true；reduced=false）。
     pub target_position_variant: bool,
     /// 目标声明的附加延迟（samples@fs；G 基线 D 必须与之对齐）。
     pub target_delay_samples: u32,
-    /// T50 产物 hash 链（Custom 合成夹具为 None）。
+    /// 目标校验层 产物 hash 链（Custom 合成夹具为 None）。
     pub provenance: Option<SolveProvenance>,
 }
 
@@ -659,7 +659,7 @@ impl SolveProblem {
         self.grid_hz.len()
     }
 
-    /// 从 T50 产物构造（只取 design positions + 对角 target cells；校验绑定一致）。
+    /// 从 目标校验层 产物构造（只取 design positions + 对角 target cells；校验绑定一致）。
     pub fn from_target_plant(
         target: &TargetMatrix,
         plant: &EffectivePlant,
@@ -780,7 +780,7 @@ impl SolveProblem {
                 SolveErrorKind::Target,
                 "solve.target_position_variant",
                 format!(
-                    "target variant={variant} is inconsistent with decay mode preserve={preserve} (T50: preserve is per-position, reduced is position-invariant)"
+                    "target variant={variant} is inconsistent with decay mode preserve={preserve} (目标校验层: preserve is per-position, reduced is position-invariant)"
                 ),
             ));
         }
@@ -1071,7 +1071,7 @@ impl SolveProblem {
                     return Err(err(
                         SolveErrorKind::Target,
                         "solve.target_position_variant",
-                        "preserve targets must be per-position (T50: target = H_eff per design position)",
+                        "preserve targets must be per-position (目标校验层: target = H_eff per design position)",
                     ));
                 }
                 for (position_index, position) in self.positions.iter().enumerate() {
@@ -1099,7 +1099,7 @@ impl SolveProblem {
                     return Err(err(
                         SolveErrorKind::Target,
                         "solve.target_position_variant",
-                        "reduced targets are position-invariant (T50 power-weighted design aggregation)",
+                        "reduced targets are position-invariant (目标校验层 power-weighted design aggregation)",
                     ));
                 }
                 let first = &self.positions[0];
@@ -1217,7 +1217,7 @@ impl SolveProblem {
 // 选项
 // ===========================================================================
 
-/// 求解选项（T51 原语；lambda/白名单/CV 策略归 T52，本文件只接受显式值）。
+/// 求解选项（solver 原语；lambda/白名单/CV 策略归 正则化层，本文件只接受显式值）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolveOptions {
     /// G 支撑 L_G（1..=4096；taps 是支撑长度，不是线性相位）。
@@ -1226,7 +1226,7 @@ pub struct SolveOptions {
     pub delay_samples: u32,
     /// 拟合带 [lo,hi]（默认 20-300 Hz；须落在 (0, fs/2]）。
     pub fit_band_hz: (f64, f64),
-    /// Tikhonov ridge lambda（>=0；T52 正则时由其传入；默认 0 = 纯最小二乘）。
+    /// Tikhonov ridge lambda（>=0；正则化层 正则时由其传入；默认 0 = 纯最小二乘）。
     pub ridge: f64,
     /// CGLS 最大迭代数。
     pub max_iterations: usize,
@@ -1239,10 +1239,10 @@ pub struct SolveOptions {
     /// 工作量上限（复数乘加；含正/伴随与响应评估上界）。
     pub max_work: u64,
     /// 可选路径掩码（长度 M×M，row-major out*M+in；true=自由）。
-    /// 供 T52 白名单/稀疏选择使用；None = 全部路径自由。
+    /// 供 正则化层 白名单/稀疏选择使用；None = 全部路径自由。
     pub path_mask: Option<Vec<bool>>,
     /// 可选每频点权重（长度 = 网格点数；只作用于拟合带内；None = 1）。
-    /// 供 T52 频带/可信度加权；必须有限且 >0。
+    /// 供 正则化层 频带/可信度加权；必须有限且 >0。
     pub frequency_weights: Option<Vec<f64>>,
 }
 
@@ -1307,7 +1307,7 @@ impl SolveOptions {
                 SolveErrorKind::Options,
                 "solve.options.ridge",
                 format!(
-                    "ridge must be finite in [0,{MAX_SOLVE_RIDGE}] (lambda policy belongs to T52), got {}",
+                    "ridge must be finite in [0,{MAX_SOLVE_RIDGE}] (lambda policy belongs to 正则化层), got {}",
                     self.ridge
                 ),
             ));
@@ -1418,7 +1418,7 @@ impl SolveOptions {
                         SolveErrorKind::Delay,
                         "solve.options.delay_samples",
                         format!(
-                            "G baseline D={} must equal the declared target delay {} (no post-hoc shift; T6 FC-04)",
+                            "G baseline D={} must equal the declared target delay {} (no post-hoc shift; 集成层 FC-04)",
                             self.delay_samples, problem.target_delay_samples
                         ),
                     ));
@@ -1615,7 +1615,7 @@ pub struct SolveReport {
     pub identifiability: IdentifiabilityReport,
     /// 资源报告。
     pub resource: ResourceReport,
-    /// T50 来源 hash 链（Custom 为 None）。
+    /// 目标校验层 来源 hash 链（Custom 为 None）。
     pub provenance: Option<SolveProvenance>,
     /// holdout 是否参与调参（恒 false）。
     pub holdout_used_for_tuning: bool,
@@ -1633,18 +1633,18 @@ pub struct SolveReport {
     pub warnings: Vec<SolveWarning>,
 }
 
-/// 求解产物（G 复响应 + 因果 FIR 系数；布局与 T07 kernel 对齐）。
+/// 求解产物（G 复响应 + 因果 FIR 系数；布局与 kernel kernel 对齐）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolveSolution {
     /// 完整 G（含对角 deltaD 基线与非对角修正）在目标网格上的复响应。
     pub modal: ModalMatrix,
     /// 因果 FIR 修正系数 g[out][in][tap]（f64；长度 M*M*L_G；完整 G=deltaD·I+g）。
     pub coeffs_f64: Vec<f64>,
-    /// 同布局 f32（T07 生产精度；设计后统一降位）。
+    /// 同布局 f32（kernel 生产精度；设计后统一降位）。
     pub coeffs_f32: Vec<f32>,
     /// 系数 f64 规范化文本的 sha256（确定性）。
     pub coeffs_sha256: String,
-    /// 解 hash（输入/选项/状态/系数；供 T53/T54/T66 hash 链）。
+    /// 解 hash（输入/选项/状态/系数；供 holdout判定层/产物层/应用层 hash 链）。
     pub hash: String,
 }
 
@@ -1866,7 +1866,7 @@ fn cgls(operator: &FirOperator<'_>, b: &[C], max_iterations: usize, tolerance: f
 // 求解入口
 // ===========================================================================
 
-/// 从 T50 产物求解 G（只取 design positions + 对角目标；Preserve/Reduced 分派）。
+/// 从 目标校验层 产物求解 G（只取 design positions + 对角目标；Preserve/Reduced 分派）。
 pub fn solve_from_target_plant(
     target: &TargetMatrix,
     plant: &EffectivePlant,
@@ -2237,7 +2237,7 @@ pub fn solve(problem: &SolveProblem, options: &SolveOptions) -> Result<SolveOutc
             err(
                 SolveErrorKind::Target,
                 "solve.solution.modal",
-                format!("constructed G failed T50 ModalMatrix validation: {error}"),
+                format!("constructed G failed 目标校验层 ModalMatrix validation: {error}"),
             )
         },
     )?;
@@ -2369,7 +2369,7 @@ pub fn solve(problem: &SolveProblem, options: &SolveOptions) -> Result<SolveOutc
             &mut warnings,
             SolveWarning::RIDGE_USED,
             format!(
-                "ridge lambda={} used: solution is biased toward zero correction and residuals need not reach zero (lambda policy belongs to T52)",
+                "ridge lambda={} used: solution is biased toward zero correction and residuals need not reach zero (lambda policy belongs to 正则化层)",
                 options.ridge
             ),
         );
