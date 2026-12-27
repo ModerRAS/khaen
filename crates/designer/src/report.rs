@@ -1,15 +1,15 @@
 //! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
 //!
 //! 现状：七类家族的独立报告器（oracle），无任何生产调用方；只有本文件尾 `#[cfg(test)] include!` 的
-//! `tests/T55` 自注册测试，以及 crate 内与本文件互为对照的 `corrected`。
+//! `tests/report_cases` 自注册测试，以及 crate 内与本文件互为对照的 `corrected`。
 //! 证据：`khaen_designer::report` 在 crate 外 0 命中；src 内 0 处 `crate::report` 引用。
 //! 处置：保留作参考实现，删除条件：确认设计器家族不再需要独立 oracle（数值对照）；
 //! 报告产物（T55）已不再被 calibration/daemon 消费。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//! T55 家族独立报告器：七类 FIR 预设家族 + nos 的独立 oracle、幅相/群延迟/前后振铃/支撑/预算报告。
+//! FIR 家族独立报告器：七类 FIR 预设家族 + nos 的独立 oracle、幅相/群延迟/前后振铃/支撑/预算报告。
 //!
-//! 归属：WBS T55 / task-96，owner rt-fir-reporter2；写域仅本文件 + crates/designer/tests/T55 +
+//! 功能归属：独立 FIR 报告器；写域仅本文件 + crates/designer/tests/report_cases +
 //! rt-stack/evidence/T55。权威契约：rt-stack/spec/fir-toolbox.md（v1.2-draft）§1.2/§1.3/§1.4/
 //! §2.2/§2.3/§2.4/§3.1-§3.8/§7.2/§9。
 //!
@@ -17,7 +17,7 @@
 //! corrected/nos 等 leaf 模块的验证实现，也不复用它们的 FFT/报告路径。响应（直接 DTFT）、精确群
 //! 延迟（解析 Re(G/H) 形式）、振铃、有效支撑、最小相位 M2 相位–Hilbert 一致性（自带 radix-2 FFT）、
 //! Kaiser 可行性式与 §2.3 成本估算全部按规范公式在本文件内独立实现，仅用 Rust 标准库 + f64。
-//! leaf 模块的 verify 报告只有在 T55 测试里作为【交叉对照】出现，不进入本模块实现。
+//! leaf 模块的 verify 报告只有在报告器测试里作为【交叉对照】出现，不进入本模块实现。
 //!
 //! 输入：族标识 + f64 因果冲激响应 h（len = taps）+ 设计声明（族参数/参考/延迟/预算）+ 可选
 //! 复杂目标曲线（corrected/lowdelay）与可选外部报告响应（§2.2 规则 5：0.05 dB / 0.1 sample 复算
@@ -41,8 +41,8 @@
 //! 判据不通过不返回 Err，而是记录 Criterion{passed:false, code}（保留完整实测报告），由
 //! require_pass() 统一拒绝 —— 对应 WBS §6"失败 BLOCKED/FAIL 保原始证据，不静默清零"。
 //!
-//! 未做（NOT_RUN，见 evidence/T55/MANIFEST.md）：写 WAV/f32 系数文件与 khaen-fir/v1 JSON 落盘
-//! （本任务 DoD 只要求报告数据模型；文件 I/O 归 T14/T26 集成）、板端/ALSA/RT/soak、真实测量、
+//! 未做（NOT_RUN，见模块证据清单）：写 WAV/f32 系数文件与 khaen-fir/v1 JSON 落盘
+//! （本任务 DoD 只要求报告数据模型；文件 I/O 由集成层负责）、板端/ALSA/RT/soak、真实测量、
 //! 跨架构数值差异、f32 运行期量化误差实测（只提供 f32 系数转换的接口建议）。
 
 use std::f64::consts::PI;
@@ -145,7 +145,7 @@ pub const BRICKWALL_PROBE_FRACTION: f64 = 0.45;
 pub const BRICKWALL_PROBE_DB: f64 = -60.0;
 /// §7.2 延迟预算档位（ms，整链）。
 pub const LATENCY_BUDGETS_MS: [f64; 3] = [15.0, 25.0, 40.0];
-/// §1.1 生产候选块长（T02 core-v1 v1.1.1 N8：64/128）。
+/// §1.1 生产候选块长（生产候选块长 N8：64/128）。
 pub const PRODUCTION_BLOCK_SAMPLES: [usize; 2] = [64, 128];
 /// §2.3 默认估工块长（报告口径，不是 runtime 候选）。
 pub const DEFAULT_COST_BLOCK: usize = 128;
@@ -264,7 +264,7 @@ impl std::fmt::Display for Family {
 /// 解析 manifest family 字符串（严格小写，§2.2）。未知/不支持 -> E_FIR_SCHEMA 拒绝。
 ///
 /// 注意：相邻工具（spec §4 的 crossover / phase-delay-polarity）不是七族预设，传进来必须拒绝，
-/// 由 T39/T40 自己的报告承担，不在这里冒充 family。
+/// 由 crossover 与 phase 工具自己的报告承担，不在这里冒充 family。
 pub fn parse_family(text: &str) -> Result<Family, ReportError> {
     for f in Family::ALL {
         if f.as_str() == text {
@@ -1710,7 +1710,7 @@ pub struct FusionReport {
     pub fusion_length: usize,
     pub fused_cost: CostEstimate,
     pub factorized_cost: CostEstimate,
-    /// fused gflops_direct <= factorized gflops_direct 时为 true（仍由 T12 决定）。
+    /// fused gflops_direct <= factorized gflops_direct 时为 true（仍由融合层决定）。
     pub fused_cheaper: bool,
 }
 
@@ -1816,7 +1816,7 @@ pub struct VerificationReport {
     pub passed: bool,
 }
 
-/// 七族独立报告（T55 主产物）。
+/// 七族独立报告（报告器主产物）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct FirReport {
     pub family: Family,
@@ -4571,7 +4571,7 @@ fn band_hz_of(params: &FamilyParams) -> Option<[f64; 2]> {
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T55 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/report_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

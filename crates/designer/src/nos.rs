@@ -6,7 +6,7 @@
 //! 运行期 host/calibration/daemon 从未使用本模块，删除不影响任何链路。
 //!
 //! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//! [NONRT] NOS（直通/旁路）族设计与旁路计划（WBS T38）—— T38 写域。
+//! [NONRT] NOS（直通/旁路）族设计与旁路计划——本模块负责域。
 //!
 //! 本模块**只**实现 NOS 家族：每路输出目标 FIR 的 delta（h=[1.0]，L=1，D=0）+ **显式旁路**声明，
 //! 以及两条不可让步的边界：
@@ -16,7 +16,7 @@
 //!    **输出目标 FIR** 这一级，不允许借 bypass 绕过保护（DEC §3「NOS 不是绕保护」；
 //!    compat-matrix P03/P06：限幅不得被 bypass/identity 回退绕过）。
 //! 2. **无重建 DAC 复刻承诺**：NOS 只表示本软件旁路，**不改变/不模拟 MOTU DAC 内部重建滤波**；
-//!    本模块不实现、不复刻任何专有 DAC 的重建滤波器（WBS T38 行；spec §0.2 非目标）。
+//!    本模块不实现、不复刻任何专有 DAC 的重建滤波器（工作包范围；spec §0.2 非目标）。
 //!
 //! 权威契约：
 //! - rt-stack/spec/fir-toolbox.md v1.2-draft §3.7（nos 参数/判据/拒收）、§3.8（nos 恒等检查）、
@@ -25,7 +25,7 @@
 //!   §1.5（参考归一化）、§5.1（P_post 规范链序）、§6.10（nos 目标可选、仅记录不参与设计）、
 //!   §7.2（运行准入 4096/8192/16384）、§9 V18（h=[1.0]、L=1、D=0、|H|=1、phase=0）；
 //! - scratch/lead/planner/DSP-HOST-DECISION.md §3：NOS 工具箱独立可验、不复刻专有 DAC、NOS 不是绕保护；
-//! - scratch/lead/planner/KHAEN-RT-STACK-WBS.md T38 行：NOS=delta/明确旁路，仍保后置输出保护，
+//! - 项目早期工作包记录：NOS=delta/明确旁路，仍保后置输出保护，
 //!   记录无重建 DAC 复刻承诺；
 //! - rt-stack/spec/compat-matrix.md P03/P06/P07：限幅不得被 bypass/identity 回退绕过、回退保最终保护。
 //!
@@ -48,18 +48,18 @@
 //! 登记（契约文字差异，不私自改 schema）：
 //! §3.7 要求 manifest 写 filtering: none，但 §2.2 的 khaen-fir/v1 规范字段表未列 filtering，
 //! 且 §2.2 规则「未知字段：x_ 前缀允许，其它未知字段拒绝」。本模块提供 filtering 值与
-//! FILTERING_FIELD_NOTE；T55/Lead 落盘时须裁决写 filtering（先补 §2.2 字段）还是 x_filtering，
+//! FILTERING_FIELD_NOTE；报告或规范维护方落盘时须裁决写 filtering（先补 §2.2 字段）还是 x_filtering，
 //! 本模块不擅自扩张 schema。同理「无重建 DAC 复刻承诺」属**报告/design 段**声明，不新增顶层未知字段。
 //!
 //! 明确非目标（不得由本模块冒充）：
 //! - 不写 WAV/manifest 文件（T55）、不做 target 文件导入（T11）、不做 integer/fractional delay 与
-//!   polarity 设计（T40）、不实现 limiter/clip/ramp 本身（T21/T23 图节点）、不做 P/G 融合（T12）、
+//!   polarity 设计、不实现 limiter/clip/ramp 本身、不做 P/G 融合、
 //!   不做 profile 资源准入（T56）；
 //! - 不碰板端/ALSA/服务/RT（本文件零 RT 路径、零板端动作、零 git 操作）。
 //!
 //! 精度/确定性：设计 f64；同一输入同一版本两次 design 系数逐位一致（无随机数/时间戳）。
 //!
-//! 私有测试：tests/T38/nos_cases.rs 由本文件末尾 #[cfg(test)] mod nos_tests 通过 include!
+//! 私有测试：tests/nos_cases/nos_cases.rs 由本文件末尾 #[cfg(test)] mod nos_tests 通过 include!
 //! 编译执行（cargo 不自动发现 tests/<Txx>/ 子目录；公共注册属 integrator，不改 public_registration.rs）。
 
 use std::f64::consts::PI;
@@ -136,7 +136,7 @@ pub const DAC_REPLICATION_NONE: &str = "none";
 
 /// §2.2 与 §3.7 的字段差异登记（见模块头「登记」）。
 pub const FILTERING_FIELD_NOTE: &str =
-    "§3.7 要求 manifest 写 filtering=none，但 §2.2 规范字段表未列 filtering 且会拒收未知非 x_ 字段；T55/Lead 须裁决 filtering 或 x_filtering，本模块不擅自扩张 schema";
+    "§3.7 要求 manifest 写 filtering=none，但 §2.2 规范字段表未列 filtering 且会拒收未知非 x_ 字段；报告或规范维护方须裁决 filtering 或 x_filtering，本模块不擅自扩张 schema";
 
 /// 旁路作用范围（显式，不允许隐含）。
 pub const BYPASS_SCOPE: &str = "p_post.output_target_fir";
@@ -186,7 +186,7 @@ impl Endpoint {
     }
 }
 
-/// 20 Hz / 20 kHz 端点（§2.4；T55 response.endpoints 的字段来源）。
+/// 20 Hz / 20 kHz 端点（§2.4；报告 response.endpoints 的字段来源）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct NosEndpoints {
     /// 20 Hz 端点。
@@ -285,7 +285,7 @@ pub struct DacReplicationRecord {
     pub claim: DacReplicationClaim,
     /// 报告原句（§3.7 必须）。
     pub statement: &'static str,
-    /// 补充承诺句（WBS T38 记录项）。
+    /// 补充承诺句（模块设计记录项）。
     pub commitment: &'static str,
 }
 
@@ -1171,7 +1171,7 @@ pub struct ReferenceStats {
     pub error_db: f64,
 }
 
-/// NOS 独立验证报告（T55 报告器/独立 oracle 输入；不含 WAV/manifest 落盘）。
+/// NOS 独立验证报告（报告器/独立 oracle 输入；不含 WAV/manifest 落盘）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct NosVerification {
     /// 采样率（Hz）。
@@ -1268,7 +1268,7 @@ impl NosVerification {
 ///
 /// 硬错误（结构不可修复）：spec 非法（validate 的 E_FIR_*）、len(h)!=1（E_FIR_TAPS）、
 /// h 含 NaN/Inf（E_FIR_NUMERIC）。恒等/响应/参考等不达标写入 checks/failures 并返回报告，
-/// 由调用方用 criteria_to_error() 映射失败码（与 T36 的 criteria 模式一致）。
+/// 由调用方用 criteria_to_error() 映射失败码（与 brickwall 的 criteria 模式一致）。
 pub fn verify_nos(spec: &NosSpec, coeffs: &[f64]) -> Result<NosVerification, NosError> {
     let validated = validate(spec)?;
 
@@ -1409,7 +1409,7 @@ pub fn endpoints_for(fs: f64, coeffs: &[f64]) -> NosEndpoints {
 // 设计产物 / manifest 声明 / 报告
 // ---------------------------------------------------------------------------
 
-/// khaen-fir/v1 manifest 中 NOS 相关字段的声明（T55 落盘用；本模块不写文件）。
+/// khaen-fir/v1 manifest 中 NOS 相关字段的声明（导出层落盘用；本模块不写文件）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct NosManifestDeclaration {
     /// schema 常量（khaen-fir/v1）。
@@ -1432,7 +1432,7 @@ pub struct NosManifestDeclaration {
     pub response_flat: bool,
 }
 
-/// 生成 NOS 的 manifest 声明（T55 消费；filtering 字段差异见 FILTERING_FIELD_NOTE）。
+/// 生成 NOS 的 manifest 声明（报告层消费；filtering 字段差异见 FILTERING_FIELD_NOTE）。
 pub fn manifest_declaration(design: &NosDesign) -> NosManifestDeclaration {
     NosManifestDeclaration {
         schema: "khaen-fir/v1",
@@ -1509,7 +1509,7 @@ impl NosDesign {
         self.verification.ringing.clone()
     }
 
-    /// manifest 声明（T55 落盘用）。
+    /// manifest 声明（导出层落盘用）。
     pub fn manifest_declaration(&self) -> NosManifestDeclaration {
         manifest_declaration(self)
     }
@@ -1563,13 +1563,13 @@ pub fn design(spec: &NosSpec) -> Result<NosDesign, NosError> {
     })
 }
 
-/// 设计 + 判据闭环（与 design 等价；保留 T10/T36 的命名惯例供 T55 统一调用）。
+/// 设计 + 判据闭环（与 design 等价；保留 linear/brickwall 的命名惯例供报告层统一调用）。
 pub fn design_checked(spec: &NosSpec) -> Result<NosDesign, NosError> {
     design(spec)
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T38 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/nos_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

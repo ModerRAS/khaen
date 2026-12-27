@@ -1,6 +1,6 @@
 //! T11：目标曲线导入（`khaen-target-draft/v1`）。
 //!
-//! 本模块是 rt-stack 设计器 leaf `targets`（WBS T11，deps T10/T04）。
+//! 本模块是 rt-stack 设计器目标读取模块 `targets`（依赖 linear 与规范参考）。
 //! 目标曲线是**期望响应**（设计输入），不是实测 CSV；CSV 是 `freq_hz,mag_db[,phase_deg]`，
 //! sidecar/单 JSON 提供 schema/单位/采样率/相位/归一化/插值/端点/哈希元数据。
 //!
@@ -8,7 +8,7 @@
 //! - `rt-stack/spec/fir-toolbox.md` §6（khaen-target-draft/v1：§6.2 文件形式、§6.3 字段、
 //!   §6.4 频点约束、§6.5 normalization/reference_gain、§6.6 相位语义、§6.7 插值/端点、
 //!   §6.8 内置目标、§6.9 28 个 E_TGT_* 拒收码、§6.9.1 唯一码优先级、§6.10 消费映射）——
-//!   现行 v1.2-draft；fs/2 边界按 Lead 裁决（`evidence/T04/RULING-fs2-2026-11-17.md`）：
+//!   现行 v1.2-draft；fs/2 边界按 Lead 裁决（2026-11-17 fs/2 设计裁定历史记录）：
 //!   magnitude-only 允许 `freq <= fs/2`；带 phase 必须 `< fs/2`（`= fs/2` → E_TGT_PHASE_REAL）。
 //! - `scratch/lead/planner/DSP-HOST-DECISION.md` §2.4：tilt10 = 20 Hz 0 dB → 20 kHz −10 dB（log-f），
 //!   reference gain 独立。
@@ -27,15 +27,15 @@
 //! - 相位：none/absolute/delay_removed、unwrapped/auto、target_delay_samples 整数与 200 ms 界；
 //! - log10(f) 线性插值、hold/reject 端点、20 Hz/20 kHz 端点取值来源报告；
 //! - 非模态 solver 读取接口 `NonModalTargetSource`：任意频率采样（幅度/相位）+ 原生网格 + 采样来源，
-//!   供 T37/T55/T64（PEQ fit）/报告器消费；本模块不做模态 solver、不做 FIR/PEQ 设计。
+//!   供 corrected 家族、报告器与 PEQ fit 消费；本模块不做模态 solver、不做 FIR/PEQ 设计。
 //!
 //! # 非目标
 //! - 不读测量 CSV、不把测量去延迟公式套到 target（§6.1/§6.11）；不写 CONTRACT 校准字段；
-//! - 不做七家族设计（T10/T33–T41）、不做融合（T12）、不做报告 manifest（T55）；
+//! - 不做七家族设计、不做融合、不做报告 manifest；
 //! - 不实现 sha256 之外的密码学；不新增第三方依赖（纯 std，离线构建）；
 //! - 不碰板端/ALSA/CueMix/服务/git。
 //!
-//! # 可判性口径（实现解释，见 evidence/T11/MANIFEST.md §7）
+//! # 可判性口径（实现解释，见模块历史清单 §7）
 //! - 多错并存的单码优先级按 §6.9.1 映射矩阵（逐 stage 由低到高）：schema > missing > unknown >
 //!   unit > rate > csv_format > sidecar_mix > point_field > points > freq > nan > mag > phase…
 //!   （§6.3 与矩阵在 `phase_unit`/`phase_ref` 缺失上冲突时以矩阵的 `E_TGT_PHASE_UNIT`/`E_TGT_PHASE_REF` 为准，
@@ -46,10 +46,10 @@
 //!       在 fs/2 的响应必为实数 H(fs/2)=Σh[n]·(−1)^n，故 fs/2 处的任意相位目标都不可由实系数 FIR
 //!       表示——这是唯一可在静态层判定的实系数相位反例；Lead 裁决进一步把该频点任何 phase 目标整体拒收。
 //!   (b) 「其余频点相位能否由实系数因果 FIR 表示」**静态层不可判**：f<fs/2 的任意有限相位点可由
-//!       足够长度实系数 FIR 表示，可表示性依赖 taps/D/预算，属设计期 → 由 T37 corrected
-//!       （E_FIR_NONCAUSAL / 相位误差判据 INCOMPLETE）与 T55 报告器（corrected_phase_target/
-//!       corrected_complex_error 判据，联合 E_TGT_BUDGET）承担；测试见 tests/T37/corrected_cases.rs
-//!       与 tests/T55/report_cases.rs。本模块不猜测、不静默放行。
+//!       足够长度实系数 FIR 表示，可表示性依赖 taps/D/预算，属设计期 → 由 corrected
+//!       （E_FIR_NONCAUSAL / 相位误差判据 INCOMPLETE）与报告器（corrected_phase_target/
+//!       corrected_complex_error 判据，联合 E_TGT_BUDGET）承担；测试见 tests/corrected_cases/corrected_cases.rs
+//!       与 tests/report_cases/report_cases.rs。本模块不猜测、不静默放行。
 //! - JSON 形式 `source_hash` 的规范序列化按 §6.3 第 1–4 条实现（ECMAScript Number::toString
 //!   风格最短往返十进制、键序固定、无空格）；`source_file_sha256` 仍按原始字节校验。
 //!
@@ -58,7 +58,7 @@
 //! `rt-check forbid/drop-audit` 扫描；不得被 RT 线程调用。
 //!
 //! 状态：**实现 + 真实 `cargo test -p khaen-designer targets`**；未上板、未做真实测量/校准、
-//! 未与 T37/T55/T64 联调（接口按 §6 提供）。见 evidence/T11/。
+//! 未与设计器/报告器/PEQ fit 联调（接口按 §6 提供）；见模块历史证据。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -172,7 +172,7 @@ pub enum TargetErrorCode {
     /// 18 unwrapped 模式相邻 |Δφ| > 180°（auto 展开后仍越界）。
     PhaseJump,
     /// 19 带 phase 目标含 freq = fs/2（Nyquist 退化；静态层可判，见 stage 19）；或相位无法由
-    /// 实系数因果 FIR 表示（静态层不可判，由 T37/T55 设计期承担，见 spec §6.9 #19）。
+    /// 实系数因果 FIR 表示（静态层不可判，由 corrected/report 设计期承担，见 spec §6.9 #19）。
     PhaseReal,
     /// 20 所选族不接受 phase（或 corrected/lowdelay 缺 phase）。
     PhaseUnsupported,
@@ -2167,7 +2167,7 @@ fn check_budget_inner(
         }
     } else {
         notes.push(
-            "phase_ref!=delay_removed：目标没有整数 D_target，延迟准入由设计器（T55/T56）联合判定"
+            "phase_ref!=delay_removed：目标没有整数 D_target，延迟准入由报告与资源准入层联合判定"
                 .to_string(),
         );
     }
@@ -2620,7 +2620,7 @@ fn import_document(
     // F-23(a)：这是 E_TGT_PHASE_REAL 唯一静态可判子条件——实系数 FIR 在 fs/2 的响应
     // H(fs/2)=Σh[n]·(−1)^n 必为实数，相位只能是 0°/180°；Lead 裁决把该频点任何 phase 目标整体拒收。
     // F-23(b) 的「任意相位可否由实系数因果 FIR 表示」静态层不可判（依赖 taps/D/预算），
-    // 由 T37/T55 设计期判定，不在本模块猜测。
+    // 由 corrected/report 设计期判定，不在本模块猜测。
     if has_phase {
         for (index, point) in document.points.iter().enumerate() {
             let freq = point.freq_hz.expect("stage 10 已确认");
@@ -3418,7 +3418,7 @@ pub fn builtin_tilt10(options: &BuiltinOptions) -> Result<TargetCurve, TargetErr
 // 非模态 solver 读取接口
 // ---------------------------------------------------------------------------
 
-/// 非模态 solver / 设计器 / 报告器的目标读取接口（T11 只提供读取，不做设计）。
+/// 非模态 solver / 设计器 / 报告器的目标读取接口（目标导入层只提供读取，不做设计）。
 ///
 /// 模态 solver 另走 T48–T54；本接口用于 1D（每 path 幅度/相位）目标逼近、PEQ fit（T64）、
 /// 报告 oracle（T55）：任意频率采样 + 原生网格 + 采样来源 + 相位语义。
@@ -3995,7 +3995,7 @@ fn push_json_number(out: &mut String, first: &mut bool, key: &str, value: f64) {
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T11 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/targets_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
