@@ -1,4 +1,4 @@
-//! kernel 级对照 bench（T39a）：同一 workload、同一输入下，标量参考内核 vs 运行时派发的 SIMD 内核。
+//! kernel 级对照 bench（kernel SIMD历史对照）：同一 workload、同一输入下，标量参考内核 vs 运行时派发的 SIMD 内核。
 //!
 //! 与 graph 级档位（lib.rs 的 A..E1）不同，这里**绕过 host 图编译**，直接调用
 //! `khaen-core` 的内核入口：graph 档位计时的是 PlanGraph::process（host 当前仍接标量
@@ -719,7 +719,7 @@ pub(crate) fn run_kernel_tiers(
     if taps >= 1024 {
         tiers.push(run_direct_tier(
             "K-direct-crossover4096",
-            "DIRECT_MAX_TAPS=4096 的 crossover FIR（T38 基线 322% 预算的那档）".to_string(),
+            "DIRECT_MAX_TAPS=4096 的 crossover FIR（早期性能基线的 322% 预算档）".to_string(),
             lanes,
             DIRECT_MAX_TAPS,
             block,

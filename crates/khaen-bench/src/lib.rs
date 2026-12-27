@@ -1,4 +1,4 @@
-//! khaen 性能基线 bench（T38 基线 → T56 host 接 SIMD 派发）。
+//! khaen 性能基线 bench（早期性能基线 基线 → host图SIMD派发实现 host 接 SIMD 派发）。
 //!
 //! 用 host 的图编译 / 执行 API（PlanGraph::compile_with_kernel + Processor::process）构造并
 //! 计时实时链路，回答三个问题：
@@ -7,7 +7,7 @@
 //!    3 kHz 域（F = 16，48 kHz / 16）下每 128 帧块的实测成本对比；
 //! 2. **graph/crossover.rs 的卷积占多少预算**：每 lane 一条 ≤ 4096 taps 的全采样率 FIR，
 //!    在 128 帧 / 2.667 ms 块预算下的占比；
-//! 3. **host 图接上核心 SIMD 入口（T56）后整条链快多少**：同一方案分别用
+//! 3. **host 图接上核心 SIMD 入口（host图SIMD派发实现）后整条链快多少**：同一方案分别用
 //!    `KernelChoice::Scalar`（标量参考内核，bit-exact 口径）与 `KernelChoice::Optimized`
 //!    （core 的 SIMD 入口）编译同一个 PlanGraph，报告两列耗时、加速比、budget 占比与
 //!    两列输出的 parity（最大绝对差异，证明同一语义）。graph 档位与 kernel 档位都受
@@ -20,7 +20,7 @@
 //! 报告每次的 mean / p50 / p99 / p999 与跨次中位数。预算 = block_frames / sample_rate。
 //! **不含**后端 capture / playout、线程调度、daemon 与设备开销，因此是链路成本的下界。
 //!
-//! # T310：三个低速率非对角矩阵档的准入边界
+//! # 不可准入档位标注：三个低速率非对角矩阵档的准入边界
 //!
 //! `C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap` 的设计对象是**主轴非对角
 //! 低速率矩阵**（22×22、16×16 子块非恒等、262 个非零格）。host 的 `matrix_low_rate_coupling`
@@ -65,10 +65,10 @@ pub use kernel_bench::KernelTierReport;
 
 /// 输出数据的 schema 标识（人类可读报告与 --json 是同一份数据）。
 ///
-/// v2（T56）：graph 档位从单列（当前接的内核）改成 scalar / optimized 双列 + 加速比 +
+/// v2（host图SIMD派发实现）：graph 档位从单列（当前接的内核）改成 scalar / optimized 双列 + 加速比 +
 /// parity，新增 `graph_kernel` 段与 `B0-crossover96` 档；kernel 档位结构不变。
 ///
-/// v3（T310）：每个 graph 档位新增 `admission`（声明形态的准入结果：accepted / codes /
+/// v3（不可准入档位标注）：每个 graph 档位新增 `admission`（声明形态的准入结果：accepted / codes /
 /// summary）与 `measurement`（计时形态：`declared` / `matrix-band-equivalent`）；新增
 /// `C-matrix3k-diagonal` 档（可准入基线）；三个低速率非对角矩阵档的数字改由多带等价形态计得。
 pub const SCHEMA: &str = "khaen-bench/v3";
@@ -80,10 +80,10 @@ const MAX_MATRIX_FACTOR: u8 = 64;
 /// 3 kHz 域的代表因子：48 kHz / 16 = 3 kHz。
 const THREE_KHZ_FACTOR: u8 = 16;
 
-/// 低速率跨 lane 耦合的准入拒绝码（host `admission`；T289 收窄后只约束矩阵主轴）。
+/// 低速率跨 lane 耦合的准入拒绝码（host `admission`；准入条件收窄 收窄后只约束矩阵主轴）。
 pub const LOW_RATE_COUPLING_CODE: &str = "matrix_low_rate_coupling";
 
-/// 不可准入档位的固定标注（T310）。
+/// 不可准入档位的固定标注（不可准入档位标注）。
 ///
 /// 这三个档（`C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap`）的声明形态被
 /// `matrix_low_rate_coupling` 拒绝，表中的数字来自多带等价形态：只能用于评估未来多带能力，
@@ -347,7 +347,7 @@ impl Construction {
 /// 没有「跳过准入」的入口，因此改用[多带等价形态](BandEquivalent)：主轴 identity + 一个承载
 /// 同一组系数的低速率 band。host 的多带路径是为「低通支路走矩阵」放行的形态，矩阵 FIR 与
 /// 重采样器的工作量相同，只多一次直通拷贝与逐样本求和（见 [`NOT_ADMISSIBLE_WARNING`] 与
-/// crate 文档「T310」一节）。
+/// crate 文档「不可准入档位标注」一节）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Measurement {
     /// 声明方案本身通过准入，直接编译它。
@@ -470,12 +470,12 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
         None,
         config,
     ));
-    // 阈值（96 taps）上的 direct 直算路径：T56 起接 core 的 SIMD A-FIR（之前是标量 direct）。
+    // 阈值（96 taps）上的 direct 直算路径：host图SIMD派发实现 起接 core 的 SIMD A-FIR（之前是标量 direct）。
     list.push(make_scenario(
         "B0-crossover96",
         format!(
             "每 lane 一条 {CROSSOVER_PARTITIONED_MIN_TAPS}-tap FIR（= 分区阈值，graph/crossover.rs 的 \
-             direct 直算路径），matrix identity：T56 的 direct 路径 SIMD 收益档"
+             direct 直算路径），matrix identity：host图SIMD派发实现 的 direct 路径 SIMD 收益档"
         ),
         crossover_plan(config, CROSSOVER_PARTITIONED_MIN_TAPS),
         None,
@@ -1211,7 +1211,7 @@ pub fn run(config: &BenchConfig) -> Result<BenchReport, BenchError> {
     let budget_us = config.budget_us();
     let platform = Platform::detect();
     let timer_overhead_us = measure_timer_overhead(TIMER_OVERHEAD_SAMPLES);
-    // 本机派发快照从 host graph 读（T56 ③：真实探测值，不自己编）。
+    // 本机派发快照从 host graph 读（host图SIMD派发实现 ③：真实探测值，不自己编）。
     let dispatch = KernelDispatch::detect(KernelChoice::Auto);
     let measure_scalar = matches!(config.kernel_mode, KernelMode::Auto | KernelMode::Scalar);
     let measure_optimized = matches!(config.kernel_mode, KernelMode::Auto | KernelMode::Optimized);
@@ -1527,8 +1527,8 @@ impl BenchReport {
             .map_or_else(|| "unknown".to_string(), |cores| cores.to_string());
         let _ = writeln!(
             out,
-            "khaen 性能基线 bench（T38 基线 + T39a kernel SIMD + T56 host graph SIMD 派发对照 + \
-             T310 不可准入档位标注）— schema {SCHEMA}（--json 输出同一份数据）"
+            "khaen 性能基线 bench（早期性能基线 基线 + kernel SIMD历史对照 kernel SIMD + host图SIMD派发实现 host graph SIMD 派发对照 + \
+             不可准入档位标注 不可准入档位标注）— schema {SCHEMA}（--json 输出同一份数据）"
         );
         let _ = writeln!(
             out,
@@ -1624,7 +1624,7 @@ impl BenchReport {
              差异（0 = 逐位相同）。\n\
              **读法**：parity ≠ 0 且 spd > 1 才是该档位真实的 SIMD 收益；parity = 0 意味着两列走\
              完全相同的实现（identity 档、matrix 档），那里的 spd 只反映测量噪声（应接近 1，\
-             偏差即这次运行的噪声量级，min 列比 p50 稳）。T56 只接了 crossover 的两条卷积路径\
+             偏差即这次运行的噪声量级，min 列比 p50 稳）。host图SIMD派发实现 只接了 crossover 的两条卷积路径\
              （direct 直算 / partitioned 分区卷积）；matrix 低速率域的重采样器与 matrix FIR\
              仍是标量实现（实测拆分见 graph::matrix 模块文档）。"
         );
@@ -2016,7 +2016,7 @@ mod tests {
         assert_eq!(
             scenarios.len(),
             10,
-            "档位数固定为 10（T56 的 B0-crossover96 + T310 的 C-matrix3k-diagonal）"
+            "档位数固定为 10（host图SIMD派发实现 的 B0-crossover96 + 不可准入档位标注 的 C-matrix3k-diagonal）"
         );
         let samples = config.samples_per_block();
         for scenario in &scenarios {
@@ -2210,7 +2210,7 @@ mod tests {
                 scenario.name
             );
         }
-        // T310 第 4 档：262 格（不可准入）与 22 格（可准入基线）并列。
+        // 不可准入档位标注 第 4 档：262 格（不可准入）与 22 格（可准入基线）并列。
         let c = scenarios
             .iter()
             .find(|scenario| scenario.name == "C-matrix3k")
@@ -2235,7 +2235,7 @@ mod tests {
         );
     }
 
-    /// T310：把 `matrix_low_rate_coupling` 这条准入规则钉住——非对角低速率矩阵必须被拒，
+    /// 不可准入档位标注：把 `matrix_low_rate_coupling` 这条准入规则钉住——非对角低速率矩阵必须被拒，
     /// 且拒绝码只能是这一条；全速率非对角矩阵、低速率对角矩阵都必须放行。
     #[test]
     fn non_diagonal_low_rate_matrix_is_rejected_by_admission() {
@@ -2326,7 +2326,7 @@ mod tests {
             );
             assert!(!tier.backend.is_empty());
         }
-        // T310：三个低速率非对角矩阵档的声明形态不可准入，数字来自多带等价形态；其它档可准入。
+        // 不可准入档位标注：三个低速率非对角矩阵档的声明形态不可准入，数字来自多带等价形态；其它档可准入。
         let rejected = ["C-matrix3k", "D-crossover+matrix3k", "C1-matrix3k-1tap"];
         for tier in &report.tiers {
             if rejected.contains(&tier.name.as_str()) {
@@ -2364,7 +2364,7 @@ mod tests {
             .find(|tier| tier.name == "A-identity")
             .expect("identity 档位");
         assert_eq!(identity.parity_max_abs, 0.0, "identity 档两列应逐位相同");
-        // kernel 级对照（T39a）：默认 auto 模式必须给出两列与加速比 + parity。
+        // kernel 级对照（kernel SIMD历史对照）：默认 auto 模式必须给出两列与加速比 + parity。
         assert!(
             !report.kernel_tiers.is_empty(),
             "kernel 级对照档缺失（默认至少有 K-direct-crossover 与 K-part-3khz）"
@@ -2404,14 +2404,14 @@ mod tests {
         assert!(json.contains("\"kernel_tiers\""));
         assert!(json.contains("\"K-direct-crossover\""));
         assert!(json.contains("\"parity_max_abs\""));
-        // T56：graph 档位两列 + graph_kernel 段（真实后端 / auto 路径）。
+        // host图SIMD派发实现：graph 档位两列 + graph_kernel 段（真实后端 / auto 路径）。
         assert!(json.contains("\"graph_kernel\""));
         assert!(json.contains("\"auto_path\""));
         assert!(json.contains("\"scalar\": {\"path\": \"scalar\""));
         assert!(json.contains("\"optimized\": {\"path\": \"optimized\""));
         assert!(json.contains("\"speedup_p50\""));
         assert!(json.contains("\"B0-crossover96\""));
-        // T310：每档的准入结果 + 计时形态 + 可准入基线档（JSON）。
+        // 不可准入档位标注：每档的准入结果 + 计时形态 + 可准入基线档（JSON）。
         assert!(json.contains("\"admission\": {\"accepted\": false"));
         assert!(json.contains("\"codes\": [\"matrix_low_rate_coupling\"]"));
         assert!(json.contains("\"form\": \"matrix-band-equivalent\""));

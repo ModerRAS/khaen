@@ -1,7 +1,7 @@
 # khaen-bench
 
 khaen 实时 DSP 链性能基线、host graph SIMD 派发对照与 kernel 级 SIMD 对照
-（T38 基线 → T39a kernel SIMD → T56 host graph 接 SIMD 派发）。
+（早期性能基线 基线 → kernel SIMD历史对照 kernel SIMD → host图SIMD派发实现 host graph 接 SIMD 派发）。
 
 ## 用法
 
@@ -45,12 +45,12 @@ khaen-bench [选项]
 
 **读报告注意**：`parity ≠ 0` 且 `spd > 1` 才是该档位真实的 SIMD 收益。`parity = 0` 表示两列
 走完全相同的实现（identity 档、matrix 档），那里的 `spd` 只反映测量噪声（应接近 1，min 列比
-p50 稳；共享 Windows 桌面上 p50 会被抬升）。T56 只接了 crossover 的两条卷积路径（≤ 96 taps
+p50 稳；共享 Windows 桌面上 p50 会被抬升）。host图SIMD派发实现 只接了 crossover 的两条卷积路径（≤ 96 taps
 的 direct 直算与 > 96 taps 的 partitioned 分区卷积）；matrix 段（含 3 kHz 低速率域的重采样器
-与矩阵 FIR）目前仍是标量实现，`C/E/C1/E1` 与 `D` 的矩阵部分不会因 T56 变快（实测拆分与
+与矩阵 FIR）目前仍是标量实现，`C/E/C1/E1` 与 `D` 的矩阵部分不会因 host图SIMD派发实现 变快（实测拆分与
 "暂不接线"的依据见 `crates/host/src/graph/matrix.rs` 模块文档）。
 
-## 准入边界（T310）：三个低速率非对角矩阵档「可测但不可下发」
+## 准入边界（不可准入档位标注）：三个低速率非对角矩阵档「可测但不可下发」
 
 `C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap` 设计的是**主轴非对角低速率矩阵**
 （22×22、16×16 子块非恒等、262 个非零格）。host 的 `matrix_low_rate_coupling` 规则拒绝这种

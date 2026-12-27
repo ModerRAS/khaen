@@ -2,7 +2,7 @@
 //!
 //! 用法见 --help。人类可读表与 --json 是同一份数据（schema khaen-bench/v3）。
 //!
-//! T310：`C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap` 的声明形态是低速率非对角
+//! 不可准入档位标注：`C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap` 的声明形态是低速率非对角
 //! 矩阵，当前不可准入（matrix_low_rate_coupling），数字来自多带等价形态；`C-matrix3k-diagonal`
 //! 是同参数的可准入基线。
 
@@ -73,7 +73,7 @@ fn parse_value<T: std::str::FromStr>(value: &str, flag: &str) -> Result<T, Strin
 
 fn print_usage() {
     println!(
-        r#"khaen-bench —— khaen 实时图性能基线（T38 基线 + T56 host graph SIMD 派发）
+        r#"khaen-bench —— khaen 实时图性能基线（早期性能基线 基线 + host图SIMD派发实现 host graph SIMD 派发）
 
 用法: khaen-bench [选项]
 
