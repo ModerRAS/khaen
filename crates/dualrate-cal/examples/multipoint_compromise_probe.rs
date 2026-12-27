@@ -194,15 +194,17 @@ fn main() -> Result<()> {
     if let Ok(path) = std::env::var("OUT_FIR") {
         let chosen = chosen_artifact.context("无候选可输出 FIR")?;
         let fir = json!({
-            "schema": "khaen-multipoint-weighted-fir-research/v2",
-            "note": "synthetic five-seat research FIR selected by explicit compromise cost; not exported plan, not acoustic/Dirac/production certification",
+            "schema": "khaen-multipoint-weighted-fir-research/v3",
+            "note": "synthetic five-seat research LF+HF filters selected by explicit compromise cost; not exported plan, not acoustic/Dirac/production certification",
             "position_weights": plants.positions.iter().map(|p| p.weight).collect::<Vec<_>>(),
             "log_abs_weight": hf.log_abs_weight,
             "candidate_index": chosen.candidate_index,
             "source": chosen.source,
             "system_delay_samples": chosen.system_delay_samples,
             "hf_taps": chosen.hf_taps,
+            "lf_taps": chosen.lf_taps,
             "compromise": chosen.compromise,
+            "lf_filters": chosen.lf_filters,
             "hf_fir": chosen.hf_fir,
         });
         std::fs::write(&path, serde_json::to_vec_pretty(&fir)?)

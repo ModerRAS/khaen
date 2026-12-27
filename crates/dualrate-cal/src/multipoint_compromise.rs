@@ -413,14 +413,17 @@ pub fn rank_budget_candidates_by_compromise(
     })
 }
 
-/// 由折中排序选出的真实可复用 HF FIR；不是 ABI 可导出或声学合格认证。
+/// 由折中排序选出的同一候选真实 LF MIMO + HF FIR 滤波器组；不是 ABI 可导出或声学合格认证。
 #[derive(Clone, Debug, Serialize)]
 pub struct CompromiseHfFirArtifact {
     pub candidate_index: usize,
     pub system_delay_samples: usize,
     pub hf_taps: usize,
     pub source: CompromiseSolutionSource,
-    /// 来自实际求解器解的 FIR 系数，不在评价器内重新拟合或合成。
+    /// LF MIMO FIR：\`lf_filters[输出扬声器][输入][tap]\`，来自同一个被选解。
+    pub lf_taps: usize,
+    pub lf_filters: Vec<Vec<Vec<f64>>>,
+    /// 来自实际求解器解的 HF FIR 系数，不在评价器内重新拟合或合成。
     pub hf_fir: Vec<Vec<f64>>,
     pub compromise: MultipointCompromiseReport,
 }
@@ -517,15 +520,20 @@ pub fn select_compromise_hf_fir(
         .candidates
         .get(best.candidate_index)
         .ok_or_else(|| anyhow::anyhow!("折中最佳解引用越界候选 {}", best.candidate_index))?;
-    let hf = match best.source {
-        CompromiseSolutionSource::StandardJointBaseline => &candidate.baseline_solution.hf,
-        CompromiseSolutionSource::RefinedBlocks => &candidate.refined.hf,
+    let (lf, hf) = match best.source {
+        CompromiseSolutionSource::StandardJointBaseline => (
+            &candidate.baseline_solution.lf,
+            &candidate.baseline_solution.hf,
+        ),
+        CompromiseSolutionSource::RefinedBlocks => (&candidate.refined.lf, &candidate.refined.hf),
     };
     Ok(Some(CompromiseHfFirArtifact {
         candidate_index: best.candidate_index,
         system_delay_samples: best.system_delay_samples,
         hf_taps: best.hf_taps,
         source: best.source,
+        lf_taps: lf.taps,
+        lf_filters: lf.filters.clone(),
         hf_fir: hf.fir.clone(),
         compromise: best.compromise.clone(),
     }))
