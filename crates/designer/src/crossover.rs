@@ -179,7 +179,7 @@ pub const EFFECTIVE_SUPPORT_EPS: f64 = 1e-6;
 /// 设计自检网格点数（crossover 带线性网格；报告规范网格另算）。
 pub const GRID_POINTS: usize = 256;
 
-/// 全带报告网格点数（对数网格；T55 规范网格另算）。
+/// 全带报告网格点数（对数网格；报告规范网格另算）。
 pub const FULL_GRID_POINTS: usize = 256;
 
 /// 全带幅度近似误差只统计解析幅度 >= 该值（dB）的频点：深阻带里相对 dB 误差无意义。
