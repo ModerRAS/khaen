@@ -1562,8 +1562,51 @@ fn pre_response_energy_regressed_positions(
         .collect())
 }
 
-/// 只在固定基线加权频率代价、全局最差峰前瞬时、全局最差峰前能量相对真实基线均不回归的
-/// 已实算阶段里选频率代价最低（并列保留较早阶段）。基线始终是安全回退，不硬编码座位号/夹具。
+/// 逐参考位核对两轮审计；任一座位缺失、重复、非有限，或任一座位的峰前瞬时/能量比真实基线
+/// 可辨退化（超过固定1e-12数值容差）即不合格。不能用其他座位的改善掩盖某一座位的退化。
+fn acoustic_audit_per_position_nonregression(
+    base: &AcousticCompromiseAudit,
+    candidate: &AcousticCompromiseAudit,
+) -> bool {
+    if base.positions.is_empty() || base.positions.len() != candidate.positions.len() {
+        return false;
+    }
+    for (index, base_pos) in base.positions.iter().enumerate() {
+        if !base_pos.max_pre_peak_db.is_finite() || !base_pos.max_pre_energy_db.is_finite() {
+            return false;
+        }
+        if base.positions[..index]
+            .iter()
+            .any(|earlier| earlier.reference_position == base_pos.reference_position)
+        {
+            return false;
+        }
+        let mut matched = None;
+        for candidate_pos in &candidate.positions {
+            if candidate_pos.reference_position == base_pos.reference_position {
+                if matched.is_some() {
+                    return false;
+                }
+                matched = Some(candidate_pos);
+            }
+        }
+        let Some(candidate_pos) = matched else {
+            return false;
+        };
+        if !candidate_pos.max_pre_peak_db.is_finite()
+            || !candidate_pos.max_pre_energy_db.is_finite()
+            || candidate_pos.max_pre_peak_db > base_pos.max_pre_peak_db + 1e-12
+            || candidate_pos.max_pre_energy_db > base_pos.max_pre_energy_db + 1e-12
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 只在固定基线加权频率代价、全局最差峰前瞬时/能量以及**每个座位的**峰前瞬时/能量相对真实
+/// 基线均不回归的已实算阶段里选频率代价最低（并列保留较早阶段）。基线始终是安全回退，
+/// 不硬编码座位号/夹具。
 fn select_pre_response_trial_index(trials: &[PreResponseTrial]) -> Result<usize> {
     ensure!(
         !trials.is_empty() && trials[0].stage == PreResponseTrialStage::Baseline,
@@ -1588,8 +1631,13 @@ fn select_pre_response_trial_index(trials: &[PreResponseTrial]) -> Result<usize>
         if !cost.is_finite() || !peak.is_finite() || !energy.is_finite() {
             continue;
         }
-        let eligible =
-            cost <= base_cost + 1e-12 && peak <= base_peak + 1e-12 && energy <= base_energy + 1e-12;
+        let eligible = cost <= base_cost + 1e-12
+            && peak <= base_peak + 1e-12
+            && energy <= base_energy + 1e-12
+            && acoustic_audit_per_position_nonregression(
+                &base.acoustic_audit,
+                &trial.acoustic_audit,
+            );
         if eligible && cost < best_cost - 1e-12 {
             best_index = index;
             best_cost = cost;
@@ -2544,5 +2592,45 @@ mod automatic_pre_response_tests {
             &[-45.06, -40.80, -42.778, -41.622, -42.608],
         );
         assert_eq!(select_pre_response_trial_index(&bad_energy).unwrap(), 0);
+    }
+
+    #[test]
+    fn per_position_guard_rejects_camouflaged_acoustic_regression_and_accepts_collective_improvement(
+    ) {
+        let base = trial(
+            PreResponseTrialStage::Baseline,
+            4.050091,
+            audit(&[-52.0, -51.0, -53.0], &[-44.0, -40.8, -42.0]),
+        );
+        // 总cost更低、最差能量从-40.8改善到-41.0，但座位0能量从-44.0退化到-43.9：不能拿其他座位掩盖。
+        let hidden_energy = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.045,
+            audit(&[-52.0, -52.0, -53.0], &[-43.9, -41.0, -42.0]),
+        );
+        assert_eq!(
+            select_pre_response_trial_index(&[base.clone(), hidden_energy]).unwrap(),
+            0
+        );
+        // 各座能量均不退化，但座位0峰值从-52.0退化到-51.9，即使全局最差由-51.0改善到-51.9也拒绝。
+        let hidden_peak = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.045,
+            audit(&[-51.9, -54.0, -53.0], &[-44.1, -41.0, -42.0]),
+        );
+        assert_eq!(
+            select_pre_response_trial_index(&[base.clone(), hidden_peak]).unwrap(),
+            0
+        );
+        // 每个座位的瞬时与能量、全局最差和总cost均不退化且cost严格更低：才可替代基线。
+        let genuinely_better = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.049,
+            audit(&[-52.1, -51.1, -53.1], &[-44.1, -40.9, -42.1]),
+        );
+        assert_eq!(
+            select_pre_response_trial_index(&[base, genuinely_better]).unwrap(),
+            1
+        );
     }
 }
