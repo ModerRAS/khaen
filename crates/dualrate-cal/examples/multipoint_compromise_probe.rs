@@ -1,0 +1,182 @@
+//! 五座位合成夹具的均衡折中研究探针（不写/不执行方案，不接生产）。
+//! 旧内部硬门结果原样保留作对照；另外逐座位评估并按显式折中权重排序。
+use anyhow::{Context, Result};
+use khaen_dualrate_cal::crossover::Crossover;
+use khaen_dualrate_cal::joint::JointOptions;
+use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights};
+use khaen_dualrate_cal::multipoint_compromise::{
+    evaluate_positions_band, rank_budget_candidates_by_compromise, CompromiseEmphasis,
+    COMPROMISE_FULL_BAND_HZ,
+};
+use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
+use khaen_dualrate_cal::system_budget::SystemHfOptions;
+use khaen_dualrate_cal::system_budget_search::{
+    candidate_target_with_delay, search_system_budget, SystemBudgetSearchOptions,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+fn env_usizes(name: &str, default: &str) -> Result<Vec<usize>> {
+    std::env::var(name)
+        .unwrap_or_else(|_| default.to_string())
+        .split(',')
+        .map(|x| Ok(x.trim().parse::<usize>()?))
+        .collect()
+}
+
+/// 除用户全频带总评外，再给与服务端旧门相同的分带，便于定位边界频段的贡献。
+fn seat_bands(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+) -> Result<Value> {
+    let bands = [
+        ("below_25", (20.0, 25.0)),
+        ("LF_25_150", (25.0, 150.0)),
+        ("Xover_150_250", (150.0, 250.0)),
+        ("HF_250_16k", (250.0, 16_000.0)),
+        ("top_16k_20k", (16_000.0, 20_000.0)),
+        ("Full_25_16k", (25.0, 16_000.0)),
+        ("Full_20_20k", COMPROMISE_FULL_BAND_HZ),
+    ];
+    let mut out = serde_json::Map::new();
+    for (name, band) in bands {
+        let rows = evaluate_positions_band(cfg, plants, total, target, band)
+            .with_context(|| format!("逐座位分带 {name}"))?;
+        out.insert(name.to_string(), serde_json::to_value(rows)?);
+    }
+    Ok(Value::Object(out))
+}
+
+fn main() -> Result<()> {
+    let npos = env_usize("NPOS", 5);
+    let cfg = DualRateConfig::default();
+    let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+    let (plants, _) = synthetic_plants(
+        &cfg,
+        &SimSpec {
+            n_positions: npos,
+            ..SimSpec::default()
+        },
+    )?;
+    let target = synthetic_target(&cfg);
+    let weights = Weights::default_for(&cfg);
+    let mut joint = JointOptions::from_config(&cfg);
+    joint.joint_rounds = env_usize("JOINT_ROUNDS", 2);
+    let hf = SystemHfOptions {
+        max_iterations: env_usize("HF_ITERS", 160),
+        pre_window_samples: env_usize("PRE", 96),
+        log_abs_weight: env_f64("LOG_ABS", 0.2),
+        ..SystemHfOptions::default()
+    };
+    let mut opts =
+        SystemBudgetSearchOptions::new(env_f64("TOTAL_MS", 60.0), env_f64("OTHER_MS", 20.0));
+    opts.candidate_system_delays_samples = env_usizes("CAND_D", "960")?;
+    opts.candidate_hf_taps = env_usizes("CAND_TAPS", "1024")?;
+    opts.pre_window_samples = hf.pre_window_samples;
+    opts.max_outer_rounds = env_usize("OUTER", 3);
+    let started = std::time::Instant::now();
+    let search =
+        search_system_budget(&plants, &cfg, &xover, &target, &weights, &joint, &hf, &opts)?;
+    let search_ms = started.elapsed().as_millis();
+    let mut candidates = Vec::new();
+    for c in &search.candidates {
+        let candidate_target = candidate_target_with_delay(&target, c.config.target_delay);
+        candidates.push(json!({
+            "D_sys": c.system_delay_samples, "hf_taps": c.hf_taps,
+            "legacy_eligible": c.eligible, "legacy_choice": format!("{:?}", c.choice),
+            "legacy_baseline_gate_passed": c.baseline_quality_gate.passed, "legacy_baseline_failures": c.baseline_quality_gate.failures,
+            "legacy_refined_gate_passed": c.quality_gate.passed, "legacy_refined_failures": c.quality_gate.failures,
+            "baseline_J": c.candidate_baseline_objective.j_total, "refined_J": c.refined.objective.j_total,
+            "beats_standard_joint_baseline": c.beats_standard_joint_baseline,
+            "baseline_metrics": c.baseline_metrics, "refined_metrics": c.refined_metrics,
+            "baseline_by_seat_band": seat_bands(&c.config, &plants, &c.baseline_solution.total, &candidate_target)?,
+            "refined_by_seat_band": seat_bands(&c.config, &plants, &c.refined.total, &candidate_target)?,
+        }));
+    }
+    let policies = [
+        (
+            "reference_only",
+            CompromiseEmphasis {
+                reference: 1.0,
+                other_weighted_average: 0.0,
+                worst_other: 0.0,
+            },
+        ),
+        (
+            "reference_primary",
+            CompromiseEmphasis {
+                reference: 2.0,
+                other_weighted_average: 1.0,
+                worst_other: 0.5,
+            },
+        ),
+        (
+            "balance_guard",
+            CompromiseEmphasis {
+                reference: 1.0,
+                other_weighted_average: 1.0,
+                worst_other: 1.0,
+            },
+        ),
+        // 诊断对照：只盯最差非参考位会怎样选；不是推荐的用户策略。
+        (
+            "worst_only_diagnostic",
+            CompromiseEmphasis {
+                reference: 0.0,
+                other_weighted_average: 0.0,
+                worst_other: 1.0,
+            },
+        ),
+    ];
+    let ranking_bands = [
+        ("full20_20k", COMPROMISE_FULL_BAND_HZ),
+        ("full25_16k", (25.0, 16_000.0)),
+        ("hf250_16k", (250.0, 16_000.0)),
+    ];
+    let mut rankings = serde_json::Map::new();
+    for (band_label, band_hz) in ranking_bands {
+        for (name, emphasis) in &policies {
+            let ranking =
+                rank_budget_candidates_by_compromise(&plants, &search, &target, band_hz, emphasis)
+                    .with_context(|| format!("折中排序 {band_label}/{name}"))?;
+            rankings.insert(
+                format!("{band_label}/{name}"),
+                serde_json::to_value(&ranking)?,
+            );
+        }
+    }
+    let report = json!({
+        "schema": "khaen-multipoint-compromise-research/v1",
+        "note": "synthetic five-seat research only; compromise ranking is not legacy eligibility, export, production, acoustic or Dirac certification",
+        "setup": { "n_positions": npos, "position_names": plants.positions.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            "position_weights": plants.positions.iter().map(|p| p.weight).collect::<Vec<_>>(),
+            "candidate_D": opts.candidate_system_delays_samples, "candidate_hf_taps": opts.candidate_hf_taps,
+            "total_ms": opts.total_delay_ms, "other_stages_ms_caller_input": opts.other_stages_delay_ms,
+            "joint_rounds": joint.joint_rounds, "hf_max_iterations": hf.max_iterations, "log_abs_weight": hf.log_abs_weight, "outer_rounds": opts.max_outer_rounds,
+            "search_elapsed_ms": search_ms, "compromise_band_hz": COMPROMISE_FULL_BAND_HZ },
+        "legacy_selected_index": search.selected_index,
+        "legacy_candidates": candidates,
+        "ranking_bands_hz": ranking_bands,
+        "compromise_rankings": rankings,
+    });
+    let text = serde_json::to_string_pretty(&report)?;
+    if let Ok(path) = std::env::var("OUT_REPORT") {
+        std::fs::write(PathBuf::from(path), &text)?;
+    }
+    println!("{text}");
+    Ok(())
+}

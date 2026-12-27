@@ -409,7 +409,7 @@ pub fn check_system_quality_gate(metrics: &[BandMetrics]) -> SystemQualityGate {
 /// 同 J 时保留先出现者。任何预算/候选非法值直接报错；无可行候选不报错，
 /// 返回 `selected_index=None` 和逐候选诊断。
 /// 总延迟 D_sys 是优化变量：保持目标幅度形状，只把目标时延对齐到该候选 D_sys。
-fn candidate_target_with_delay(target: &TargetCurve, d: usize) -> TargetCurve {
+pub fn candidate_target_with_delay(target: &TargetCurve, d: usize) -> TargetCurve {
     TargetCurve {
         gain_db: target.gain_db.clone(),
         delay_samples: d,

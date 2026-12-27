@@ -1,0 +1,586 @@
+//! 多座位均衡折中的可审计评价与候选排序（离线研究，不接生产）。
+//!
+//! 口径来自用户 2026-12-27 的澄清：多点要的是相对均衡的妥协值；皇帝位是主锚，
+//! 其他测点用于约束、防止把只在参考位出现的局部问题过度拟合。这里不设“每个座位
+//! 必须低于某个内部 dB 线”的新硬门槛：先逐座位算同一套幅度/相位/复误差，再用显式
+//! 权重把参考位、非参考位平均、最差非参考位合成一个越低越好的折中代价供比较。
+//! 旧 `SystemQualityGate` 仍保持原样，本模块不修改其含义，也不认证 ABI 可导出或
+//! 声学/Dirac 合格。
+
+use anyhow::{bail, ensure, Result};
+use serde::Serialize;
+
+use crate::metrics::{band_indices, reference_position};
+use crate::model::{input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse};
+use crate::system_budget_search::{
+    candidate_target_with_delay, SystemBudgetCandidate, SystemBudgetSearchOutcome,
+};
+
+/// 评价全频段：与用户 20 Hz–20 kHz 目标对齐，不沿用内部只统计到 16 kHz 的旧频带。
+pub const COMPROMISE_FULL_BAND_HZ: (f64, f64) = (20.0, 20_000.0);
+
+/// 单个座位在给定频带内的幅度/相位表现。
+#[derive(Clone, Debug, Serialize)]
+pub struct PositionBandEvaluation {
+    pub position_index: usize,
+    pub name: String,
+    /// 原始座位权重（未归一化）。
+    pub raw_weight: f64,
+    /// `PlantSet::position_weights()` 归一化后的用于场内平均的权重；参考位权重仅作报告，评分用下方显式策略。
+    pub normalized_weight: f64,
+    pub is_reference: bool,
+    /// 逐频率/逐输入 |20log10(|实测|/|目标|)| 的带内均值。
+    pub magnitude_mean_abs_dev_db: f64,
+    /// 同上，带内最大绝对值。
+    pub magnitude_max_abs_dev_db: f64,
+    /// 有符号幅度偏差带内均值（正=偏响，负=偏轻）；不参与绝对值代价，帮助识别方向。
+    pub magnitude_mean_signed_dev_db: f64,
+    /// 卫星相位误差 RMS（度）；仅对目标幅度非零的频点/卫星输入统计，和既有指标同口径。
+    pub phase_rms_err_deg: f64,
+    /// 该座位自身的复误差 RMS（dB）；含座位传播相位差，非参考位不用于折中代价。
+    pub complex_rms_err_db: f64,
+    /// 实际进入统计的（输入,频点）样本数。
+    pub magnitude_samples: usize,
+}
+
+/// 逐座位评估；每个位置都按同一参考目标、同一频带和同一子通道范围计算。
+pub fn evaluate_positions_band(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+) -> Result<Vec<PositionBandEvaluation>> {
+    ensure!(
+        band_hz.0.is_finite() && band_hz.1.is_finite() && band_hz.0 >= 0.0 && band_hz.0 < band_hz.1,
+        "评价频带必须为有限且 0 <= lo < hi，得到 {band_hz:?}"
+    );
+    ensure!(
+        band_hz.1 <= cfg.fs / 2.0,
+        "评价频带上界 {} Hz 超过 Nyquist {} Hz",
+        band_hz.1,
+        cfg.fs / 2.0
+    );
+    let n_p = plants.n_positions();
+    let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
+    let bins = cfg.bins();
+    ensure!(
+        total.total.len() == n_p
+            && total
+                .total
+                .iter()
+                .all(|row| row.len() == n_i && row.iter().all(|v| v.len() == bins)),
+        "TotalResponse 维度必须为 [n_positions={n_p}][n_inputs={n_i}][bins={bins}]"
+    );
+    ensure!(
+        total.freqs == plants.freqs && total.c_lp.len() == bins,
+        "TotalResponse 频率网格/分频响应与当前 cfg 不一致"
+    );
+    let idx = band_indices(cfg, band_hz);
+    ensure!(!idx.is_empty(), "评价频带 {band_hz:?} 在网格内没有频点");
+    let targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
+    let pweights = plants.position_weights();
+    let refp = reference_position(plants);
+    // 与现有评价一致：Sub 仅在其交越上限内纳入，卫星全频带纳入。
+    let in_scope = |i: usize, k: usize| -> bool { i < n_hf || total.freqs[k] <= 250.0 + 1e-9 };
+    let mut out = Vec::with_capacity(n_p);
+    for p in 0..n_p {
+        let mut mag_sum = 0.0f64;
+        let mut mag_signed = 0.0f64;
+        let mut mag_max = 0.0f64;
+        let mut mag_cnt = 0usize;
+        let mut phase_num = 0.0f64;
+        let mut phase_den = 0.0f64;
+        let mut err_pow = 0.0f64;
+        let mut tgt_pow = 0.0f64;
+        for i in 0..n_i {
+            for &k in &idx {
+                if !in_scope(i, k) {
+                    continue;
+                }
+                let m = total.total[p][i][k];
+                let tk = targets[i][k];
+                let target_mag = tk.norm();
+                let d = 20.0 * (m.norm().max(1e-12) / target_mag.max(1e-12)).log10();
+                mag_sum += d.abs();
+                mag_signed += d;
+                mag_max = mag_max.max(d.abs());
+                mag_cnt += 1;
+                err_pow += (m - tk).norm_sqr();
+                tgt_pow += tk.norm_sqr();
+                if i < n_hf && target_mag > 1e-6 {
+                    let dphi = (m * tk.conj()).arg();
+                    phase_num += dphi * dphi;
+                    phase_den += 1.0;
+                }
+            }
+        }
+        ensure!(mag_cnt > 0, "位置 {p} 在评价频带内没有可统计样本");
+        let complex_rms_err_db = if tgt_pow > 1e-30 {
+            10.0 * (err_pow / tgt_pow).log10()
+        } else {
+            f64::NAN
+        };
+        out.push(PositionBandEvaluation {
+            position_index: p,
+            name: plants.positions[p].name.clone(),
+            raw_weight: plants.positions[p].weight,
+            normalized_weight: pweights[p],
+            is_reference: p == refp,
+            magnitude_mean_abs_dev_db: mag_sum / mag_cnt as f64,
+            magnitude_max_abs_dev_db: mag_max,
+            magnitude_mean_signed_dev_db: mag_signed / mag_cnt as f64,
+            phase_rms_err_deg: if phase_den > 0.0 {
+                (phase_num / phase_den).sqrt().to_degrees()
+            } else {
+                f64::NAN
+            },
+            complex_rms_err_db,
+            magnitude_samples: mag_cnt,
+        });
+    }
+    Ok(out)
+}
+
+/// 折中代价的显式权重；不是通过/失败门槛，全部输出分量便于人工审阅。
+#[derive(Clone, Debug, Serialize)]
+pub struct CompromiseEmphasis {
+    /// 参考位（皇帝位）的平均绝对幅度偏差权重。
+    pub reference: f64,
+    /// 其他座位按自身归一化权重汇总后的平均绝对幅度偏差权重。
+    pub other_weighted_average: f64,
+    /// 最差非参考位的平均绝对幅度偏差权重；用于避免只平均但放任某座位严重失衡。
+    pub worst_other: f64,
+}
+
+impl CompromiseEmphasis {
+    pub fn validate(&self) -> Result<()> {
+        let ws = [
+            self.reference,
+            self.other_weighted_average,
+            self.worst_other,
+        ];
+        if ws.iter().any(|w| !w.is_finite() || *w < 0.0) || ws.iter().sum::<f64>() <= 0.0 {
+            bail!("折中权重必须有限非负且至少一项 > 0，得到 {ws:?}");
+        }
+        Ok(())
+    }
+}
+
+/// 一整套折中评价：逐座位事实 + 汇总 + 越低越好的代价。
+#[derive(Clone, Debug, Serialize)]
+pub struct MultipointCompromiseReport {
+    pub band_hz: (f64, f64),
+    pub reference_position: usize,
+    pub emphasis: CompromiseEmphasis,
+    pub positions: Vec<PositionBandEvaluation>,
+    /// 参考位平均绝对幅度偏差（dB）。
+    pub reference_error_db: f64,
+    /// 非参考位按其对内归一化权重得到的平均绝对幅度偏差（dB）。
+    pub other_weighted_average_error_db: f64,
+    /// 最差非参考位的平均绝对幅度偏差及其位置。
+    pub worst_other_error_db: f64,
+    pub worst_other_position: usize,
+    /// 最差非参考位相对参考位多出来的偏差（dB，正=其他位更差）；仅诊断。
+    pub worst_other_excess_over_reference_db: f64,
+    /// 显式加权折中代价（dB，越低越好；不是硬门槛）。
+    pub weighted_cost_db: f64,
+}
+
+/// 评估一份总响应的多座位折中；要求至少两个座位，单座位请走单点指标。
+pub fn evaluate_multipoint_compromise(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<MultipointCompromiseReport> {
+    emphasis.validate()?;
+    ensure!(plants.n_positions() >= 2, "多点折中至少需要两个座位");
+    let positions = evaluate_positions_band(cfg, plants, total, target, band_hz)?;
+    ensure!(
+        positions.iter().all(|p| {
+            p.magnitude_mean_abs_dev_db.is_finite()
+                && p.magnitude_max_abs_dev_db.is_finite()
+                && p.magnitude_mean_signed_dev_db.is_finite()
+        }),
+        "逐座位幅度评价出现非有限值，不能用于折中排序"
+    );
+    let refp = reference_position(plants);
+    let reference_error_db = positions[refp].magnitude_mean_abs_dev_db;
+    let (mut other_weighted_sum, mut other_weight_sum) = (0.0f64, 0.0f64);
+    let mut worst_other_error_db = f64::NEG_INFINITY;
+    let mut worst_other_position = refp;
+    for p in &positions {
+        if p.position_index == refp {
+            continue;
+        }
+        // 非参考位内部重新归一化，避免其他位原始权重都很小或全0时改变显式策略的含义。
+        other_weighted_sum += p.normalized_weight * p.magnitude_mean_abs_dev_db;
+        other_weight_sum += p.normalized_weight;
+        if p.magnitude_mean_abs_dev_db > worst_other_error_db {
+            worst_other_error_db = p.magnitude_mean_abs_dev_db;
+            worst_other_position = p.position_index;
+        }
+    }
+    ensure!(
+        other_weight_sum > 0.0,
+        "非参考座位权重归一化后为 0，无法汇总多点折中"
+    );
+    let other_weighted_average_error_db = other_weighted_sum / other_weight_sum;
+    let weighted_cost_db = emphasis.reference * reference_error_db
+        + emphasis.other_weighted_average * other_weighted_average_error_db
+        + emphasis.worst_other * worst_other_error_db;
+    ensure!(weighted_cost_db.is_finite(), "折中代价非有限");
+    Ok(MultipointCompromiseReport {
+        band_hz,
+        reference_position: refp,
+        emphasis: emphasis.clone(),
+        positions,
+        reference_error_db,
+        other_weighted_average_error_db,
+        worst_other_error_db,
+        worst_other_position,
+        worst_other_excess_over_reference_db: worst_other_error_db - reference_error_db,
+        weighted_cost_db,
+    })
+}
+
+/// 被排序的解来自同候选标准联合基线还是后续交替块。
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompromiseSolutionSource {
+    StandardJointBaseline,
+    RefinedBlocks,
+}
+
+impl CompromiseSolutionSource {
+    fn order(self) -> u8 {
+        match self {
+            Self::StandardJointBaseline => 0,
+            Self::RefinedBlocks => 1,
+        }
+    }
+}
+
+/// 一个候选解（每候选两解）的多点折中评价。
+#[derive(Clone, Debug, Serialize)]
+pub struct ScoredCompromiseSolution {
+    pub candidate_index: usize,
+    pub system_delay_samples: usize,
+    pub hf_taps: usize,
+    pub source: CompromiseSolutionSource,
+    /// 原求解器统一目标值，仅作同候选追溯；不参与本模块的折中排序。
+    pub solver_j_total: f64,
+    pub compromise: MultipointCompromiseReport,
+}
+
+/// 所有有限候选解的折中排序；`best_index` 仅指向研究候选，不是 legacy 可用或可导出认证。
+#[derive(Clone, Debug, Serialize)]
+pub struct MultipointCompromiseRanking {
+    pub band_hz: (f64, f64),
+    pub emphasis: CompromiseEmphasis,
+    pub solutions: Vec<ScoredCompromiseSolution>,
+    pub best_index: Option<usize>,
+}
+
+impl MultipointCompromiseRanking {
+    pub fn best(&self) -> Option<&ScoredCompromiseSolution> {
+        self.best_index.and_then(|i| self.solutions.get(i))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_solution(
+    candidate_index: usize,
+    candidate: &SystemBudgetCandidate,
+    source: CompromiseSolutionSource,
+    total: &TotalResponse,
+    solver_j_total: f64,
+    plants: &PlantSet,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<Option<ScoredCompromiseSolution>> {
+    let compromise = evaluate_multipoint_compromise(
+        &candidate.config,
+        plants,
+        total,
+        target,
+        band_hz,
+        emphasis,
+    )?;
+    if !compromise.weighted_cost_db.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some(ScoredCompromiseSolution {
+        candidate_index,
+        system_delay_samples: candidate.system_delay_samples,
+        hf_taps: candidate.hf_taps,
+        source,
+        solver_j_total,
+        compromise,
+    }))
+}
+
+/// 不改写原搜索结果，按显式折中权重对每个候选的基线与交替解排序。
+///
+/// 旧的 `eligible/choice` 是另一套保守硬门，本函数不读取也不伪造它们；结果只用于
+/// 研究比较与向用户报告改善/代价，不能被当作已获生产导出、电预算或声学前振铃认证。
+#[allow(clippy::too_many_arguments)]
+pub fn rank_budget_candidates_by_compromise(
+    plants: &PlantSet,
+    outcome: &SystemBudgetSearchOutcome,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<MultipointCompromiseRanking> {
+    emphasis.validate()?;
+    ensure!(plants.n_positions() >= 2, "多点折中排序至少需要两个座位");
+    let mut solutions = Vec::new();
+    for (candidate_index, candidate) in outcome.candidates.iter().enumerate() {
+        // 各候选的总响应是用对齐到自身共同目标延迟的目标曲线设计的；比较相位/复误差时
+        // 必须使用同一对齐目标，不能拿调用方原始目标（可能已被改写为别的 D）硬套。
+        let candidate_target = candidate_target_with_delay(target, candidate.config.target_delay);
+        if let Some(sol) = score_solution(
+            candidate_index,
+            candidate,
+            CompromiseSolutionSource::StandardJointBaseline,
+            &candidate.baseline_solution.total,
+            candidate.candidate_baseline_objective.j_total,
+            plants,
+            &candidate_target,
+            band_hz,
+            emphasis,
+        )? {
+            solutions.push(sol);
+        }
+        if let Some(sol) = score_solution(
+            candidate_index,
+            candidate,
+            CompromiseSolutionSource::RefinedBlocks,
+            &candidate.refined.total,
+            candidate.refined.objective.j_total,
+            plants,
+            &candidate_target,
+            band_hz,
+            emphasis,
+        )? {
+            solutions.push(sol);
+        }
+    }
+    let mut best_index: Option<usize> = None;
+    for (i, sol) in solutions.iter().enumerate() {
+        let replace = match best_index {
+            None => true,
+            Some(best) => {
+                let b = &solutions[best];
+                match sol
+                    .compromise
+                    .weighted_cost_db
+                    .total_cmp(&b.compromise.weighted_cost_db)
+                {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => {
+                        (sol.candidate_index, sol.source.order())
+                            < (b.candidate_index, b.source.order())
+                    }
+                }
+            }
+        };
+        if replace {
+            best_index = Some(i);
+        }
+    }
+    Ok(MultipointCompromiseRanking {
+        band_hz,
+        emphasis: emphasis.clone(),
+        solutions,
+        best_index,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::Cx;
+    use crate::model::{PositionPlant, TargetCurve};
+
+    /// 三个座位：参考位目标准确，另两位分别恒定偏响 1 dB / 3 dB。
+    fn three_seat_fixture() -> (DualRateConfig, PlantSet, TotalResponse, TargetCurve) {
+        let cfg = DualRateConfig::default();
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let positions = vec![
+            PositionPlant {
+                name: "皇帝位".into(),
+                weight: 1.0,
+                h: vec![vec![Cx::new(0.0, 0.0); bins]],
+            },
+            PositionPlant {
+                name: "左后".into(),
+                weight: 0.5,
+                h: vec![vec![Cx::new(0.0, 0.0); bins]],
+            },
+            PositionPlant {
+                name: "右后".into(),
+                weight: 0.25,
+                h: vec![vec![Cx::new(0.0, 0.0); bins]],
+            },
+        ];
+        let plants = PlantSet {
+            positions,
+            n_speakers: 1,
+            n_inputs: 1,
+            n_hf_speakers: 1,
+            freqs: freqs.clone(),
+            fs: cfg.fs,
+        };
+        let gains = [
+            1.0_f64,
+            10.0_f64.powf(1.0 / 20.0),
+            10.0_f64.powf(3.0 / 20.0),
+        ];
+        let total = gains
+            .iter()
+            .map(|g| vec![vec![Cx::new(*g, 0.0); bins]])
+            .collect();
+        let total = TotalResponse {
+            freqs: freqs.clone(),
+            c_lp: vec![Cx::new(0.0, 0.0); bins],
+            c_hp: vec![],
+            lf: vec![],
+            hf: vec![],
+            total,
+        };
+        let target = TargetCurve::flat(&freqs, 0.0, 0);
+        (cfg, plants, total, target)
+    }
+
+    #[test]
+    fn per_seat_error_is_kept_separate_and_compromise_terms_are_explicit() {
+        let (cfg, plants, total, target) = three_seat_fixture();
+        let emphasis = CompromiseEmphasis {
+            reference: 2.0,
+            other_weighted_average: 0.5,
+            worst_other: 0.25,
+        };
+        let report = evaluate_multipoint_compromise(
+            &cfg,
+            &plants,
+            &total,
+            &target,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )
+        .expect("report");
+        assert_eq!(report.reference_position, 0);
+        assert_eq!(report.positions.len(), 3);
+        assert!(report.positions[0].is_reference);
+        assert!((report.positions[0].magnitude_mean_abs_dev_db).abs() < 1e-10);
+        assert!((report.positions[1].magnitude_mean_abs_dev_db - 1.0).abs() < 1e-10);
+        assert!((report.positions[2].magnitude_mean_abs_dev_db - 3.0).abs() < 1e-10);
+        for p in &report.positions {
+            assert!((p.magnitude_max_abs_dev_db - p.magnitude_mean_abs_dev_db).abs() < 1e-10);
+            assert!((p.magnitude_mean_signed_dev_db - p.magnitude_mean_abs_dev_db).abs() < 1e-10);
+            assert!(p.phase_rms_err_deg.abs() < 1e-9);
+            assert!(p.magnitude_samples > 0);
+        }
+        assert!((report.reference_error_db).abs() < 1e-10);
+        assert!((report.other_weighted_average_error_db - 5.0 / 3.0).abs() < 1e-10);
+        assert!((report.worst_other_error_db - 3.0).abs() < 1e-10);
+        assert_eq!(report.worst_other_position, 2);
+        assert!((report.worst_other_excess_over_reference_db - 3.0).abs() < 1e-10);
+        assert!((report.weighted_cost_db - (0.5 * 5.0 / 3.0 + 0.25 * 3.0)).abs() < 1e-10);
+    }
+
+    #[test]
+    fn compromise_requires_explicit_weights_and_at_least_two_positions() {
+        let (cfg, plants, total, target) = three_seat_fixture();
+        for emphasis in [
+            CompromiseEmphasis {
+                reference: 0.0,
+                other_weighted_average: 0.0,
+                worst_other: 0.0,
+            },
+            CompromiseEmphasis {
+                reference: -1.0,
+                other_weighted_average: 1.0,
+                worst_other: 0.0,
+            },
+            CompromiseEmphasis {
+                reference: f64::NAN,
+                other_weighted_average: 1.0,
+                worst_other: 0.0,
+            },
+        ] {
+            assert!(evaluate_multipoint_compromise(
+                &cfg,
+                &plants,
+                &total,
+                &target,
+                COMPROMISE_FULL_BAND_HZ,
+                &emphasis
+            )
+            .is_err());
+        }
+        let mut single = plants.clone();
+        single.positions.truncate(1);
+        let emphasis = CompromiseEmphasis {
+            reference: 1.0,
+            other_weighted_average: 0.0,
+            worst_other: 0.0,
+        };
+        assert!(evaluate_multipoint_compromise(
+            &cfg,
+            &single,
+            &total,
+            &target,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn full_band_evaluation_rejects_invalid_band_or_response_shape() {
+        let (cfg, plants, total, target) = three_seat_fixture();
+        let emphasis = CompromiseEmphasis {
+            reference: 1.0,
+            other_weighted_average: 1.0,
+            worst_other: 1.0,
+        };
+        assert!(evaluate_multipoint_compromise(
+            &cfg,
+            &plants,
+            &total,
+            &target,
+            (1000.0, 100.0),
+            &emphasis
+        )
+        .is_err());
+        assert!(evaluate_multipoint_compromise(
+            &cfg,
+            &plants,
+            &total,
+            &target,
+            (20.0, 30_000.0),
+            &emphasis
+        )
+        .is_err());
+        let mut broken = total.clone();
+        broken.total.pop();
+        assert!(evaluate_multipoint_compromise(
+            &cfg,
+            &plants,
+            &broken,
+            &target,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis
+        )
+        .is_err());
+    }
+}

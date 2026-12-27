@@ -53,6 +53,7 @@ pub mod linalg;
 pub mod measured_plant;
 pub mod metrics;
 pub mod model;
+pub mod multipoint_compromise;
 pub mod plot;
 pub mod selected_plan_time_domain;
 pub mod sim;
