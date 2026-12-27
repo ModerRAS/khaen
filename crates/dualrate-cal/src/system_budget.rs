@@ -111,6 +111,9 @@ pub struct SystemHfOptions {
     /// 之前的平方和（真实波形预响应，而非频率域替代量）。值只作为权重，0.0 保持旧行为。
     /// 仅改变研究优化器的可微罚项，不把内部权重当作用户阈值或声学合格门。
     pub pre_response_weight: f64,
+    /// 可选：同一前窗早期波形样本的平滑四次矩罚项权重，`Σ pw·Σ y[n]^4`；
+    /// 相比平方能量更重视高峰值样本，是 L∞ 峰值的可微代理，不是硬峰值门或 Dirac 认证。
+    pub pre_response_quartic_weight: f64,
 }
 
 impl Default for SystemHfOptions {
@@ -125,6 +128,7 @@ impl Default for SystemHfOptions {
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
+            pre_response_quartic_weight: 0.0,
         }
     }
 }
@@ -184,6 +188,7 @@ struct LaneProblem<'a> {
     mag_dispersion_weight: f64,
     log_abs_weight: f64,
     pre_response_weight: f64,
+    pre_response_quartic_weight: f64,
     pre_response_cut: usize,
 }
 
@@ -199,6 +204,15 @@ impl LaneProblem<'_> {
             Vec::new()
         };
         let mut y = vec![Cx::new(0.0, 0.0); np];
+        let needs_pre_response =
+            self.pre_response_weight > 0.0 || self.pre_response_quartic_weight > 0.0;
+        // 时域罚项必须使用整个频谱重建的波形；这里保留每个 bin 的 y_p[k]，
+        // 不能沿用仅服务频域循环、最后只剩 Nyquist 值的临时 y[p]。
+        let mut y_by_bin = if needs_pre_response {
+            vec![vec![Cx::new(0.0, 0.0); bins]; np]
+        } else {
+            Vec::new()
+        };
         for k in 0..bins {
             let wk = self.w[k];
             let wsk = self.ws[k];
@@ -214,11 +228,19 @@ impl LaneProblem<'_> {
             } else {
                 0.0
             };
-            if wk == 0.0 && wsk == 0.0 && gain_excess == 0.0 && self.pre_response_weight == 0.0 {
+            if wk == 0.0
+                && wsk == 0.0
+                && gain_excess == 0.0
+                && self.pre_response_weight == 0.0
+                && self.pre_response_quartic_weight == 0.0
+            {
                 continue;
             }
             for p in 0..np {
                 y[p] = self.lf[p][k] + self.a[p][k] * fk;
+                if needs_pre_response {
+                    y_by_bin[p][k] = y[p];
+                }
             }
             let mut mean = Cx::new(0.0, 0.0);
             let mut mean_a = Cx::new(0.0, 0.0);
@@ -327,19 +349,37 @@ impl LaneProblem<'_> {
                 }
             }
         }
-        if self.pre_response_weight > 0.0 {
+        if self.pre_response_weight > 0.0 || self.pre_response_quartic_weight > 0.0 {
             let cut = self.pre_response_cut.min(self.nfft);
             let mut pre_energy = 0.0f64;
-            let mut pre_grad = if need_grad {
+            let mut pre_quartic = 0.0f64;
+            let quadratic_grad = need_grad && self.pre_response_weight > 0.0;
+            let quartic_grad = need_grad && self.pre_response_quartic_weight > 0.0;
+            let mut pre_grad = if quadratic_grad {
+                vec![Cx::new(0.0, 0.0); bins]
+            } else {
+                Vec::new()
+            };
+            let mut quartic_pre_grad = if quartic_grad {
                 vec![Cx::new(0.0, 0.0); bins]
             } else {
                 Vec::new()
             };
             for p in 0..np {
-                let y_time = self.fft.irfft(std::slice::from_ref(&y[p]));
+                let y_time = self.fft.irfft(&y_by_bin[p]);
                 let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
                 pre_energy += self.pw[p] * energy;
-                if need_grad {
+                if self.pre_response_quartic_weight > 0.0 {
+                    let fourth: f64 = y_time[..cut]
+                        .iter()
+                        .map(|v| {
+                            let square = v * v;
+                            square * square
+                        })
+                        .sum();
+                    pre_quartic += self.pw[p] * fourth;
+                }
+                if quadratic_grad {
                     let mut masked = vec![Cx::new(0.0, 0.0); self.nfft];
                     for (slot, value) in masked.iter_mut().zip(&y_time[..cut]) {
                         slot.re = *value;
@@ -347,17 +387,48 @@ impl LaneProblem<'_> {
                     self.fft.forward(&mut masked);
                     // P=Σ pw·Σ_{n<cut} y[n]²；对实系数 x 的梯度取自掩码时域
                     // 相关 R=FFT(mask·y)，正半谱累加 2/N·pow·a·conj(R)。
-                    let scale = 2.0 * self.pw[p] / self.nfft as f64;
                     for k in 0..bins {
+                        // 0与Nyquist自共轭；后续 g=2Re(FFT(d_half)) 还会乘2，端点系数须减半。
+                        let edge_factor = if k == 0 || k == self.nfft / 2 {
+                            1.0
+                        } else {
+                            2.0
+                        };
+                        let scale = edge_factor * self.pw[p] / self.nfft as f64;
                         pre_grad[k] += self.a[p][k] * masked[k].conj() * scale;
+                    }
+                }
+                if quartic_grad {
+                    let mut masked_cubes = vec![Cx::new(0.0, 0.0); self.nfft];
+                    for (slot, value) in masked_cubes.iter_mut().zip(&y_time[..cut]) {
+                        slot.re = *value * *value * *value;
+                    }
+                    self.fft.forward(&mut masked_cubes);
+                    // Q=Σ pw·Σ_{n<cut} y[n]^4；类似平方项但以 y³ 作时域权重，
+                    // 正半谱解析梯度系数为 4/N·pw·a·conj(FFT(mask·y³))。
+                    for k in 0..bins {
+                        let edge_factor = if k == 0 || k == self.nfft / 2 {
+                            2.0
+                        } else {
+                            4.0
+                        };
+                        let scale = edge_factor * self.pw[p] / self.nfft as f64;
+                        quartic_pre_grad[k] += self.a[p][k] * masked_cubes[k].conj() * scale;
                     }
                 }
             }
             cost += self.pre_response_weight * self.inv_norm * pre_energy;
-            if need_grad {
+            cost += self.pre_response_quartic_weight * self.inv_norm * pre_quartic;
+            if quadratic_grad {
                 let weight = self.pre_response_weight * self.inv_norm;
                 for k in 0..bins {
-                    d[k] += pre_grad[k] * weight;
+                    d[k] += 2.0 * pre_grad[k] * weight;
+                }
+            }
+            if quartic_grad {
+                let weight = self.pre_response_quartic_weight * self.inv_norm;
+                for k in 0..bins {
+                    d[k] += 2.0 * quartic_pre_grad[k] * weight;
                 }
             }
         }
@@ -467,6 +538,10 @@ pub fn optimize_hf_system_response(
     }
     if !options.pre_response_weight.is_finite() || options.pre_response_weight < 0.0 {
         bail!("pre_response_weight 必须为有限非负数");
+    }
+    if !options.pre_response_quartic_weight.is_finite() || options.pre_response_quartic_weight < 0.0
+    {
+        bail!("pre_response_quartic_weight 必须为有限非负数");
     }
     let taps = cfg.hf_taps;
     let d = cfg.target_delay;
@@ -586,6 +661,7 @@ pub fn optimize_hf_system_response(
             mag_dispersion_weight: options.mag_dispersion_weight,
             log_abs_weight: options.log_abs_weight,
             pre_response_weight: options.pre_response_weight,
+            pre_response_quartic_weight: options.pre_response_quartic_weight,
             pre_response_cut: cfg
                 .target_delay
                 .saturating_sub(options.pre_window_samples)
@@ -1017,7 +1093,7 @@ mod tests {
         ];
         let w = vec![1.0; bins];
         let ws = vec![0.0; bins];
-        let problem = LaneProblem {
+        let mut problem = LaneProblem {
             fft: &fft,
             nfft: cfg.nfft,
             taps: cfg.hf_taps,
@@ -1040,6 +1116,7 @@ mod tests {
             mag_dispersion_weight: 0.2,
             log_abs_weight: 3.0,
             pre_response_weight: 8.0,
+            pre_response_quartic_weight: 100_000.0,
             pre_response_cut: 5,
         };
         let x: Vec<f64> = (0..cfg.hf_taps)
@@ -1056,14 +1133,43 @@ mod tests {
             let cp = problem.evaluate(&xp, false).0;
             let cm = problem.evaluate(&xm, false).0;
             let fd = (cp - cm) / (2.0 * eps);
-            // 该求解器的复梯度约定整体带 2 倍实系数（与既有统一 J 梯度一致），
-            // 共轭梯度只依赖方向与相对缩放；这里按同一约定核对二分之一后的解析梯度。
+            // 析出 g 的整体2倍系数后，与真实代价的实系数中心差分核对。
             let analytic = 0.5 * g[t];
             assert!(
                 (fd - analytic).abs() <= 1e-3 * (1.0 + fd.abs()),
                 "tap {t}: analytic={analytic} finite_diff={fd}"
             );
         }
+        // 单独隔离四次矩项：与关闭四次项的梯度/代价做差，避免其被其它罚项量级掩盖。
+        // 单独用较大系数激发四次矩，避免小信号导数被其它辅助项舍入掩盖。
+        let xq: Vec<f64> = (0..cfg.hf_taps)
+            .map(|t| 0.8 * ((t as f64) * 0.9).sin())
+            .collect();
+        problem.pre_response_quartic_weight = 0.0;
+        let (_, without_quartic) = problem.evaluate(&xq, true);
+        problem.pre_response_quartic_weight = 1.0e15;
+        let (_, with_quartic) = problem.evaluate(&xq, true);
+        let mut significant = 0.0f64;
+        for t in 0..cfg.hf_taps {
+            let mut xp = xq.clone();
+            let mut xm = xq.clone();
+            xp[t] += eps;
+            xm[t] -= eps;
+            let cp = problem.evaluate(&xp, false).0;
+            let cm = problem.evaluate(&xm, false).0;
+            problem.pre_response_quartic_weight = 0.0;
+            let c0p = problem.evaluate(&xp, false).0;
+            let c0m = problem.evaluate(&xm, false).0;
+            problem.pre_response_quartic_weight = 1.0e15;
+            let fd = ((cp - c0p) - (cm - c0m)) / (2.0 * eps);
+            let analytic = 0.5 * (with_quartic[t] - without_quartic[t]);
+            significant = significant.max(analytic.abs());
+            assert!(
+                (fd - analytic).abs() <= 1e-3 * (analytic.abs() + 1e-9),
+                "quartic tap {t}: analytic={analytic} finite_diff={fd}"
+            );
+        }
+        assert!(significant > 1.0e6, "四次矩梯度应实际非零: {significant}");
     }
 
     #[test]
@@ -1088,6 +1194,7 @@ mod tests {
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
+            pre_response_quartic_weight: 0.0,
         };
         let plain = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &base_opts,
@@ -1150,6 +1257,7 @@ mod tests {
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
+            pre_response_quartic_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1195,6 +1303,7 @@ mod tests {
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
+            pre_response_quartic_weight: 0.0,
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1261,6 +1370,7 @@ mod tests {
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
             pre_response_weight: 0.0,
+            pre_response_quartic_weight: 0.0,
         };
         let joint_opts = JointOptions {
             lf_taps: cfg.lf_taps,

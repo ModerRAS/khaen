@@ -62,6 +62,7 @@ fn main() -> Result<()> {
         mag_dispersion_weight: 0.0,
         log_abs_weight: 0.0,
         pre_response_weight: 0.0,
+        pre_response_quartic_weight: 0.0,
     };
     let out = optimize_hf_system_response(
         &plants, &cfg, &xover, &target, &weights, &joint.lf, &joint.hf, &opts,

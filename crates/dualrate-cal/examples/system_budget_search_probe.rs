@@ -49,6 +49,7 @@ fn main() -> Result<()> {
         mag_dispersion_weight: env_f64("DISP", 0.0),
         log_abs_weight: env_f64("LOG_ABS", 0.0),
         pre_response_weight: env_f64("PRE_RESPONSE", 0.0),
+        pre_response_quartic_weight: env_f64("PRE_RESPONSE_QUARTIC", 0.0),
     };
     let mut opts =
         SystemBudgetSearchOptions::new(env_f64("TOTAL_MS", 60.0), env_f64("OTHER_MS", 20.0));
