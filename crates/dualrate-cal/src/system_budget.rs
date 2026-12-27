@@ -1170,6 +1170,34 @@ mod tests {
             );
         }
         assert!(significant > 1.0e6, "四次矩梯度应实际非零: {significant}");
+
+        // 直接按完整频谱重建 y_p 再算时域平方/四次矩，核对优化器真正加进 cost 的量；
+        // 此回归可抓住只取最后一个频点或端点错误等“梯度自洽但不是物理波形”的缺陷。
+        problem.pre_response_weight = 0.0;
+        problem.pre_response_quartic_weight = 0.0;
+        let plain_time = problem.evaluate(&xq, false).0;
+        problem.pre_response_weight = 8.0;
+        problem.pre_response_quartic_weight = 1.0e15;
+        let taxed_time = problem.evaluate(&xq, false).0;
+        let f = problem.fft.rfft(&xq);
+        let cut = problem.pre_response_cut.min(problem.nfft);
+        let mut expected_square = 0.0f64;
+        let mut expected_quartic = 0.0f64;
+        for p in 0..pw.len() {
+            let half: Vec<Cx> = (0..bins)
+                .map(|k| problem.lf[p][k] + problem.a[p][k] * f[k])
+                .collect();
+            let y_time = problem.fft.irfft(&half);
+            expected_square += pw[p] * y_time[..cut].iter().map(|v| v * v).sum::<f64>();
+            expected_quartic += pw[p] * y_time[..cut].iter().map(|v| v * v * v * v).sum::<f64>();
+        }
+        let expected_tax = 8.0 * expected_square + 1.0e15 * expected_quartic;
+        let observed_tax = taxed_time - plain_time;
+        assert!(expected_quartic > 0.0);
+        assert!(
+            (observed_tax - expected_tax).abs() <= 1e-10 * expected_tax.abs(),
+            "完整时域波形的二次/四次矩实际代价不一致: observed={observed_tax} expected={expected_tax}"
+        );
     }
 
     #[test]
