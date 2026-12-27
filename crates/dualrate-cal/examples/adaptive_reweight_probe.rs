@@ -1,0 +1,98 @@
+//! 五座位合成研究：把逐座位偏差反馈到下一轮训练权重并实际重算 FIR（非生产/非实测）。
+use anyhow::Result;
+use khaen_dualrate_cal::crossover::Crossover;
+use khaen_dualrate_cal::joint::JointOptions;
+use khaen_dualrate_cal::model::{DualRateConfig, Weights};
+use khaen_dualrate_cal::multipoint_compromise::{
+    plants_with_position_weights, solve_adaptively_reweighted_compromise_hf_fir,
+    CompromiseEmphasis, RobustSeatReweightOptions, BALANCED_PHASE_LOG_ABS_WEIGHT,
+    COMPROMISE_FULL_BAND_HZ,
+};
+use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
+use khaen_dualrate_cal::system_budget::SystemHfOptions;
+use khaen_dualrate_cal::system_budget_search::SystemBudgetSearchOptions;
+use serde_json::json;
+use std::fs;
+
+fn main() -> Result<()> {
+    let cfg = DualRateConfig::default();
+    let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+    let (plants, _) = synthetic_plants(
+        &cfg,
+        &SimSpec {
+            n_positions: 5,
+            ..SimSpec::default()
+        },
+    )?;
+    let plants = plants_with_position_weights(&plants, None)?;
+    let target = synthetic_target(&cfg);
+    let weights = Weights::default_for(&cfg);
+    let mut joint = JointOptions::from_config(&cfg);
+    joint.joint_rounds = 2;
+    let hf = SystemHfOptions {
+        pre_window_samples: 96,
+        max_iterations: 160,
+        log_abs_weight: BALANCED_PHASE_LOG_ABS_WEIGHT,
+        log_mag_weight: 0.0,
+        mag_dispersion_weight: 0.0,
+        ..SystemHfOptions::default()
+    };
+    let mut budget = SystemBudgetSearchOptions::new(60.0, 20.0);
+    budget.candidate_system_delays_samples = vec![960];
+    budget.candidate_hf_taps = vec![1024];
+    budget.pre_window_samples = 96;
+    budget.max_outer_rounds = 3;
+    let emphasis = CompromiseEmphasis {
+        reference: 1.0,
+        other_weighted_average: 1.0,
+        worst_other: 1.0,
+    };
+    let max_rounds: usize = std::env::var("ROBUST_ROUNDS")
+        .unwrap_or_else(|_| "3".into())
+        .parse()?;
+    let focus_per_db: f64 = std::env::var("ROBUST_FOCUS")
+        .unwrap_or_else(|_| "0.25".into())
+        .parse()?;
+    let options = RobustSeatReweightOptions {
+        max_rounds,
+        focus_per_db,
+    };
+    let started = std::time::Instant::now();
+    let result = solve_adaptively_reweighted_compromise_hf_fir(
+        &cfg,
+        &xover,
+        &target,
+        &plants,
+        &weights,
+        &joint,
+        &hf,
+        &budget,
+        None,
+        COMPROMISE_FULL_BAND_HZ,
+        &emphasis,
+        &options,
+    )?;
+    let path = std::env::var("OUT_ROBUST").unwrap_or_else(|_| "adaptive-reweight.json".into());
+    let summary = json!({
+        "schema": "khaen.adaptive-seat-reweight.v1",
+        "elapsed_seconds": started.elapsed().as_secs_f64(),
+        "note": "合成五座位研究，非实测、非生产默认、非Dirac或声学合格认证",
+        "result": result,
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
+    for round in &result.rounds {
+        let c = &round.compromise;
+        println!("round={} weights={:?} cost_db={:.9} ref_db={:.9} other_avg_db={:.9} worst_other_db={:.9}@{} candidate={} source={:?}",
+            round.round, round.training_position_weights, c.weighted_cost_db, c.reference_error_db,
+            c.other_weighted_average_error_db, c.worst_other_error_db, c.worst_other_position,
+            round.candidate_index, round.source);
+    }
+    println!(
+        "selected_round={} selected_candidate={} elapsed_s={:.3} out={}",
+        result.selected_round,
+        result.artifact.candidate_index,
+        started.elapsed().as_secs_f64(),
+        path
+    );
+    Ok(())
+}

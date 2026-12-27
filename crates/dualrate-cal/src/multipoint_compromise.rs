@@ -184,6 +184,130 @@ impl CompromiseEmphasis {
     }
 }
 
+/// 逐座位重加权训练的显式控制；只用于研究 API，不是生产默认或 Dirac 认证。
+#[derive(Clone, Debug, Serialize)]
+pub struct RobustSeatReweightOptions {
+    /// 包含基线候选在内的总训练轮数；每轮都用当轮有效权重实际重新求解。
+    pub max_rounds: usize,
+    /// 非参考位相对其他非参考位加权平均偏差的增权斜率（每 dB；0=不重加权）。
+    pub focus_per_db: f64,
+}
+
+impl RobustSeatReweightOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.max_rounds >= 1, "稳健重加权至少需要 1 轮（含基线）");
+        ensure!(
+            self.focus_per_db.is_finite() && self.focus_per_db >= 0.0,
+            "稳健重加权 focus_per_db 必须有限且非负"
+        );
+        Ok(())
+    }
+}
+
+/// 真正按稳健权重重算的一轮；指标始终用固定基线权重/原测量评价，便于跨轮比较。
+#[derive(Clone, Debug, Serialize)]
+pub struct RobustCompromiseRound {
+    pub round: usize,
+    pub training_position_weights: Vec<f64>,
+    pub candidate_index: usize,
+    pub system_delay_samples: usize,
+    pub hf_taps: usize,
+    pub source: CompromiseSolutionSource,
+    pub compromise: MultipointCompromiseReport,
+}
+
+/// 逐轮实际重求解后的完整审计结果；最优轮按固定基线折中代价选择，不把训练权重偷换成评价权重。
+#[derive(Clone, Debug, Serialize)]
+pub struct RobustSeatCompromise {
+    pub options: RobustSeatReweightOptions,
+    pub rounds: Vec<RobustCompromiseRound>,
+    pub selected_round: usize,
+    pub artifact: CompromiseHfFirArtifact,
+}
+
+/// 在不改变参考位权重和非参考位总权重的条件下，把训练注意力从偏差较小的非参考位
+/// 重分配给偏差较大的非参考位（围绕非参考位加权平均作线性倾斜并归一化）。
+/// 这样皇帝位主锚的场内占比不被整体推高或降低，所有非参考位仍保留正权重且不超过锚权重。
+fn reweight_from_position_errors(
+    base_weights: &[f64],
+    reference_position: usize,
+    errors_db: &[f64],
+    focus_per_db: f64,
+) -> Result<(Vec<f64>, bool)> {
+    ensure!(
+        base_weights.len() >= 2 && base_weights.len() == errors_db.len(),
+        "稳健重加权需要至少两个座位且权重/误差数量一致"
+    );
+    ensure!(reference_position < base_weights.len(), "参考位索引越界");
+    ensure!(
+        base_weights.iter().all(|w| w.is_finite() && *w >= 0.0),
+        "基础座位权重必须有限非负"
+    );
+    let reference_weight = base_weights[reference_position];
+    ensure!(reference_weight > 0.0, "参考位基础权重必须 > 0");
+    ensure!(
+        base_weights.iter().all(|w| *w <= reference_weight),
+        "基础非参考位权重不得高于参考位"
+    );
+    ensure!(
+        errors_db.iter().all(|e| e.is_finite() && *e >= 0.0),
+        "逐座位幅度误差必须有限且非负"
+    );
+    ensure!(
+        focus_per_db.is_finite() && focus_per_db >= 0.0,
+        "稳健重加权 focus_per_db 必须有限且非负"
+    );
+    if focus_per_db == 0.0 {
+        return Ok((base_weights.to_vec(), false));
+    }
+    let total_other_weight: f64 = base_weights
+        .iter()
+        .enumerate()
+        .filter(|(p, _)| *p != reference_position)
+        .map(|(_, w)| *w)
+        .sum();
+    ensure!(total_other_weight > 0.0, "至少一个非参考位权重需要 > 0");
+    let mean_other_error = base_weights
+        .iter()
+        .zip(errors_db)
+        .enumerate()
+        .filter(|(p, _)| *p != reference_position)
+        .map(|(_, (w, e))| w * e)
+        .sum::<f64>()
+        / total_other_weight;
+    let mut next = base_weights.to_vec();
+    let mut changed = false;
+    let mut raw = vec![0.0f64; base_weights.len()];
+    let mut raw_sum = 0.0f64;
+    for p in 0..base_weights.len() {
+        if p == reference_position || base_weights[p] == 0.0 {
+            continue;
+        }
+        let delta = errors_db[p] - mean_other_error;
+        let gain = 1.0 + focus_per_db * delta;
+        ensure!(
+            gain.is_finite() && gain > 0.0,
+            "稳健重加权斜率过大使非参考位 {p} 的倾斜因子非正/非有限；请减小 focus_per_db"
+        );
+        raw[p] = base_weights[p] * gain;
+        ensure!(raw[p].is_finite(), "稳健重加权权重溢出");
+        raw_sum += raw[p];
+    }
+    ensure!(raw_sum > 0.0 && raw_sum.is_finite(), "稳健重加权归一化失败");
+    for p in 0..base_weights.len() {
+        if p == reference_position || base_weights[p] == 0.0 {
+            continue;
+        }
+        next[p] = raw[p] * total_other_weight / raw_sum;
+        ensure!(
+            next[p] <= reference_weight + 1e-12,
+            "稳健重加权结果越过参考位权重上限"
+        );
+        changed |= (next[p] - base_weights[p]).abs() > 1e-12;
+    }
+    Ok((next, changed))
+}
+
 /// 一整套折中评价：逐座位事实 + 汇总 + 越低越好的代价。
 #[derive(Clone, Debug, Serialize)]
 pub struct MultipointCompromiseReport {
@@ -505,6 +629,115 @@ pub fn solve_multipoint_compromise_hf_fir(
     )?;
     let artifact = select_compromise_hf_fir(&effective_plants, &search, target, band_hz, emphasis)?;
     Ok((search, artifact))
+}
+
+/// 反复把真实逐座位偏差反馈为下一轮训练权重，并每轮实际重新运行预算搜索。
+///
+/// 与只在已有候选上重排不同：每轮的有效 PlantSet 权重改变，求解器实际重算 LF/HF；
+/// 非参考位训练权重最多增到参考位权重，参考位不降权，原本为 0 的排除项不重新启用。
+/// 每轮产物统一在调用方原始有效权重下评估并按显式折中代价选最佳，不把训练权重当评分权重。
+/// 新接口仍是合成/研究 API，不修改生产默认、旧质量门或宣称 Dirac/实测合格。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptively_reweighted_compromise_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    robust: &RobustSeatReweightOptions,
+) -> Result<RobustSeatCompromise> {
+    robust.validate()?;
+    emphasis.validate()?;
+    let evaluation_plants = plants_with_position_weights(plants, position_weights)?;
+    ensure!(
+        evaluation_plants.n_positions() >= 2,
+        "稳健多点重加权至少需要两个座位"
+    );
+    let base_weights: Vec<f64> = evaluation_plants
+        .positions
+        .iter()
+        .map(|p| p.weight)
+        .collect();
+    ensure!(
+        base_weights.first().is_some_and(|r| *r > 0.0),
+        "稳健多点重加权的参考位权重要求 > 0"
+    );
+    let mut training_weights = base_weights.clone();
+    let mut artifacts: Vec<CompromiseHfFirArtifact> = Vec::new();
+    let mut rounds: Vec<RobustCompromiseRound> = Vec::new();
+    for round in 0..robust.max_rounds {
+        let training_plants = plants_with_position_weights(plants, Some(&training_weights))?;
+        let search = search_system_budget(
+            &training_plants,
+            cfg,
+            xover,
+            target,
+            weights,
+            joint,
+            hf,
+            budget,
+        )?;
+        let Some(artifact) =
+            select_compromise_hf_fir(&evaluation_plants, &search, target, band_hz, emphasis)?
+        else {
+            bail!("稳健多点第 {round} 轮没有任何具有限折中代价的真实候选，拒绝返回半成品");
+        };
+        let reference_position = artifact.compromise.reference_position;
+        let mut errors_db = vec![f64::NAN; evaluation_plants.n_positions()];
+        for position in &artifact.compromise.positions {
+            if let Some(slot) = errors_db.get_mut(position.position_index) {
+                *slot = position.magnitude_mean_abs_dev_db;
+            }
+        }
+        let (next_weights, changed_from_base) = reweight_from_position_errors(
+            &base_weights,
+            reference_position,
+            &errors_db,
+            robust.focus_per_db,
+        )?;
+        let training_changed = next_weights
+            .iter()
+            .zip(&training_weights)
+            .any(|(a, b)| (a - b).abs() > 1e-12);
+        rounds.push(RobustCompromiseRound {
+            round,
+            training_position_weights: training_weights.clone(),
+            candidate_index: artifact.candidate_index,
+            system_delay_samples: artifact.system_delay_samples,
+            hf_taps: artifact.hf_taps,
+            source: artifact.source,
+            compromise: artifact.compromise.clone(),
+        });
+        artifacts.push(artifact);
+        if !changed_from_base || !training_changed {
+            break;
+        }
+        training_weights = next_weights;
+    }
+    let selected_round = artifacts
+        .iter()
+        .enumerate()
+        .min_by(|(ia, a), (ib, b)| {
+            a.compromise
+                .weighted_cost_db
+                .total_cmp(&b.compromise.weighted_cost_db)
+                .then_with(|| ia.cmp(ib))
+        })
+        .map(|(i, _)| i)
+        .ok_or_else(|| anyhow::anyhow!("稳健多点重加权没有产生任何完整结果"))?;
+    let artifact = artifacts[selected_round].clone();
+    Ok(RobustSeatCompromise {
+        options: robust.clone(),
+        rounds,
+        selected_round,
+        artifact,
+    })
 }
 
 /// 一次调用完成真实加权折中搜索并只返回经**全部座位**合成声学预响应安全筛选的产物。
@@ -1063,5 +1296,78 @@ mod pareto_acoustic_regression_tests {
             best: None,
         };
         assert_eq!(sweep.pareto_efficient_iterations(), vec![40, 120, 160]);
+    }
+}
+
+#[cfg(test)]
+mod robust_reweight_tests {
+    use super::*;
+
+    #[test]
+    fn reweight_redistributes_other_weight_toward_worst_seat_without_moving_anchor() {
+        let base = [1.0, 0.7, 0.6, 0.5, 0.0];
+        let errors = [0.1, 1.1, 0.05, 2.1, 5.0];
+        let (next, changed) = reweight_from_position_errors(&base, 0, &errors, 0.5).unwrap();
+        assert!(changed);
+        assert_eq!(next[0], 1.0);
+        let other_sum: f64 = next[1..4].iter().sum();
+        assert!((other_sum - 1.8).abs() < 1e-12, "非参考位总权重保持不变");
+        assert!(next[1] > base[1], "略差座位增权");
+        assert!(next[2] < base[2], "最好座位让出权重");
+        assert!(next[3] > base[3], "最差座位增权最多");
+        assert!((next[3] - 0.768056).abs() < 1e-4, "线性倾斜后归一化结果");
+        assert_eq!(next[4], 0.0, "原本排除的座位不得因误差被重新纳入");
+        assert!(next.iter().all(|w| *w <= next[0]));
+    }
+
+    #[test]
+    fn reweight_zero_focus_or_equal_error_is_exact_noop() {
+        let base = [1.0, 0.7, 0.6];
+        let (a, changed_a) =
+            reweight_from_position_errors(&base, 0, &[0.2, 1.0, 4.0], 0.0).unwrap();
+        assert_eq!(a, base);
+        assert!(!changed_a);
+        let (b, changed_b) =
+            reweight_from_position_errors(&base, 0, &[0.2, 0.2, 0.2], 2.0).unwrap();
+        for (got, want) in b.iter().zip(base) {
+            assert!((got - want).abs() < 1e-12);
+        }
+        assert!(!changed_b);
+    }
+
+    #[test]
+    fn reweight_rejects_nonfinite_errors_and_invalid_options() {
+        let base = [1.0, 0.7];
+        assert!(reweight_from_position_errors(&base, 0, &[0.2, f64::NAN], 1.0).is_err());
+        assert!(reweight_from_position_errors(&base, 0, &[0.2, -1.0], 1.0).is_err());
+        assert!(reweight_from_position_errors(&base, 0, &[0.2, 1.0], f64::INFINITY).is_err());
+        assert!(
+            reweight_from_position_errors(&[1.0, 0.7, 0.6], 0, &[0.2, 5.0, 0.1], 5.0).is_err(),
+            "倾斜使较好非参考位因子非正应 fail-closed"
+        );
+        assert!(reweight_from_position_errors(&[0.0, 0.0], 0, &[0.1, 0.2], 1.0).is_err());
+        assert!(reweight_from_position_errors(&[1.0, 0.7], 2, &[0.1, 0.2], 1.0).is_err());
+        for bad in [
+            RobustSeatReweightOptions {
+                max_rounds: 0,
+                focus_per_db: 1.0,
+            },
+            RobustSeatReweightOptions {
+                max_rounds: 2,
+                focus_per_db: -0.1,
+            },
+            RobustSeatReweightOptions {
+                max_rounds: 2,
+                focus_per_db: f64::NAN,
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+        assert!(RobustSeatReweightOptions {
+            max_rounds: 1,
+            focus_per_db: 0.0
+        }
+        .validate()
+        .is_ok());
     }
 }
