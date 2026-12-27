@@ -504,6 +504,54 @@ pub fn solve_multipoint_compromise_hf_fir(
     Ok((search, artifact))
 }
 
+/// 一次调用完成真实加权折中搜索并只返回经**全部座位**合成声学预响应安全筛选的产物。
+///
+/// 与先搜索再手工筛选等价，但调用者无法忘记安全检查；使用同一有效座位权重、搜索记录和
+/// 合成plant。内部参考线来自 `acoustic_options`，仅合成研究约束，不是真实房间/Dirac/生产认证。
+/// 若所有真实候选都未通过声学参考线返回 `Ok((search, None))`，不返回危险半成品。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_acoustic_safe_compromise_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    log_abs_weight: Option<f64>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
+) -> Result<(SystemBudgetSearchOutcome, Option<AcousticSafeCompromise>)> {
+    let effective_plants = plants_with_position_weights(plants, position_weights)?;
+    let (search, _) = solve_multipoint_compromise_hf_fir(
+        cfg,
+        xover,
+        target,
+        &effective_plants,
+        weights,
+        joint,
+        hf,
+        budget,
+        None,
+        log_abs_weight,
+        band_hz,
+        emphasis,
+    )?;
+    let safe = select_acoustic_safe_compromise_hf_fir(
+        &effective_plants,
+        xover,
+        &search,
+        target,
+        acoustic_options,
+        band_hz,
+        emphasis,
+    )?;
+    Ok((search, safe))
+}
+
 /// 带合成声学逐座预响应安全筛选的折中产物。
 #[derive(Clone, Debug, Serialize)]
 pub struct AcousticSafeCompromise {
