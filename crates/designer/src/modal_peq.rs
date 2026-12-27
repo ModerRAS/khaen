@@ -8,12 +8,12 @@
 //! - specs/peq-optimizer/requirements.md 需求 5/6/8：模态检测（突出度、−3 dB 带宽反算 Q、
 //!   `q_unresolved`、只切、合并、≤10 段）。
 //!
-//! 本文件是 T41 的 leaf 实现，**不是** RT-MODULE：设计器为离线 f64 工具，允许分配/Vec/日志。
-//! 私有测试在 `crates/designer/tests/T41/modal_peq_cases.rs`，通过下面的 `include!` 在
-//! `#[cfg(test)]` 下编译执行（见 tests/T41/README.md；不改 integrator 独占的 public_registration.rs）。
+//! 本文件是 modal_peq 的 leaf 实现，**不是** RT-MODULE：设计器为离线 f64 工具，允许分配/Vec/日志。
+//! 私有测试在 `crates/designer/tests/modal_peq_cases.rs`，通过下面的 `include!` 在
+//! `#[cfg(test)]` 下编译执行（见 tests/modal_peq_cases/README.md；不改 integrator 独占的 public_registration.rs）。
 //!
-//! 状态：T41 leaf 实现 + 真实 `cargo test -p khaen-designer modal_peq` 执行（见 evidence/T41/）。
-//! 未做：板端/ALSA/RT 实测、真实房间数据、与 T64 daemon 的集成（NOT_RUN）。
+//! 状态：leaf 实现 + 真实 `cargo test -p khaen-designer modal_peq` 执行（见模块证据记录）。
+//! 未做：板端/ALSA/RT 实测、真实房间数据、与 daemon 的集成（NOT_RUN）。
 
 use std::fmt;
 
@@ -72,7 +72,7 @@ pub const DETECT_MERGE_OCT: f64 = 1.0 / 6.0;
 pub const DETECT_MIN_Q: f64 = 0.1;
 
 // ---------------------------------------------------------------------------
-// 错误码（spec §5 明确码 + T41 实现层补充码；补充码在 evidence/T41/MANIFEST.md 登记）
+// 错误码（spec §5 明确码 + 实现层补充码；补充码在模块证据清单登记）
 // ---------------------------------------------------------------------------
 
 /// 未知 `type`（spec §5.2：整份拒绝，不降级）。
@@ -298,7 +298,7 @@ pub fn local_grid_step_hz(curve: &[CurvePoint], freq_hz: f64) -> Result<f64, Peq
 }
 
 // ---------------------------------------------------------------------------
-// RBJ alpha（spec §5.3 规范公式；公开供 T64/T55 复用）
+// RBJ alpha（spec §5.3 规范公式；公开供后续集成与报告复用）
 // ---------------------------------------------------------------------------
 
 /// Peaking：`alpha = sin(w0)/(2Q)`。
@@ -981,7 +981,7 @@ pub struct PeqLimits {
 }
 
 impl PeqLimits {
-    /// 生产端（T41/T64）：模态 peaking ≤10、每 shelf 类型 ≤1、总 ≤32、模态只切、boost 受限。
+    /// 生产端：模态 peaking ≤10、每 shelf 类型 ≤1、总 ≤32、模态只切、boost 受限。
     pub fn producer(_mode: DesignMode, allow_boost: bool, modal_band_hz: [f64; 2]) -> Self {
         Self {
             max_modal_peakings: MAX_MODAL_PEAKINGS,
@@ -993,7 +993,7 @@ impl PeqLimits {
         }
     }
 
-    /// 消费端（T13/T23）：不假设 shelf 段数，接受已知 type 任意段，总数 ≤32。
+    /// 消费端：不假设 shelf 段数，接受已知 type 任意段，总数 ≤32。
     pub fn consumer() -> Self {
         Self {
             max_modal_peakings: MAX_BIQUADS_PER_CHANNEL,
@@ -2083,7 +2083,7 @@ pub fn design_from_curve(
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T41 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/modal_peq_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

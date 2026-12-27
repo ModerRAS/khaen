@@ -1,13 +1,13 @@
-//! T403 离线设计核：实测 IR + 幅度目标 → 因果混合相位校正 FIR。
+//! 混合相位离线设计核：实测 IR + 幅度目标 → 因果混合相位校正 FIR。
 //!
 //! 背景：T403（每输出声道混合相位 FIR 校准）需要把「测量 IR → 复频响 → 与目标配平 → 因果 FIR
 //! （含质量门/预测残差）」做成可复用设计核，而不是一次性 CLI。本模块从 `examples/mixed_phase_design.rs`
 //! 收敛出的库 API；当前实现复用 `crate::corrected`——corrected 已于 2026-12-16 解除废弃，作为
 //! 混合相位 FIR 设计核在用（见 `docs/OBSOLETE.md` §8）；`design_mixed_phase` 是它当前唯一已编译的直接
-//! 调用方。T403b 的 plan v4 `post_fir`（matrix 后每 lane FIR）是**实验能力**：2026-12-16 D-60
+//! 调用方。实验的 plan v4 `post_fir`（matrix 后每 lane FIR）是**实验能力**：2026-12-16 D-60
 //! 按用户原话纠正为生产走**分频支路 FIR**（LF `W_LF` 放 `matrix.bands`、HF `W_HF` 放 HF lane，
 //! ABI v3、`post_fir=None`）；`post_fir` 不再扩展、不作为默认。dualrate-cal 的 HF 支路混合相位
-//! FIR 目前仍由自身 `hf_cal` 承担（T403 设计核尚未接入）；本模块不做任何设备 I/O。
+//! FIR 目前仍由自身 `hf_cal` 承担（本设计核尚未接入）；本模块不做任何设备 I/O。
 //!
 //! 语义（与 `HANDOFF/20261216-khaen-t403a-design-kernel/REPORT.md` 一致）：
 //! - `H_m`：测量 IR 去对齐峰延迟 + `smooth_oct`（默认 1/3）oct 复数平滑后的复频响；幅度目标 `T`
@@ -38,7 +38,7 @@ use crate::corrected::{design, min_phase_from_magnitude_table, CorrectedSpec};
 use crate::report::fft_in_place;
 use crate::targets::{import_json_bytes, ImportOptions, BOOST_HARD_LIMIT_DB, REFERENCE_FREQ_HZ};
 
-/// T403 原型固定 48 kHz。
+/// 混合相位原型固定 48 kHz。
 pub const FS_48K: f64 = 48_000.0;
 /// 目标/频响 log 网格点数（20 Hz–20 kHz，约 48 点/oct）。
 pub const GRID_POINTS: usize = 480;
@@ -95,7 +95,7 @@ impl TargetPoint {
     }
 }
 
-/// T403 设计参数。
+/// 混合相位设计参数。
 #[derive(Clone, Debug, PartialEq)]
 pub struct MixedPhaseSpec {
     /// 采样率（目前只支持 48000）。
@@ -239,14 +239,14 @@ impl MixedPhaseSpec {
     }
 }
 
-/// T403 设计错误（带阶段与错误码，可直接映射到离线工具 JSON）。
+/// 混合相位设计错误（带阶段与错误码，可直接映射到离线工具 JSON）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum MixedPhaseError {
     /// 参数非法。
     InvalidSpec(String),
     /// 目标点非法（过少/非递增/非有限）。
     InvalidTarget(String),
-    /// 目标 JSON 导入失败（T11 错误码）。
+    /// 目标 JSON 导入失败（目标导入错误码）。
     TargetImport { code: String, message: String },
     /// 设计失败（corrected 错误码，如 `E_FIR_NONCAUSAL`）。
     Design { code: String, message: String },
@@ -351,7 +351,7 @@ pub struct Ringing {
     pub post_energy_db: Option<f64>,
 }
 
-/// T403 设计结果（含 FIR 系数、质量门、预测残差与 budget 统计）。
+/// 混合相位设计结果（含 FIR 系数、质量门、预测残差与 budget 统计）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct MixedPhaseDesign {
     /// 实际使用的参数。
@@ -580,7 +580,7 @@ fn sort_and_validate_target(target: &[TargetPoint]) -> Result<Vec<TargetPoint>, 
             .partial_cmp(&b.freq_hz)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    // 重复频率按 T11 的 drop_duplicates? 这里直接拒绝，避免静默改变语义。
+    // 重复频率是否按目标导入的去重规则？这里直接拒绝，避免静默改变语义。
     for w in pts.windows(2) {
         if (w[1].freq_hz - w[0].freq_hz).abs() <= f64::EPSILON * w[0].freq_hz.max(1.0) {
             return Err(MixedPhaseError::InvalidTarget(format!(
@@ -809,7 +809,7 @@ pub fn build_target_json(
     Ok(build_internal(ir, peak, target, spec)?.target_json)
 }
 
-/// T403 设计入口：测量 IR + 幅度目标 → 因果混合相位 FIR + 质量门 + 预测残差。
+/// 混合相位设计入口：测量 IR + 幅度目标 → 因果混合相位 FIR + 质量门 + 预测残差。
 ///
 /// `peak` 是对齐峰样本位置（`find_peak` 可给）；目标点可未排序（内部按频率排序）。
 pub fn design_mixed_phase(
