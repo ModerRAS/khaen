@@ -690,7 +690,8 @@ impl AcousticIterationSweep {
 /// 在多个**求解器迭代上限**上实际重算滤波组，逐组做逐座合成声学时域核验，再按同一显式折中代价选最优。
 ///
 /// 迭代上限不是延迟档，也不保证越少越安全；调用方必须给出至少一个正整数且不能重复。
-/// 每组的求解错误正常返回；被声学参考线拒绝的组如实记录为未通过。所有组失败时返回Ok且best为None。
+/// 每组的求解错误正常返回；被声学参考线拒绝的组如实记录为未通过。调用方可另给 `minimum_energy_margin_db`
+/// 要求距内部参考线的额外余量（非负显式策略，不写死）；达标者中仍按折中代价最低选，未达标安全组仍列入trial。所有组不达标best为None。
 /// 仅研究/后续约束探索，不修改生产默认，也不认证真实房间或Dirac。
 #[allow(clippy::too_many_arguments)]
 pub fn solve_acoustic_safe_iteration_frontier(
@@ -708,8 +709,15 @@ pub fn solve_acoustic_safe_iteration_frontier(
     emphasis: &CompromiseEmphasis,
     acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
     iteration_limits: &[usize],
+    minimum_energy_margin_db: Option<f64>,
 ) -> Result<AcousticIterationSweep> {
     ensure!(!iteration_limits.is_empty(), "迭代上限列表不能为空");
+    if let Some(margin) = minimum_energy_margin_db {
+        ensure!(
+            margin.is_finite() && margin >= 0.0,
+            "额外声学能量余量必须有限且非负"
+        );
+    }
     let mut seen = std::collections::BTreeSet::new();
     for &limit in iteration_limits {
         ensure!(limit > 0, "迭代上限必须 > 0");
@@ -748,6 +756,13 @@ pub fn solve_acoustic_safe_iteration_frontier(
                     .iter()
                     .map(|x| x.max_pre_peak_db)
                     .fold(f64::NEG_INFINITY, f64::max);
+                let actual_margin = safe
+                    .acoustic_by_position
+                    .iter()
+                    .map(|x| x.limit_pre_energy_db - x.max_pre_energy_db)
+                    .fold(f64::INFINITY, f64::min);
+                let eligible =
+                    minimum_energy_margin_db.is_none_or(|wanted| actual_margin >= wanted);
                 trials.push(AcousticIterationTrial {
                     max_iterations: limit,
                     passed_all_positions: true,
@@ -758,9 +773,10 @@ pub fn solve_acoustic_safe_iteration_frontier(
                     worst_pre_energy_db: Some(worst_energy),
                     worst_pre_peak_db: Some(worst_peak),
                 });
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_cost, _, _)| cost < *best_cost)
+                if eligible
+                    && best
+                        .as_ref()
+                        .is_none_or(|(best_cost, _, _)| cost < *best_cost)
                 {
                     best = Some((cost, limit, safe));
                 }

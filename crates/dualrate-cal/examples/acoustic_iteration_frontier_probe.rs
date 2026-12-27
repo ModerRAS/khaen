@@ -51,6 +51,10 @@ fn main() -> Result<()> {
         .split(',')
         .map(|x| x.trim().parse::<usize>())
         .collect::<std::result::Result<_, _>>()?;
+    let minimum_margin: Option<f64> = std::env::var("MIN_MARGIN_DB")
+        .ok()
+        .map(|x| x.parse())
+        .transpose()?;
     let started = std::time::Instant::now();
     let sweep = solve_acoustic_safe_iteration_frontier(
         &cfg,
@@ -67,13 +71,14 @@ fn main() -> Result<()> {
         &emphasis,
         &acoustic,
         &limits,
+        minimum_margin,
     )?;
     let pareto_iterations = sweep.pareto_efficient_iterations();
     let path = std::env::var("OUT_SWEEP").unwrap_or_else(|_| "iteration-frontier.json".into());
     let summary = json!({
         "schema": "khaen.acoustic-iteration-frontier.v1",
         "limits": limits, "elapsed_seconds": started.elapsed().as_secs_f64(),
-        "safe_trials": sweep.safe_trials, "best_iterations": sweep.best_iterations, "pareto_iterations": pareto_iterations,
+        "safe_trials": sweep.safe_trials, "best_iterations": sweep.best_iterations, "minimum_energy_margin_db": minimum_margin, "pareto_iterations": pareto_iterations,
         "trials": sweep.trials, "sweep": sweep,
     });
     fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
