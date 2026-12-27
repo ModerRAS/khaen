@@ -15,13 +15,13 @@
 //!   （2026-12-16 `0073de9` 重做后仍如此）。
 //!
 //! 废弃与解除：本模块曾于 0.2.12 标为废弃（当时 crate 外 0 命中、无生产调用方）；用户 2026-12-16
-//! 裁定「只是看着没人用就这么标了」，要求恢复为在用模块；现不再标 `#[deprecated]`，作为 T403 的
+//! 裁定「只是看着没人用就这么标了」，要求恢复为在用模块；现不再标 `#[deprecated]`，作为混合相位设计核的
 //! 生产设计核（dualrate-cal 未接入，仍用自身 `hf_cal`）。解除废弃的裁定与验证记录见仓库文档废弃实现总表 §8（2026-12-16）。
 //!
 //! 以下为原 spec/fir-toolbox 的设计、算法与裁决说明（保留原样，不删理由）。
-//! [NONRT] corrected / lowdelay 显式幅相族 FIR 设计（WBS T37）—— T37 写域。
+//! [NONRT] corrected / lowdelay 显式幅相族 FIR 设计——本模块负责域。
 //!
-//! 本模块只实现 corrected/lowdelay 家族（spec fir-toolbox v1.2-draft §3.6）：目标来自 T11
+//! 本模块只实现 corrected/lowdelay 家族（spec fir-toolbox v1.2-draft §3.6）：目标来自独立目标导入层
 //! 目标导入（§6，**必须带显式相位**：phase_ref=absolute 或 delay_removed），用频域加权最小二乘
 //! 在**因果冲激响应**上逼近**复目标**（幅度+相位一起拟合），并独立复算复误差判据。
 //!
@@ -31,7 +31,7 @@
 //!   E_FIR_EQUIV_CLAIM。模块内 min_phase_from_magnitude_table 只是**诊断/oracle**（用于测试
 //!   证明最小相位替代会违反相位门），不是设计家族输出，也不得被当成本家族结果。
 //! - 不生成 WAV / khaen-fir/v1 manifest / 20-20k Endpoint 报告文件（T55）；不导入目标文件（T11）；
-//!   不做 P/G 融合（T12）；不做运行期/板端/RT 路径；不判定 15/25/40 ms 整链预算（T56/T26）。
+//!   不做 P/G 融合；不做运行期/板端/RT 路径；不判定整链预算（由独立集成层负责）。
 //! - 不做 target_sha256 加权（spec §3.6 的 weights: target_sha256 语义在 v1.2-draft 未定义，
 //!   显式 E_FIR_FAMILY 拒收，不静默猜一个）。
 //!
@@ -39,9 +39,9 @@
 //! - spec/fir-toolbox.md v1.2-draft §3.6（参数/参考构造/判据 1–8）、§1.2（响应测量程序）、
 //!   §1.3（支撑/延迟）、§1.4（振铃）、§1.5（参考归一化）、§1.6（精度/确定性）、
 //!   §2.2/§2.5（manifest 字段与 E_FIR_* 码）、§6（目标导入/相位语义/消费映射）、§7.2（准入边界）。
-//! - evidence/T04/RULING-fs2-2026-11-17.md（带相位目标点禁止 fs/2，由 T11 拒收）。
+//! - 2026-11-17 fs/2 设计规则：带相位目标点禁止 fs/2，由目标导入校验拒收。
 //!
-//! 设计算法（可复现，作者裁决记录见 evidence/T37/MANIFEST.md）：
+//! 设计算法（可复现，设计记录见对应模块历史清单）：
 //! 1. 取对称 FFT 频点集合 S（正/负频成对，权重 1 于 [band_lo, band_hi]），复目标
 //!    T(f)=10^(mag_db/20)·exp(j·φ_tot(f))；φ_tot 语义严格按 §6.6：absolute 用给定总相位；
 //!    delay_removed 用 φ_ex − 360·f·D/fs（D 必须=target_delay_samples）。
@@ -56,7 +56,7 @@
 //!    N>=max(8192,8·L)）用直接 DTFT 复算 |H|/相位/解析 GD，逐条判 §3.6 判据并输出
 //!    E_FIR_* 诚实报告（不达标 = accepted=false，design_strict 给 E_FIR_BUDGET/INFEASIBLE）。
 //!
-//! 裁决/假设（写入 evidence/T37/MANIFEST.md §6，非规范变更）：
+//! 裁决/假设（模块假设记录，非规范变更）：
 //! - A1：rms_error_db 解释为归一化 RMS 复误差 20log10( sqrt(mean|H−T|² / mean|T|²) )，
 //!   下限 −240 dB；比宣称值小即通过。
 //! - A2：weights: uniform 可算；target_sha256 未定义 → 拒收。
@@ -78,7 +78,7 @@ use crate::targets::{
 pub const FAMILY_CORRECTED: &str = "corrected";
 /// 家族 id（§1.7/§2.2；lowdelay 是本模块的同一显式幅相设计族的低延迟模式）。
 pub const FAMILY_LOWDELAY: &str = "lowdelay";
-/// 系数产物 schema（§2.2；本模块只做设计/验证，WAV/manifest 由 T55 落盘）。
+/// 系数产物 schema（§2.2；本模块只做设计/验证，WAV/manifest 由导出层落盘）。
 pub const FIR_SCHEMA: &str = "khaen-fir/v1";
 /// 规范 §3.6/§2.2：最小 taps。
 pub const MIN_TAPS: usize = 8;
@@ -147,7 +147,7 @@ pub const NOT_EQUIVALENT_EXPLICIT_COMPLEX: &str =
 /// 规范 §6.8：flat 内置目标的幅度（diagnostic/tests 用）。
 pub const FLAT_TARGET_DB: f64 = 0.0;
 
-/// E_FIR_* 失败码字符串（规范 §2.5；含 T11 透传的 E_TGT_* 码）。
+/// E_FIR_* 失败码字符串（规范 §2.5；含目标导入层透传的 E_TGT_* 码）。
 pub const E_FIR_SCHEMA: &str = "E_FIR_SCHEMA";
 /// 频带/参数非法。
 pub const E_FIR_BAND: &str = "E_FIR_BAND";
@@ -168,7 +168,7 @@ pub const E_FIR_EQUIV_CLAIM: &str = "E_FIR_EQUIV_CLAIM";
 /// 家族自洽/互斥检查失败。
 pub const E_FIR_FAMILY: &str = "E_FIR_FAMILY";
 
-/// corrected/lowdelay 的 E_FIR_*/E_TGT_* 错误（T11 错误原样透传码，不降级）。
+/// corrected/lowdelay 的 E_FIR_*/E_TGT_* 错误（目标导入错误原样透传码，不降级）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorrectedError {
     /// 失败码（规范 §2.5 / §6.9 字面值）。
@@ -207,7 +207,7 @@ impl std::error::Error for CorrectedError {}
 
 impl From<TargetError> for CorrectedError {
     fn from(error: TargetError) -> Self {
-        // T11 的 E_TGT_* 码原样透传（§3.6 判据 1：目标无效不设计）。
+        // 目标导入的 E_TGT_* 码原样透传（§3.6 判据 1：目标无效不设计）。
         let code = error.code_str();
         let detail = match error.field {
             Some(field) => format!("{field}: {}", error.detail),
@@ -242,7 +242,7 @@ impl CorrectedMode {
         }
     }
 
-    /// 对应的 T11 目标消费族（§6.10：两族都必须 phase）。
+    /// 对应的目标消费族（§6.10：两族都必须 phase）。
     pub fn target_family(self) -> TargetFamily {
         match self {
             CorrectedMode::Corrected => TargetFamily::Corrected,
@@ -425,7 +425,7 @@ impl CorrectedSpec {
         self.mode.id()
     }
 
-    /// 对应 T11 目标消费族。
+    /// 对应目标消费族。
     pub fn target_family(&self) -> TargetFamily {
         self.mode.target_family()
     }
@@ -931,7 +931,7 @@ pub struct TargetAudit {
 }
 
 /// 目标校验：族相位接受性（§6.10）、D 一致性（§3.6 判据 1）、目标预算（§6.9 码 28）、
-/// magnitude-only 降级（§3.6 判据 6）。T11 的 E_TGT_* 码原样透传。
+/// magnitude-only 降级（§3.6 判据 6）。目标导入的 E_TGT_* 码原样透传。
 pub fn validate_target(
     v: &ValidatedCorrectedSpec,
     target: &TargetCurve,
@@ -979,7 +979,7 @@ pub fn validate_target(
     let phase_ref = target.meta().phase_ref;
     let target_delay_samples = target.meta().target_delay_samples;
     if phase_ref == PhaseRef::DelayRemoved {
-        // §3.6 判据 1：delay_removed 时 target_delay_samples 必须等于 D（T11 helper 容差 0.01 sample）。
+        // §3.6 判据 1：delay_removed 时 target_delay_samples 必须等于 D（目标导入校验容差 0.01 sample）。
         target.check_delay_consistency(v.spec.delay_samples as f64)?;
     }
     let delay_budget = if v.spec.mode == CorrectedMode::LowDelay {
@@ -997,7 +997,7 @@ pub fn validate_target(
     let report = target.report();
     if report.min_freq_hz > v.band_hz[0] || report.max_freq_hz < v.band_hz[1] {
         warnings.push(format!(
-            "声明频带 [{}, {}] Hz 超出目标网格 [{}, {}] Hz：带外按 edge_policy 取值，覆盖来源见 T11 导入报告（§6.7）",
+            "声明频带 [{}, {}] Hz 超出目标网格 [{}, {}] Hz：带外按 edge_policy 取值，覆盖来源见目标导入报告（§6.7）",
             v.band_hz[0], v.band_hz[1], report.min_freq_hz, report.max_freq_hz
         ));
     }
@@ -1047,7 +1047,7 @@ pub fn resolve_applied_delay(
 /// delay_removed 用 φ_ex − 360·f·D/fs；magnitude-only 显式线性相位 −360·f·D/fs）。
 #[derive(Clone, Copy, Debug)]
 pub struct TargetTrace<'a> {
-    /// T11 目标曲线（只读）。
+    /// 目标导入层曲线（只读）。
     pub target: &'a TargetCurve,
     /// 运行采样率（Hz）。
     pub fs: f64,
@@ -1654,7 +1654,7 @@ impl CorrectedChecks {
     }
 }
 
-/// 独立响应验证报告（T55 报告器的输入；不含 WAV/manifest 文件）。
+/// 独立响应验证报告（报告器的输入；不含 WAV/manifest 文件）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CorrectedVerification {
     /// 采样率。
@@ -1835,7 +1835,7 @@ impl CorrectedDesign {
                 .unwrap_or(false)
     }
 
-    /// f32 导出（WAV/运行器用；量化误差复算归 T55/T22）。
+    /// f32 导出（WAV/运行器用；量化误差复算由报告/验证层负责）。
     pub fn coeffs_f32(&self) -> Vec<f32> {
         self.coeffs.iter().map(|&h| h as f32).collect()
     }
@@ -2947,7 +2947,7 @@ fn build_delay_scan(
 ///
 /// 输入：
 /// - `spec`：用 [`CorrectedSpec::corrected`] 构造（也可用 `lowdelay`）；默认质量门 1 dB / 5° /
-///   0.5 dB、`ridge=1e-6`、uniform 权重——这是 T403 使用的生产入口（dualrate-cal 当前未接入，仍用自身 `hf_cal`）。
+///   0.5 dB、`ridge=1e-6`、uniform 权重——这是混合相位设计核使用的入口（dualrate-cal 当前未接入，仍用自身 `hf_cal`）。
 /// - `target`：[`TargetCurve`]（由 `crate::targets` 从 `khaen-target-draft/v1` 导入）。**必须带
 ///   显式相位**：`phase_ref=absolute`（`phase_deg` 是期望总相位）或 `phase_ref=delay_removed`
 ///   （`phase_deg` 是去粗延迟相位，`target_delay_samples` 必须等于 `spec.delay_samples`）；
@@ -2971,7 +2971,7 @@ fn build_delay_scan(
 /// # 示例：显式复目标（幅度 + 相位）→ 因果混合相位 FIR
 ///
 /// 构造 480 点、20 Hz–20 kHz 的目标：平坦幅度 + 总相位 `−360·f·D/fs`（纯延迟 `D=64`，
-/// `phase_ref=absolute`），经 T11 导入后做 128-tap 设计；验证 `accepted()`/`passed()` 并独立复算：
+/// `phase_ref=absolute`），经目标导入后做 128-tap 设计；验证 `accepted()`/`passed()` 并独立复算：
 ///
 /// ```rust
 /// use khaen_designer::corrected::{design, design_strict, verify, CorrectedSpec};
@@ -3167,8 +3167,8 @@ pub fn design_strict_with(
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T37/corrected_cases.rs 通过 include! 编进 lib 单测；
-// 不依赖 integrator 独占的 public_registration.rs，见 tests/T37/README.md）
+// 私有测试（tests/corrected_cases/corrected_cases.rs 通过 include! 编进 lib 单测；
+// 不依赖 integrator 独占的 public_registration.rs，见 tests/corrected_cases/README.md）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
