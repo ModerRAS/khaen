@@ -68,11 +68,12 @@ fn main() -> Result<()> {
         &acoustic,
         &limits,
     )?;
+    let pareto_iterations = sweep.pareto_efficient_iterations();
     let path = std::env::var("OUT_SWEEP").unwrap_or_else(|_| "iteration-frontier.json".into());
     let summary = json!({
         "schema": "khaen.acoustic-iteration-frontier.v1",
         "limits": limits, "elapsed_seconds": started.elapsed().as_secs_f64(),
-        "safe_trials": sweep.safe_trials, "best_iterations": sweep.best_iterations,
+        "safe_trials": sweep.safe_trials, "best_iterations": sweep.best_iterations, "pareto_iterations": pareto_iterations,
         "trials": sweep.trials, "sweep": sweep,
     });
     fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
