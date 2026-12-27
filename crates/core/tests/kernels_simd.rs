@@ -12,7 +12,7 @@
 //! (c) direct SIMD 错误码：与标量入口同一批非法调用返回同一固定错误码，且失败前不写输出。
 //! (d) partitioned SIMD vs 标量参考：block {8,64,128}、taps {L_F 小/~1024/4103 extended}、
 //!     多块流式 + 终止性 DRAIN（V < B 与 V=0）；f32 相对 L2 <= 1e-5、单样本绝对 <= 1e-4
-//!     （T08 口径；实测 rel_l2 <= 4e-7）。
+//!     （SIMD验收口径；实测 rel_l2 <= 4e-7）。
 //! (e) partitioned SIMD vs 直接卷积（f32/f64 oracle）：验证绝对正确性而不只是两路径互相一致。
 //! (f) RT 零分配：两条 SIMD 入口的 process 窗口内 0 次堆分配（计数全局分配器 + 串行测量窗口）。
 //!
@@ -45,7 +45,7 @@ const NO: u16 = DIRECT_NO_SOURCE;
 /// direct SIMD vs 标量参考的容差（实测 max_abs <= 2e-7、rel_l2 <= 1.1e-7；留 5~10x 余量）。
 const DIRECT_TOL_SAMPLE: f32 = 1.0e-6;
 const DIRECT_TOL_L2: f64 = 1.0e-6;
-/// partitioned SIMD vs 标量参考的容差（T08 口径的 f32 门；实测 rel_l2 <= 4e-7）。
+/// partitioned SIMD vs 标量参考的容差（SIMD验收口径的 f32 门；实测 rel_l2 <= 4e-7）。
 const PART_TOL_SAMPLE: f32 = 1.0e-4;
 const PART_TOL_L2: f64 = 1.0e-5;
 

@@ -1,4 +1,4 @@
-//! 卷积内核验收测试（T10b 迁移）：逐位一致 / 误差有界 / partial / reset / 零分配 / golden。
+//! 卷积内核验收测试（卷积内核迁移）：逐位一致 / 误差有界 / partial / reset / 零分配 / golden。
 //!
 //! 测试项与验收条目对应：
 //! (a) direct 与朴素参考实现逐样本 bit-exact（f32/f64 两个精度；固定累加顺序，见 `naive_reference` 注释）。

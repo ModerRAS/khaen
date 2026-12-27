@@ -1,4 +1,4 @@
-//! T22 有理数多相重采样内核测试（`crates/core/tests/resample.rs`）。
+//! 有理数多相重采样内核测试（`crates/core/tests/resample.rs`）。
 //!
 //! 覆盖：
 //! (a) 直流增益 = 1（多组 `(decimation, interpolation)` 组合，容差 1e-3）；
@@ -33,7 +33,7 @@ use khaen_core::kernels::resample::{
     RationalResampler, ResamplerError, MAX_RATE_FACTOR, MAX_TAPS_PER_PHASE, MIN_TAPS_PER_PHASE,
 };
 
-/// 采样率：3 kHz 域由 48000 / 16 得到（T22 的目标域）。
+/// 采样率：3 kHz 域由 48000 / 16 得到（重采样目标域）。
 const SAMPLE_RATE: f64 = 48_000.0;
 /// 测试统一使用的每相抽头数。
 const TAPS_PER_PHASE: usize = 16;

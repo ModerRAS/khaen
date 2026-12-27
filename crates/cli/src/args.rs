@@ -1,7 +1,7 @@
 //! 参数解析：纯函数、纯数据，无 IO（单测直接覆盖）。
 //!
 //! 顶层只有两类入口：**产品命令**与 **`dev` 命名空间**，在 [`Command`] 里是不同分支，
-//! 不存在「一个名字既算产品命令又算 dev 命令」的可能——这是 T98-01 的硬要求（发布件只装
+//! 不存在「一个名字既算产品命令又算 dev 命令」的可能——这是 产品与开发命令隔离的硬要求（发布件只装
 //! 产品入口，开发期工具只能从 `khaen dev …` 进）。
 //!
 //! 唯一的例外是**隐藏子命令** `measure-worker`（D-041）：它是同一个 `khaen` 二进制的第二个
@@ -45,7 +45,7 @@ pub enum Command {
 /// 同目录 `khaen` + 这个子命令）；改名即让发布件里的测量 job 找不到 worker。
 pub const MEASURE_WORKER_SUBCOMMAND: &str = "measure-worker";
 
-/// 产品命令里还没实现的那几个（T98-01 只做 status / doctor / volume）。
+/// 产品命令里还没实现的那几个（既有产品入口只含 status / doctor / volume）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductCommand {
     Project,

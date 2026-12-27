@@ -1,6 +1,6 @@
 //! `khaen dev`：**开发期工具命名空间**（不用于用户环境，也不随发布件分发）。
 //!
-//! 为什么需要它（T98-01）：发布件只允许 `khaen` / `khaen-daemon` / `khaen-rt-host` 三个
+//! 为什么需要它（产品与开发命令隔离约束）：发布件只允许 `khaen` / `khaen-daemon` / `khaen-rt-host` 三个
 //! 可执行文件，研发期工具（`khaen-sound`、`khaen-analyze`、`khaen-cal-tools` …）不再分发；
 //! 但它们的能力还在，于是统一挂到 `khaen dev …` 下面：入口唯一，产品面干净。
 //!
