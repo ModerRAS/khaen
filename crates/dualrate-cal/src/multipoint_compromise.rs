@@ -678,8 +678,8 @@ impl AcousticIterationSweep {
                     .any(|(other_iter, other_cost, other_energy)| {
                         other_iter != iter
                             && *other_cost <= *cost
-                            && *other_energy >= *energy
-                            && (*other_cost < *cost || *other_energy > *energy)
+                            && *other_energy <= *energy
+                            && (*other_cost < *cost || *other_energy < *energy)
                     })
             })
             .map(|(iter, _, _)| *iter)
@@ -1010,5 +1010,42 @@ mod tests {
             &emphasis
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod pareto_acoustic_regression_tests {
+    use super::*;
+
+    fn trial(iter: usize, cost: Option<f64>, energy: Option<f64>) -> AcousticIterationTrial {
+        AcousticIterationTrial {
+            max_iterations: iter,
+            passed_all_positions: cost.is_some(),
+            selected_iterations: cost.map(|_| iter),
+            selected_candidate: cost.map(|_| 0),
+            selected_source: cost.map(|_| CompromiseSolutionSource::RefinedBlocks),
+            weighted_cost_db: cost,
+            worst_pre_energy_db: energy,
+            worst_pre_peak_db: energy.map(|x| x - 10.0),
+        }
+    }
+
+    #[test]
+    fn negative_pre_energy_lower_is_better_and_matches_measured_frontier() {
+        // 实测于2026-12-27：数值越负代表峰前能量越低、余量越大。40/120/160互不支配；80被120双优支配。
+        let sweep = AcousticIterationSweep {
+            trials: vec![
+                trial(40, Some(4.295634583619251), Some(-41.06638002802416)),
+                trial(80, Some(4.232910126285884), Some(-40.414565790811906)),
+                trial(120, Some(4.204504651443812), Some(-40.685123047204364)),
+                trial(160, Some(4.19239219318297), Some(-40.5459658494477)),
+                trial(20, None, None),
+                trial(30, Some(4.0), None),
+            ],
+            safe_trials: 4,
+            best_iterations: Some(160),
+            best: None,
+        };
+        assert_eq!(sweep.pareto_efficient_iterations(), vec![40, 120, 160]);
     }
 }
