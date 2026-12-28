@@ -147,10 +147,12 @@ fn main() -> Result<()> {
             }
         }
         println!(
-            "selected_strength_index={:?} selected_target_weight_index={:?} selected={:?} elapsed_s={:.3} out={}",
+            "selected_strength_index={:?} selected_target_weight_index={:?} selected={:?} baseline_within_internal_acoustic_limits={} selected_within_internal_acoustic_limits={} elapsed_s={:.3} out={}",
             result.selected_strength_index,
             result.selected_target_weight_index,
             result.selected_stage,
+            result.baseline_within_internal_acoustic_limits,
+            result.selected_within_internal_acoustic_limits,
             started.elapsed().as_secs_f64(),
             path
         );

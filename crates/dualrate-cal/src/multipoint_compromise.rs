@@ -1493,6 +1493,10 @@ pub struct AutomaticPreResponseResult {
     pub regressed_energy_positions: Vec<usize>,
     pub trials: Vec<PreResponseTrial>,
     pub selected_stage: PreResponseTrialStage,
+    /// 基线是否满足本调用传入的内部声学数值线；false 时回退的基线不是合格验收解。
+    pub baseline_within_internal_acoustic_limits: bool,
+    /// 最终选中阶段是否满足上述内部声学数值线；与是否相对基线不退化是两个不同事实。
+    pub selected_within_internal_acoustic_limits: bool,
     pub artifact: CompromiseHfFirArtifact,
 }
 /// 同一回退座位掩码下的一次定向二次权重真实重算。
@@ -1521,6 +1525,10 @@ pub struct AutomaticPreResponseSearchResult {
     pub selected_strength_index: Option<usize>,
     pub selected_target_weight_index: Option<usize>,
     pub selected_stage: PreResponseTrialStage,
+    /// 基线是否满足本调用传入的内部声学数值线；false 时自动回退的基线不能声称为合格解。
+    pub baseline_within_internal_acoustic_limits: bool,
+    /// 最终选中阶段是否满足内部声学数值线；相对基线非回归不等于满足绝对内部线。
+    pub selected_within_internal_acoustic_limits: bool,
     pub artifact: CompromiseHfFirArtifact,
 }
 
@@ -1837,6 +1845,12 @@ pub fn solve_automatic_pre_response_compromise_hf_fir(
         .ok_or_else(|| anyhow::anyhow!("选中的自动整定阶段缺失"))?;
     Ok(AutomaticPreResponseResult {
         regressed_energy_positions: regressed,
+        baseline_within_internal_acoustic_limits: trials[0]
+            .acoustic_audit
+            .all_positions_within_internal_limits,
+        selected_within_internal_acoustic_limits: trials[selected_index]
+            .acoustic_audit
+            .all_positions_within_internal_limits,
         trials,
         selected_stage,
         artifact: artifacts[selected_index].clone(),
@@ -1985,6 +1999,12 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
     }
     let selected_index = select_pre_response_trial_index(&trials)?;
     Ok(AutomaticPreResponseSearchResult {
+        baseline_within_internal_acoustic_limits: baseline_trial
+            .acoustic_audit
+            .all_positions_within_internal_limits,
+        selected_within_internal_acoustic_limits: trials[selected_index]
+            .acoustic_audit
+            .all_positions_within_internal_limits,
         baseline: baseline_trial,
         attempts,
         selected_strength_index: trial_strengths[selected_index],
