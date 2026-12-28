@@ -140,18 +140,22 @@ fn main() -> Result<()> {
         // 以第一个 profile 的真实基线为唯一公共参考再评估所有已算最终产物：
         // 其他 profile 的合格回退基线也可成为候选，但必须相对公共参考逐项不退化。
         let common_reference = result.select_against_common_reference(0)?;
+        // 同样以 profile 0 真实基线为公共参考，但候选扩大为每个 profile 的全部已实算试验
+        // （含被自身内部选择拒绝的探索/定向候选）；只有真实 artifact 与解析出的 trial 一致才可入选。
+        let common_reference_all_trials = result.select_all_trials_against_common_reference(0)?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();
         let summary = json!({
-            "schema": "khaen.adaptive-pre-response.v2",
+            "schema": "khaen.adaptive-pre-response.v3",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 另以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；两者都不是实测/生产默认/Dirac/声学合格认证",
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），仍按同一联合非回归守卫取合格中最低真实 cost；三者都不是实测/生产默认/Dirac/声学合格认证",
             "has_guard_compliant_improvement": has_guard_compliant_improvement,
             "selected_profile_index": selected_profile_index,
             "selected_label": selected_label,
             "common_reference": common_reference,
+            "common_reference_all_trials": common_reference_all_trials,
             "result": result,
         });
         fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
@@ -221,6 +225,23 @@ fn main() -> Result<()> {
                 .filter(|evaluation| evaluation.eligible)
                 .map(|evaluation| evaluation.profile_index)
                 .collect::<Vec<_>>()
+        );
+        println!(
+            "common_reference_all_trials profile={} reference_within={} evaluated_candidates={} eligible_candidates={} selected_profile_index={:?} selected_label={:?} selected_stage={:?} selected_strength_index={:?} selected_target_weight_index={:?} selected_cost={:?}",
+            common_reference_all_trials.reference_profile_index,
+            common_reference_all_trials.reference_within_internal_acoustic_limits,
+            common_reference_all_trials.evaluated_candidates,
+            common_reference_all_trials
+                .evaluations
+                .iter()
+                .filter(|evaluation| evaluation.eligible)
+                .count(),
+            common_reference_all_trials.selected_profile_index,
+            common_reference_all_trials.selected_label,
+            common_reference_all_trials.selected_stage,
+            common_reference_all_trials.selected_strength_index,
+            common_reference_all_trials.selected_target_weight_index,
+            common_reference_all_trials.selected_weighted_cost_db
         );
         return Ok(());
     }

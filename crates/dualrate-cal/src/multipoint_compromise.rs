@@ -1519,6 +1519,16 @@ pub struct AutomaticPreResponseSearchAttempt {
 
 /// 在调用方显式给定的若干探索强度及若干定向二次权重上分别实算、反馈、守卫选择的结果。
 /// `selected_strength_index=None` 或 `selected_target_weight_index=None` 分别表示选中基线或探索轮。
+/// 一次已实算试验的完整 FIR 产物及 portfolio 坐标（基线两项为 None）；仅保留型调用填充，
+/// 让公共参考策略无需重算即可复核全部候选（含被拒的中间试验）。
+#[derive(Clone, Debug, Serialize)]
+pub struct PreResponseTrialArtifact {
+    pub stage: PreResponseTrialStage,
+    pub strength_index: Option<usize>,
+    pub target_index: Option<usize>,
+    pub artifact: CompromiseHfFirArtifact,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AutomaticPreResponseSearchResult {
     pub baseline: PreResponseTrial,
@@ -1531,6 +1541,9 @@ pub struct AutomaticPreResponseSearchResult {
     /// 最终选中阶段是否满足内部声学数值线；相对基线非回归不等于满足绝对内部线。
     pub selected_within_internal_acoustic_limits: bool,
     pub artifact: CompromiseHfFirArtifact,
+    /// 仅保留型调用填充：基线、每次探索与每次定向的全部真实产物（含被拒候选）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trial_artifacts: Vec<PreResponseTrialArtifact>,
 }
 
 fn guard_compliant_improvement_fields(
@@ -1757,6 +1770,44 @@ pub struct AdaptiveCommonReferenceSelection {
     pub artifact: Option<CompromiseHfFirArtifact>,
 }
 
+/// 全部已实算试验（含被拒的探索/定向候选）中一个候选相对公共参考的逐项守卫评估。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptiveCommonReferenceCandidateEvaluation {
+    pub profile_index: usize,
+    pub label: String,
+    pub stage: PreResponseTrialStage,
+    pub strength_index: Option<usize>,
+    pub target_index: Option<usize>,
+    pub weighted_cost_db: Option<f64>,
+    pub within_internal_acoustic_limits: bool,
+    pub cost_nonregression: bool,
+    pub global_pre_response_nonregression: bool,
+    pub per_position_pre_response_nonregression: bool,
+    pub reference_frequency_nonregression: bool,
+    pub per_position_phase_nonregression: bool,
+    pub eligible: bool,
+}
+
+/// 以指定 profile 的真实基线为唯一公共参考，对每个 profile 保留的全部已实算试验逐一复核的
+/// 选择结果：基线、探索与被拒定向候选都可参与；合格者中取真实加权 cost 最低（并列保留较早
+/// 出现的候选，按 profile 顺序及基线/探索/定向顺序）。只读已算产物，不重算、不重打分、不改
+/// FIR；无合格者时选中字段与 artifact 为 None，调用方必须保留自己的合格基线。仍是相对公共
+/// 参考不退化的合格候选，不是实测、生产默认、通用最优或 Dirac 认证。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptiveAllTrialsCommonReferenceSelection {
+    pub reference_profile_index: usize,
+    pub reference_within_internal_acoustic_limits: bool,
+    pub evaluated_candidates: usize,
+    pub evaluations: Vec<AdaptiveCommonReferenceCandidateEvaluation>,
+    pub selected_profile_index: Option<usize>,
+    pub selected_label: Option<String>,
+    pub selected_stage: Option<PreResponseTrialStage>,
+    pub selected_strength_index: Option<usize>,
+    pub selected_target_weight_index: Option<usize>,
+    pub selected_weighted_cost_db: Option<f64>,
+    pub artifact: Option<CompromiseHfFirArtifact>,
+}
+
 impl AdaptivePreResponseResult {
     /// 以 `reference_profile_index` 对应 profile 的真实基线为唯一公共参考，对所有 profile 的
     /// 最终已实算产物（可能是选中候选，也可能是其合格回退基线）统一做逐项守卫评估和选择。
@@ -1842,6 +1893,143 @@ impl AdaptivePreResponseResult {
             selected_label,
             artifact,
         })
+    }
+
+    /// 以 `reference_profile_index` 对应 profile 的真实基线作为唯一公共参考，逐一复核每个
+    /// profile 保留的全部试验产物（基线/探索/定向，含被拒中间候选）并取合格者中真实加权
+    /// cost 最低。要求每个 profile 都带全量试验产物，否则报错而不悄悄退化成只看最终产物。
+    /// 只读取已算结果，不重新优化、不重打分、不修改任何滤波器。
+    pub fn select_all_trials_against_common_reference(
+        &self,
+        reference_profile_index: usize,
+    ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
+        let reference = self
+            .profiles
+            .get(reference_profile_index)
+            .ok_or_else(|| anyhow::anyhow!("公共参考 profile 索引越界"))?;
+        let reference_search = &reference.search;
+        let reference_baseline = &reference_search.baseline;
+        let reference_within_internal_acoustic_limits = reference_search
+            .baseline_within_internal_acoustic_limits
+            && reference_baseline
+                .acoustic_audit
+                .all_positions_within_internal_limits;
+        let mut evaluations = Vec::new();
+        let mut selected: Option<(usize, usize, f64, &PreResponseTrialArtifact)> = None;
+        for (profile_index, profile) in self.profiles.iter().enumerate() {
+            let search = &profile.search;
+            ensure!(
+                !search.trial_artifacts.is_empty(),
+                "profile {} 未保留全部试验产物，无法按公共参考复核全部候选",
+                profile.label
+            );
+            for (candidate_ordinal, candidate) in search.trial_artifacts.iter().enumerate() {
+                let mut evaluation = AdaptiveCommonReferenceCandidateEvaluation {
+                    profile_index,
+                    label: profile.label.clone(),
+                    stage: candidate.stage,
+                    strength_index: candidate.strength_index,
+                    target_index: candidate.target_index,
+                    weighted_cost_db: None,
+                    within_internal_acoustic_limits: false,
+                    cost_nonregression: false,
+                    global_pre_response_nonregression: false,
+                    per_position_pre_response_nonregression: false,
+                    reference_frequency_nonregression: false,
+                    per_position_phase_nonregression: false,
+                    eligible: false,
+                };
+                if let Some(trial) = trial_by_candidate_coordinates(search, candidate) {
+                    let trial_cost = trial.compromise.weighted_cost_db;
+                    let artifact_cost = candidate.artifact.compromise.weighted_cost_db;
+                    let artifact_matches_trial = trial.stage == candidate.stage
+                        && trial_cost.is_finite()
+                        && trial_cost == artifact_cost;
+                    let checks = PreResponseGuardChecks::against(reference_baseline, trial);
+                    let candidate_within =
+                        trial.acoustic_audit.all_positions_within_internal_limits;
+                    evaluation.weighted_cost_db = artifact_matches_trial.then_some(artifact_cost);
+                    evaluation.within_internal_acoustic_limits = candidate_within;
+                    evaluation.cost_nonregression = checks.cost_nonregression;
+                    evaluation.global_pre_response_nonregression =
+                        checks.global_pre_response_nonregression;
+                    evaluation.per_position_pre_response_nonregression =
+                        checks.per_position_pre_response_nonregression;
+                    evaluation.reference_frequency_nonregression =
+                        checks.reference_frequency_nonregression;
+                    evaluation.per_position_phase_nonregression =
+                        checks.per_position_phase_nonregression;
+                    evaluation.eligible = artifact_matches_trial
+                        && reference_within_internal_acoustic_limits
+                        && candidate_within
+                        && checks.passes();
+                    if evaluation.eligible
+                        && selected
+                            .as_ref()
+                            .map(|(_, _, best_cost, _)| artifact_cost < *best_cost - 1e-12)
+                            .unwrap_or(true)
+                    {
+                        selected =
+                            Some((profile_index, candidate_ordinal, artifact_cost, candidate));
+                    }
+                }
+                evaluations.push(evaluation);
+            }
+        }
+        let selected_profile_index = selected.map(|(index, _, _, _)| index);
+        let selected_label = selected_profile_index.map(|index| self.profiles[index].label.clone());
+        let selected_stage = selected.map(|(_, _, _, candidate)| candidate.stage);
+        let selected_strength_index =
+            selected.and_then(|(_, _, _, candidate)| candidate.strength_index);
+        let selected_target_weight_index =
+            selected.and_then(|(_, _, _, candidate)| candidate.target_index);
+        let selected_weighted_cost_db = selected.map(|(_, _, cost, _)| cost);
+        let artifact = selected.map(|(_, _, _, candidate)| candidate.artifact.clone());
+        Ok(AdaptiveAllTrialsCommonReferenceSelection {
+            reference_profile_index,
+            reference_within_internal_acoustic_limits,
+            evaluated_candidates: evaluations.len(),
+            evaluations,
+            selected_profile_index,
+            selected_label,
+            selected_stage,
+            selected_strength_index,
+            selected_target_weight_index,
+            selected_weighted_cost_db,
+            artifact,
+        })
+    }
+}
+
+/// 按 portfolio 坐标解析保留型试验对应的真实指标记录；坐标形状、阶段不匹配或越界返回 None。
+fn trial_by_candidate_coordinates<'a>(
+    search: &'a AutomaticPreResponseSearchResult,
+    candidate: &PreResponseTrialArtifact,
+) -> Option<&'a PreResponseTrial> {
+    match candidate.stage {
+        PreResponseTrialStage::Baseline => {
+            if candidate.strength_index.is_some() || candidate.target_index.is_some() {
+                return None;
+            }
+            (search.baseline.stage == PreResponseTrialStage::Baseline).then_some(&search.baseline)
+        }
+        PreResponseTrialStage::Exploration => {
+            let strength_index = candidate.strength_index?;
+            if candidate.target_index.is_some() {
+                return None;
+            }
+            let attempt = search.attempts.get(strength_index)?;
+            (attempt.exploration.stage == PreResponseTrialStage::Exploration)
+                .then_some(&attempt.exploration)
+        }
+        PreResponseTrialStage::TargetedRefinement => {
+            let strength_index = candidate.strength_index?;
+            let target_index = candidate.target_index?;
+            let attempt = search.attempts.get(strength_index)?;
+            let refinement = attempt.refinements.get(target_index)?;
+            (refinement.trial.stage == PreResponseTrialStage::TargetedRefinement)
+                .then_some(&refinement.trial)
+        }
     }
 }
 
@@ -2176,6 +2364,45 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
     targeted_quadratic_weights: &[f64],
     acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
 ) -> Result<AutomaticPreResponseSearchResult> {
+    solve_automatic_pre_response_portfolio_hf_fir_impl(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        hf,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        exploration_quartic_weights,
+        targeted_quadratic_weights,
+        acoustic_options,
+        false,
+    )
+}
+
+/// 与公开入口同一 solver；`retain_trial_artifacts=true` 时额外保留基线/探索/定向全部真实产物，
+/// 供自适应多 profile 公共参考在不重算的情况下复核被拒中间候选。
+#[allow(clippy::too_many_arguments)]
+fn solve_automatic_pre_response_portfolio_hf_fir_impl(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    hf: &SystemHfOptions,
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    exploration_quartic_weights: &[f64],
+    targeted_quadratic_weights: &[f64],
+    acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
+    retain_trial_artifacts: bool,
+) -> Result<AutomaticPreResponseSearchResult> {
     ensure!(
         !exploration_quartic_weights.is_empty()
             && exploration_quartic_weights
@@ -2296,6 +2523,24 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         });
     }
     let selected_index = select_pre_response_trial_index(&trials)?;
+    let trial_artifacts = if retain_trial_artifacts {
+        trials
+            .iter()
+            .zip(&artifacts)
+            .zip(&trial_strengths)
+            .zip(&trial_targets)
+            .map(
+                |(((trial, artifact), strength_index), target_index)| PreResponseTrialArtifact {
+                    stage: trial.stage,
+                    strength_index: *strength_index,
+                    target_index: *target_index,
+                    artifact: artifact.clone(),
+                },
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(AutomaticPreResponseSearchResult {
         baseline_within_internal_acoustic_limits: baseline_trial
             .acoustic_audit
@@ -2309,6 +2554,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         selected_target_weight_index: trial_targets[selected_index],
         selected_stage: trials[selected_index].stage,
         artifact: artifacts[selected_index].clone(),
+        trial_artifacts,
     })
 }
 
@@ -2802,7 +3048,7 @@ pub fn solve_adaptive_pre_response_compromise_hf_fir(
     let mut results = Vec::with_capacity(profiles.len());
     for profile in profiles {
         ensure!(!profile.label.trim().is_empty(), "训练配置标签不能为空");
-        let search = solve_automatic_pre_response_portfolio_hf_fir(
+        let search = solve_automatic_pre_response_portfolio_hf_fir_impl(
             cfg,
             xover,
             target,
@@ -2817,6 +3063,7 @@ pub fn solve_adaptive_pre_response_compromise_hf_fir(
             &profile.exploration_quartic_weights,
             &profile.targeted_quadratic_weights,
             acoustic,
+            true,
         )?;
         results.push(AdaptivePreResponseProfileResult {
             label: profile.label.clone(),
@@ -3233,6 +3480,7 @@ mod automatic_pre_response_tests {
             baseline_within_internal_acoustic_limits: baseline_within,
             selected_within_internal_acoustic_limits: selected_within,
             artifact,
+            trial_artifacts: Vec::new(),
         }
     }
 
@@ -3406,6 +3654,7 @@ mod automatic_pre_response_tests {
                 baseline_within_internal_acoustic_limits: within_flag,
                 selected_within_internal_acoustic_limits: within_flag,
                 artifact,
+                trial_artifacts: Vec::new(),
             },
         )
     }
@@ -3439,6 +3688,7 @@ mod automatic_pre_response_tests {
                 baseline_within_internal_acoustic_limits: baseline_within,
                 selected_within_internal_acoustic_limits: selected_within,
                 artifact,
+                trial_artifacts: Vec::new(),
             },
         )
     }
@@ -3599,5 +3849,312 @@ mod automatic_pre_response_tests {
         assert!(!selection.evaluations[2].selected_trial_resolved);
         assert!(!selection.evaluations[2].eligible);
         assert_eq!(selection.selected_profile_index, Some(0));
+    }
+
+    fn retained_baseline_profile(
+        label: &str,
+        baseline: PreResponseTrial,
+        within: bool,
+    ) -> AdaptivePreResponseProfileResult {
+        let artifact = artifact_from_trial(&baseline);
+        let candidate = PreResponseTrialArtifact {
+            stage: PreResponseTrialStage::Baseline,
+            strength_index: None,
+            target_index: None,
+            artifact: artifact.clone(),
+        };
+        profile_result(
+            label,
+            AutomaticPreResponseSearchResult {
+                baseline,
+                attempts: Vec::new(),
+                selected_strength_index: None,
+                selected_target_weight_index: None,
+                selected_stage: PreResponseTrialStage::Baseline,
+                baseline_within_internal_acoustic_limits: within,
+                selected_within_internal_acoustic_limits: within,
+                artifact,
+                trial_artifacts: vec![candidate],
+            },
+        )
+    }
+
+    #[test]
+    fn all_trials_common_reference_selects_rejected_intermediate_candidate_and_real_artifact() {
+        let reference = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-45.0, -45.0]),
+        );
+        let other_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.2,
+            audit(&[-55.0, -55.0], &[-46.0, -46.0]),
+        );
+        // 相对该 profile 自身基线峰值 -55→-52 是退化，故其内部选择只能回退基线；
+        // 但相对公共参考基线峰值 -50 并不退化，能量和 cost 也合格，应进入公共参考候选。
+        let other_exploration = trial(
+            PreResponseTrialStage::Exploration,
+            3.0,
+            audit(&[-52.0, -52.0], &[-45.5, -45.5]),
+        );
+        let other_baseline_artifact = artifact_from_trial(&other_baseline);
+        let other_exploration_artifact = artifact_from_trial(&other_exploration);
+        let other = profile_result(
+            "探索相对自身基线因峰值回退被拒",
+            AutomaticPreResponseSearchResult {
+                baseline: other_baseline.clone(),
+                attempts: vec![AutomaticPreResponseSearchAttempt {
+                    quartic_weight: 500_000_000.0,
+                    regressed_energy_positions: Vec::new(),
+                    exploration: other_exploration.clone(),
+                    refinements: Vec::new(),
+                }],
+                selected_strength_index: None,
+                selected_target_weight_index: None,
+                selected_stage: PreResponseTrialStage::Baseline,
+                baseline_within_internal_acoustic_limits: true,
+                selected_within_internal_acoustic_limits: true,
+                artifact: other_baseline_artifact.clone(),
+                trial_artifacts: vec![
+                    PreResponseTrialArtifact {
+                        stage: PreResponseTrialStage::Baseline,
+                        strength_index: None,
+                        target_index: None,
+                        artifact: other_baseline_artifact,
+                    },
+                    PreResponseTrialArtifact {
+                        stage: PreResponseTrialStage::Exploration,
+                        strength_index: Some(0),
+                        target_index: None,
+                        artifact: other_exploration_artifact.clone(),
+                    },
+                ],
+            },
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("公共参考", reference, true),
+            other,
+        ])
+        .unwrap();
+        let final_only = adaptive.select_against_common_reference(0).unwrap();
+        assert_eq!(final_only.selected_profile_index, Some(0));
+
+        let all = adaptive
+            .select_all_trials_against_common_reference(0)
+            .unwrap();
+        assert_eq!(all.evaluated_candidates, 3);
+        // 候选自身基线 cost 4.2 高于公共参考 4.0，成本非回归先失败；探索 cost 3.0 才全项合格。
+        assert!(!all.evaluations[1].cost_nonregression);
+        assert!(!all.evaluations[1].eligible);
+        assert!(all.evaluations[2].eligible);
+        assert_eq!(all.selected_profile_index, Some(1));
+        assert_eq!(
+            all.selected_label.as_deref(),
+            Some("探索相对自身基线因峰值回退被拒")
+        );
+        assert_eq!(all.selected_stage, Some(PreResponseTrialStage::Exploration));
+        assert_eq!(all.selected_strength_index, Some(0));
+        assert_eq!(all.selected_target_weight_index, None);
+        assert_eq!(all.selected_weighted_cost_db, Some(3.0));
+        assert_eq!(
+            serde_json::to_value(all.artifact.as_ref().unwrap()).unwrap(),
+            serde_json::to_value(&other_exploration_artifact).unwrap()
+        );
+    }
+
+    #[test]
+    fn all_trials_common_reference_rejects_unresolved_cost_mismatch_and_seat_regression() {
+        let reference = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-45.0, -45.0]),
+        );
+        let baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.2,
+            audit(&[-55.0, -55.0], &[-46.0, -46.0]),
+        );
+        let mismatched_trial = trial(
+            PreResponseTrialStage::Exploration,
+            3.0,
+            audit(&[-51.0, -51.0], &[-45.5, -45.5]),
+        );
+        let mut mismatched_artifact = artifact_from_trial(&mismatched_trial);
+        mismatched_artifact.compromise.weighted_cost_db = 2.5;
+        let refinement = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            3.2,
+            audit(&[-52.0, -52.0], &[-45.2, -45.2]),
+        );
+        let regression = trial(
+            PreResponseTrialStage::Exploration,
+            2.0,
+            audit(&[-51.0, -51.0], &[-44.0, -44.0]),
+        );
+        let unresolved = trial(
+            PreResponseTrialStage::Exploration,
+            1.0,
+            audit(&[-60.0, -60.0], &[-50.0, -50.0]),
+        );
+        let baseline_artifact = artifact_from_trial(&baseline);
+        let refinement_artifact = artifact_from_trial(&refinement);
+        let other = profile_result(
+            "中间候选守卫",
+            AutomaticPreResponseSearchResult {
+                baseline,
+                attempts: vec![
+                    AutomaticPreResponseSearchAttempt {
+                        quartic_weight: 250_000_000.0,
+                        regressed_energy_positions: vec![0],
+                        exploration: mismatched_trial,
+                        refinements: vec![AutomaticPreResponseRefinement {
+                            target_quadratic_weight: 2000.0,
+                            trial: refinement,
+                        }],
+                    },
+                    AutomaticPreResponseSearchAttempt {
+                        quartic_weight: 50_000_000.0,
+                        regressed_energy_positions: Vec::new(),
+                        exploration: regression.clone(),
+                        refinements: Vec::new(),
+                    },
+                ],
+                selected_strength_index: Some(0),
+                selected_target_weight_index: Some(0),
+                selected_stage: PreResponseTrialStage::TargetedRefinement,
+                baseline_within_internal_acoustic_limits: true,
+                selected_within_internal_acoustic_limits: true,
+                artifact: refinement_artifact.clone(),
+                trial_artifacts: vec![
+                    PreResponseTrialArtifact {
+                        stage: PreResponseTrialStage::Baseline,
+                        strength_index: None,
+                        target_index: None,
+                        artifact: baseline_artifact,
+                    },
+                    PreResponseTrialArtifact {
+                        stage: PreResponseTrialStage::Exploration,
+                        strength_index: Some(0),
+                        target_index: None,
+                        artifact: mismatched_artifact,
+                    },
+                    PreResponseTrialArtifact {
+                        stage: PreResponseTrialStage::TargetedRefinement,
+                        strength_index: Some(0),
+                        target_index: Some(0),
+                        artifact: refinement_artifact.clone(),
+                    },
+                    PreResponseTrialArtifact {
+                        stage: PreResponseTrialStage::Exploration,
+                        strength_index: Some(1),
+                        target_index: None,
+                        artifact: artifact_from_trial(&regression),
+                    },
+                    PreResponseTrialArtifact {
+                        stage: PreResponseTrialStage::Exploration,
+                        strength_index: Some(7),
+                        target_index: None,
+                        artifact: artifact_from_trial(&unresolved),
+                    },
+                ],
+            },
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("参考", reference, true),
+            other,
+        ])
+        .unwrap();
+        let all = adaptive
+            .select_all_trials_against_common_reference(0)
+            .unwrap();
+        assert_eq!(all.evaluated_candidates, 6);
+        assert!(all.evaluations[0].eligible);
+        assert!(!all.evaluations[1].cost_nonregression);
+        assert!(!all.evaluations[1].eligible);
+        assert!(!all.evaluations[2].eligible);
+        assert_eq!(all.evaluations[2].weighted_cost_db, None);
+        assert!(all.evaluations[3].eligible);
+        assert!(all.evaluations[4].cost_nonregression);
+        assert!(!all.evaluations[4].per_position_pre_response_nonregression);
+        assert!(!all.evaluations[4].eligible);
+        assert_eq!(all.evaluations[5].weighted_cost_db, None);
+        assert!(!all.evaluations[5].eligible);
+        assert_eq!(all.selected_profile_index, Some(1));
+        assert_eq!(
+            all.selected_stage,
+            Some(PreResponseTrialStage::TargetedRefinement)
+        );
+        assert_eq!(all.selected_strength_index, Some(0));
+        assert_eq!(all.selected_target_weight_index, Some(0));
+        assert_eq!(all.selected_weighted_cost_db, Some(3.2));
+        assert_eq!(
+            serde_json::to_value(all.artifact.as_ref().unwrap()).unwrap(),
+            serde_json::to_value(&refinement_artifact).unwrap()
+        );
+    }
+
+    #[test]
+    fn all_trials_common_reference_tie_keeps_earlier_and_unqualified_or_missing_fails_safely() {
+        let reference_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-45.0, -45.0]),
+        );
+        let tied = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-55.0, -55.0], &[-46.0, -46.0]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("先", reference_baseline, true),
+            retained_baseline_profile("后", tied, true),
+        ])
+        .unwrap();
+        let tie = adaptive
+            .select_all_trials_against_common_reference(0)
+            .unwrap();
+        assert_eq!(tie.evaluated_candidates, 2);
+        assert!(tie.evaluations[1].eligible);
+        assert_eq!(tie.selected_profile_index, Some(0));
+        assert_eq!(tie.selected_stage, Some(PreResponseTrialStage::Baseline));
+        assert_eq!(tie.selected_weighted_cost_db, Some(4.0));
+
+        let unqualified = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-39.0, -45.0]),
+        );
+        let good = trial(
+            PreResponseTrialStage::Baseline,
+            3.0,
+            audit(&[-55.0, -55.0], &[-46.0, -46.0]),
+        );
+        let unqualified_adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("参考不合格", unqualified, false),
+            retained_baseline_profile("更便宜的其他基线", good.clone(), true),
+        ])
+        .unwrap();
+        let none = unqualified_adaptive
+            .select_all_trials_against_common_reference(0)
+            .unwrap();
+        assert!(!none.reference_within_internal_acoustic_limits);
+        assert!(none
+            .evaluations
+            .iter()
+            .all(|evaluation| !evaluation.eligible));
+        assert_eq!(none.selected_profile_index, None);
+        assert_eq!(none.selected_stage, None);
+        assert_eq!(none.selected_weighted_cost_db, None);
+        assert!(none.artifact.is_none());
+        assert!(unqualified_adaptive
+            .select_all_trials_against_common_reference(2)
+            .is_err());
+
+        let no_retained = baseline_profile_result("未保留全部产物", good, true);
+        let missing = AdaptivePreResponseResult::from_profile_results(vec![no_retained]).unwrap();
+        assert!(missing
+            .select_all_trials_against_common_reference(0)
+            .is_err());
     }
 }
