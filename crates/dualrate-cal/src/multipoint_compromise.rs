@@ -1666,6 +1666,55 @@ pub struct AdaptivePreResponseProfile {
     pub targeted_quadratic_weights: Vec<f64>,
 }
 
+/// 三套显式研究配置（original / balanced / phase-light）的库级默认构造，供自适应求解入口与
+/// 探针/后续调用方共用同一份已验证权重，避免生产调用方复制探针里的字面量。`base_hf` 的其它
+/// 字段原样保留，仅覆盖每个 profile 的 log-mag / 磁色散 / 相位残差训练权重。它是有限合成研究
+/// 候选集（五座合成、内部阈值），不是真实房间通用最优、生产默认或 Dirac 认证。
+pub fn research_adaptive_pre_response_profiles(
+    base_hf: &SystemHfOptions,
+) -> Vec<AdaptivePreResponseProfile> {
+    vec![
+        AdaptivePreResponseProfile {
+            label: "original_no_phase_mag_training_quartic5e8_targets2000".into(),
+            hf: SystemHfOptions {
+                log_mag_weight: 0.0,
+                mag_dispersion_weight: 0.0,
+                phase_rms_weight: 0.0,
+                ..base_hf.clone()
+            },
+            exploration_quartic_weights: vec![500_000_000.0],
+            targeted_quadratic_weights: vec![2000.0],
+        },
+        AdaptivePreResponseProfile {
+            label: "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into(),
+            hf: SystemHfOptions {
+                log_mag_weight: 0.1,
+                mag_dispersion_weight: 0.0,
+                phase_rms_weight: 0.05,
+                ..base_hf.clone()
+            },
+            exploration_quartic_weights: vec![250_000_000.0],
+            targeted_quadratic_weights: vec![4000.0, 3000.0],
+        },
+        AdaptivePreResponseProfile {
+            label: "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000".into(),
+            hf: SystemHfOptions {
+                log_mag_weight: 0.0,
+                mag_dispersion_weight: 0.0,
+                phase_rms_weight: 0.005,
+                ..base_hf.clone()
+            },
+            exploration_quartic_weights: vec![
+                200_000_000.0,
+                500_000_000.0,
+                100_000_000.0,
+                300_000_000.0,
+            ],
+            targeted_quadratic_weights: vec![2000.0, 3000.0],
+        },
+    ]
+}
+
 /// 一个训练配置真实实算后的完整搜索证据（含该配置自己的基线/候选/回退或选中 FIR/资格标志）。
 #[derive(Clone, Debug, Serialize)]
 pub struct AdaptivePreResponseProfileResult {
@@ -4593,5 +4642,46 @@ mod automatic_pre_response_tests {
             serde_json::to_value(all.artifact.as_ref().unwrap()).unwrap(),
             serde_json::to_value(&good_artifact).unwrap()
         );
+    }
+
+    #[test]
+    fn research_adaptive_profiles_expose_validated_defaults_and_preserve_base_hf() {
+        let mut base = SystemHfOptions::default();
+        base.pre_response_weight = 0.375;
+        let profiles = research_adaptive_pre_response_profiles(&base);
+        assert_eq!(profiles.len(), 3);
+        assert!(profiles
+            .iter()
+            .all(|profile| profile.hf.pre_response_weight == 0.375));
+        assert_eq!(
+            profiles[0].label,
+            "original_no_phase_mag_training_quartic5e8_targets2000"
+        );
+        assert_eq!(profiles[0].hf.log_mag_weight, 0.0);
+        assert_eq!(profiles[0].hf.mag_dispersion_weight, 0.0);
+        assert_eq!(profiles[0].hf.phase_rms_weight, 0.0);
+        assert_eq!(profiles[0].exploration_quartic_weights, vec![500_000_000.0]);
+        assert_eq!(profiles[0].targeted_quadratic_weights, vec![2000.0]);
+        assert_eq!(
+            profiles[1].label,
+            "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000"
+        );
+        assert_eq!(profiles[1].hf.log_mag_weight, 0.1);
+        assert_eq!(profiles[1].hf.mag_dispersion_weight, 0.0);
+        assert_eq!(profiles[1].hf.phase_rms_weight, 0.05);
+        assert_eq!(profiles[1].exploration_quartic_weights, vec![250_000_000.0]);
+        assert_eq!(profiles[1].targeted_quadratic_weights, vec![4000.0, 3000.0]);
+        assert_eq!(
+            profiles[2].label,
+            "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000"
+        );
+        assert_eq!(profiles[2].hf.log_mag_weight, 0.0);
+        assert_eq!(profiles[2].hf.mag_dispersion_weight, 0.0);
+        assert_eq!(profiles[2].hf.phase_rms_weight, 0.005);
+        assert_eq!(
+            profiles[2].exploration_quartic_weights,
+            vec![200_000_000.0, 500_000_000.0, 100_000_000.0, 300_000_000.0]
+        );
+        assert_eq!(profiles[2].targeted_quadratic_weights, vec![2000.0, 3000.0]);
     }
 }

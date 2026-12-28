@@ -4,10 +4,10 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    plants_with_position_weights, solve_adaptive_pre_response_common_reference_hf_fir,
+    plants_with_position_weights, research_adaptive_pre_response_profiles,
+    solve_adaptive_pre_response_common_reference_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
-    AdaptivePreResponseProfile, CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT,
-    COMPROMISE_FULL_BAND_HZ,
+    CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -111,24 +111,37 @@ fn main() -> Result<()> {
                 Err(_) => Ok((default, false)),
             }
         };
-        let (original_quartic, original_quartic_overridden) =
-            parse_weight_override("ADAPTIVE_ORIGINAL_QUARTIC_WEIGHTS", vec![500_000_000.0])?;
-        let (original_targeted, original_targeted_overridden) =
-            parse_weight_override("ADAPTIVE_ORIGINAL_TARGETED_WEIGHTS", vec![2000.0])?;
-        let (balanced_quartic, balanced_quartic_overridden) =
-            parse_weight_override("ADAPTIVE_BALANCED_QUARTIC_WEIGHTS", vec![250_000_000.0])?;
-        let (balanced_targeted, balanced_targeted_overridden) =
-            parse_weight_override("ADAPTIVE_BALANCED_TARGETED_WEIGHTS", vec![4000.0, 3000.0])?;
+        let default_profiles = research_adaptive_pre_response_profiles(&hf);
+        let (original_quartic, original_quartic_overridden) = parse_weight_override(
+            "ADAPTIVE_ORIGINAL_QUARTIC_WEIGHTS",
+            default_profiles[0].exploration_quartic_weights.clone(),
+        )?;
+        let (original_targeted, original_targeted_overridden) = parse_weight_override(
+            "ADAPTIVE_ORIGINAL_TARGETED_WEIGHTS",
+            default_profiles[0].targeted_quadratic_weights.clone(),
+        )?;
+        let (balanced_quartic, balanced_quartic_overridden) = parse_weight_override(
+            "ADAPTIVE_BALANCED_QUARTIC_WEIGHTS",
+            default_profiles[1].exploration_quartic_weights.clone(),
+        )?;
+        let (balanced_targeted, balanced_targeted_overridden) = parse_weight_override(
+            "ADAPTIVE_BALANCED_TARGETED_WEIGHTS",
+            default_profiles[1].targeted_quadratic_weights.clone(),
+        )?;
         let parse_scalar_override = |name: &str, default: f64| -> Result<(f64, bool)> {
             match std::env::var(name) {
                 Ok(raw) => Ok((raw.trim().parse::<f64>()?, true)),
                 Err(_) => Ok((default, false)),
             }
         };
-        let (balanced_phase_rms_weight, balanced_phase_overridden) =
-            parse_scalar_override("ADAPTIVE_BALANCED_PHASE_RMS_WEIGHT", 0.05)?;
-        let (balanced_log_mag_weight, balanced_logmag_overridden) =
-            parse_scalar_override("ADAPTIVE_BALANCED_LOG_MAG_WEIGHT", 0.1)?;
+        let (balanced_phase_rms_weight, balanced_phase_overridden) = parse_scalar_override(
+            "ADAPTIVE_BALANCED_PHASE_RMS_WEIGHT",
+            default_profiles[1].hf.phase_rms_weight,
+        )?;
+        let (balanced_log_mag_weight, balanced_logmag_overridden) = parse_scalar_override(
+            "ADAPTIVE_BALANCED_LOG_MAG_WEIGHT",
+            default_profiles[1].hf.log_mag_weight,
+        )?;
         // 默认标签保持与历史 E2E 证据可直接对照；显式覆写权重时标签写出实际列表，
         // 避免沿用旧名称误导证据读者。
         let original_label = if original_quartic_overridden || original_targeted_overridden {
@@ -147,49 +160,17 @@ fn main() -> Result<()> {
         } else {
             "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into()
         };
-        let profiles = vec![
-            AdaptivePreResponseProfile {
-                label: original_label,
-                hf: SystemHfOptions {
-                    log_mag_weight: 0.0,
-                    mag_dispersion_weight: 0.0,
-                    phase_rms_weight: 0.0,
-                    ..hf.clone()
-                },
-                exploration_quartic_weights: original_quartic,
-                targeted_quadratic_weights: original_targeted,
-            },
-            AdaptivePreResponseProfile {
-                label: balanced_label,
-                hf: SystemHfOptions {
-                    log_mag_weight: balanced_log_mag_weight,
-                    mag_dispersion_weight: 0.0,
-                    phase_rms_weight: balanced_phase_rms_weight,
-                    ..hf.clone()
-                },
-                exploration_quartic_weights: balanced_quartic,
-                targeted_quadratic_weights: balanced_targeted,
-            },
-            // 来自异 seed 20261217 的显式研究扫描（见 HANDOFF/20261228-khaen-adaptive-weight-sweep）：
-            // 轻微相位残差罚项 + 无 log-mag 罚项 + 多探索强度，产生相对 profile 0 基线全守卫合格的
-            // 定向改善；仍是有限显式候选，不宣称跨 seed 通用或生产默认。
-            AdaptivePreResponseProfile {
-                label: "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000".into(),
-                hf: SystemHfOptions {
-                    log_mag_weight: 0.0,
-                    mag_dispersion_weight: 0.0,
-                    phase_rms_weight: 0.005,
-                    ..hf.clone()
-                },
-                exploration_quartic_weights: vec![
-                    200_000_000.0,
-                    500_000_000.0,
-                    100_000_000.0,
-                    300_000_000.0,
-                ],
-                targeted_quadratic_weights: vec![2000.0, 3000.0],
-            },
-        ];
+        // 三套默认研究配置由库函数研究构造；环境变量仅覆写显式研究权重并反映在标签中。
+        let mut profiles = default_profiles;
+        profiles[0].label = original_label;
+        profiles[0].exploration_quartic_weights = original_quartic;
+        profiles[0].targeted_quadratic_weights = original_targeted;
+        profiles[1].label = balanced_label;
+        profiles[1].hf.log_mag_weight = balanced_log_mag_weight;
+        profiles[1].hf.mag_dispersion_weight = 0.0;
+        profiles[1].hf.phase_rms_weight = balanced_phase_rms_weight;
+        profiles[1].exploration_quartic_weights = balanced_quartic;
+        profiles[1].targeted_quadratic_weights = balanced_targeted;
         let solved = solve_adaptive_pre_response_common_reference_hf_fir(
             &cfg,
             &xover,
