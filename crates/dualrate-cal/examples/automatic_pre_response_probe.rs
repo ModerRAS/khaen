@@ -162,6 +162,15 @@ fn main() -> Result<()> {
             "ADAPTIVE_PHASE_LIGHT_LOG_MAG_WEIGHT",
             default_profiles[2].hf.log_mag_weight,
         )?;
+        let (phase_light_pre_response_weight, phase_light_pre_response_overridden) =
+            parse_scalar_override(
+                "ADAPTIVE_PHASE_LIGHT_PRE_RESPONSE_WEIGHT",
+                default_profiles[2].hf.pre_response_weight,
+            )?;
+        ensure!(
+            phase_light_pre_response_weight.is_finite() && phase_light_pre_response_weight >= 0.0,
+            "ADAPTIVE_PHASE_LIGHT_PRE_RESPONSE_WEIGHT 必须为有限非负数"
+        );
         // 默认标签保持与历史 E2E 证据可直接对照；显式覆写权重时标签写出实际列表，
         // 避免沿用旧名称误导证据读者。
         let original_label = if original_quartic_overridden || original_targeted_overridden {
@@ -184,9 +193,10 @@ fn main() -> Result<()> {
             || phase_light_targeted_overridden
             || phase_light_phase_overridden
             || phase_light_logmag_overridden
+            || phase_light_pre_response_overridden
         {
             format!(
-                "phase_light_env_phase{phase_light_phase_rms_weight}_logmag{phase_light_log_mag_weight}_quartic{phase_light_quartic:?}_targets{phase_light_targeted:?}"
+                "phase_light_env_phase{phase_light_phase_rms_weight}_logmag{phase_light_log_mag_weight}_pre{phase_light_pre_response_weight}_quartic{phase_light_quartic:?}_targets{phase_light_targeted:?}"
             )
         } else {
             default_profiles[2].label.clone()
@@ -206,6 +216,7 @@ fn main() -> Result<()> {
         profiles[2].hf.log_mag_weight = phase_light_log_mag_weight;
         profiles[2].hf.mag_dispersion_weight = 0.0;
         profiles[2].hf.phase_rms_weight = phase_light_phase_rms_weight;
+        profiles[2].hf.pre_response_weight = phase_light_pre_response_weight;
         profiles[2].exploration_quartic_weights = phase_light_quartic;
         profiles[2].targeted_quadratic_weights = phase_light_targeted;
         let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
