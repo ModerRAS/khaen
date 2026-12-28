@@ -10,8 +10,8 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_common_reference_for_profile_hf_fir,
     solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
-    AcousticCompromiseAudit, CompromiseEmphasis, PreResponseTrialStage,
-    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection, CompromiseEmphasis,
+    PreResponseTrialStage, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -248,6 +248,7 @@ fn main() -> Result<()> {
             &plants,
             &result,
             &resolved_common_reference,
+            &common_reference_all_trials,
             reference_profile_index,
             &acoustic,
         )?;
@@ -255,10 +256,10 @@ fn main() -> Result<()> {
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();
         let summary = json!({
-            "schema": "khaen.adaptive-pre-response.v7",
+            "schema": "khaen.adaptive-pre-response.v8",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；均不是实测/生产默认/Dirac/声学合格认证",
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；robustness 启用时另对全部 nominal eligible 候选按确定性合成 plant 扰动评估并按最差内部线余量排序，仅研究压力测试，非实测/生产默认/Dirac/声学合格认证",
             "allow_unqualified_reference": allow_unqualified_reference,
             "reference_profile_index": reference_profile_index,
             "has_guard_compliant_improvement": has_guard_compliant_improvement,
@@ -273,7 +274,7 @@ fn main() -> Result<()> {
         });
         fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
         println!(
-            "admission_policy allow_unqualified_reference={} reference_profile_index={} schema=khaen.adaptive-pre-response.v7",
+            "admission_policy allow_unqualified_reference={} reference_profile_index={} schema=khaen.adaptive-pre-response.v8",
             allow_unqualified_reference, reference_profile_index
         );
         if !robustness.is_null() {
@@ -581,12 +582,14 @@ fn summarize_robustness_audits(audits: &[AcousticCompromiseAudit]) -> Value {
 /// 参考 profile 保留的基线 FIR 在确定性扰动后的合成 plant 上重做逐座声学审计。
 /// 扰动是每个位置/扬声器/频点独立的幅度±amp_db、相位±phase_deg乘性误差；仅研究性压力测试，
 /// 不是实测房间/麦克风噪声，不能替代真实多点测量。
+#[allow(clippy::too_many_arguments)]
 fn compute_plant_perturbation_robustness(
     cfg: &DualRateConfig,
     xover: &Crossover,
     plants: &PlantSet,
     result: &khaen_dualrate_cal::multipoint_compromise::AdaptivePreResponseResult,
     resolved: &khaen_dualrate_cal::multipoint_compromise::AdaptiveCommonReferenceResolution,
+    common_reference_all_trials: &AdaptiveAllTrialsCommonReferenceSelection,
     reference_profile_index: usize,
     acoustic: &AcousticReferenceCheckOptions,
 ) -> Result<Value> {
@@ -636,14 +639,16 @@ fn compute_plant_perturbation_robustness(
                     .map(|candidate| candidate.artifact.clone())
             });
 
+    let perturbed_plant_sets: Vec<PlantSet> = (0..trials)
+        .map(|trial_index| perturbed_plants(plants, amplitude_db, phase_deg, seed, trial_index))
+        .collect();
     let mut resolved_audits = Vec::with_capacity(trials);
     let mut baseline_audits = Vec::with_capacity(trials);
-    for trial_index in 0..trials {
-        let perturbed = perturbed_plants(plants, amplitude_db, phase_deg, seed, trial_index);
+    for perturbed in &perturbed_plant_sets {
         resolved_audits.push(audit_compromise_hf_fir_acoustically(
             cfg,
             xover,
-            &perturbed,
+            perturbed,
             &resolved.resolved_artifact,
             acoustic,
         )?);
@@ -651,7 +656,7 @@ fn compute_plant_perturbation_robustness(
             baseline_audits.push(audit_compromise_hf_fir_acoustically(
                 cfg,
                 xover,
-                &perturbed,
+                perturbed,
                 baseline_artifact,
                 acoustic,
             )?);
@@ -663,6 +668,82 @@ fn compute_plant_perturbation_robustness(
     } else {
         summarize_robustness_audits(&baseline_audits)
     };
+    // 对公共参考策略下全部 nominal eligible 候选在同一组扰动 plant 上做真实审计，并按
+    // `min(峰前瞬时余量, 峰前能量余量)` 的最差值排序；这只给研究性稳健候选排序，
+    // 不改求解器或拟合目标，也不是实测房间/生产认证。余量并列时优先较低真实加权 cost。
+    let mut candidate_rows = Vec::new();
+    for evaluation in &common_reference_all_trials.evaluations {
+        if !evaluation.eligible {
+            continue;
+        }
+        let candidate_artifact = result
+            .profiles
+            .get(evaluation.profile_index)
+            .and_then(|profile| {
+                profile
+                    .search
+                    .trial_artifacts
+                    .iter()
+                    .find(|candidate| {
+                        candidate.stage == evaluation.stage
+                            && candidate.strength_index == evaluation.strength_index
+                            && candidate.target_index == evaluation.target_index
+                    })
+                    .map(|candidate| &candidate.artifact)
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "eligible 公共参考候选缺少保留 artifact: profile={} stage={:?}",
+                    evaluation.profile_index,
+                    evaluation.stage
+                )
+            })?;
+        let mut audits = Vec::with_capacity(trials);
+        for perturbed in &perturbed_plant_sets {
+            audits.push(audit_compromise_hf_fir_acoustically(
+                cfg,
+                xover,
+                perturbed,
+                candidate_artifact,
+                acoustic,
+            )?);
+        }
+        let worst_internal_acoustic_margin_db = audits
+            .iter()
+            .map(|audit| {
+                (audit.limit_pre_peak_db - audit.worst_pre_peak_db)
+                    .min(audit.limit_pre_energy_db - audit.worst_pre_energy_db)
+            })
+            .fold(f64::INFINITY, f64::min);
+        ensure!(
+            worst_internal_acoustic_margin_db.is_finite(),
+            "扰动审计最差内部线余量非有限"
+        );
+        candidate_rows.push(json!({
+            "profile_index": evaluation.profile_index,
+            "label": evaluation.label,
+            "stage": evaluation.stage,
+            "strength_index": evaluation.strength_index,
+            "target_index": evaluation.target_index,
+            "weighted_cost_db": evaluation.weighted_cost_db,
+            "worst_internal_acoustic_margin_db": worst_internal_acoustic_margin_db,
+            "robustness": summarize_robustness_audits(&audits),
+        }));
+    }
+    candidate_rows.sort_by(|left, right| {
+        let left_margin = left["worst_internal_acoustic_margin_db"]
+            .as_f64()
+            .unwrap_or(f64::NEG_INFINITY);
+        let right_margin = right["worst_internal_acoustic_margin_db"]
+            .as_f64()
+            .unwrap_or(f64::NEG_INFINITY);
+        let left_cost = left["weighted_cost_db"].as_f64().unwrap_or(f64::INFINITY);
+        let right_cost = right["weighted_cost_db"].as_f64().unwrap_or(f64::INFINITY);
+        right_margin
+            .total_cmp(&left_margin)
+            .then_with(|| left_cost.total_cmp(&right_cost))
+    });
+    let robust_best_candidate = candidate_rows.first().cloned().unwrap_or(Value::Null);
     Ok(json!({
         "note": "合成plant每位置/扬声器/频点独立乘性扰动，确定性随机；仅研究性压力测试，不是实测房间/麦克风误差，不是Dirac/生产认证",
         "amplitude_db": amplitude_db,
@@ -671,5 +752,7 @@ fn compute_plant_perturbation_robustness(
         "seed": seed,
         "resolved_artifact": resolved_summary,
         "reference_baseline_artifact": baseline_summary,
+        "eligible_candidate_robustness": candidate_rows,
+        "robust_best_candidate": robust_best_candidate,
     }))
 }
