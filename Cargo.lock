@@ -572,6 +572,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "khaen-mimo-room-lab"
+version = "0.2.93"
+dependencies = [
+ "anyhow",
+ "khaen-dualrate-cal",
+ "khaen-room-sim",
+ "num-complex",
+ "rustfft",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "khaen-modal-design"
 version = "0.2.93"
 dependencies = [
