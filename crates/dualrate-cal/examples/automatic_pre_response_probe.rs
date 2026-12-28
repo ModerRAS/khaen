@@ -119,6 +119,16 @@ fn main() -> Result<()> {
             parse_weight_override("ADAPTIVE_BALANCED_QUARTIC_WEIGHTS", vec![250_000_000.0])?;
         let (balanced_targeted, balanced_targeted_overridden) =
             parse_weight_override("ADAPTIVE_BALANCED_TARGETED_WEIGHTS", vec![4000.0, 3000.0])?;
+        let parse_scalar_override = |name: &str, default: f64| -> Result<(f64, bool)> {
+            match std::env::var(name) {
+                Ok(raw) => Ok((raw.trim().parse::<f64>()?, true)),
+                Err(_) => Ok((default, false)),
+            }
+        };
+        let (balanced_phase_rms_weight, balanced_phase_overridden) =
+            parse_scalar_override("ADAPTIVE_BALANCED_PHASE_RMS_WEIGHT", 0.05)?;
+        let (balanced_log_mag_weight, balanced_logmag_overridden) =
+            parse_scalar_override("ADAPTIVE_BALANCED_LOG_MAG_WEIGHT", 0.1)?;
         // 默认标签保持与历史 E2E 证据可直接对照；显式覆写权重时标签写出实际列表，
         // 避免沿用旧名称误导证据读者。
         let original_label = if original_quartic_overridden || original_targeted_overridden {
@@ -126,8 +136,14 @@ fn main() -> Result<()> {
         } else {
             "original_no_phase_mag_training_quartic5e8_targets2000".into()
         };
-        let balanced_label = if balanced_quartic_overridden || balanced_targeted_overridden {
-            format!("balanced_env_quartic{balanced_quartic:?}_targets{balanced_targeted:?}")
+        let balanced_label = if balanced_quartic_overridden
+            || balanced_targeted_overridden
+            || balanced_phase_overridden
+            || balanced_logmag_overridden
+        {
+            format!(
+                "balanced_env_phase{balanced_phase_rms_weight}_logmag{balanced_log_mag_weight}_quartic{balanced_quartic:?}_targets{balanced_targeted:?}"
+            )
         } else {
             "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into()
         };
@@ -146,13 +162,32 @@ fn main() -> Result<()> {
             AdaptivePreResponseProfile {
                 label: balanced_label,
                 hf: SystemHfOptions {
-                    log_mag_weight: 0.1,
+                    log_mag_weight: balanced_log_mag_weight,
                     mag_dispersion_weight: 0.0,
-                    phase_rms_weight: 0.05,
+                    phase_rms_weight: balanced_phase_rms_weight,
                     ..hf.clone()
                 },
                 exploration_quartic_weights: balanced_quartic,
                 targeted_quadratic_weights: balanced_targeted,
+            },
+            // 来自异 seed 20261217 的显式研究扫描（见 HANDOFF/20261228-khaen-adaptive-weight-sweep）：
+            // 轻微相位残差罚项 + 无 log-mag 罚项 + 多探索强度，产生相对 profile 0 基线全守卫合格的
+            // 定向改善；仍是有限显式候选，不宣称跨 seed 通用或生产默认。
+            AdaptivePreResponseProfile {
+                label: "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000".into(),
+                hf: SystemHfOptions {
+                    log_mag_weight: 0.0,
+                    mag_dispersion_weight: 0.0,
+                    phase_rms_weight: 0.005,
+                    ..hf.clone()
+                },
+                exploration_quartic_weights: vec![
+                    200_000_000.0,
+                    500_000_000.0,
+                    100_000_000.0,
+                    300_000_000.0,
+                ],
+                targeted_quadratic_weights: vec![2000.0, 3000.0],
             },
         ];
         let solved = solve_adaptive_pre_response_common_reference_hf_fir(
