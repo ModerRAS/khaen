@@ -98,28 +98,61 @@ fn main() -> Result<()> {
     if adaptive_requested {
         // 显式有限研究配置集：来自默认/异种子的真实合成实验，非普适最优/生产默认。
         // 每个配置都重新完整实算自己的基线/探索/定向；只从守卫合规改善中取真实加权 cost 最低者。
+        let parse_weight_override = |name: &str, default: Vec<f64>| -> Result<(Vec<f64>, bool)> {
+            match std::env::var(name) {
+                Ok(raw) => {
+                    let weights = raw
+                        .split(',')
+                        .filter(|part| !part.trim().is_empty())
+                        .map(|part| part.trim().parse::<f64>().map_err(Into::into))
+                        .collect::<Result<Vec<f64>>>()?;
+                    Ok((weights, true))
+                }
+                Err(_) => Ok((default, false)),
+            }
+        };
+        let (original_quartic, original_quartic_overridden) =
+            parse_weight_override("ADAPTIVE_ORIGINAL_QUARTIC_WEIGHTS", vec![500_000_000.0])?;
+        let (original_targeted, original_targeted_overridden) =
+            parse_weight_override("ADAPTIVE_ORIGINAL_TARGETED_WEIGHTS", vec![2000.0])?;
+        let (balanced_quartic, balanced_quartic_overridden) =
+            parse_weight_override("ADAPTIVE_BALANCED_QUARTIC_WEIGHTS", vec![250_000_000.0])?;
+        let (balanced_targeted, balanced_targeted_overridden) =
+            parse_weight_override("ADAPTIVE_BALANCED_TARGETED_WEIGHTS", vec![4000.0, 3000.0])?;
+        // 默认标签保持与历史 E2E 证据可直接对照；显式覆写权重时标签写出实际列表，
+        // 避免沿用旧名称误导证据读者。
+        let original_label = if original_quartic_overridden || original_targeted_overridden {
+            format!("original_env_quartic{original_quartic:?}_targets{original_targeted:?}")
+        } else {
+            "original_no_phase_mag_training_quartic5e8_targets2000".into()
+        };
+        let balanced_label = if balanced_quartic_overridden || balanced_targeted_overridden {
+            format!("balanced_env_quartic{balanced_quartic:?}_targets{balanced_targeted:?}")
+        } else {
+            "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into()
+        };
         let profiles = vec![
             AdaptivePreResponseProfile {
-                label: "original_no_phase_mag_training_quartic5e8_targets2000".into(),
+                label: original_label,
                 hf: SystemHfOptions {
                     log_mag_weight: 0.0,
                     mag_dispersion_weight: 0.0,
                     phase_rms_weight: 0.0,
                     ..hf.clone()
                 },
-                exploration_quartic_weights: vec![500_000_000.0],
-                targeted_quadratic_weights: vec![2000.0],
+                exploration_quartic_weights: original_quartic,
+                targeted_quadratic_weights: original_targeted,
             },
             AdaptivePreResponseProfile {
-                label: "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into(),
+                label: balanced_label,
                 hf: SystemHfOptions {
                     log_mag_weight: 0.1,
                     mag_dispersion_weight: 0.0,
                     phase_rms_weight: 0.05,
                     ..hf.clone()
                 },
-                exploration_quartic_weights: vec![250_000_000.0],
-                targeted_quadratic_weights: vec![4000.0, 3000.0],
+                exploration_quartic_weights: balanced_quartic,
+                targeted_quadratic_weights: balanced_targeted,
             },
         ];
         let solved = solve_adaptive_pre_response_common_reference_hf_fir(
