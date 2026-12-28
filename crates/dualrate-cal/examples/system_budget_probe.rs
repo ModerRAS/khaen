@@ -61,6 +61,7 @@ fn main() -> Result<()> {
         log_mag_weight: 0.0,
         mag_dispersion_weight: 0.0,
         log_abs_weight: 0.0,
+        phase_rms_weight: 0.0,
         pre_response_weight: 0.0,
         pre_response_quartic_weight: 0.0,
         pre_response_quadratic_seat_weights: Vec::new(),

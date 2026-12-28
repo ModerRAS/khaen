@@ -48,6 +48,7 @@ fn main() -> Result<()> {
         log_mag_weight: env_f64("LOG_MAG", 0.0),
         mag_dispersion_weight: env_f64("DISP", 0.0),
         log_abs_weight: env_f64("LOG_ABS", 0.0),
+        phase_rms_weight: 0.0,
         pre_response_weight: env_f64("PRE_RESPONSE", 0.0),
         pre_response_quartic_weight: env_f64("PRE_RESPONSE_QUARTIC", 0.0),
         pre_response_quadratic_seat_weights: Vec::new(),

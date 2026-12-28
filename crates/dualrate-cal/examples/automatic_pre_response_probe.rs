@@ -46,6 +46,10 @@ fn main() -> Result<()> {
             Ok(raw) => raw.trim().parse()?,
             Err(_) => 0.0,
         },
+        phase_rms_weight: match std::env::var("HF_PHASE_RMS_WEIGHT") {
+            Ok(raw) => raw.trim().parse()?,
+            Err(_) => 0.0,
+        },
         pre_response_quartic_weight: std::env::var("PRE_RESPONSE_QUARTIC_WEIGHT")
             .unwrap_or_else(|_| "500000000".into())
             .parse()?,

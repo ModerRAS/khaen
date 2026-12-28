@@ -107,6 +107,10 @@ pub struct SystemHfOptions {
     /// 可选：按声学位置权重统计的逐位置平均绝对 dB 幅度偏差（平滑 L1）罚项权重。
     /// 这与系统质量门的 `mag_mean_abs_dev_db` 同口径；0.0 保持旧行为。
     pub log_abs_weight: f64,
+    /// 可选：逐输入/逐座位相对目标相位的 RMS 误差平方（度²）直接罚项权重。
+    /// 每个频点用加权相位差平方，梯度从相位残差解析求得；不是幅度罚项或单纯选择门。
+    /// 0.0 保持旧行为；正值改变真实FIR优化目标，非Dirac/实测合格保证。
+    pub phase_rms_weight: f64,
     /// 可选：直接压制逐输入、逐座位时域总输出在 `target_delay - pre_window_samples`
     /// 之前的平方和（真实波形预响应，而非频率域替代量）。值只作为权重，0.0 保持旧行为。
     /// 仅改变研究优化器的可微罚项，不把内部权重当作用户阈值或声学合格门。
@@ -131,6 +135,7 @@ impl Default for SystemHfOptions {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            phase_rms_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
@@ -192,6 +197,7 @@ struct LaneProblem<'a> {
     log_mag_weight: f64,
     mag_dispersion_weight: f64,
     log_abs_weight: f64,
+    phase_rms_weight: f64,
     pre_response_weight: f64,
     pre_response_quartic_weight: f64,
     quadratic_position_weights: Vec<f64>,
@@ -266,6 +272,7 @@ impl LaneProblem<'_> {
             let mut log_sum = 0.0f64;
             let mut disp_sum = 0.0f64;
             let mut log_abs_sum = 0.0f64;
+            let mut phase_rms_sum = 0.0f64;
             if self.log_mag_weight > 0.0 && wk > 0.0 {
                 for p in 0..np {
                     let mag = y[p].norm().max(1e-12);
@@ -287,12 +294,26 @@ impl LaneProblem<'_> {
                     log_abs_sum += self.pw[p] * (l * l + 1e-4).sqrt();
                 }
             }
+            let phase_degrees_sq = (180.0 / std::f64::consts::PI).powi(2);
+            if self.phase_rms_weight > 0.0 && wk > 0.0 && log_tmag > 1e-12 {
+                let t = self.target[k];
+                for p in 0..np {
+                    let yp = y[p];
+                    if yp.norm_sqr() > 1e-30 {
+                        let cross = yp.im * t.re - yp.re * t.im;
+                        let dot = yp.re * t.re + yp.im * t.im;
+                        let theta = cross.atan2(dot);
+                        phase_rms_sum += self.pw[p] * theta * theta;
+                    }
+                }
+            }
             let upw = 1.0 / np.max(1) as f64;
             cost += (wk * (dm * dm + e_ref.norm_sqr())
                 + self.mu * wsk * sp
                 + self.log_mag_weight * wk * log_sum * upw
                 + self.mag_dispersion_weight * wk * disp_sum * upw
-                + self.log_abs_weight * wk * log_abs_sum * (20.0 / 10.0f64.ln()))
+                + self.log_abs_weight * wk * log_abs_sum * (20.0 / 10.0f64.ln())
+                + self.phase_rms_weight * wk * phase_rms_sum * upw * phase_degrees_sq)
                 * self.inv_norm;
             if need_grad {
                 let mut dk = Cx::new(0.0, 0.0);
@@ -343,6 +364,21 @@ impl LaneProblem<'_> {
                         dk += yp.conj()
                             * self.a[p][k]
                             * (alpha * self.pw[p] * l / (smooth * mag * mag));
+                    }
+                }
+                if self.phase_rms_weight > 0.0 && wk > 0.0 && log_tmag > 1e-12 {
+                    let alpha = self.phase_rms_weight * wk * upw * phase_degrees_sq;
+                    let t = self.target[k];
+                    for p in 0..np {
+                        let yp = y[p];
+                        if yp.norm_sqr() > 1e-30 {
+                            let cross = yp.im * t.re - yp.re * t.im;
+                            let dot = yp.re * t.re + yp.im * t.im;
+                            let theta = cross.atan2(dot);
+                            let rotated = self.a[p][k] / yp * (alpha * 2.0 * theta * self.pw[p]);
+                            // d(theta)/df = Im(a/y)，乘以 -i 取实部对应 θ 的 Wirtinger 梯度。
+                            dk += Cx::new(rotated.im, -rotated.re);
+                        }
                     }
                 }
                 d[k] += dk * self.inv_norm;
@@ -545,6 +581,9 @@ pub fn optimize_hf_system_response(
     if !options.log_abs_weight.is_finite() || options.log_abs_weight < 0.0 {
         bail!("log_abs_weight 必须为有限非负数");
     }
+    if !options.phase_rms_weight.is_finite() || options.phase_rms_weight < 0.0 {
+        bail!("phase_rms_weight 必须为有限非负数");
+    }
     if !options.pre_response_weight.is_finite() || options.pre_response_weight < 0.0 {
         bail!("pre_response_weight 必须为有限非负数");
     }
@@ -683,6 +722,7 @@ pub fn optimize_hf_system_response(
             log_mag_weight: options.log_mag_weight,
             mag_dispersion_weight: options.mag_dispersion_weight,
             log_abs_weight: options.log_abs_weight,
+            phase_rms_weight: options.phase_rms_weight,
             pre_response_weight: options.pre_response_weight,
             pre_response_quartic_weight: options.pre_response_quartic_weight,
             quadratic_position_weights: quadratic_position_weights.clone(),
@@ -1139,6 +1179,7 @@ mod tests {
             log_mag_weight: 0.7,
             mag_dispersion_weight: 0.2,
             log_abs_weight: 3.0,
+            phase_rms_weight: 12.0,
             pre_response_weight: 8.0,
             pre_response_quartic_weight: 100_000.0,
             pre_response_cut: 5,
@@ -1149,6 +1190,18 @@ mod tests {
             .collect();
         let (_, g) = problem.evaluate(&x, true);
         assert!(g.iter().all(|v| v.is_finite()));
+        problem.phase_rms_weight = 0.0;
+        let (_, g_without_phase) = problem.evaluate(&x, true);
+        problem.phase_rms_weight = 12.0;
+        let phase_signal = g
+            .iter()
+            .zip(&g_without_phase)
+            .map(|(with, without)| 0.5 * (with - without).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            phase_signal > 1e-4,
+            "相位残差训练梯度应实际非零: {phase_signal}"
+        );
         let eps = 1e-6;
         for t in 0..cfg.hf_taps {
             let mut xp = x.clone();
@@ -1313,6 +1366,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            phase_rms_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
@@ -1377,6 +1431,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            phase_rms_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
@@ -1424,6 +1479,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            phase_rms_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
@@ -1492,6 +1548,7 @@ mod tests {
             log_mag_weight: 0.0,
             mag_dispersion_weight: 0.0,
             log_abs_weight: 0.0,
+            phase_rms_weight: 0.0,
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
