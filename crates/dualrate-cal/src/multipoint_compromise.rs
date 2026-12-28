@@ -2235,6 +2235,228 @@ impl AdaptivePreResponseResult {
         );
         Ok(&candidate.artifact)
     }
+
+    /// 显式可选的研究性稳健解析：先用 `policy` 得到公共参考下 eligible 候选，再在调用方给出的
+    /// 一组扰动 plant 上逐一实算每个 eligible 候选的声学时域审计，按“跨全部扰动最差内部线余量”
+    /// 降序（并列取较低 nominal 加权 cost）排序。只有当最差余量最大的候选跨全部扰动 within 时
+    /// 才选为稳健候选并返回其真实保留 FIR artifact；否则不伪造稳健升级，保留 `policy` 的 nominal
+    /// 选中候选（`NominalCandidate`）或回退参考基线（`ReferenceBaselineFallback`），并如实置
+    /// `all_perturbed_trials_within_internal_acoustic_limits=false`。本方法不重新求解/不改 FIR/
+    /// 不放宽 nominal eligible 守卫；扰动只是合成压力测试，非实测/生产默认/通用鲁棒或 Dirac
+    /// 认证。`perturbed_plants` 作为实际生效测量集合原样审计，为空或审计失败返回 Err。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_robust_candidate_against_common_reference_with_policy(
+        &self,
+        cfg: &DualRateConfig,
+        xover: &Crossover,
+        reference_profile_index: usize,
+        policy: CommonReferenceAdmissionPolicy,
+        perturbed_plants: &[PlantSet],
+        acoustic: &AcousticReferenceCheckOptions,
+    ) -> Result<AdaptiveRobustCommonReferenceResolution> {
+        ensure!(
+            !perturbed_plants.is_empty(),
+            "稳健解析至少需要一个扰动 plant"
+        );
+        let nominal_selection = self.select_all_trials_against_common_reference_with_policy(
+            reference_profile_index,
+            policy,
+        )?;
+        let baseline_artifact = self
+            .artifact_at_trial_coordinates(
+                reference_profile_index,
+                PreResponseTrialStage::Baseline,
+                None,
+                None,
+            )?
+            .clone();
+        let mut baseline_audits = Vec::with_capacity(perturbed_plants.len());
+        for perturbed in perturbed_plants {
+            baseline_audits.push(audit_compromise_hf_fir_acoustically(
+                cfg,
+                xover,
+                perturbed,
+                &baseline_artifact,
+                acoustic,
+            )?);
+        }
+        let reference_baseline_robustness =
+            PerturbedPlantAcousticSummary::from_audits(&baseline_audits)?;
+        let mut robust_candidates = Vec::new();
+        for evaluation in &nominal_selection.evaluations {
+            if !evaluation.eligible {
+                continue;
+            }
+            let artifact = self.artifact_at_trial_coordinates(
+                evaluation.profile_index,
+                evaluation.stage,
+                evaluation.strength_index,
+                evaluation.target_index,
+            )?;
+            let nominal_cost = evaluation
+                .weighted_cost_db
+                .ok_or_else(|| anyhow::anyhow!("eligible 公共参考候选缺少已实算加权 cost"))?;
+            ensure!(
+                nominal_cost.is_finite() && nominal_cost == artifact.compromise.weighted_cost_db,
+                "eligible 候选的加权 cost 与真实产物不一致"
+            );
+            let mut audits = Vec::with_capacity(perturbed_plants.len());
+            for perturbed in perturbed_plants {
+                audits.push(audit_compromise_hf_fir_acoustically(
+                    cfg, xover, perturbed, artifact, acoustic,
+                )?);
+            }
+            robust_candidates.push(AdaptiveRobustCandidateEvaluation {
+                profile_index: evaluation.profile_index,
+                label: evaluation.label.clone(),
+                stage: evaluation.stage,
+                strength_index: evaluation.strength_index,
+                target_index: evaluation.target_index,
+                weighted_cost_db: nominal_cost,
+                robustness: PerturbedPlantAcousticSummary::from_audits(&audits)?,
+            });
+        }
+        robust_candidates.sort_by(|left, right| {
+            right
+                .robustness
+                .worst_internal_acoustic_margin_db
+                .total_cmp(&left.robustness.worst_internal_acoustic_margin_db)
+                .then_with(|| left.weighted_cost_db.total_cmp(&right.weighted_cost_db))
+        });
+        let robust_choice = decide_robust_selection(&nominal_selection, &robust_candidates);
+        let nominal_within = nominal_selection.selected_profile_index.is_some()
+            || nominal_selection.reference_within_internal_acoustic_limits;
+        if let Some(best) = robust_choice.robust_candidate_index {
+            let best = &robust_candidates[best];
+            let artifact = self
+                .artifact_at_trial_coordinates(
+                    best.profile_index,
+                    best.stage,
+                    best.strength_index,
+                    best.target_index,
+                )?
+                .clone();
+            return Ok(AdaptiveRobustCommonReferenceResolution {
+                nominal_selection,
+                reference_baseline_robustness,
+                outcome: robust_choice.outcome,
+                selected_profile_index: Some(best.profile_index),
+                selected_label: Some(best.label.clone()),
+                selected_stage: Some(best.stage),
+                selected_strength_index: best.strength_index,
+                selected_target_index: best.target_index,
+                selected_nominal_weighted_cost_db: Some(best.weighted_cost_db),
+                fallback_to_reference_baseline: false,
+                nominal_within_internal_acoustic_limits: nominal_within,
+                all_perturbed_trials_within_internal_acoustic_limits: true,
+                resolved_robustness: best.robustness.clone(),
+                robust_candidates: robust_candidates.clone(),
+                resolved_artifact: artifact,
+            });
+        }
+        if let Some(nominal_index) = robust_choice.nominal_candidate_index {
+            let chosen = &robust_candidates[nominal_index];
+            let profile_index = chosen.profile_index;
+            let stage = chosen.stage;
+            let label = chosen.label.clone();
+            let cost = chosen.weighted_cost_db;
+            // 没有任何 eligible 候选跨全部扰动 within：不伪造稳健升级，也不把已合格的
+            // nominal 选中候选替换为更差的参考基线；保留按扰动余量排序的全部审计供调用方判断。
+            let artifact = self
+                .artifact_at_trial_coordinates(
+                    profile_index,
+                    stage,
+                    chosen.strength_index,
+                    chosen.target_index,
+                )?
+                .clone();
+            return Ok(AdaptiveRobustCommonReferenceResolution {
+                nominal_selection,
+                reference_baseline_robustness,
+                outcome: robust_choice.outcome,
+                selected_profile_index: Some(profile_index),
+                selected_label: Some(label),
+                selected_stage: Some(stage),
+                selected_strength_index: chosen.strength_index,
+                selected_target_index: chosen.target_index,
+                selected_nominal_weighted_cost_db: Some(cost),
+                fallback_to_reference_baseline: false,
+                nominal_within_internal_acoustic_limits: nominal_within,
+                all_perturbed_trials_within_internal_acoustic_limits: chosen
+                    .robustness
+                    .all_within_internal_acoustic_limits,
+                resolved_robustness: chosen.robustness.clone(),
+                robust_candidates: robust_candidates.clone(),
+                resolved_artifact: artifact,
+            });
+        }
+        let baseline_all_within = reference_baseline_robustness.all_within_internal_acoustic_limits;
+        Ok(AdaptiveRobustCommonReferenceResolution {
+            nominal_selection,
+            reference_baseline_robustness: reference_baseline_robustness.clone(),
+            outcome: robust_choice.outcome,
+            selected_profile_index: None,
+            selected_label: None,
+            selected_stage: None,
+            selected_strength_index: None,
+            selected_target_index: None,
+            selected_nominal_weighted_cost_db: None,
+            fallback_to_reference_baseline: true,
+            nominal_within_internal_acoustic_limits: nominal_within,
+            all_perturbed_trials_within_internal_acoustic_limits: baseline_all_within,
+            resolved_robustness: reference_baseline_robustness,
+            robust_candidates,
+            resolved_artifact: baseline_artifact,
+        })
+    }
+}
+
+/// 稳健选择的纯决策结果：决定选中扰动最优候选、保留 nominal 选中候选，还是回退参考基线。
+struct RobustSelectionDecision {
+    outcome: RobustSelectionOutcome,
+    robust_candidate_index: Option<usize>,
+    nominal_candidate_index: Option<usize>,
+}
+
+/// 只依赖已排序的扰动审计结果与 nominal 选择判定的决策逻辑（不重新审计/不取 FIR），
+/// 便于单元测试验证三种结局及“不伪造稳健升级”的边界。
+fn decide_robust_selection(
+    nominal_selection: &AdaptiveAllTrialsCommonReferenceSelection,
+    robust_candidates: &[AdaptiveRobustCandidateEvaluation],
+) -> RobustSelectionDecision {
+    let robust_candidate_index = robust_candidates
+        .iter()
+        .position(|candidate| candidate.robustness.all_within_internal_acoustic_limits);
+    if let Some(index) = robust_candidate_index {
+        return RobustSelectionDecision {
+            outcome: RobustSelectionOutcome::RobustCandidate,
+            robust_candidate_index: Some(index),
+            nominal_candidate_index: None,
+        };
+    }
+    let nominal_candidate_index = if let (Some(profile_index), Some(stage)) = (
+        nominal_selection.selected_profile_index,
+        nominal_selection.selected_stage,
+    ) {
+        robust_candidates.iter().position(|candidate| {
+            candidate.profile_index == profile_index
+                && candidate.stage == stage
+                && candidate.strength_index == nominal_selection.selected_strength_index
+                && candidate.target_index == nominal_selection.selected_target_weight_index
+        })
+    } else {
+        None
+    };
+    let outcome = if nominal_candidate_index.is_some() {
+        RobustSelectionOutcome::NominalCandidate
+    } else {
+        RobustSelectionOutcome::ReferenceBaselineFallback
+    };
+    RobustSelectionDecision {
+        outcome,
+        robust_candidate_index: None,
+        nominal_candidate_index,
+    }
 }
 
 /// 公共参考策略解析后的最终 FIR：`selection.artifact` 为 Some 时 `resolved_artifact` 是同一
@@ -2245,6 +2467,54 @@ pub struct AdaptiveCommonReferenceResolution {
     pub resolved_artifact: CompromiseHfFirArtifact,
     pub fallback_to_reference_baseline: bool,
     pub within_internal_acoustic_limits: bool,
+}
+
+/// 某个 eligible 公共参考候选在一组扰动 plant 上的真实声学时域审计与 nominal 加权 cost。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptiveRobustCandidateEvaluation {
+    pub profile_index: usize,
+    pub label: String,
+    pub stage: PreResponseTrialStage,
+    pub strength_index: Option<usize>,
+    pub target_index: Option<usize>,
+    pub weighted_cost_db: f64,
+    pub robustness: PerturbedPlantAcousticSummary,
+}
+
+/// 显式稳健解析最终选中的是哪一类真实产物。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RobustSelectionOutcome {
+    /// 存在跨全部扰动的 within 候选，选中了扰动最差余量最大者。
+    RobustCandidate,
+    /// 没有任何 eligible 候选跨全部扰动 within：不伪造稳健升级，保留 nominal 选中候选的真实 FIR。
+    NominalCandidate,
+    /// nominal 策略本身没有选中候选（例如严格参考不合格且无合格候选），回退参考基线真实 FIR。
+    ReferenceBaselineFallback,
+}
+
+/// 显式稳健解析结果：按扰动最差内部线余量对 eligible 候选排序，只有扰动余量全部 > 0
+/// （全部 trial within）的最佳候选才入选（`outcome=RobustCandidate`）；否则保留 nominal 策略的
+/// 选中候选（`NominalCandidate`），nominal 本身无选中则回退参考基线（`ReferenceBaselineFallback`）。
+/// `resolved_robustness`、`all_perturbed_trials_within_internal_acoustic_limits` 与 `resolved_artifact`
+/// 始终对应实际解析出的真实产物；`nominal_within_internal_acoustic_limits` 仅表示 nominal 内部线。
+/// 仍只是合成压力研究接口，不是实测/生产/Dirac 认证。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptiveRobustCommonReferenceResolution {
+    pub nominal_selection: AdaptiveAllTrialsCommonReferenceSelection,
+    pub reference_baseline_robustness: PerturbedPlantAcousticSummary,
+    pub outcome: RobustSelectionOutcome,
+    pub selected_profile_index: Option<usize>,
+    pub selected_label: Option<String>,
+    pub selected_stage: Option<PreResponseTrialStage>,
+    pub selected_strength_index: Option<usize>,
+    pub selected_target_index: Option<usize>,
+    pub selected_nominal_weighted_cost_db: Option<f64>,
+    pub fallback_to_reference_baseline: bool,
+    pub nominal_within_internal_acoustic_limits: bool,
+    pub all_perturbed_trials_within_internal_acoustic_limits: bool,
+    pub resolved_robustness: PerturbedPlantAcousticSummary,
+    pub robust_candidates: Vec<AdaptiveRobustCandidateEvaluation>,
+    pub resolved_artifact: CompromiseHfFirArtifact,
 }
 
 /// 按 portfolio 坐标解析保留型试验对应的真实指标记录；坐标形状、阶段不匹配或越界返回 None。
@@ -3487,6 +3757,161 @@ pub fn solve_adaptive_pre_response_common_reference_requiring_qualified_candidat
         reference_profile_index,
         CommonReferenceAdmissionPolicy::RequireQualifiedCandidate,
     )
+}
+
+/// 一个 FIR 候选在一组扰动 plant 上真实声学时域审计的跨 trial 摘要。全部按显式内部参考线
+/// 计算；不是 Dirac 标准、真实多点或房间级结论。
+#[derive(Clone, Debug, Serialize)]
+pub struct PerturbedPlantAcousticSummary {
+    pub trials: usize,
+    pub within_trial_count: usize,
+    pub all_within_internal_acoustic_limits: bool,
+    pub overall_worst_pre_peak_db: f64,
+    pub overall_worst_pre_energy_db: f64,
+    pub worst_internal_acoustic_margin_db: f64,
+    pub per_trial_within_internal_acoustic_limits: Vec<bool>,
+    pub per_trial_worst_pre_peak_db: Vec<f64>,
+    pub per_trial_worst_pre_energy_db: Vec<f64>,
+    pub worst_pre_peak_db_by_position: Vec<f64>,
+    pub worst_pre_energy_db_by_position: Vec<f64>,
+}
+
+impl PerturbedPlantAcousticSummary {
+    fn from_audits(audits: &[AcousticCompromiseAudit]) -> Result<Self> {
+        ensure!(!audits.is_empty(), "扰动声学审计集合不能为空");
+        let position_count = audits[0].positions.len();
+        ensure!(
+            audits
+                .iter()
+                .all(|audit| audit.positions.len() == position_count),
+            "扰动声学审计各 trial 的座位数不一致"
+        );
+        let limit_peak = audits[0].limit_pre_peak_db;
+        let limit_energy = audits[0].limit_pre_energy_db;
+        ensure!(
+            limit_peak.is_finite()
+                && limit_energy.is_finite()
+                && audits.iter().all(|audit| {
+                    audit.limit_pre_peak_db == limit_peak
+                        && audit.limit_pre_energy_db == limit_energy
+                }),
+            "扰动声学审计的内部参考线不一致或非有限"
+        );
+        let mut per_trial_within = Vec::with_capacity(audits.len());
+        let mut per_trial_worst_peak = Vec::with_capacity(audits.len());
+        let mut per_trial_worst_energy = Vec::with_capacity(audits.len());
+        let mut worst_peak_by_position = vec![f64::NEG_INFINITY; position_count];
+        let mut worst_energy_by_position = vec![f64::NEG_INFINITY; position_count];
+        for audit in audits {
+            ensure!(
+                audit.worst_pre_peak_db.is_finite() && audit.worst_pre_energy_db.is_finite(),
+                "扰动声学审计最差峰前瞬时/能量非有限"
+            );
+            per_trial_within.push(audit.all_positions_within_internal_limits);
+            per_trial_worst_peak.push(audit.worst_pre_peak_db);
+            per_trial_worst_energy.push(audit.worst_pre_energy_db);
+            for (position_index, position) in audit.positions.iter().enumerate() {
+                ensure!(
+                    position.max_pre_peak_db.is_finite() && position.max_pre_energy_db.is_finite(),
+                    "扰动声学审计逐座位最差峰前瞬时/能量非有限"
+                );
+                worst_peak_by_position[position_index] =
+                    worst_peak_by_position[position_index].max(position.max_pre_peak_db);
+                worst_energy_by_position[position_index] =
+                    worst_energy_by_position[position_index].max(position.max_pre_energy_db);
+            }
+        }
+        let overall_worst_pre_peak_db = per_trial_worst_peak
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let overall_worst_pre_energy_db = per_trial_worst_energy
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let worst_internal_acoustic_margin_db = (limit_peak - overall_worst_pre_peak_db)
+            .min(limit_energy - overall_worst_pre_energy_db);
+        ensure!(
+            worst_internal_acoustic_margin_db.is_finite(),
+            "扰动审计最差内部线余量非有限"
+        );
+        Ok(Self {
+            trials: audits.len(),
+            within_trial_count: per_trial_within.iter().filter(|within| **within).count(),
+            all_within_internal_acoustic_limits: per_trial_within.iter().all(|within| *within),
+            overall_worst_pre_peak_db,
+            overall_worst_pre_energy_db,
+            worst_internal_acoustic_margin_db,
+            per_trial_within_internal_acoustic_limits: per_trial_within,
+            per_trial_worst_pre_peak_db: per_trial_worst_peak,
+            per_trial_worst_pre_energy_db: per_trial_worst_energy,
+            worst_pre_peak_db_by_position: worst_peak_by_position,
+            worst_pre_energy_db_by_position: worst_energy_by_position,
+        })
+    }
+}
+
+/// 确定性 splitmix64 映射到 [0,1)，用于可复现研究扰动；不使用系统随机数。
+fn research_perturbation_uniform(mut value: u64) -> f64 {
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^= value >> 31;
+    (value >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+/// 生成确定性合成的 plant 扰动集合：每个位置/扬声器/频点对复响应乘性加入独立均匀
+/// `±amplitude_db` 幅度误差和 `±phase_deg` 相位误差，按 `seeds × trials_per_seed` 顺序展开。
+/// 仅用于研究性压力测试，不是实测房间/麦克风重复性模型，也不是生产默认。`amplitude_db` 与
+/// `phase_deg` 必须有限非负；`seeds` 非空且至多 32 个；`trials_per_seed` 须在 `1..=32`。
+pub fn research_perturbed_plant_sets(
+    base: &PlantSet,
+    amplitude_db: f64,
+    phase_deg: f64,
+    seeds: &[u64],
+    trials_per_seed: usize,
+) -> Result<Vec<PlantSet>> {
+    ensure!(
+        amplitude_db.is_finite() && amplitude_db >= 0.0,
+        "扰动幅度必须为有限非负数"
+    );
+    ensure!(
+        phase_deg.is_finite() && phase_deg >= 0.0,
+        "扰动相位必须为有限非负数"
+    );
+    ensure!(!seeds.is_empty(), "扰动种子列表不能为空");
+    ensure!(seeds.len() <= 32, "扰动种子最多 32 个");
+    ensure!(
+        (1..=32).contains(&trials_per_seed),
+        "每种子扰动试验数须在 1..=32"
+    );
+    let phase_rad = phase_deg.to_radians();
+    let mut sets = Vec::with_capacity(seeds.len() * trials_per_seed);
+    for &seed in seeds {
+        for trial_index in 0..trials_per_seed {
+            let mut perturbed = base.clone();
+            for (position_index, position) in perturbed.positions.iter_mut().enumerate() {
+                for (speaker_index, speaker) in position.h.iter_mut().enumerate() {
+                    for (bin_index, response) in speaker.iter_mut().enumerate() {
+                        let key = seed
+                            ^ ((trial_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ ((position_index as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03))
+                            ^ ((speaker_index as u64 + 1).wrapping_mul(0x94D0_49BB_1331_11EB))
+                            ^ ((bin_index as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        let gain_db =
+                            amplitude_db * (2.0 * research_perturbation_uniform(key) - 1.0);
+                        let angle = phase_rad
+                            * (2.0 * research_perturbation_uniform(key ^ 0xA5A5_A5A5_A5A5_A5A5)
+                                - 1.0);
+                        *response *=
+                            crate::linalg::Cx::from_polar(10f64.powf(gain_db / 20.0), angle);
+                    }
+                }
+            }
+            sets.push(perturbed);
+        }
+    }
+    Ok(sets)
 }
 
 #[cfg(test)]
@@ -5320,5 +5745,238 @@ mod automatic_pre_response_tests {
         assert!(unretained
             .artifact_at_trial_coordinates(0, PreResponseTrialStage::Baseline, None, None)
             .is_err());
+    }
+
+    fn robust_summary(all_within: bool, worst_energy_db: f64) -> PerturbedPlantAcousticSummary {
+        let worst_peak_db = worst_energy_db - 5.0;
+        PerturbedPlantAcousticSummary {
+            trials: 2,
+            within_trial_count: if all_within { 2 } else { 1 },
+            all_within_internal_acoustic_limits: all_within,
+            overall_worst_pre_peak_db: worst_peak_db,
+            overall_worst_pre_energy_db: worst_energy_db,
+            worst_internal_acoustic_margin_db: -40.0 - worst_energy_db,
+            per_trial_within_internal_acoustic_limits: if all_within {
+                vec![true, true]
+            } else {
+                vec![true, false]
+            },
+            per_trial_worst_pre_peak_db: vec![worst_peak_db, worst_peak_db],
+            per_trial_worst_pre_energy_db: vec![worst_energy_db, worst_energy_db],
+            worst_pre_peak_db_by_position: vec![worst_peak_db, worst_peak_db],
+            worst_pre_energy_db_by_position: vec![worst_energy_db, worst_energy_db],
+        }
+    }
+
+    fn robust_candidate(
+        profile_index: usize,
+        stage: PreResponseTrialStage,
+        strength_index: Option<usize>,
+        target_index: Option<usize>,
+        cost: f64,
+        all_within: bool,
+    ) -> AdaptiveRobustCandidateEvaluation {
+        AdaptiveRobustCandidateEvaluation {
+            profile_index,
+            label: format!("候选-{profile_index}"),
+            stage,
+            strength_index,
+            target_index,
+            weighted_cost_db: cost,
+            robustness: robust_summary(all_within, if all_within { -40.5 } else { -39.6 }),
+        }
+    }
+
+    fn nominal_robust_selection(
+        selected: Option<(usize, PreResponseTrialStage, Option<usize>, Option<usize>)>,
+        reference_within: bool,
+    ) -> AdaptiveAllTrialsCommonReferenceSelection {
+        let (selected_profile_index, selected_stage, selected_strength_index, selected_target) =
+            match selected {
+                Some((profile, stage, strength, target)) => {
+                    (Some(profile), Some(stage), strength, target)
+                }
+                None => (None, None, None, None),
+            };
+        AdaptiveAllTrialsCommonReferenceSelection {
+            reference_profile_index: 0,
+            reference_within_internal_acoustic_limits: reference_within,
+            evaluated_candidates: 0,
+            evaluations: Vec::new(),
+            selected_profile_index,
+            selected_label: selected_profile_index.map(|_| "nominal".to_string()),
+            selected_stage,
+            selected_strength_index,
+            selected_target_weight_index: selected_target,
+            selected_weighted_cost_db: selected_profile_index.map(|_| 4.0),
+            artifact: None,
+        }
+    }
+
+    #[test]
+    fn robust_selection_prefers_all_within_perturbed_candidate_over_cheaper_nominal() {
+        let selection = nominal_robust_selection(
+            Some((
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+            )),
+            true,
+        );
+        // 候选已按扰动最差余量降序：首位跨全部扰动 within，nominal 选中候选更便宜但并非全部 within。
+        let candidates = vec![
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(1),
+                4.10,
+                true,
+            ),
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+                4.0,
+                false,
+            ),
+        ];
+        let decision = decide_robust_selection(&selection, &candidates);
+        assert_eq!(decision.outcome, RobustSelectionOutcome::RobustCandidate);
+        assert_eq!(decision.robust_candidate_index, Some(0));
+        assert_eq!(decision.nominal_candidate_index, None);
+    }
+
+    #[test]
+    fn robust_selection_keeps_nominal_candidate_when_no_candidate_survives_all_perturbations() {
+        let selection = nominal_robust_selection(
+            Some((
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+            )),
+            true,
+        );
+        let candidates = vec![
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(1),
+                4.08,
+                false,
+            ),
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+                4.0,
+                false,
+            ),
+        ];
+        let decision = decide_robust_selection(&selection, &candidates);
+        assert_eq!(decision.outcome, RobustSelectionOutcome::NominalCandidate);
+        assert_eq!(decision.robust_candidate_index, None);
+        assert_eq!(decision.nominal_candidate_index, Some(1));
+    }
+
+    #[test]
+    fn robust_selection_falls_back_to_reference_when_nominal_has_no_selected_candidate() {
+        let selection = nominal_robust_selection(None, false);
+        let candidates = vec![robust_candidate(
+            2,
+            PreResponseTrialStage::Exploration,
+            Some(1),
+            None,
+            4.05,
+            false,
+        )];
+        let decision = decide_robust_selection(&selection, &candidates);
+        assert_eq!(
+            decision.outcome,
+            RobustSelectionOutcome::ReferenceBaselineFallback
+        );
+        assert_eq!(decision.robust_candidate_index, None);
+        assert_eq!(decision.nominal_candidate_index, None);
+    }
+
+    #[test]
+    fn robust_selection_requires_exact_nominal_coordinates_when_no_robust_candidate() {
+        let selection = nominal_robust_selection(
+            Some((
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+            )),
+            true,
+        );
+        // profile/stage/strength 相同但目标权重索引不同，不能把其他坐标当成 nominal 选中候选。
+        let candidates = vec![robust_candidate(
+            2,
+            PreResponseTrialStage::TargetedRefinement,
+            Some(2),
+            Some(1),
+            4.0,
+            false,
+        )];
+        let decision = decide_robust_selection(&selection, &candidates);
+        assert_eq!(
+            decision.outcome,
+            RobustSelectionOutcome::ReferenceBaselineFallback
+        );
+        assert_eq!(decision.nominal_candidate_index, None);
+    }
+
+    fn tiny_perturbation_plant() -> PlantSet {
+        use crate::linalg::Cx;
+        use crate::model::PositionPlant;
+        PlantSet {
+            positions: vec![PositionPlant {
+                name: "参考".into(),
+                weight: 1.0,
+                h: vec![vec![
+                    Cx::from_polar(1.0, 0.0),
+                    Cx::from_polar(0.5, 0.2),
+                    Cx::from_polar(0.25, -0.4),
+                ]],
+            }],
+            n_speakers: 1,
+            n_inputs: 1,
+            n_hf_speakers: 1,
+            freqs: vec![100.0, 1000.0, 10000.0],
+            fs: 48_000.0,
+        }
+    }
+
+    #[test]
+    fn research_perturbed_plant_sets_is_deterministic_bounded_and_validated() {
+        let base = tiny_perturbation_plant();
+        let zero = research_perturbed_plant_sets(&base, 0.0, 0.0, &[7], 1).unwrap();
+        assert_eq!(zero.len(), 1);
+        assert_eq!(zero[0].positions[0].h, base.positions[0].h);
+        let first = research_perturbed_plant_sets(&base, 0.5, 3.0, &[11, 12], 3).unwrap();
+        let second = research_perturbed_plant_sets(&base, 0.5, 3.0, &[11, 12], 3).unwrap();
+        assert_eq!(first.len(), 6);
+        for (left, right) in first.iter().zip(&second) {
+            assert_eq!(left.positions[0].h, right.positions[0].h);
+        }
+        let different_seed = research_perturbed_plant_sets(&base, 0.5, 3.0, &[13], 1).unwrap();
+        assert_ne!(first[0].positions[0].h, different_seed[0].positions[0].h);
+        assert!(first[0]
+            .positions
+            .iter()
+            .flat_map(|position| position.h.iter().flatten())
+            .all(|response| response.re.is_finite()
+                && response.im.is_finite()
+                && response.norm() > 0.0));
+        assert!(research_perturbed_plant_sets(&base, -0.1, 0.0, &[1], 1).is_err());
+        assert!(research_perturbed_plant_sets(&base, 0.0, f64::NAN, &[1], 1).is_err());
+        assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[], 1).is_err());
+        assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[1], 0).is_err());
     }
 }

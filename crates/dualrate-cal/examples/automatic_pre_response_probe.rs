@@ -2,16 +2,16 @@
 use anyhow::{ensure, Result};
 use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
-use khaen_dualrate_cal::linalg::Cx;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     audit_compromise_hf_fir_acoustically, plants_with_position_weights,
-    research_adaptive_pre_response_profiles,
+    research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
     solve_adaptive_pre_response_common_reference_for_profile_hf_fir,
     solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
-    AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection, CompromiseEmphasis,
-    PreResponseTrialStage, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
+    CommonReferenceAdmissionPolicy, CompromiseEmphasis, PreResponseTrialStage,
+    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -223,6 +223,14 @@ fn main() -> Result<()> {
                 },
                 Err(_) => false,
             };
+        let robust_selection_requested = match std::env::var("ADAPTIVE_ROBUST_SELECTION") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" | "" => false,
+                _ => anyhow::bail!("ADAPTIVE_ROBUST_SELECTION 必须是 0/1/true/false 或留空"),
+            },
+            Err(_) => false,
+        };
         let solved = if allow_unqualified_reference {
             solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir(
                 &cfg,
@@ -284,6 +292,8 @@ fn main() -> Result<()> {
             &common_reference_all_trials,
             reference_profile_index,
             &acoustic,
+            allow_unqualified_reference,
+            robust_selection_requested,
         )?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
@@ -292,9 +302,15 @@ fn main() -> Result<()> {
             "schema": "khaen.adaptive-pre-response.v9",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；robustness 启用时另对全部 nominal eligible 候选按确定性合成 plant 扰动评估并按最差内部线余量排序，仅研究压力测试，非实测/生产默认/Dirac/声学合格认证",
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；robustness 启用时另对全部 nominal eligible 候选按确定性合成 plant 扰动评估并按最差内部线余量排序；ADAPTIVE_ROBUST_SELECTION=1（需同时启用非零扰动）时由库稳健解析在这些扰动审计上选真实 FIR，仅当存在跨全部扰动 within 的候选才升级为 RobustCandidate，否则保留 nominal 选中候选或参考基线回退并在 robustness.robust_selection 如实标记 outcome；仅研究压力测试，非实测/生产默认/Dirac/声学合格认证",
             "allow_unqualified_reference": allow_unqualified_reference,
             "reference_profile_index": reference_profile_index,
+            "robust_selection_requested": robust_selection_requested,
+            "final_resolved_artifact_source": if robust_selection_requested {
+                "robustness.resolved_artifact"
+            } else {
+                "resolved_common_reference"
+            },
             "has_guard_compliant_improvement": has_guard_compliant_improvement,
             "selected_profile_index": selected_profile_index,
             "selected_label": selected_label,
@@ -544,42 +560,6 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// 确定性 splitmix64 映射到 [0,1)，用于研究扰动；不使用系统随机数。
-fn robustness_uniform(mut value: u64) -> f64 {
-    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    value ^= value >> 31;
-    (value >> 11) as f64 / ((1u64 << 53) as f64)
-}
-
-fn perturbed_plants(
-    base: &PlantSet,
-    amplitude_db: f64,
-    phase_deg: f64,
-    seed: u64,
-    trial_index: usize,
-) -> PlantSet {
-    let mut perturbed = base.clone();
-    let phase_rad = phase_deg.to_radians();
-    for (position_index, position) in perturbed.positions.iter_mut().enumerate() {
-        for (speaker_index, speaker) in position.h.iter_mut().enumerate() {
-            for (bin_index, response) in speaker.iter_mut().enumerate() {
-                let key = seed
-                    ^ ((trial_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                    ^ ((position_index as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03))
-                    ^ ((speaker_index as u64 + 1).wrapping_mul(0x94D0_49BB_1331_11EB))
-                    ^ ((bin_index as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-                let gain_db = amplitude_db * (2.0 * robustness_uniform(key) - 1.0);
-                let angle =
-                    phase_rad * (2.0 * robustness_uniform(key ^ 0xA5A5_A5A5_A5A5_A5A5) - 1.0);
-                *response *= Cx::from_polar(10f64.powf(gain_db / 20.0), angle);
-            }
-        }
-    }
-    perturbed
-}
-
 fn summarize_robustness_audits(audits: &[AcousticCompromiseAudit]) -> Value {
     let position_count = audits.first().map_or(0, |audit| audit.positions.len());
     let mut worst_peak_by_position = Vec::with_capacity(position_count);
@@ -625,6 +605,8 @@ fn compute_plant_perturbation_robustness(
     common_reference_all_trials: &AdaptiveAllTrialsCommonReferenceSelection,
     reference_profile_index: usize,
     acoustic: &AcousticReferenceCheckOptions,
+    allow_unqualified_reference: bool,
+    robust_selection_requested: bool,
 ) -> Result<Value> {
     let parse_f64 = |name: &str| -> Result<f64> {
         Ok(match std::env::var(name) {
@@ -643,6 +625,10 @@ fn compute_plant_perturbation_robustness(
         "ROBUSTNESS_PHASE_DEG 必须为有限非负数"
     );
     if amplitude_db == 0.0 && phase_deg == 0.0 {
+        ensure!(
+            !robust_selection_requested,
+            "ADAPTIVE_ROBUST_SELECTION=1 需要非零 ROBUSTNESS_AMP_DB 或 ROBUSTNESS_PHASE_DEG 扰动"
+        );
         return Ok(Value::Null);
     }
     let trials = match std::env::var("ROBUSTNESS_TRIALS") {
@@ -684,19 +670,70 @@ fn compute_plant_perturbation_robustness(
             .clone(),
     );
 
-    let mut perturbed_plant_sets = Vec::with_capacity(seeds.len() * trials);
-    for perturbation_seed in &seeds {
-        for trial_index in 0..trials {
-            perturbed_plant_sets.push(perturbed_plants(
-                plants,
-                amplitude_db,
-                phase_deg,
-                *perturbation_seed,
-                trial_index,
-            ));
-        }
-    }
+    let perturbed_plant_sets =
+        research_perturbed_plant_sets(plants, amplitude_db, phase_deg, &seeds, trials)?;
     let total_trials = perturbed_plant_sets.len();
+    if robust_selection_requested {
+        // 显式 opt-in 稳健解析：由库方法对参考基线与全部 nominal eligible 候选做扰动审计，
+        // 只在存在跨全部扰动 within 的候选时升级为 RobustCandidate；否则如实保留 nominal
+        // 选中候选/参考基线回退。探针不再重复审计，也不把扰动压力测试当实测认证。
+        let policy = if allow_unqualified_reference {
+            CommonReferenceAdmissionPolicy::RequireQualifiedCandidate
+        } else {
+            CommonReferenceAdmissionPolicy::RequireQualifiedReference
+        };
+        let robust = result.resolve_robust_candidate_against_common_reference_with_policy(
+            cfg,
+            xover,
+            reference_profile_index,
+            policy,
+            &perturbed_plant_sets,
+            acoustic,
+        )?;
+        let rows: Vec<Value> = robust
+            .robust_candidates
+            .iter()
+            .map(|candidate| {
+                json!({
+                    "profile_index": candidate.profile_index,
+                    "label": candidate.label,
+                    "stage": candidate.stage,
+                    "strength_index": candidate.strength_index,
+                    "target_index": candidate.target_index,
+                    "weighted_cost_db": candidate.weighted_cost_db,
+                    "worst_internal_acoustic_margin_db": candidate.robustness.worst_internal_acoustic_margin_db,
+                    "robustness": candidate.robustness,
+                })
+            })
+            .collect();
+        let robust_best_candidate = rows.first().cloned().unwrap_or(Value::Null);
+        let selection = json!({
+            "outcome": robust.outcome,
+            "selected_profile_index": robust.selected_profile_index,
+            "selected_label": robust.selected_label,
+            "selected_stage": robust.selected_stage,
+            "selected_strength_index": robust.selected_strength_index,
+            "selected_target_index": robust.selected_target_index,
+            "selected_nominal_weighted_cost_db": robust.selected_nominal_weighted_cost_db,
+            "fallback_to_reference_baseline": robust.fallback_to_reference_baseline,
+            "nominal_within_internal_acoustic_limits": robust.nominal_within_internal_acoustic_limits,
+            "all_perturbed_trials_within_internal_acoustic_limits": robust.all_perturbed_trials_within_internal_acoustic_limits,
+            "resolved_artifact_cost_db": robust.resolved_artifact.compromise.weighted_cost_db,
+        });
+        return Ok(json!({
+            "amplitude_db": amplitude_db,
+            "phase_deg": phase_deg,
+            "trials": total_trials,
+            "trials_per_seed": trials,
+            "seeds": seeds,
+            "seed": seeds.first().copied().unwrap_or(seed),
+            "resolved_artifact": robust.resolved_robustness,
+            "reference_baseline_artifact": robust.reference_baseline_robustness,
+            "eligible_candidate_robustness": rows,
+            "robust_best_candidate": robust_best_candidate,
+            "robust_selection": selection,
+        }));
+    }
     let mut resolved_audits = Vec::with_capacity(total_trials);
     let mut baseline_audits = Vec::with_capacity(total_trials);
     for perturbed in &perturbed_plant_sets {
