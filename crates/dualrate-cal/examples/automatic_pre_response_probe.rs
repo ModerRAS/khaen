@@ -146,6 +146,22 @@ fn main() -> Result<()> {
             "ADAPTIVE_BALANCED_LOG_MAG_WEIGHT",
             default_profiles[1].hf.log_mag_weight,
         )?;
+        let (phase_light_quartic, phase_light_quartic_overridden) = parse_weight_override(
+            "ADAPTIVE_PHASE_LIGHT_QUARTIC_WEIGHTS",
+            default_profiles[2].exploration_quartic_weights.clone(),
+        )?;
+        let (phase_light_targeted, phase_light_targeted_overridden) = parse_weight_override(
+            "ADAPTIVE_PHASE_LIGHT_TARGETED_WEIGHTS",
+            default_profiles[2].targeted_quadratic_weights.clone(),
+        )?;
+        let (phase_light_phase_rms_weight, phase_light_phase_overridden) = parse_scalar_override(
+            "ADAPTIVE_PHASE_LIGHT_PHASE_RMS_WEIGHT",
+            default_profiles[2].hf.phase_rms_weight,
+        )?;
+        let (phase_light_log_mag_weight, phase_light_logmag_overridden) = parse_scalar_override(
+            "ADAPTIVE_PHASE_LIGHT_LOG_MAG_WEIGHT",
+            default_profiles[2].hf.log_mag_weight,
+        )?;
         // 默认标签保持与历史 E2E 证据可直接对照；显式覆写权重时标签写出实际列表，
         // 避免沿用旧名称误导证据读者。
         let original_label = if original_quartic_overridden || original_targeted_overridden {
@@ -164,6 +180,17 @@ fn main() -> Result<()> {
         } else {
             "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into()
         };
+        let phase_light_label = if phase_light_quartic_overridden
+            || phase_light_targeted_overridden
+            || phase_light_phase_overridden
+            || phase_light_logmag_overridden
+        {
+            format!(
+                "phase_light_env_phase{phase_light_phase_rms_weight}_logmag{phase_light_log_mag_weight}_quartic{phase_light_quartic:?}_targets{phase_light_targeted:?}"
+            )
+        } else {
+            default_profiles[2].label.clone()
+        };
         // 三套默认研究配置由库函数研究构造；环境变量仅覆写显式研究权重并反映在标签中。
         let mut profiles = default_profiles;
         profiles[0].label = original_label;
@@ -175,6 +202,12 @@ fn main() -> Result<()> {
         profiles[1].hf.phase_rms_weight = balanced_phase_rms_weight;
         profiles[1].exploration_quartic_weights = balanced_quartic;
         profiles[1].targeted_quadratic_weights = balanced_targeted;
+        profiles[2].label = phase_light_label;
+        profiles[2].hf.log_mag_weight = phase_light_log_mag_weight;
+        profiles[2].hf.mag_dispersion_weight = 0.0;
+        profiles[2].hf.phase_rms_weight = phase_light_phase_rms_weight;
+        profiles[2].exploration_quartic_weights = phase_light_quartic;
+        profiles[2].targeted_quadratic_weights = phase_light_targeted;
         let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
             Ok(raw) => raw.trim().parse::<usize>()?,
             Err(_) => 0,
