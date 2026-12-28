@@ -195,20 +195,24 @@ fn main() -> Result<()> {
         // 同样以 profile 0 真实基线为公共参考，但候选扩大为每个 profile 的全部已实算试验
         // （含被自身内部选择拒绝的探索/定向候选）；只有真实 artifact 与解析出的 trial 一致才可入选。
         let common_reference_all_trials = result.select_all_trials_against_common_reference(0)?;
+        // 同一只读评估对“每个 profile 的真实基线分别作为公共参考”各做一次，仅用于显示参考选择
+        // 对合格集/最终候选的影响；推荐入口与 wrapper 仍固定 profile 0 为公共参考。
+        let reference_sensitivity = result.select_all_trials_against_all_reference_baselines()?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();
         let summary = json!({
-            "schema": "khaen.adaptive-pre-response.v4",
+            "schema": "khaen.adaptive-pre-response.v5",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），仍按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退到 profile 0 自己的基线 FIR 并标记，均不是实测/生产默认/Dirac/声学合格认证",
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），仍按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退到 profile 0 自己的基线 FIR 并标记；reference_sensitivity 对每个 profile 基线轮流作参考各评估一次以显示参考选择对合格集的影响，默认/推荐仍用 profile 0；均不是实测/生产默认/Dirac/声学合格认证",
             "has_guard_compliant_improvement": has_guard_compliant_improvement,
             "selected_profile_index": selected_profile_index,
             "selected_label": selected_label,
             "common_reference": common_reference,
             "common_reference_all_trials": common_reference_all_trials,
             "resolved_common_reference": resolved_common_reference,
+            "reference_sensitivity": reference_sensitivity,
             "result": result,
         });
         fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
@@ -309,6 +313,24 @@ fn main() -> Result<()> {
                 .compromise
                 .weighted_cost_db
         );
+        for sensitivity in &reference_sensitivity {
+            println!(
+                "reference_sensitivity reference_profile={} reference_within={} evaluated_candidates={} eligible_candidates={} selected_profile_index={:?} selected_stage={:?} selected_strength_index={:?} selected_target_weight_index={:?} selected_cost={:?}",
+                sensitivity.reference_profile_index,
+                sensitivity.reference_within_internal_acoustic_limits,
+                sensitivity.evaluated_candidates,
+                sensitivity
+                    .evaluations
+                    .iter()
+                    .filter(|evaluation| evaluation.eligible)
+                    .count(),
+                sensitivity.selected_profile_index,
+                sensitivity.selected_stage,
+                sensitivity.selected_strength_index,
+                sensitivity.selected_target_weight_index,
+                sensitivity.selected_weighted_cost_db
+            );
+        }
         return Ok(());
     }
     if let Some(strengths) = portfolio_strengths {

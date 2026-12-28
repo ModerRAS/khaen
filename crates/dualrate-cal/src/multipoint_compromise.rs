@@ -2053,6 +2053,19 @@ impl AdaptivePreResponseResult {
         })
     }
 
+    /// 对每个 profile 的真实基线分别作为公共参考运行同一只读全试验选择，返回按 profile 索引
+    /// 排列的结果列表，用于检查“参考基线选择”对合格集/最终候选的影响。默认推荐入口固定用
+    /// profile 0（原始基线），此方法不改变默认选择，也不重算、不重打分、不修改任何 FIR。
+    pub fn select_all_trials_against_all_reference_baselines(
+        &self,
+    ) -> Result<Vec<AdaptiveAllTrialsCommonReferenceSelection>> {
+        (0..self.profiles.len())
+            .map(|reference_profile_index| {
+                self.select_all_trials_against_common_reference(reference_profile_index)
+            })
+            .collect()
+    }
+
     /// 公共参考策略的最终 FIR 解析：有 eligible 候选时返回其真实 artifact；没有任何 eligible
     /// 候选时回退到参考 profile 自己保留的基线 artifact，并显式标记 `fallback_to_reference_baseline`。
     /// 回退是安全保留原基线，不是新收益；参考基线不合格时 `within_internal_acoustic_limits=false`。
@@ -4126,6 +4139,33 @@ mod automatic_pre_response_tests {
             serde_json::to_value(&resolved.resolved_artifact).unwrap(),
             serde_json::to_value(&other_exploration_artifact).unwrap()
         );
+        // 换公共参考会改变合格集：以 profile1 自己的基线为参考时，profile0 基线与
+        // 探索候选的峰值相对该参考都退化，只剩 profile1 基线自己 eligible。
+        let references = adaptive
+            .select_all_trials_against_all_reference_baselines()
+            .unwrap();
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0].selected_profile_index, Some(1));
+        assert_eq!(
+            references[0].selected_stage,
+            Some(PreResponseTrialStage::Exploration)
+        );
+        assert_eq!(references[0].selected_weighted_cost_db, Some(3.0));
+        assert_eq!(references[1].reference_profile_index, 1);
+        assert_eq!(
+            references[1]
+                .evaluations
+                .iter()
+                .filter(|e| e.eligible)
+                .count(),
+            1
+        );
+        assert_eq!(references[1].selected_profile_index, Some(1));
+        assert_eq!(
+            references[1].selected_stage,
+            Some(PreResponseTrialStage::Baseline)
+        );
+        assert_eq!(references[1].selected_weighted_cost_db, Some(4.2));
     }
 
     #[test]
