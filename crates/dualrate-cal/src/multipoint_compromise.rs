@@ -1697,7 +1697,9 @@ pub fn research_adaptive_pre_response_profiles(
             targeted_quadratic_weights: vec![4000.0, 3000.0],
         },
         AdaptivePreResponseProfile {
-            label: "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000".into(),
+            // 末尾三个更强的定向二次权重来自真实扰动压力扫描（同一有限候选集内只追加，不改旧权重/守卫）。
+            label: "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000_10000_20000_40000"
+                .into(),
             hf: SystemHfOptions {
                 log_mag_weight: 0.0,
                 mag_dispersion_weight: 0.0,
@@ -1710,7 +1712,7 @@ pub fn research_adaptive_pre_response_profiles(
                 100_000_000.0,
                 300_000_000.0,
             ],
-            targeted_quadratic_weights: vec![2000.0, 3000.0],
+            targeted_quadratic_weights: vec![2000.0, 3000.0, 10000.0, 20000.0, 40000.0],
         },
     ]
 }
@@ -4841,7 +4843,7 @@ mod automatic_pre_response_tests {
         assert_eq!(profiles[1].targeted_quadratic_weights, vec![4000.0, 3000.0]);
         assert_eq!(
             profiles[2].label,
-            "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000"
+            "phase0.005_logmag0_quartic2e8_5e8_1e8_3e8_targets2000_3000_10000_20000_40000"
         );
         assert_eq!(profiles[2].hf.log_mag_weight, 0.0);
         assert_eq!(profiles[2].hf.mag_dispersion_weight, 0.0);
@@ -4850,7 +4852,10 @@ mod automatic_pre_response_tests {
             profiles[2].exploration_quartic_weights,
             vec![200_000_000.0, 500_000_000.0, 100_000_000.0, 300_000_000.0]
         );
-        assert_eq!(profiles[2].targeted_quadratic_weights, vec![2000.0, 3000.0]);
+        assert_eq!(
+            profiles[2].targeted_quadratic_weights,
+            vec![2000.0, 3000.0, 10000.0, 20000.0, 40000.0]
+        );
     }
 
     #[test]
