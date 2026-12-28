@@ -4952,4 +4952,106 @@ mod automatic_pre_response_tests {
             .unwrap()
         );
     }
+
+    #[test]
+    fn recovery_admission_equals_strict_with_qualified_reference_and_still_rejects_guard_regressions(
+    ) {
+        // 参考基线合格时，恢复准入不放宽任何门槛：必须与严格入口选择完全一致。
+        let reference = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-45.0, -45.0]),
+        );
+        let other_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.5,
+            audit(&[-55.0, -55.0], &[-46.0, -46.0]),
+        );
+        let candidate = trial(
+            PreResponseTrialStage::Exploration,
+            3.0,
+            audit(&[-52.0, -52.0], &[-45.5, -45.5]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("参考合格", reference, true),
+            retained_exploration_profile("合格候选", &other_baseline, &candidate),
+        ])
+        .unwrap();
+        let strict = adaptive
+            .select_all_trials_against_common_reference(0)
+            .unwrap();
+        let recovery = adaptive
+            .select_all_trials_against_common_reference_requiring_qualified_candidate(0)
+            .unwrap();
+        assert_eq!(
+            strict.reference_within_internal_acoustic_limits,
+            recovery.reference_within_internal_acoustic_limits
+        );
+        assert_eq!(strict.evaluated_candidates, recovery.evaluated_candidates);
+        assert_eq!(
+            strict.selected_profile_index,
+            recovery.selected_profile_index
+        );
+        assert_eq!(strict.selected_stage, recovery.selected_stage);
+        assert_eq!(
+            strict.selected_weighted_cost_db,
+            recovery.selected_weighted_cost_db
+        );
+        assert_eq!(
+            serde_json::to_value(&strict.artifact).unwrap(),
+            serde_json::to_value(&recovery.artifact).unwrap()
+        );
+        assert_eq!(recovery.selected_profile_index, Some(1));
+        assert_eq!(
+            recovery.selected_stage,
+            Some(PreResponseTrialStage::Exploration)
+        );
+
+        // 参考基线自身未过内部线时，恢复准入仍要求候选自身合格且相对参考全部守卫合格。
+        // 这里候选自身 within=true、成本更低，但峰前瞬时从 -50 退到 -48（仍未超内部线），必须拒绝并回退。
+        let unqualified_reference = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-39.0, -45.0]),
+        );
+        let bad_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.5,
+            audit(&[-45.0, -45.0], &[-45.0, -45.0]),
+        );
+        let peak_regressed = trial(
+            PreResponseTrialStage::Exploration,
+            3.0,
+            audit(&[-48.0, -48.0], &[-45.0, -45.0]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("参考不合格", unqualified_reference, false),
+            retained_exploration_profile("候选峰前退化", &bad_baseline, &peak_regressed),
+        ])
+        .unwrap();
+        let rejected = adaptive
+            .select_all_trials_against_common_reference_requiring_qualified_candidate(0)
+            .unwrap();
+        assert!(!rejected.reference_within_internal_acoustic_limits);
+        assert!(rejected
+            .evaluations
+            .iter()
+            .all(|evaluation| !evaluation.eligible));
+        let peak_regressed_evaluation = rejected.evaluations.last().unwrap();
+        assert!(peak_regressed_evaluation.within_internal_acoustic_limits);
+        assert!(!peak_regressed_evaluation.per_position_pre_response_nonregression);
+        assert!(!peak_regressed_evaluation.eligible);
+        assert_eq!(rejected.selected_profile_index, None);
+        assert!(rejected.artifact.is_none());
+        let fallback = adaptive
+            .resolve_all_trials_against_common_reference_requiring_qualified_candidate(0)
+            .unwrap();
+        assert!(fallback.fallback_to_reference_baseline);
+        assert!(!fallback.within_internal_acoustic_limits);
+        assert_eq!(
+            serde_json::to_value(&fallback.resolved_artifact).unwrap(),
+            serde_json::to_value(artifact_from_trial(&adaptive.profiles[0].search.baseline))
+                .unwrap()
+        );
+    }
 }
