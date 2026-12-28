@@ -1863,6 +1863,15 @@ pub struct AdaptiveAllTrialsCommonReferenceSelection {
     pub artifact: Option<CompromiseHfFirArtifact>,
 }
 
+/// 公共参考准入策略：两种策略都要求候选自身过内部线与全部联合非回归守卫；区别仅在参考基线
+/// 自身未过内部线时，是否仍允许绝对合格的候选入选。`RequireQualifiedReference` 保持严格旧
+/// 契约；`RequireQualifiedCandidate` 是显式恢复策略，仍如实报告 reference_within=false。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum CommonReferenceAdmissionPolicy {
+    RequireQualifiedReference,
+    RequireQualifiedCandidate,
+}
+
 impl AdaptivePreResponseResult {
     /// 以 `reference_profile_index` 对应 profile 的真实基线为唯一公共参考，对所有 profile 的
     /// 最终已实算产物（可能是选中候选，也可能是其合格回退基线）统一做逐项守卫评估和选择。
@@ -2117,6 +2126,38 @@ impl AdaptivePreResponseResult {
             .select_all_trials_against_common_reference_requiring_qualified_candidate(
                 reference_profile_index,
             )?;
+        self.resolve_from_common_reference_selection(selection, reference_profile_index)
+    }
+
+    /// 按显式准入策略评估全部已实算试验产物：仅分派到对应策略，不重算、不重打分、不改 FIR。
+    pub fn select_all_trials_against_common_reference_with_policy(
+        &self,
+        reference_profile_index: usize,
+        policy: CommonReferenceAdmissionPolicy,
+    ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
+        match policy {
+            CommonReferenceAdmissionPolicy::RequireQualifiedReference => {
+                self.select_all_trials_against_common_reference(reference_profile_index)
+            }
+            CommonReferenceAdmissionPolicy::RequireQualifiedCandidate => self
+                .select_all_trials_against_common_reference_requiring_qualified_candidate(
+                    reference_profile_index,
+                ),
+        }
+    }
+
+    /// 按显式准入策略解析最终 FIR：语义见 `resolve_all_trials_against_common_reference` 与
+    /// `resolve_all_trials_against_common_reference_requiring_qualified_candidate`；策略改变时
+    /// 淘汰/选中候选随之变化，但都不会把未合格基线说成合格。
+    pub fn resolve_all_trials_against_common_reference_with_policy(
+        &self,
+        reference_profile_index: usize,
+        policy: CommonReferenceAdmissionPolicy,
+    ) -> Result<AdaptiveCommonReferenceResolution> {
+        let selection = self.select_all_trials_against_common_reference_with_policy(
+            reference_profile_index,
+            policy,
+        )?;
         self.resolve_from_common_reference_selection(selection, reference_profile_index)
     }
 
@@ -3350,6 +3391,46 @@ pub fn solve_adaptive_pre_response_common_reference_for_profile_hf_fir(
     acoustic: &AcousticReferenceCheckOptions,
     reference_profile_index: usize,
 ) -> Result<AdaptiveCommonReferenceSolved> {
+    solve_adaptive_pre_response_common_reference_with_policy_hf_fir(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+        reference_profile_index,
+        CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+    )
+}
+
+/// 自适应搜索 + 公共参考解析的统一策略入口：`reference_profile_index` 指定唯一参考 profile；
+/// `policy` 决定参考基线自身未过内部线时采用严格旧契约（该情况无 eligible 候选、回退参考）
+/// 还是显式恢复策略（允许候选自身过内部线且相对参考全部守卫不退化时入选）。两种策略都不
+/// 放宽候选自身内部线与逐座/参考位/相位/cost 非回归守卫，也不把未合格参考说成合格；只读
+/// 已算结果，不重算、不改 FIR。截断/越界参考索引与缺失产物按既有规则 Err。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_common_reference_with_policy_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+    reference_profile_index: usize,
+    policy: CommonReferenceAdmissionPolicy,
+) -> Result<AdaptiveCommonReferenceSolved> {
     let result = solve_adaptive_pre_response_compromise_hf_fir(
         cfg,
         xover,
@@ -3364,7 +3445,8 @@ pub fn solve_adaptive_pre_response_common_reference_for_profile_hf_fir(
         emphasis,
         acoustic,
     )?;
-    let resolution = result.resolve_all_trials_against_common_reference(reference_profile_index)?;
+    let resolution = result
+        .resolve_all_trials_against_common_reference_with_policy(reference_profile_index, policy)?;
     Ok(AdaptiveCommonReferenceSolved { result, resolution })
 }
 
@@ -3389,7 +3471,7 @@ pub fn solve_adaptive_pre_response_common_reference_requiring_qualified_candidat
     acoustic: &AcousticReferenceCheckOptions,
     reference_profile_index: usize,
 ) -> Result<AdaptiveCommonReferenceSolved> {
-    let result = solve_adaptive_pre_response_compromise_hf_fir(
+    solve_adaptive_pre_response_common_reference_with_policy_hf_fir(
         cfg,
         xover,
         target,
@@ -3402,12 +3484,9 @@ pub fn solve_adaptive_pre_response_common_reference_requiring_qualified_candidat
         band_hz,
         emphasis,
         acoustic,
-    )?;
-    let resolution = result
-        .resolve_all_trials_against_common_reference_requiring_qualified_candidate(
-            reference_profile_index,
-        )?;
-    Ok(AdaptiveCommonReferenceSolved { result, resolution })
+        reference_profile_index,
+        CommonReferenceAdmissionPolicy::RequireQualifiedCandidate,
+    )
 }
 
 #[cfg(test)]
@@ -5047,6 +5126,42 @@ mod automatic_pre_response_tests {
             recovery.selected_stage,
             Some(PreResponseTrialStage::Exploration)
         );
+        let strict_policy = adaptive
+            .select_all_trials_against_common_reference_with_policy(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+            )
+            .unwrap();
+        let recovery_policy = adaptive
+            .select_all_trials_against_common_reference_with_policy(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedCandidate,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&strict_policy).unwrap(),
+            serde_json::to_value(&strict).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&recovery_policy).unwrap(),
+            serde_json::to_value(&recovery).unwrap()
+        );
+        let strict_resolution = adaptive
+            .resolve_all_trials_against_common_reference_with_policy(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+            )
+            .unwrap();
+        let recovery_resolution = adaptive
+            .resolve_all_trials_against_common_reference_with_policy(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedCandidate,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&strict_resolution).unwrap(),
+            serde_json::to_value(&recovery_resolution).unwrap()
+        );
 
         // 参考基线自身未过内部线时，恢复准入仍要求候选自身合格且相对参考全部守卫合格。
         // 这里候选自身 within=true、成本更低，但峰前瞬时从 -50 退到 -48（仍未超内部线），必须拒绝并回退。
@@ -5073,6 +5188,16 @@ mod automatic_pre_response_tests {
         let rejected = adaptive
             .select_all_trials_against_common_reference_requiring_qualified_candidate(0)
             .unwrap();
+        let rejected_policy = adaptive
+            .select_all_trials_against_common_reference_with_policy(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedCandidate,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&rejected_policy).unwrap(),
+            serde_json::to_value(&rejected).unwrap()
+        );
         assert!(!rejected.reference_within_internal_acoustic_limits);
         assert!(rejected
             .evaluations
