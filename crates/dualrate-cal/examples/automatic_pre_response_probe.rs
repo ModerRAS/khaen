@@ -289,7 +289,7 @@ fn main() -> Result<()> {
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();
         let summary = json!({
-            "schema": "khaen.adaptive-pre-response.v8",
+            "schema": "khaen.adaptive-pre-response.v9",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
             "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；robustness 启用时另对全部 nominal eligible 候选按确定性合成 plant 扰动评估并按最差内部线余量排序，仅研究压力测试，非实测/生产默认/Dirac/声学合格认证",
@@ -307,7 +307,7 @@ fn main() -> Result<()> {
         });
         fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
         println!(
-            "admission_policy allow_unqualified_reference={} reference_profile_index={} schema=khaen.adaptive-pre-response.v8",
+            "admission_policy allow_unqualified_reference={} reference_profile_index={} schema=khaen.adaptive-pre-response.v9",
             allow_unqualified_reference, reference_profile_index
         );
         if !robustness.is_null() {
@@ -654,6 +654,24 @@ fn compute_plant_perturbation_robustness(
         Err(_) => 20261229,
     };
     ensure!((1..=32).contains(&trials), "ROBUSTNESS_TRIALS 须在 1..=32");
+    // 可选多扰动种子：一组扰动种子的压力结果比单一固定种子更难事后命中；
+    // 未设置时保持旧行为（仅 ROBUSTNESS_SEED 一个种子）。
+    let seeds: Vec<u64> = match std::env::var("ROBUSTNESS_SEEDS") {
+        Ok(raw) => {
+            let mut parsed = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                parsed.push(trimmed.parse::<u64>()?);
+            }
+            ensure!(!parsed.is_empty(), "ROBUSTNESS_SEEDS 不能为空");
+            ensure!(parsed.len() <= 32, "ROBUSTNESS_SEEDS 最多 32 个");
+            parsed
+        }
+        Err(_) => vec![seed],
+    };
 
     let reference_baseline_artifact =
         result
@@ -672,11 +690,21 @@ fn compute_plant_perturbation_robustness(
                     .map(|candidate| candidate.artifact.clone())
             });
 
-    let perturbed_plant_sets: Vec<PlantSet> = (0..trials)
-        .map(|trial_index| perturbed_plants(plants, amplitude_db, phase_deg, seed, trial_index))
-        .collect();
-    let mut resolved_audits = Vec::with_capacity(trials);
-    let mut baseline_audits = Vec::with_capacity(trials);
+    let mut perturbed_plant_sets = Vec::with_capacity(seeds.len() * trials);
+    for perturbation_seed in &seeds {
+        for trial_index in 0..trials {
+            perturbed_plant_sets.push(perturbed_plants(
+                plants,
+                amplitude_db,
+                phase_deg,
+                *perturbation_seed,
+                trial_index,
+            ));
+        }
+    }
+    let total_trials = perturbed_plant_sets.len();
+    let mut resolved_audits = Vec::with_capacity(total_trials);
+    let mut baseline_audits = Vec::with_capacity(total_trials);
     for perturbed in &perturbed_plant_sets {
         resolved_audits.push(audit_compromise_hf_fir_acoustically(
             cfg,
@@ -731,7 +759,7 @@ fn compute_plant_perturbation_robustness(
                     evaluation.stage
                 )
             })?;
-        let mut audits = Vec::with_capacity(trials);
+        let mut audits = Vec::with_capacity(total_trials);
         for perturbed in &perturbed_plant_sets {
             audits.push(audit_compromise_hf_fir_acoustically(
                 cfg,
@@ -781,8 +809,10 @@ fn compute_plant_perturbation_robustness(
         "note": "合成plant每位置/扬声器/频点独立乘性扰动，确定性随机；仅研究性压力测试，不是实测房间/麦克风误差，不是Dirac/生产认证",
         "amplitude_db": amplitude_db,
         "phase_deg": phase_deg,
-        "trials": trials,
-        "seed": seed,
+        "trials": total_trials,
+        "trials_per_seed": trials,
+        "seeds": seeds,
+        "seed": seeds.first().copied().unwrap_or(seed),
         "resolved_artifact": resolved_summary,
         "reference_baseline_artifact": baseline_summary,
         "eligible_candidate_robustness": candidate_rows,
