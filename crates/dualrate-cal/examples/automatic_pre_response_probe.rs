@@ -242,12 +242,56 @@ fn main() -> Result<()> {
             },
             Err(_) => false,
         };
+        // 扰动感知训练（研究）：可选地把求解/基线/守卫所用的设计 plant 换成单个确定性扰动 plant，
+        // 随后仍以原始名义 plant 的留出扰动集合评估鲁棒性。这不是生产默认，也不能当作真实房间鲁棒。
+        let (training_perturbation, training_plants) = match std::env::var(
+            "ADAPTIVE_TRAIN_PERTURBATION_SEED",
+        ) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let seed = raw.trim().parse::<u64>()?;
+                let amplitude_db = match std::env::var("ADAPTIVE_TRAIN_PERTURBATION_AMP_DB") {
+                    Ok(value) => value.trim().parse::<f64>()?,
+                    Err(_) => 0.5,
+                };
+                let phase_deg = match std::env::var("ADAPTIVE_TRAIN_PERTURBATION_PHASE_DEG") {
+                    Ok(value) => value.trim().parse::<f64>()?,
+                    Err(_) => 3.0,
+                };
+                ensure!(
+                    amplitude_db.is_finite()
+                        && amplitude_db >= 0.0
+                        && phase_deg.is_finite()
+                        && phase_deg >= 0.0,
+                    "ADAPTIVE_TRAIN_PERTURBATION_AMP_DB/PHASE_DEG 必须为有限非负数"
+                );
+                ensure!(
+                    amplitude_db > 0.0 || phase_deg > 0.0,
+                    "训练扰动幅度与相位不能同时为 0"
+                );
+                let mut sets =
+                    research_perturbed_plant_sets(&plants, amplitude_db, phase_deg, &[seed], 1)?;
+                let training = sets
+                    .pop()
+                    .ok_or_else(|| anyhow::anyhow!("训练扰动 plant 生成失败"))?;
+                (
+                    Some(json!({
+                        "enabled": true,
+                        "amplitude_db": amplitude_db,
+                        "phase_deg": phase_deg,
+                        "seed": seed,
+                        "note": "求解/内部守卫/参考基线均在训练扰动 plant 上计算；robustness 在原始名义 plant 的扰动集上评估；训练种子与测试种子重叠时非留出"
+                    })),
+                    training,
+                )
+            }
+            _ => (Some(json!({"enabled": false})), plants.clone()),
+        };
         let solved = if allow_unqualified_reference {
             solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir(
                 &cfg,
                 &xover,
                 &target,
-                &plants,
+                &training_plants,
                 &weights,
                 &joint,
                 &profiles,
@@ -263,7 +307,7 @@ fn main() -> Result<()> {
                 &cfg,
                 &xover,
                 &target,
-                &plants,
+                &training_plants,
                 &weights,
                 &joint,
                 &profiles,
@@ -317,6 +361,7 @@ fn main() -> Result<()> {
             "allow_unqualified_reference": allow_unqualified_reference,
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
+            "training_perturbation": training_perturbation,
             "final_resolved_artifact_source": if robust_selection_requested {
                 "robustness.resolved_artifact"
             } else {
@@ -337,6 +382,9 @@ fn main() -> Result<()> {
             "admission_policy allow_unqualified_reference={} reference_profile_index={} schema=khaen.adaptive-pre-response.v9",
             allow_unqualified_reference, reference_profile_index
         );
+        if let Some(training) = &training_perturbation {
+            println!("training_perturbation {}", training);
+        }
         if !robustness.is_null() {
             println!("robustness {}", robustness);
         }
