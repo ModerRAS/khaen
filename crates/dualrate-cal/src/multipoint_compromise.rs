@@ -3777,7 +3777,10 @@ pub struct PerturbedPlantAcousticSummary {
 }
 
 impl PerturbedPlantAcousticSummary {
-    fn from_audits(audits: &[AcousticCompromiseAudit]) -> Result<Self> {
+    /// 从一组同一 FIR 在不同 plant 上的真实声学审计构造跨 trial 摘要：拒绝空集合、座位数不一致、
+    /// 内部参考线不一致/非有限、最差值/逐座最差值非有限。`within` 全按每条审计自带的显式内部线判定，
+    /// 摘要本身不改变任何审计结果，也不代表实测或 Dirac 认证。
+    pub fn from_audits(audits: &[AcousticCompromiseAudit]) -> Result<Self> {
         ensure!(!audits.is_empty(), "扰动声学审计集合不能为空");
         let position_count = audits[0].positions.len();
         ensure!(
@@ -5978,5 +5981,46 @@ mod automatic_pre_response_tests {
         assert!(research_perturbed_plant_sets(&base, 0.0, f64::NAN, &[1], 1).is_err());
         assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[], 1).is_err());
         assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[1], 0).is_err());
+    }
+
+    #[test]
+    fn perturbed_plant_acoustic_summary_validates_and_aggregates_audits() {
+        let within = audit(&[-50.0, -48.0], &[-44.0, -42.0]);
+        let peak_over = audit(&[-39.0, -47.0], &[-41.0, -42.0]);
+        let summary =
+            PerturbedPlantAcousticSummary::from_audits(&[within.clone(), peak_over.clone()])
+                .unwrap();
+        assert_eq!(summary.trials, 2);
+        assert_eq!(summary.within_trial_count, 1);
+        assert!(!summary.all_within_internal_acoustic_limits);
+        assert_eq!(summary.overall_worst_pre_peak_db, -39.0);
+        assert_eq!(summary.overall_worst_pre_energy_db, -41.0);
+        assert_eq!(summary.worst_internal_acoustic_margin_db, -1.0);
+        assert_eq!(
+            summary.per_trial_within_internal_acoustic_limits,
+            vec![true, false]
+        );
+        assert_eq!(summary.per_trial_worst_pre_peak_db, vec![-48.0, -39.0]);
+        assert_eq!(summary.per_trial_worst_pre_energy_db, vec![-42.0, -41.0]);
+        assert_eq!(summary.worst_pre_peak_db_by_position, vec![-39.0, -47.0]);
+        assert_eq!(summary.worst_pre_energy_db_by_position, vec![-41.0, -42.0]);
+
+        assert!(PerturbedPlantAcousticSummary::from_audits(&[]).is_err());
+        let mut mismatched_positions = peak_over.clone();
+        mismatched_positions.positions.pop();
+        assert!(PerturbedPlantAcousticSummary::from_audits(&[
+            within.clone(),
+            mismatched_positions
+        ])
+        .is_err());
+        let mut mismatched_limit = peak_over.clone();
+        mismatched_limit.limit_pre_energy_db = -39.0;
+        assert!(
+            PerturbedPlantAcousticSummary::from_audits(&[within.clone(), mismatched_limit])
+                .is_err()
+        );
+        let mut non_finite_position = within.clone();
+        non_finite_position.positions[0].max_pre_energy_db = f64::NAN;
+        assert!(PerturbedPlantAcousticSummary::from_audits(&[non_finite_position]).is_err());
     }
 }

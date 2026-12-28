@@ -10,8 +10,8 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
-    CommonReferenceAdmissionPolicy, CompromiseEmphasis, PreResponseTrialStage,
-    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    CommonReferenceAdmissionPolicy, CompromiseEmphasis, PerturbedPlantAcousticSummary,
+    PreResponseTrialStage, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -560,35 +560,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn summarize_robustness_audits(audits: &[AcousticCompromiseAudit]) -> Value {
-    let position_count = audits.first().map_or(0, |audit| audit.positions.len());
-    let mut worst_peak_by_position = Vec::with_capacity(position_count);
-    let mut worst_energy_by_position = Vec::with_capacity(position_count);
-    for position_index in 0..position_count {
-        let peak = audits
-            .iter()
-            .filter_map(|audit| audit.positions.get(position_index))
-            .map(|position| position.max_pre_peak_db)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let energy = audits
-            .iter()
-            .filter_map(|audit| audit.positions.get(position_index))
-            .map(|position| position.max_pre_energy_db)
-            .fold(f64::NEG_INFINITY, f64::max);
-        worst_peak_by_position.push(peak);
-        worst_energy_by_position.push(energy);
-    }
-    json!({
-        "all_within_internal_acoustic_limits": audits.iter().all(|audit| audit.all_positions_within_internal_limits),
-        "within_trial_count": audits.iter().filter(|audit| audit.all_positions_within_internal_limits).count(),
-        "overall_worst_pre_peak_db": audits.iter().map(|audit| audit.worst_pre_peak_db).fold(f64::NEG_INFINITY, f64::max),
-        "overall_worst_pre_energy_db": audits.iter().map(|audit| audit.worst_pre_energy_db).fold(f64::NEG_INFINITY, f64::max),
-        "worst_pre_peak_db_by_position": worst_peak_by_position,
-        "worst_pre_energy_db_by_position": worst_energy_by_position,
-        "per_trial_worst_pre_peak_db": audits.iter().map(|audit| audit.worst_pre_peak_db).collect::<Vec<_>>(),
-        "per_trial_worst_pre_energy_db": audits.iter().map(|audit| audit.worst_pre_energy_db).collect::<Vec<_>>(),
-        "per_trial_within_internal_acoustic_limits": audits.iter().map(|audit| audit.all_positions_within_internal_limits).collect::<Vec<_>>(),
-    })
+/// 复用库内已校验的扰动审计摘要（非有限/座位或参考线不一致会直接报错而不是静默丢项）。
+fn summarize_robustness_audits(audits: &[AcousticCompromiseAudit]) -> Result<Value> {
+    Ok(serde_json::to_value(
+        PerturbedPlantAcousticSummary::from_audits(audits)?,
+    )?)
 }
 
 /// 仅当显式给出 ROBUSTNESS_AMP_DB 或 ROBUSTNESS_PHASE_DEG（非零）时，对推荐最终 FIR 与
@@ -754,11 +730,11 @@ fn compute_plant_perturbation_robustness(
             )?);
         }
     }
-    let resolved_summary = summarize_robustness_audits(&resolved_audits);
+    let resolved_summary = summarize_robustness_audits(&resolved_audits)?;
     let baseline_summary = if baseline_audits.is_empty() {
         Value::Null
     } else {
-        summarize_robustness_audits(&baseline_audits)
+        summarize_robustness_audits(&baseline_audits)?
     };
     // 对公共参考策略下全部 nominal eligible 候选在同一组扰动 plant 上做真实审计，并按
     // `min(峰前瞬时余量, 峰前能量余量)` 的最差值排序；这只给研究性稳健候选排序，
@@ -784,17 +760,7 @@ fn compute_plant_perturbation_robustness(
                 acoustic,
             )?);
         }
-        let worst_internal_acoustic_margin_db = audits
-            .iter()
-            .map(|audit| {
-                (audit.limit_pre_peak_db - audit.worst_pre_peak_db)
-                    .min(audit.limit_pre_energy_db - audit.worst_pre_energy_db)
-            })
-            .fold(f64::INFINITY, f64::min);
-        ensure!(
-            worst_internal_acoustic_margin_db.is_finite(),
-            "扰动审计最差内部线余量非有限"
-        );
+        let robustness = PerturbedPlantAcousticSummary::from_audits(&audits)?;
         candidate_rows.push(json!({
             "profile_index": evaluation.profile_index,
             "label": evaluation.label,
@@ -802,8 +768,8 @@ fn compute_plant_perturbation_robustness(
             "strength_index": evaluation.strength_index,
             "target_index": evaluation.target_index,
             "weighted_cost_db": evaluation.weighted_cost_db,
-            "worst_internal_acoustic_margin_db": worst_internal_acoustic_margin_db,
-            "robustness": summarize_robustness_audits(&audits),
+            "worst_internal_acoustic_margin_db": robustness.worst_internal_acoustic_margin_db,
+            "robustness": robustness,
         }));
     }
     candidate_rows.sort_by(|left, right| {
