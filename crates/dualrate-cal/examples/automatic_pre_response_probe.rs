@@ -4,7 +4,7 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    plants_with_position_weights, solve_adaptive_pre_response_compromise_hf_fir,
+    plants_with_position_weights, solve_adaptive_pre_response_common_reference_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     AdaptivePreResponseProfile, CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT,
     COMPROMISE_FULL_BAND_HZ,
@@ -122,7 +122,7 @@ fn main() -> Result<()> {
                 targeted_quadratic_weights: vec![4000.0, 3000.0],
             },
         ];
-        let result = solve_adaptive_pre_response_compromise_hf_fir(
+        let solved = solve_adaptive_pre_response_common_reference_hf_fir(
             &cfg,
             &xover,
             &target,
@@ -136,6 +136,9 @@ fn main() -> Result<()> {
             &emphasis,
             &acoustic,
         )?;
+        let result = solved.result;
+        // 推荐最终 FIR 已由 wrapper 按公共参考策略解析；无 eligible 时显式回退参考基线。
+        let resolved_common_reference = solved.resolution;
         let path = std::env::var("OUT_AUTO").unwrap_or_else(|_| "automatic-adaptive.json".into());
         // 以第一个 profile 的真实基线为唯一公共参考再评估所有已算最终产物：
         // 其他 profile 的合格回退基线也可成为候选，但必须相对公共参考逐项不退化。
@@ -143,9 +146,6 @@ fn main() -> Result<()> {
         // 同样以 profile 0 真实基线为公共参考，但候选扩大为每个 profile 的全部已实算试验
         // （含被自身内部选择拒绝的探索/定向候选）；只有真实 artifact 与解析出的 trial 一致才可入选。
         let common_reference_all_trials = result.select_all_trials_against_common_reference(0)?;
-        // 同一公共参考策略的最终 FIR 解析：有 eligible 候选用其真实 artifact；没有则显式回退到
-        // 参考 profile 自己保留的基线 artifact，并保留回退/内部线标记。
-        let resolved_common_reference = result.resolve_all_trials_against_common_reference(0)?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();

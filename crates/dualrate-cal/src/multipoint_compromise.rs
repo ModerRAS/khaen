@@ -3134,6 +3134,54 @@ pub fn solve_adaptive_pre_response_compromise_hf_fir(
     AdaptivePreResponseResult::from_profile_results(results)
 }
 
+/// 自适应多训练配置的推荐最终结果：`result` 保留完整搜索结果与旧严格合规改善分类（只作对照），
+/// `resolution` 是以 profile 0 真实基线为公共参考、按全部已实算试验产物解析出的最终 FIR。
+/// 调用方应以 `resolution.resolved_artifact` 为最终候选 FIR，并读取 `fallback_to_reference_baseline`
+/// 与 `within_internal_acoustic_limits`；本类型仍是研究接口，不是实测、生产默认或 Dirac 认证。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptiveCommonReferenceSolved {
+    pub result: AdaptivePreResponseResult,
+    pub resolution: AdaptiveCommonReferenceResolution,
+}
+
+/// 运行自适应多配置搜索并立即以 profile 0 真实基线为唯一公共参考解析最终 FIR。
+/// 解析语义见 `AdaptivePreResponseResult::resolve_all_trials_against_common_reference`：
+/// 有 eligible 候选时返回其真实 artifact；无 eligible 时显式回退到参考 profile 保留的基线
+/// artifact 并标记 fallback。旧严格字段仍保留在 `result` 中用于对照，不应替代本函数的
+/// `resolution.resolved_artifact` 作为最终候选。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_common_reference_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+) -> Result<AdaptiveCommonReferenceSolved> {
+    let result = solve_adaptive_pre_response_compromise_hf_fir(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+    )?;
+    let resolution = result.resolve_all_trials_against_common_reference(0)?;
+    Ok(AdaptiveCommonReferenceSolved { result, resolution })
+}
+
 #[cfg(test)]
 mod automatic_pre_response_tests {
     use super::*;
