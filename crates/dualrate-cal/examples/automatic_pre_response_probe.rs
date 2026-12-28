@@ -5,7 +5,7 @@ use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     plants_with_position_weights, research_adaptive_pre_response_profiles,
-    solve_adaptive_pre_response_common_reference_hf_fir,
+    solve_adaptive_pre_response_common_reference_for_profile_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
@@ -171,7 +171,11 @@ fn main() -> Result<()> {
         profiles[1].hf.phase_rms_weight = balanced_phase_rms_weight;
         profiles[1].exploration_quartic_weights = balanced_quartic;
         profiles[1].targeted_quadratic_weights = balanced_targeted;
-        let solved = solve_adaptive_pre_response_common_reference_hf_fir(
+        let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
+            Ok(raw) => raw.trim().parse::<usize>()?,
+            Err(_) => 0,
+        };
+        let solved = solve_adaptive_pre_response_common_reference_for_profile_hf_fir(
             &cfg,
             &xover,
             &target,
@@ -184,6 +188,7 @@ fn main() -> Result<()> {
             COMPROMISE_FULL_BAND_HZ,
             &emphasis,
             &acoustic,
+            reference_profile_index,
         )?;
         let result = solved.result;
         // 推荐最终 FIR 已由 wrapper 按公共参考策略解析；无 eligible 时显式回退参考基线。
@@ -191,10 +196,11 @@ fn main() -> Result<()> {
         let path = std::env::var("OUT_AUTO").unwrap_or_else(|_| "automatic-adaptive.json".into());
         // 以第一个 profile 的真实基线为唯一公共参考再评估所有已算最终产物：
         // 其他 profile 的合格回退基线也可成为候选，但必须相对公共参考逐项不退化。
-        let common_reference = result.select_against_common_reference(0)?;
+        let common_reference = result.select_against_common_reference(reference_profile_index)?;
         // 同样以 profile 0 真实基线为公共参考，但候选扩大为每个 profile 的全部已实算试验
         // （含被自身内部选择拒绝的探索/定向候选）；只有真实 artifact 与解析出的 trial 一致才可入选。
-        let common_reference_all_trials = result.select_all_trials_against_common_reference(0)?;
+        let common_reference_all_trials =
+            result.select_all_trials_against_common_reference(reference_profile_index)?;
         // 同一只读评估对“每个 profile 的真实基线分别作为公共参考”各做一次，仅用于显示参考选择
         // 对合格集/最终候选的影响；推荐入口与 wrapper 仍固定 profile 0 为公共参考。
         let reference_sensitivity = result.select_all_trials_against_all_reference_baselines()?;
@@ -301,7 +307,8 @@ fn main() -> Result<()> {
             common_reference_all_trials.selected_weighted_cost_db
         );
         println!(
-            "resolved_common_reference fallback_to_reference_baseline={} within_internal_acoustic_limits={} selected_profile_index={:?} selected_stage={:?} resolved_cost={:.9}",
+            "resolved_common_reference reference_profile={} fallback_to_reference_baseline={} within_internal_acoustic_limits={} selected_profile_index={:?} selected_stage={:?} resolved_cost={:.9}",
+            resolved_common_reference.selection.reference_profile_index,
             resolved_common_reference.fallback_to_reference_baseline,
             resolved_common_reference.within_internal_acoustic_limits,
             resolved_common_reference
