@@ -1532,6 +1532,52 @@ pub struct AutomaticPreResponseSearchResult {
     pub artifact: CompromiseHfFirArtifact,
 }
 
+fn guard_compliant_improvement_fields(
+    stage: PreResponseTrialStage,
+    baseline_within: bool,
+    selected_within: bool,
+) -> bool {
+    stage != PreResponseTrialStage::Baseline && baseline_within && selected_within
+}
+
+impl AutomaticPreResponseSearchResult {
+    /// 同时满足：不是回退基线（真实选中了相对严格守卫合格的改善候选）、基线本身过内部线、
+    /// 选中候选也过内部线。仅是内部研究分类，不是通用最优、真实多点或 Dirac 认证。
+    pub fn is_guard_compliant_improvement(&self) -> bool {
+        guard_compliant_improvement_fields(
+            self.selected_stage,
+            self.baseline_within_internal_acoustic_limits,
+            self.selected_within_internal_acoustic_limits,
+        )
+    }
+
+    pub fn selected_weighted_cost_db(&self) -> f64 {
+        self.artifact.compromise.weighted_cost_db
+    }
+}
+
+/// 从多个已实际算完的训练 profile 结果中选择一个可证明改善：只允许守卫合规改善，
+/// 按同一固定强调的加权频率代价最低（并列保留较早 profile）；没有任何合规改善则 None，
+/// 调用方必须保留自己的合格基线或报告无可用改善，不能把回退基线当成功。
+/// 重训练/多profile运行由调用方负责；本函数不重新打分或修改任何滤波器。
+pub fn best_guard_compliant_profile_index(
+    results: &[AutomaticPreResponseSearchResult],
+) -> Option<usize> {
+    results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| {
+            result.is_guard_compliant_improvement()
+                && result.selected_weighted_cost_db().is_finite()
+        })
+        .min_by(|(left_index, left), (right_index, right)| {
+            left.selected_weighted_cost_db()
+                .total_cmp(&right.selected_weighted_cost_db())
+                .then_with(|| left_index.cmp(right_index))
+        })
+        .map(|(index, _)| index)
+}
+
 /// 比较探索轮与真实基线的逐座峰前能量，返回任何可辨退化的座位（固定数值容差，不是用户门槛）。
 fn pre_response_energy_regressed_positions(
     baseline: &AcousticCompromiseAudit,
@@ -2828,5 +2874,27 @@ mod automatic_pre_response_tests {
             select_pre_response_trial_index(&[base, candidate]).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn guard_compliant_improvement_requires_selected_candidate_and_both_eligibility_flags() {
+        // 只有非基线选中且基线与选中都过内部线才可称改善；任一 false 都不能入选多profile赢家。
+        for stage in [
+            PreResponseTrialStage::Baseline,
+            PreResponseTrialStage::Exploration,
+            PreResponseTrialStage::TargetedRefinement,
+        ] {
+            for baseline_within in [false, true] {
+                for selected_within in [false, true] {
+                    let expected = stage != PreResponseTrialStage::Baseline
+                        && baseline_within
+                        && selected_within;
+                    assert_eq!(
+                        guard_compliant_improvement_fields(stage, baseline_within, selected_within),
+                        expected
+                    );
+                }
+            }
+        }
     }
 }
