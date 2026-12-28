@@ -673,22 +673,16 @@ fn compute_plant_perturbation_robustness(
         Err(_) => vec![seed],
     };
 
-    let reference_baseline_artifact =
+    let reference_baseline_artifact = Some(
         result
-            .profiles
-            .get(reference_profile_index)
-            .and_then(|profile| {
-                profile
-                    .search
-                    .trial_artifacts
-                    .iter()
-                    .find(|candidate| {
-                        candidate.stage == PreResponseTrialStage::Baseline
-                            && candidate.strength_index.is_none()
-                            && candidate.target_index.is_none()
-                    })
-                    .map(|candidate| candidate.artifact.clone())
-            });
+            .artifact_at_trial_coordinates(
+                reference_profile_index,
+                PreResponseTrialStage::Baseline,
+                None,
+                None,
+            )?
+            .clone(),
+    );
 
     let mut perturbed_plant_sets = Vec::with_capacity(seeds.len() * trials);
     for perturbation_seed in &seeds {
@@ -737,28 +731,12 @@ fn compute_plant_perturbation_robustness(
         if !evaluation.eligible {
             continue;
         }
-        let candidate_artifact = result
-            .profiles
-            .get(evaluation.profile_index)
-            .and_then(|profile| {
-                profile
-                    .search
-                    .trial_artifacts
-                    .iter()
-                    .find(|candidate| {
-                        candidate.stage == evaluation.stage
-                            && candidate.strength_index == evaluation.strength_index
-                            && candidate.target_index == evaluation.target_index
-                    })
-                    .map(|candidate| &candidate.artifact)
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "eligible 公共参考候选缺少保留 artifact: profile={} stage={:?}",
-                    evaluation.profile_index,
-                    evaluation.stage
-                )
-            })?;
+        let candidate_artifact = result.artifact_at_trial_coordinates(
+            evaluation.profile_index,
+            evaluation.stage,
+            evaluation.strength_index,
+            evaluation.target_index,
+        )?;
         let mut audits = Vec::with_capacity(total_trials);
         for perturbed in &perturbed_plant_sets {
             audits.push(audit_compromise_hf_fir_acoustically(

@@ -2133,23 +2133,14 @@ impl AdaptivePreResponseResult {
                 within_internal_acoustic_limits: true,
             });
         }
-        let reference = self
-            .profiles
-            .get(reference_profile_index)
-            .ok_or_else(|| anyhow::anyhow!("公共参考 profile 索引越界"))?;
-        let baseline_artifact = reference
-            .search
-            .trial_artifacts
-            .iter()
-            .find(|candidate| {
-                candidate.stage == PreResponseTrialStage::Baseline
-                    && candidate.strength_index.is_none()
-                    && candidate.target_index.is_none()
-            })
-            .map(|candidate| candidate.artifact.clone())
-            .ok_or_else(|| {
-                anyhow::anyhow!("公共参考 profile 未保留基线产物，无法解析回退最终 FIR")
-            })?;
+        let baseline_artifact = self
+            .artifact_at_trial_coordinates(
+                reference_profile_index,
+                PreResponseTrialStage::Baseline,
+                None,
+                None,
+            )
+            .cloned()?;
         let within_internal_acoustic_limits = selection.reference_within_internal_acoustic_limits;
         Ok(AdaptiveCommonReferenceResolution {
             selection,
@@ -2157,6 +2148,51 @@ impl AdaptivePreResponseResult {
             fallback_to_reference_baseline: true,
             within_internal_acoustic_limits,
         })
+    }
+
+    /// 按已保留试验坐标取回真实 FIR artifact：仅当 profile 存在、保留型结果非空、坐标恰好匹配
+    /// 一条保留产物（重复坐标拒绝）、坐标可解析到阶段一致的 trial、且 artifact 与 trial 的
+    /// 加权 cost 精确一致时才返回；否则报错。不重新求解、不借用其他候选、不编造 FIR。
+    pub fn artifact_at_trial_coordinates(
+        &self,
+        profile_index: usize,
+        stage: PreResponseTrialStage,
+        strength_index: Option<usize>,
+        target_index: Option<usize>,
+    ) -> Result<&CompromiseHfFirArtifact> {
+        let profile = self
+            .profiles
+            .get(profile_index)
+            .ok_or_else(|| anyhow::anyhow!("profile 索引越界: {profile_index}"))?;
+        let search = &profile.search;
+        ensure!(
+            !search.trial_artifacts.is_empty(),
+            "profile {} 未保留全部试验产物",
+            profile.label
+        );
+        let mut found: Option<&PreResponseTrialArtifact> = None;
+        for candidate in &search.trial_artifacts {
+            if candidate.stage == stage
+                && candidate.strength_index == strength_index
+                && candidate.target_index == target_index
+            {
+                ensure!(
+                    found.is_none(),
+                    "已保留试验产物存在重复坐标，不能唯一解析真实 FIR"
+                );
+                found = Some(candidate);
+            }
+        }
+        let candidate = found.ok_or_else(|| anyhow::anyhow!("未找到指定坐标的已保留试验产物"))?;
+        let trial = trial_by_candidate_coordinates(search, candidate)
+            .ok_or_else(|| anyhow::anyhow!("坐标无法解析到阶段一致的已实算试验"))?;
+        let trial_cost = trial.compromise.weighted_cost_db;
+        let artifact_cost = candidate.artifact.compromise.weighted_cost_db;
+        ensure!(
+            trial_cost.is_finite() && trial_cost == artifact_cost,
+            "产物的加权 cost 与解析试验不一致"
+        );
+        Ok(&candidate.artifact)
     }
 }
 
@@ -5058,5 +5094,106 @@ mod automatic_pre_response_tests {
             serde_json::to_value(artifact_from_trial(&adaptive.profiles[0].search.baseline))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn artifact_at_trial_coordinates_requires_unique_resolvable_matching_artifact() {
+        let reference = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-45.0, -45.0]),
+        );
+        let other_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.2,
+            audit(&[-55.0, -55.0], &[-46.0, -46.0]),
+        );
+        let exploration = trial(
+            PreResponseTrialStage::Exploration,
+            3.0,
+            audit(&[-52.0, -52.0], &[-45.5, -45.5]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("参考", reference.clone(), true),
+            retained_exploration_profile("候选", &other_baseline, &exploration),
+        ])
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(
+                adaptive
+                    .artifact_at_trial_coordinates(0, PreResponseTrialStage::Baseline, None, None)
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(artifact_from_trial(&reference)).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(
+                adaptive
+                    .artifact_at_trial_coordinates(
+                        1,
+                        PreResponseTrialStage::Exploration,
+                        Some(0),
+                        None
+                    )
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(artifact_from_trial(&exploration)).unwrap()
+        );
+        assert!(adaptive
+            .artifact_at_trial_coordinates(1, PreResponseTrialStage::Exploration, Some(1), None)
+            .is_err());
+        assert!(adaptive
+            .artifact_at_trial_coordinates(1, PreResponseTrialStage::Exploration, Some(0), Some(0))
+            .is_err());
+        assert!(adaptive
+            .artifact_at_trial_coordinates(
+                1,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(0),
+                Some(0)
+            )
+            .is_err());
+        assert!(adaptive
+            .artifact_at_trial_coordinates(2, PreResponseTrialStage::Baseline, None, None)
+            .is_err());
+
+        let mut mismatched = adaptive.clone();
+        mismatched.profiles[1].search.attempts[0].exploration.stage =
+            PreResponseTrialStage::Baseline;
+        assert!(mismatched
+            .artifact_at_trial_coordinates(1, PreResponseTrialStage::Exploration, Some(0), None)
+            .is_err());
+
+        let mut duplicate = adaptive.clone();
+        let duplicated = duplicate.profiles[1].search.trial_artifacts[1].clone();
+        duplicate.profiles[1]
+            .search
+            .trial_artifacts
+            .push(duplicated);
+        assert!(duplicate
+            .artifact_at_trial_coordinates(1, PreResponseTrialStage::Exploration, Some(0), None)
+            .is_err());
+
+        let mut mismatch = adaptive.clone();
+        mismatch.profiles[1].search.trial_artifacts[1]
+            .artifact
+            .compromise
+            .weighted_cost_db = 2.0;
+        assert!(mismatch
+            .artifact_at_trial_coordinates(1, PreResponseTrialStage::Exploration, Some(0), None)
+            .is_err());
+
+        let unretained =
+            AdaptivePreResponseResult::from_profile_results(vec![baseline_profile_result(
+                "未保留产物",
+                other_baseline,
+                true,
+            )])
+            .unwrap();
+        assert!(unretained
+            .artifact_at_trial_coordinates(0, PreResponseTrialStage::Baseline, None, None)
+            .is_err());
     }
 }
