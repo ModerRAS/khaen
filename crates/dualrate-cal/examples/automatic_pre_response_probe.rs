@@ -6,8 +6,8 @@ use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     audit_compromise_hf_fir_acoustically, plants_with_position_weights,
     research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
-    solve_adaptive_pre_response_common_reference_for_profile_hf_fir,
-    solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir,
+    solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
+    solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
     CommonReferenceAdmissionPolicy, CompromiseEmphasis, PerturbedPlantAcousticSummary,
@@ -286,42 +286,129 @@ fn main() -> Result<()> {
             }
             _ => (Some(json!({"enabled": false})), plants.clone()),
         };
-        let solved = if allow_unqualified_reference {
-            solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir(
-                &cfg,
-                &xover,
-                &target,
-                &training_plants,
-                &weights,
-                &joint,
-                &profiles,
-                &budget,
-                None,
-                COMPROMISE_FULL_BAND_HZ,
-                &emphasis,
-                &acoustic,
-                reference_profile_index,
-            )?
-        } else {
-            solve_adaptive_pre_response_common_reference_for_profile_hf_fir(
-                &cfg,
-                &xover,
-                &target,
-                &training_plants,
-                &weights,
-                &joint,
-                &profiles,
-                &budget,
-                None,
-                COMPROMISE_FULL_BAND_HZ,
-                &emphasis,
-                &acoustic,
-                reference_profile_index,
-            )?
+        // 扰动引导候选生成（研究）：在训练扰动 plant 上实算每个探索候选的峰前风险座位，并入
+        // 定向二次掩码后再真实重算候选；只在启用时生效，评估仍用下方 ROBUSTNESS 扰动集合。
+        let guided_seeds: Vec<u64> = match std::env::var("ADAPTIVE_GUIDED_REFINEMENT_SEEDS") {
+            Ok(raw) => {
+                let mut parsed = Vec::new();
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    parsed.push(trimmed.parse::<u64>()?);
+                }
+                ensure!(
+                    parsed.len() <= 8,
+                    "ADAPTIVE_GUIDED_REFINEMENT_SEEDS 最多 8 个"
+                );
+                parsed
+            }
+            Err(_) => Vec::new(),
         };
-        let result = solved.result;
-        // 推荐最终 FIR 已由 wrapper 按公共参考策略解析；无 eligible 时显式回退参考基线。
-        let resolved_common_reference = solved.resolution;
+        let guided_requested = !guided_seeds.is_empty();
+        let training_perturbation_requested = training_perturbation
+            .as_ref()
+            .and_then(|value| value["enabled"].as_bool())
+            .unwrap_or(false);
+        let (guided_plant_sets, guided_refinement) = if guided_requested {
+            ensure!(
+                !training_perturbation_requested,
+                "ADAPTIVE_TRAIN_PERTURBATION_SEED 与 ADAPTIVE_GUIDED_REFINEMENT_SEEDS 不能同时启用"
+            );
+            let amplitude_db = match std::env::var("ADAPTIVE_GUIDED_REFINEMENT_AMP_DB") {
+                Ok(value) => value.trim().parse::<f64>()?,
+                Err(_) => 0.5,
+            };
+            let phase_deg = match std::env::var("ADAPTIVE_GUIDED_REFINEMENT_PHASE_DEG") {
+                Ok(value) => value.trim().parse::<f64>()?,
+                Err(_) => 3.0,
+            };
+            let trials_per_seed = match std::env::var("ADAPTIVE_GUIDED_REFINEMENT_TRIALS") {
+                Ok(value) => value.trim().parse::<usize>()?,
+                Err(_) => 1,
+            };
+            ensure!(
+                amplitude_db.is_finite()
+                    && amplitude_db >= 0.0
+                    && phase_deg.is_finite()
+                    && phase_deg >= 0.0,
+                "ADAPTIVE_GUIDED_REFINEMENT_AMP_DB/PHASE_DEG 必须为有限非负数"
+            );
+            ensure!(
+                amplitude_db > 0.0 || phase_deg > 0.0,
+                "引导细化扰动幅度与相位不能同时为 0"
+            );
+            ensure!(
+                (1..=8).contains(&trials_per_seed),
+                "ADAPTIVE_GUIDED_REFINEMENT_TRIALS 须在 1..=8"
+            );
+            let sets = research_perturbed_plant_sets(
+                &plants,
+                amplitude_db,
+                phase_deg,
+                &guided_seeds,
+                trials_per_seed,
+            )?;
+            let metadata = json!({
+                "enabled": true,
+                "seeds": guided_seeds,
+                "trials_per_seed": trials_per_seed,
+                "amplitude_db": amplitude_db,
+                "phase_deg": phase_deg,
+                "perturbation_count": sets.len(),
+                "note": "仅用于扩展候选生成：训练扰动 plant 上越过内部线的座位并入定向二次掩码并真实重算；名义守卫/选择/参考基线未改；种子与 ROBUSTNESS 测试集重叠时非留出"
+            });
+            (sets, metadata)
+        } else {
+            (Vec::new(), json!({"enabled": false}))
+        };
+        let admission_policy = if allow_unqualified_reference {
+            CommonReferenceAdmissionPolicy::RequireQualifiedCandidate
+        } else {
+            CommonReferenceAdmissionPolicy::RequireQualifiedReference
+        };
+        let (result, resolved_common_reference) = if guided_requested {
+            let result =
+                solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir(
+                    &cfg,
+                    &xover,
+                    &target,
+                    &training_plants,
+                    &weights,
+                    &joint,
+                    &profiles,
+                    &budget,
+                    None,
+                    COMPROMISE_FULL_BAND_HZ,
+                    &emphasis,
+                    &acoustic,
+                    &guided_plant_sets,
+                )?;
+            let resolution = result.resolve_all_trials_against_common_reference_with_policy(
+                reference_profile_index,
+                admission_policy,
+            )?;
+            (result, resolution)
+        } else {
+            let solved = solve_adaptive_pre_response_common_reference_with_policy_hf_fir(
+                &cfg,
+                &xover,
+                &target,
+                &training_plants,
+                &weights,
+                &joint,
+                &profiles,
+                &budget,
+                None,
+                COMPROMISE_FULL_BAND_HZ,
+                &emphasis,
+                &acoustic,
+                reference_profile_index,
+                admission_policy,
+            )?;
+            (solved.result, solved.resolution)
+        };
         let path = std::env::var("OUT_AUTO").unwrap_or_else(|_| "automatic-adaptive.json".into());
         // 以第一个 profile 的真实基线为唯一公共参考再评估所有已算最终产物：
         // 其他 profile 的合格回退基线也可成为候选，但必须相对公共参考逐项不退化。
@@ -362,6 +449,7 @@ fn main() -> Result<()> {
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
             "training_perturbation": training_perturbation,
+            "guided_refinement": guided_refinement,
             "final_resolved_artifact_source": if robust_selection_requested {
                 "robustness.resolved_artifact"
             } else {
@@ -385,6 +473,7 @@ fn main() -> Result<()> {
         if let Some(training) = &training_perturbation {
             println!("training_perturbation {}", training);
         }
+        println!("guided_refinement {}", guided_refinement);
         if !robustness.is_null() {
             println!("robustness {}", robustness);
         }

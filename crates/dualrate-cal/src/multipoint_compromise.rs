@@ -2587,6 +2587,52 @@ fn pre_response_energy_regressed_positions(
         .collect())
 }
 
+/// 跨一组扰动 plant 的审计，返回至少越过一次显式内部线的座位索引（按升序）。峰前瞬时或
+/// 峰前能量任一严格大于对应内部线即纳入（等于线内）；要求审计非空、座位数一致、逐审计座位
+/// 索引不越界/不重复/全覆盖且指标有限。仅作扰动引导候选生成的风险座位选择，不改变审计/名义
+/// 守卫，也不代表实测或 Dirac 认证。
+fn perturbation_risk_energy_positions(
+    audits: &[AcousticCompromiseAudit],
+    limit_peak_db: f64,
+    limit_energy_db: f64,
+) -> Result<Vec<usize>> {
+    ensure!(!audits.is_empty(), "扰动引导细化至少需要一个扰动审计");
+    ensure!(
+        limit_peak_db.is_finite() && limit_energy_db.is_finite(),
+        "扰动引导细化内部线必须有限"
+    );
+    let count = audits[0].positions.len();
+    ensure!(
+        count > 0 && audits.iter().all(|audit| audit.positions.len() == count),
+        "扰动引导细化审计座位数不一致"
+    );
+    let mut risk = vec![false; count];
+    for audit in audits {
+        let mut seen = vec![false; count];
+        for report in &audit.positions {
+            let position = report.reference_position;
+            ensure!(
+                position < count && !seen[position],
+                "扰动引导细化审计座位索引越界或重复"
+            );
+            seen[position] = true;
+            ensure!(
+                report.max_pre_peak_db.is_finite() && report.max_pre_energy_db.is_finite(),
+                "扰动引导细化审计指标非有限"
+            );
+            if report.max_pre_peak_db > limit_peak_db || report.max_pre_energy_db > limit_energy_db
+            {
+                risk[position] = true;
+            }
+        }
+        ensure!(
+            seen.iter().all(|seen| *seen),
+            "扰动引导细化审计未覆盖全部座位"
+        );
+    }
+    Ok((0..count).filter(|&position| risk[position]).collect())
+}
+
 /// 逐参考位核对两轮审计；任一座位缺失、重复、非有限，或任一座位的峰前瞬时/能量比真实基线
 /// 可辨退化（超过固定1e-12数值容差）即不合格。不能用其他座位的改善掩盖某一座位的退化。
 fn acoustic_audit_per_position_nonregression(
@@ -2896,6 +2942,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         targeted_quadratic_weights,
         acoustic_options,
         false,
+        &[],
     )
 }
 
@@ -2918,6 +2965,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     targeted_quadratic_weights: &[f64],
     acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
     retain_trial_artifacts: bool,
+    perturbation_guided_plants: &[PlantSet],
 ) -> Result<AutomaticPreResponseSearchResult> {
     ensure!(
         !exploration_quartic_weights.is_empty()
@@ -3005,14 +3053,40 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
             &baseline_trial.acoustic_audit,
             &exploration_trial.acoustic_audit,
         )?;
+        // 可选扰动引导：在训练扰动 plant 上实算该探索候选的峰前审计，把越过内部线的座位并入
+        // 定向二次 mask，驱动后续真实重算生成更有余量的候选（不改守卫/名义选择/参考基线）。
+        let mut targeted_positions = regressed.clone();
+        if !perturbation_guided_plants.is_empty() {
+            let mut risk_audits = Vec::with_capacity(perturbation_guided_plants.len());
+            for perturbed in perturbation_guided_plants {
+                risk_audits.push(audit_compromise_hf_fir_acoustically(
+                    cfg,
+                    xover,
+                    perturbed,
+                    &artifact,
+                    acoustic_options,
+                )?);
+            }
+            let risk = perturbation_risk_energy_positions(
+                &risk_audits,
+                acoustic_options.max_pre_peak_db,
+                acoustic_options.max_pre_energy_db,
+            )?;
+            for position in risk {
+                if !targeted_positions.contains(&position) {
+                    targeted_positions.push(position);
+                }
+            }
+            targeted_positions.sort_unstable();
+        }
         artifacts.push(artifact);
         trials.push(exploration_trial.clone());
         trial_strengths.push(Some(strength_index));
         trial_targets.push(None);
         let mut refinements = Vec::new();
-        if !regressed.is_empty() {
+        if !targeted_positions.is_empty() {
             let mut mask = vec![0.0; effective_plants.n_positions()];
-            for &p in &regressed {
+            for &p in &targeted_positions {
                 mask[p] = 1.0;
             }
             for (target_index, &target_weight) in targeted_quadratic_weights.iter().enumerate() {
@@ -3560,7 +3634,51 @@ pub fn solve_adaptive_pre_response_compromise_hf_fir(
     emphasis: &CompromiseEmphasis,
     acoustic: &AcousticReferenceCheckOptions,
 ) -> Result<AdaptivePreResponseResult> {
+    solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+        &[],
+    )
+}
+
+/// 与 `solve_adaptive_pre_response_compromise_hf_fir` 相同的自适应训练，但可选传入一组训练扰动
+/// plant（`perturbation_guided_plants`）：每个探索候选在这些扰动 plant 上实算峰前审计，把越过
+/// 显式内部线的座位并入该探索的定向二次 mask（与原名义回退座位取并集），再真实重算定向细化
+/// 候选。它只扩展候选生成，不改变名义守卫、加权代价、参考基线/选择或最终稳健判定；空切片时
+/// 与旧入口逐值一致。训练扰动应区别于后续评估扰动，仍是研究接口，不是实测/生产默认/Dirac。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+    perturbation_guided_plants: &[PlantSet],
+) -> Result<AdaptivePreResponseResult> {
     ensure!(!profiles.is_empty(), "自适应搜索至少需要一个训练配置");
+    ensure!(
+        perturbation_guided_plants
+            .iter()
+            .all(|plant| plant.n_positions() == plants.n_positions()),
+        "扰动引导 plant 与名义 plant 的座位数必须一致"
+    );
     let mut results = Vec::with_capacity(profiles.len());
     for profile in profiles {
         ensure!(!profile.label.trim().is_empty(), "训练配置标签不能为空");
@@ -3580,6 +3698,7 @@ pub fn solve_adaptive_pre_response_compromise_hf_fir(
             &profile.targeted_quadratic_weights,
             acoustic,
             true,
+            perturbation_guided_plants,
         )?;
         results.push(AdaptivePreResponseProfileResult {
             label: profile.label.clone(),
@@ -6022,5 +6141,52 @@ mod automatic_pre_response_tests {
         let mut non_finite_position = within.clone();
         non_finite_position.positions[0].max_pre_energy_db = f64::NAN;
         assert!(PerturbedPlantAcousticSummary::from_audits(&[non_finite_position]).is_err());
+    }
+
+    #[test]
+    fn perturbation_risk_positions_marks_peak_or_energy_violations_and_validates() {
+        let within = audit(&[-50.0, -48.0, -46.0], &[-44.0, -42.0, -43.0]);
+        let at_limit = audit(&[-50.0, -40.0, -46.0], &[-44.0, -40.0, -43.0]);
+        let energy_fail = audit(&[-55.0, -48.0, -47.0], &[-44.0, -39.5, -43.0]);
+        let peak_fail = audit(&[-54.0, -49.0, -39.0], &[-44.0, -42.0, -43.0]);
+        assert!(
+            perturbation_risk_energy_positions(&[within.clone(), at_limit], -40.0, -40.0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            perturbation_risk_energy_positions(
+                &[within.clone(), energy_fail.clone()],
+                -40.0,
+                -40.0
+            )
+            .unwrap(),
+            vec![1]
+        );
+        assert_eq!(
+            perturbation_risk_energy_positions(
+                &[within.clone(), energy_fail, peak_fail.clone()],
+                -40.0,
+                -40.0
+            )
+            .unwrap(),
+            vec![1, 2]
+        );
+        assert!(perturbation_risk_energy_positions(&[], -40.0, -40.0).is_err());
+        assert!(
+            perturbation_risk_energy_positions(std::slice::from_ref(&within), f64::NAN, -40.0)
+                .is_err()
+        );
+        let mut missing = peak_fail.clone();
+        missing.positions.pop();
+        assert!(
+            perturbation_risk_energy_positions(&[within.clone(), missing], -40.0, -40.0).is_err()
+        );
+        let mut duplicate = peak_fail.clone();
+        duplicate.positions[0].reference_position = 1;
+        assert!(perturbation_risk_energy_positions(&[duplicate], -40.0, -40.0).is_err());
+        let mut non_finite = within.clone();
+        non_finite.positions[0].max_pre_peak_db = f64::NAN;
+        assert!(perturbation_risk_energy_positions(&[non_finite], -40.0, -40.0).is_err());
     }
 }
