@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Result};
 
+use crate::material::{Boundary, Surface};
 use crate::{C_M_S, FS_HZ, RHO};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct GridScene {
     pub nz: usize,
     pub dx_m: f64,
     pub solid: Vec<bool>,
+    pub surfaces: Vec<Surface>,
     pub source_cells: Vec<(usize, usize, usize)>,
     pub mic_cell: (usize, usize, usize),
 }
@@ -88,12 +90,48 @@ pub fn cell_center(i: usize, j: usize, k: usize, dx: f64) -> (f64, f64, f64) {
 
 /// 运行一次模拟，返回 48 kHz 麦位声压。
 pub fn simulate_ir(scene: &GridScene, cfg: &FdtdConfig, drive: SourceDrive) -> Result<Vec<f64>> {
+    Ok(simulate_mics(scene, cfg, drive, &[scene.mic_cell])?.remove(0))
+}
+
+/// 麦克风是无反馈的声压探针，同一声源只推进一次波场。
+pub fn simulate_mics(
+    scene: &GridScene,
+    cfg: &FdtdConfig,
+    drive: SourceDrive,
+    mics: &[(usize, usize, usize)],
+) -> Result<Vec<Vec<f64>>> {
+    simulate_with(scene, cfg, drive, mics, |n| {
+        ricker_pulse(n, cfg.fs_hz, cfg.source_hz, 0.012)
+    })
+}
+
+pub(crate) fn simulate_with(
+    scene: &GridScene,
+    cfg: &FdtdConfig,
+    drive: SourceDrive,
+    mics: &[(usize, usize, usize)],
+    excitation: impl FnOnce(usize) -> Vec<f64>,
+) -> Result<Vec<Vec<f64>>> {
+    if cfg.dx_m != scene.dx_m
+        || !cfg.dx_m.is_finite()
+        || cfg.dx_m <= 0.0
+        || !cfg.fs_hz.is_finite()
+        || cfg.fs_hz <= 0.0
+        || !cfg.duration_s.is_finite()
+        || cfg.duration_s * cfg.fs_hz < 1.0
+        || !(0.0..cfg.fs_hz / 2.0).contains(&cfg.source_hz)
+        || cfg.source_hz == 0.0
+    {
+        bail!("有限差分网格或采样参数非法");
+    }
     if scene.source_cells.is_empty() {
         bail!("没有声源格子");
     }
-    if !scene.is_air(scene.mic_cell.0, scene.mic_cell.1, scene.mic_cell.2) {
+    if mics.is_empty() || mics.iter().any(|&(i, j, k)| !scene.is_air(i, j, k)) {
         bail!("麦克风不在空气格子里");
     }
+    let probes: Vec<_> = mics.iter().map(|&(i, j, k)| scene.idx(i, j, k)).collect();
+    let mut boundaries = Boundary::compile(scene, cfg)?;
     for &(i, j, k) in &scene.source_cells {
         if !scene.is_air(i, j, k) {
             bail!("声源格子 ({i},{j},{k}) 不在空气中");
@@ -118,8 +156,11 @@ pub fn simulate_ir(scene: &GridScene, cfg: &FdtdConfig, drive: SourceDrive) -> R
     let mut vz = vec![0.0; nx * ny * (nz + 1)];
 
     let n_steps = (cfg.duration_s * cfg.fs_hz).round() as usize;
-    let mut rec = vec![0.0; n_steps];
-    let pulse = ricker_pulse(n_steps, cfg.fs_hz, cfg.source_hz, 0.012);
+    let mut rec = vec![vec![0.0; n_steps]; probes.len()];
+    let pulse = excitation(n_steps);
+    if pulse.len() != n_steps || !pulse.iter().all(|v| v.is_finite()) {
+        bail!("有限差分激励非法");
+    }
     let z_wall = impedance_from_absorption(cfg.absorption);
     let kv = dt / (RHO * cfg.dx_m);
     let kp = dt * RHO * C_M_S * C_M_S / cfg.dx_m;
@@ -202,6 +243,9 @@ pub fn simulate_ir(scene: &GridScene, cfg: &FdtdConfig, drive: SourceDrive) -> R
             }
         }
 
+        for cell in &mut boundaries {
+            cell.save(&p);
+        }
         // 声压更新
         for i in 0..nx {
             for j in 0..ny {
@@ -222,9 +266,14 @@ pub fn simulate_ir(scene: &GridScene, cfg: &FdtdConfig, drive: SourceDrive) -> R
         for &(i, j, k) in &scene.source_cells {
             p[p_idx(i, j, k)] += s;
         }
-        rec[n] = p[p_idx(scene.mic_cell.0, scene.mic_cell.1, scene.mic_cell.2)];
-        if !rec[n].is_finite() {
-            bail!("有限差分在第 {n} 步发散");
+        for cell in &mut boundaries {
+            cell.update(&mut p);
+        }
+        for (&probe, trace) in probes.iter().zip(&mut rec) {
+            trace[n] = p[probe];
+            if !trace[n].is_finite() {
+                bail!("有限差分在第 {n} 步发散");
+            }
         }
     }
     Ok(rec)
@@ -378,6 +427,7 @@ pub fn rigid_shoebox_scene(
         nz,
         dx_m: dx,
         solid,
+        surfaces: Vec::new(),
         source_cells: vec![source],
         mic_cell,
     })

@@ -5,9 +5,14 @@
 
 pub mod adapt;
 pub mod fdtd;
+pub mod hybrid;
+pub mod material;
 pub mod report;
+pub mod round2;
+pub mod round3;
 pub mod scene;
 pub mod score;
+pub mod selection;
 pub mod solve_input;
 
 pub use adapt::{replay_lf, solve_from_measurements, FrozenLf};

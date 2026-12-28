@@ -164,6 +164,13 @@ pub fn run_self_check() -> Result<Vec<CheckItem>> {
         ism_rel <= 0.03,
         format!("fdtd={measured:.3} ism={ism_mode:.3} rel={ism_rel:.4}"),
     ));
+    for (hz, measured, expected) in crate::material::tube_check()? {
+        checks.push(item(
+            &format!("tube_absorption_{hz}hz"),
+            (measured - expected).abs() < 0.02,
+            format!("measured={measured:.6} expected={expected:.6}"),
+        ));
+    }
     Ok(checks)
 }
 
