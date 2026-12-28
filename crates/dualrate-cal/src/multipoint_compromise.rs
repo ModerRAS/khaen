@@ -1586,6 +1586,59 @@ fn best_guard_compliant_profile_index_borrowed(
         .map(|(index, _)| index)
 }
 
+/// 候选相对一条参考基线通过哪些联合守卫的分解结果；供单 profile 选轮和跨 profile 公共参考
+/// 评估复用，不改变各守卫本身。`passes` 仅表示相对不退，不代表绝对内部声学线合格。
+#[derive(Clone, Copy, Debug)]
+struct PreResponseGuardChecks {
+    finite: bool,
+    cost_nonregression: bool,
+    global_pre_response_nonregression: bool,
+    per_position_pre_response_nonregression: bool,
+    reference_frequency_nonregression: bool,
+    per_position_phase_nonregression: bool,
+}
+
+impl PreResponseGuardChecks {
+    fn against(base: &PreResponseTrial, candidate: &PreResponseTrial) -> Self {
+        let finite = base.compromise.weighted_cost_db.is_finite()
+            && base.acoustic_audit.worst_pre_peak_db.is_finite()
+            && base.acoustic_audit.worst_pre_energy_db.is_finite()
+            && candidate.compromise.weighted_cost_db.is_finite()
+            && candidate.acoustic_audit.worst_pre_peak_db.is_finite()
+            && candidate.acoustic_audit.worst_pre_energy_db.is_finite();
+        let cost_nonregression = finite
+            && candidate.compromise.weighted_cost_db <= base.compromise.weighted_cost_db + 1e-12;
+        let global_pre_response_nonregression = finite
+            && candidate.acoustic_audit.worst_pre_peak_db
+                <= base.acoustic_audit.worst_pre_peak_db + 1e-12
+            && candidate.acoustic_audit.worst_pre_energy_db
+                <= base.acoustic_audit.worst_pre_energy_db + 1e-12;
+        Self {
+            finite,
+            cost_nonregression,
+            global_pre_response_nonregression,
+            per_position_pre_response_nonregression: finite
+                && acoustic_audit_per_position_nonregression(
+                    &base.acoustic_audit,
+                    &candidate.acoustic_audit,
+                ),
+            reference_frequency_nonregression: finite
+                && reference_frequency_nonregression(base, candidate),
+            per_position_phase_nonregression: finite
+                && phase_rms_per_position_nonregression(&base.compromise, &candidate.compromise),
+        }
+    }
+
+    fn passes(self) -> bool {
+        self.finite
+            && self.cost_nonregression
+            && self.global_pre_response_nonregression
+            && self.per_position_pre_response_nonregression
+            && self.reference_frequency_nonregression
+            && self.per_position_phase_nonregression
+    }
+}
+
 /// 一次自适应多训练配置搜索中的一个 profile：独立 HF 训练权重与自己的探索强度/定向权重列表。
 /// 所有 profile 共用同一 PlantSet、目标、权重与折中强调；这只是有限配置集的显式比较。
 #[derive(Clone, Debug, Serialize)]
@@ -1638,6 +1691,157 @@ impl AdaptivePreResponseResult {
     /// 调用方不得用任何 profile 的基线或回退结果替换自己的基线。
     pub fn has_guard_compliant_improvement(&self) -> bool {
         self.selected_profile_index.is_some() && self.artifact.is_some()
+    }
+}
+
+/// 由结果中真实选中的阶段/索引解析出完整试验与该阶段对应的内部声学线标志；无法唯一对应时
+/// 返回 None，调用方不得据此声称任何指标。
+fn selected_trial_of(
+    search: &AutomaticPreResponseSearchResult,
+) -> Option<(&PreResponseTrial, bool)> {
+    match search.selected_stage {
+        PreResponseTrialStage::Baseline => Some((
+            &search.baseline,
+            search.baseline_within_internal_acoustic_limits,
+        )),
+        PreResponseTrialStage::Exploration => {
+            let strength_index = search.selected_strength_index?;
+            let attempt = search.attempts.get(strength_index)?;
+            Some((
+                &attempt.exploration,
+                search.selected_within_internal_acoustic_limits,
+            ))
+        }
+        PreResponseTrialStage::TargetedRefinement => {
+            let strength_index = search.selected_strength_index?;
+            let target_index = search.selected_target_weight_index?;
+            let attempt = search.attempts.get(strength_index)?;
+            let refinement = attempt.refinements.get(target_index)?;
+            Some((
+                &refinement.trial,
+                search.selected_within_internal_acoustic_limits,
+            ))
+        }
+    }
+}
+
+/// 跨训练 profile 的公共参考选择中，对某个 profile 最终已实算产物的逐项判定。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptiveCommonReferenceEvaluation {
+    pub profile_index: usize,
+    pub label: String,
+    pub selected_stage: PreResponseTrialStage,
+    pub selected_trial_resolved: bool,
+    pub weighted_cost_db: Option<f64>,
+    pub within_internal_acoustic_limits: bool,
+    pub cost_nonregression: bool,
+    pub global_pre_response_nonregression: bool,
+    pub per_position_pre_response_nonregression: bool,
+    pub reference_frequency_nonregression: bool,
+    pub per_position_phase_nonregression: bool,
+    pub eligible: bool,
+}
+
+/// 以某个 profile 的真实基线作为唯一公共参考的跨 profile 选择结果：只有参考基线本身过内部
+/// 声学线、候选绝对过内部线且相对该公共参考通过全部联合非回归守卫才 eligible；在 eligible
+/// 产物中取真实加权 cost 最低（并列保留较早 profile）。无 eligible 时 selected_profile_index
+/// 与 artifact 为 None，调用方必须保留自己的合格基线 FIR。返回的是相对公共参考不退化的
+/// 合格产物，不把相对退化或不合格候选包装成成功，也不是实测/Dirac 认证。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptiveCommonReferenceSelection {
+    pub reference_profile_index: usize,
+    pub reference_within_internal_acoustic_limits: bool,
+    pub evaluations: Vec<AdaptiveCommonReferenceEvaluation>,
+    pub selected_profile_index: Option<usize>,
+    pub selected_label: Option<String>,
+    pub artifact: Option<CompromiseHfFirArtifact>,
+}
+
+impl AdaptivePreResponseResult {
+    /// 以 `reference_profile_index` 对应 profile 的真实基线为唯一公共参考，对所有 profile 的
+    /// 最终已实算产物（可能是选中候选，也可能是其合格回退基线）统一做逐项守卫评估和选择。
+    /// 只读取已算结果，不重新优化、不重打分、不修改任何滤波器。调用方应保留自己原有的合格
+    /// 基线，以便本函数返回 None 时回退。
+    pub fn select_against_common_reference(
+        &self,
+        reference_profile_index: usize,
+    ) -> Result<AdaptiveCommonReferenceSelection> {
+        let reference = self
+            .profiles
+            .get(reference_profile_index)
+            .ok_or_else(|| anyhow::anyhow!("公共参考 profile 索引越界"))?;
+        let reference_search = &reference.search;
+        let reference_baseline = &reference_search.baseline;
+        let reference_within_internal_acoustic_limits = reference_search
+            .baseline_within_internal_acoustic_limits
+            && reference_baseline
+                .acoustic_audit
+                .all_positions_within_internal_limits;
+        let mut evaluations = Vec::with_capacity(self.profiles.len());
+        let mut eligible: Vec<(usize, f64, &CompromiseHfFirArtifact)> = Vec::new();
+        for (profile_index, profile) in self.profiles.iter().enumerate() {
+            let search = &profile.search;
+            let mut evaluation = AdaptiveCommonReferenceEvaluation {
+                profile_index,
+                label: profile.label.clone(),
+                selected_stage: search.selected_stage,
+                selected_trial_resolved: false,
+                weighted_cost_db: None,
+                within_internal_acoustic_limits: false,
+                cost_nonregression: false,
+                global_pre_response_nonregression: false,
+                per_position_pre_response_nonregression: false,
+                reference_frequency_nonregression: false,
+                per_position_phase_nonregression: false,
+                eligible: false,
+            };
+            if let Some((candidate, selected_within_flag)) = selected_trial_of(search) {
+                let trial_cost = candidate.compromise.weighted_cost_db;
+                let artifact_cost = search.artifact.compromise.weighted_cost_db;
+                let artifact_matches_trial = trial_cost.is_finite() && trial_cost == artifact_cost;
+                let checks = PreResponseGuardChecks::against(reference_baseline, candidate);
+                let candidate_within = selected_within_flag
+                    && candidate
+                        .acoustic_audit
+                        .all_positions_within_internal_limits;
+                evaluation.selected_trial_resolved = artifact_matches_trial;
+                evaluation.weighted_cost_db = artifact_matches_trial.then_some(artifact_cost);
+                evaluation.within_internal_acoustic_limits = candidate_within;
+                evaluation.cost_nonregression = checks.cost_nonregression;
+                evaluation.global_pre_response_nonregression =
+                    checks.global_pre_response_nonregression;
+                evaluation.per_position_pre_response_nonregression =
+                    checks.per_position_pre_response_nonregression;
+                evaluation.reference_frequency_nonregression =
+                    checks.reference_frequency_nonregression;
+                evaluation.per_position_phase_nonregression =
+                    checks.per_position_phase_nonregression;
+                evaluation.eligible = artifact_matches_trial
+                    && reference_within_internal_acoustic_limits
+                    && candidate_within
+                    && checks.passes();
+                if evaluation.eligible {
+                    eligible.push((profile_index, artifact_cost, &search.artifact));
+                }
+            }
+            evaluations.push(evaluation);
+        }
+        let selected = eligible.into_iter().min_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let selected_profile_index = selected.as_ref().map(|(index, _, _)| *index);
+        let selected_label = selected_profile_index.map(|index| self.profiles[index].label.clone());
+        let artifact = selected.map(|(_, _, artifact)| artifact.clone());
+        Ok(AdaptiveCommonReferenceSelection {
+            reference_profile_index,
+            reference_within_internal_acoustic_limits,
+            evaluations,
+            selected_profile_index,
+            selected_label,
+            artifact,
+        })
     }
 }
 
@@ -1805,32 +2009,17 @@ fn select_pre_response_trial_index(trials: &[PreResponseTrial]) -> Result<usize>
     );
     let base = &trials[0];
     let base_cost = base.compromise.weighted_cost_db;
-    let base_peak = base.acoustic_audit.worst_pre_peak_db;
-    let base_energy = base.acoustic_audit.worst_pre_energy_db;
     ensure!(
-        base_cost.is_finite() && base_peak.is_finite() && base_energy.is_finite(),
+        base_cost.is_finite()
+            && base.acoustic_audit.worst_pre_peak_db.is_finite()
+            && base.acoustic_audit.worst_pre_energy_db.is_finite(),
         "自动时域整定基线指标非有限"
     );
     let mut best_index = 0usize;
     let mut best_cost = base_cost;
     for (index, trial) in trials.iter().enumerate().skip(1) {
-        let (cost, peak, energy) = (
-            trial.compromise.weighted_cost_db,
-            trial.acoustic_audit.worst_pre_peak_db,
-            trial.acoustic_audit.worst_pre_energy_db,
-        );
-        if !cost.is_finite() || !peak.is_finite() || !energy.is_finite() {
-            continue;
-        }
-        let eligible = cost <= base_cost + 1e-12
-            && peak <= base_peak + 1e-12
-            && energy <= base_energy + 1e-12
-            && acoustic_audit_per_position_nonregression(
-                &base.acoustic_audit,
-                &trial.acoustic_audit,
-            )
-            && reference_frequency_nonregression(base, trial)
-            && phase_rms_per_position_nonregression(&base.compromise, &trial.compromise);
+        let cost = trial.compromise.weighted_cost_db;
+        let eligible = PreResponseGuardChecks::against(base, trial).passes();
         if eligible && cost < best_cost - 1e-12 {
             best_index = index;
             best_cost = cost;
@@ -3185,5 +3374,230 @@ mod automatic_pre_response_tests {
         )
         .is_err());
         Ok(())
+    }
+
+    fn artifact_from_trial(trial: &PreResponseTrial) -> CompromiseHfFirArtifact {
+        CompromiseHfFirArtifact {
+            candidate_index: trial.candidate_index,
+            system_delay_samples: trial.system_delay_samples,
+            hf_taps: trial.hf_taps,
+            source: CompromiseSolutionSource::StandardJointBaseline,
+            lf_taps: 0,
+            lf_filters: Vec::new(),
+            hf_fir: Vec::new(),
+            compromise: trial.compromise.clone(),
+        }
+    }
+
+    fn baseline_profile_result(
+        label: &str,
+        baseline: PreResponseTrial,
+        within_flag: bool,
+    ) -> AdaptivePreResponseProfileResult {
+        let artifact = artifact_from_trial(&baseline);
+        profile_result(
+            label,
+            AutomaticPreResponseSearchResult {
+                baseline,
+                attempts: Vec::new(),
+                selected_strength_index: None,
+                selected_target_weight_index: None,
+                selected_stage: PreResponseTrialStage::Baseline,
+                baseline_within_internal_acoustic_limits: within_flag,
+                selected_within_internal_acoustic_limits: within_flag,
+                artifact,
+            },
+        )
+    }
+
+    fn targeted_profile_result(
+        label: &str,
+        baseline: PreResponseTrial,
+        refined: PreResponseTrial,
+    ) -> AdaptivePreResponseProfileResult {
+        let mut exploration = refined.clone();
+        exploration.stage = PreResponseTrialStage::Exploration;
+        let artifact = artifact_from_trial(&refined);
+        let baseline_within = baseline.acoustic_audit.all_positions_within_internal_limits;
+        let selected_within = refined.acoustic_audit.all_positions_within_internal_limits;
+        profile_result(
+            label,
+            AutomaticPreResponseSearchResult {
+                baseline,
+                attempts: vec![AutomaticPreResponseSearchAttempt {
+                    quartic_weight: 500_000_000.0,
+                    regressed_energy_positions: Vec::new(),
+                    exploration,
+                    refinements: vec![AutomaticPreResponseRefinement {
+                        target_quadratic_weight: 2000.0,
+                        trial: refined,
+                    }],
+                }],
+                selected_strength_index: Some(0),
+                selected_target_weight_index: Some(0),
+                selected_stage: PreResponseTrialStage::TargetedRefinement,
+                baseline_within_internal_acoustic_limits: baseline_within,
+                selected_within_internal_acoustic_limits: selected_within,
+                artifact,
+            },
+        )
+    }
+
+    #[test]
+    fn common_reference_selects_other_profiles_qualified_fallback_baseline_when_better_and_nonregressing(
+    ) {
+        let reference_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.1924,
+            audit(&[-53.4, -52.2], &[-44.7, -40.60]),
+        );
+        let reference_improved = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.1919,
+            audit(&[-55.5, -55.6], &[-44.8, -40.9]),
+        );
+        let other_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.1626,
+            audit(&[-55.0, -55.1], &[-44.9, -40.7]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            targeted_profile_result("原始配置改善", reference_baseline, reference_improved),
+            baseline_profile_result("平衡配置合格回退", other_baseline, true),
+        ])
+        .unwrap();
+        // 原严格改善策略仍选自身有合规改善的 profile 0。
+        assert_eq!(adaptive.selected_profile_index, Some(0));
+        let selection = adaptive.select_against_common_reference(0).unwrap();
+        assert!(selection.reference_within_internal_acoustic_limits);
+        assert_eq!(selection.selected_profile_index, Some(1));
+        assert_eq!(
+            selection.selected_label.as_deref(),
+            Some("平衡配置合格回退")
+        );
+        assert_eq!(
+            selection
+                .artifact
+                .as_ref()
+                .unwrap()
+                .compromise
+                .weighted_cost_db,
+            4.1626
+        );
+        assert!(selection
+            .evaluations
+            .iter()
+            .all(|evaluation| evaluation.eligible));
+    }
+
+    #[test]
+    fn common_reference_rejects_lower_cost_baseline_with_hidden_seat_regression_under_better_global_metrics(
+    ) {
+        let reference_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.1924,
+            audit(&[-50.0, -50.0], &[-40.50, -45.0]),
+        );
+        let reference_improved = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.1919,
+            audit(&[-52.0, -52.0], &[-41.0, -45.5]),
+        );
+        let hidden_regression_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            3.5,
+            audit(&[-52.0, -52.0], &[-40.80, -44.9]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            targeted_profile_result("原始配置改善", reference_baseline, reference_improved),
+            baseline_profile_result("较低费用但隐藏逐座回退", hidden_regression_baseline, true),
+        ])
+        .unwrap();
+        let selection = adaptive.select_against_common_reference(0).unwrap();
+        let other = &selection.evaluations[1];
+        assert!(other.selected_trial_resolved);
+        assert!(other.within_internal_acoustic_limits);
+        assert!(other.cost_nonregression);
+        assert!(other.global_pre_response_nonregression);
+        assert!(!other.per_position_pre_response_nonregression);
+        assert!(other.reference_frequency_nonregression);
+        assert!(other.per_position_phase_nonregression);
+        assert!(!other.eligible);
+        assert_eq!(selection.selected_profile_index, Some(0));
+        assert_eq!(
+            selection
+                .artifact
+                .as_ref()
+                .unwrap()
+                .compromise
+                .weighted_cost_db,
+            4.1919
+        );
+    }
+
+    #[test]
+    fn common_reference_requires_qualified_reference_or_returns_none() {
+        let unqualified_reference_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.1924,
+            audit(&[-51.0, -51.0], &[-39.2, -44.0]),
+        );
+        let qualified_other = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-55.0, -55.0], &[-45.0, -45.0]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            baseline_profile_result("不合格参考", unqualified_reference_baseline, false),
+            baseline_profile_result("字面合格其他配置", qualified_other, true),
+        ])
+        .unwrap();
+        let selection = adaptive.select_against_common_reference(0).unwrap();
+        assert!(!selection.reference_within_internal_acoustic_limits);
+        assert_eq!(selection.selected_profile_index, None);
+        assert!(selection.artifact.is_none());
+        assert!(selection.evaluations[1].within_internal_acoustic_limits);
+        assert!(!selection.evaluations[1].eligible);
+        assert!(adaptive.select_against_common_reference(2).is_err());
+    }
+
+    #[test]
+    fn common_reference_marks_unresolved_or_cost_mismatched_selected_trial_ineligible() {
+        let reference_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.1924,
+            audit(&[-53.4, -52.2], &[-44.7, -40.60]),
+        );
+        let reference_improved = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.1919,
+            audit(&[-55.5, -55.6], &[-44.8, -40.9]),
+        );
+        let other_baseline = trial(
+            PreResponseTrialStage::Baseline,
+            4.1626,
+            audit(&[-55.0, -55.1], &[-44.9, -40.7]),
+        );
+        let mut mismatched = targeted_profile_result(
+            "产物代价不一致",
+            other_baseline.clone(),
+            reference_improved.clone(),
+        );
+        mismatched.search.artifact.compromise.weighted_cost_db = 3.0;
+        let mut unresolved = baseline_profile_result("指向缺失候选", other_baseline, true);
+        unresolved.search.selected_stage = PreResponseTrialStage::TargetedRefinement;
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            targeted_profile_result("参考改善", reference_baseline, reference_improved),
+            mismatched,
+            unresolved,
+        ])
+        .unwrap();
+        let selection = adaptive.select_against_common_reference(0).unwrap();
+        assert!(selection.evaluations[0].eligible);
+        assert!(!selection.evaluations[1].selected_trial_resolved);
+        assert!(!selection.evaluations[1].eligible);
+        assert!(!selection.evaluations[2].selected_trial_resolved);
+        assert!(!selection.evaluations[2].eligible);
+        assert_eq!(selection.selected_profile_index, Some(0));
     }
 }

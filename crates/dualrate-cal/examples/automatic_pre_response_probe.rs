@@ -137,17 +137,21 @@ fn main() -> Result<()> {
             &acoustic,
         )?;
         let path = std::env::var("OUT_AUTO").unwrap_or_else(|_| "automatic-adaptive.json".into());
+        // 以第一个 profile 的真实基线为唯一公共参考再评估所有已算最终产物：
+        // 其他 profile 的合格回退基线也可成为候选，但必须相对公共参考逐项不退化。
+        let common_reference = result.select_against_common_reference(0)?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();
         let summary = json!({
-            "schema": "khaen.adaptive-pre-response.v1",
+            "schema": "khaen.adaptive-pre-response.v2",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；无合规改善时 artifact=null，调用方须保留自己的基线；非实测/生产默认/Dirac/声学合格认证",
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 另以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；两者都不是实测/生产默认/Dirac/声学合格认证",
             "has_guard_compliant_improvement": has_guard_compliant_improvement,
             "selected_profile_index": selected_profile_index,
             "selected_label": selected_label,
+            "common_reference": common_reference,
             "result": result,
         });
         fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
@@ -204,6 +208,19 @@ fn main() -> Result<()> {
             result.has_guard_compliant_improvement(),
             started.elapsed().as_secs_f64(),
             path
+        );
+        println!(
+            "common_reference_profile={} reference_within_internal_acoustic_limits={} common_selected_profile_index={:?} common_selected_label={:?} eligible_profiles={:?}",
+            common_reference.reference_profile_index,
+            common_reference.reference_within_internal_acoustic_limits,
+            common_reference.selected_profile_index,
+            common_reference.selected_label,
+            common_reference
+                .evaluations
+                .iter()
+                .filter(|evaluation| evaluation.eligible)
+                .map(|evaluation| evaluation.profile_index)
+                .collect::<Vec<_>>()
         );
         return Ok(());
     }
