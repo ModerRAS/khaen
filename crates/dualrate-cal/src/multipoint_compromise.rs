@@ -16,6 +16,7 @@ use crate::metrics::{band_indices, reference_position};
 use crate::model::{
     input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights,
 };
+use crate::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use crate::system_budget::SystemHfOptions;
 use crate::system_budget_search::{
     candidate_target_with_delay, search_system_budget, SystemBudgetCandidate,
@@ -1563,6 +1564,13 @@ impl AutomaticPreResponseSearchResult {
 pub fn best_guard_compliant_profile_index(
     results: &[AutomaticPreResponseSearchResult],
 ) -> Option<usize> {
+    let borrowed: Vec<&AutomaticPreResponseSearchResult> = results.iter().collect();
+    best_guard_compliant_profile_index_borrowed(&borrowed)
+}
+
+fn best_guard_compliant_profile_index_borrowed(
+    results: &[&AutomaticPreResponseSearchResult],
+) -> Option<usize> {
     results
         .iter()
         .enumerate()
@@ -1576,6 +1584,61 @@ pub fn best_guard_compliant_profile_index(
                 .then_with(|| left_index.cmp(right_index))
         })
         .map(|(index, _)| index)
+}
+
+/// 一次自适应多训练配置搜索中的一个 profile：独立 HF 训练权重与自己的探索强度/定向权重列表。
+/// 所有 profile 共用同一 PlantSet、目标、权重与折中强调；这只是有限配置集的显式比较。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptivePreResponseProfile {
+    pub label: String,
+    pub hf: SystemHfOptions,
+    pub exploration_quartic_weights: Vec<f64>,
+    pub targeted_quadratic_weights: Vec<f64>,
+}
+
+/// 一个训练配置真实实算后的完整搜索证据（含该配置自己的基线/候选/回退或选中 FIR/资格标志）。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptivePreResponseProfileResult {
+    pub label: String,
+    pub hf: SystemHfOptions,
+    pub exploration_quartic_weights: Vec<f64>,
+    pub targeted_quadratic_weights: Vec<f64>,
+    pub search: AutomaticPreResponseSearchResult,
+}
+
+/// 多训练配置自适应选择结果：只有调用方给定 profile 中真实存在守卫合规改善时
+/// `selected_profile_index` 才为 Some，并给出该配置选中的完整 artifact；否则 None，
+/// 调用方必须保留自己已有的基线 FIR/报告无改善，不能把某个 profile 的回退基线当成功。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdaptivePreResponseResult {
+    pub profiles: Vec<AdaptivePreResponseProfileResult>,
+    pub selected_profile_index: Option<usize>,
+    pub selected_label: Option<String>,
+    pub artifact: Option<CompromiseHfFirArtifact>,
+}
+
+impl AdaptivePreResponseResult {
+    /// 仅从已实际算完的 profile 结果归类/选择；不重新优化或修改任何滤波器。
+    pub fn from_profile_results(profiles: Vec<AdaptivePreResponseProfileResult>) -> Result<Self> {
+        ensure!(!profiles.is_empty(), "至少需要一个已实算的训练配置结果");
+        let searches: Vec<&AutomaticPreResponseSearchResult> =
+            profiles.iter().map(|profile| &profile.search).collect();
+        let selected_profile_index = best_guard_compliant_profile_index_borrowed(&searches);
+        let selected_label = selected_profile_index.map(|index| profiles[index].label.clone());
+        let artifact = selected_profile_index.map(|index| profiles[index].search.artifact.clone());
+        Ok(Self {
+            profiles,
+            selected_profile_index,
+            selected_label,
+            artifact,
+        })
+    }
+
+    /// 是否真实选中了某个 profile 的守卫合规改善；false 时 artifact 必为 None，
+    /// 调用方不得用任何 profile 的基线或回退结果替换自己的基线。
+    pub fn has_guard_compliant_improvement(&self) -> bool {
+        self.selected_profile_index.is_some() && self.artifact.is_some()
+    }
 }
 
 /// 比较探索轮与真实基线的逐座峰前能量，返回任何可辨退化的座位（固定数值容差，不是用户门槛）。
@@ -2524,6 +2587,59 @@ mod robust_reweight_tests {
     }
 }
 
+/// 自适应多训练配置搜索：调用方给出若干显式的 HF 训练配置（可含不同的 logmag/phase/log_abs
+/// 权重与各自探索/定向权重列表），每个配置都完整实算一次 portfolio（各自基线→探索→自动
+/// 实测回退座位定向），然后只从 `is_guard_compliant_improvement()` 为真且真实加权 cost
+/// 最低者中选一个 profile；无合规改善时 `selected_profile_index=None`、`artifact=None`，
+/// 调用方必须保留自己的基线 FIR，不能把任何 profile 的回退基线当成功。
+/// 所有 profile 共用同一 PlantSet/目标/折中强调，成本在同一折中加权口径下可比；不同
+/// profile 的结果会分别保留用于逐座风险报告。默认调用方配置与优化目标不改。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_compromise_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+) -> Result<AdaptivePreResponseResult> {
+    ensure!(!profiles.is_empty(), "自适应搜索至少需要一个训练配置");
+    let mut results = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        ensure!(!profile.label.trim().is_empty(), "训练配置标签不能为空");
+        let search = solve_automatic_pre_response_portfolio_hf_fir(
+            cfg,
+            xover,
+            target,
+            plants,
+            weights,
+            joint,
+            &profile.hf,
+            budget,
+            position_weights,
+            band_hz,
+            emphasis,
+            &profile.exploration_quartic_weights,
+            &profile.targeted_quadratic_weights,
+            acoustic,
+        )?;
+        results.push(AdaptivePreResponseProfileResult {
+            label: profile.label.clone(),
+            hf: profile.hf.clone(),
+            exploration_quartic_weights: profile.exploration_quartic_weights.clone(),
+            targeted_quadratic_weights: profile.targeted_quadratic_weights.clone(),
+            search,
+        });
+    }
+    AdaptivePreResponseResult::from_profile_results(results)
+}
+
 #[cfg(test)]
 mod automatic_pre_response_tests {
     use super::*;
@@ -2896,5 +3012,178 @@ mod automatic_pre_response_tests {
                 }
             }
         }
+    }
+
+    fn search_result(
+        cost: f64,
+        stage: PreResponseTrialStage,
+        baseline_within: bool,
+        selected_within: bool,
+    ) -> AutomaticPreResponseSearchResult {
+        let fixture = trial(
+            stage,
+            cost,
+            audit(&[-50.0, -50.0, -50.0], &[-45.0, -45.0, -45.0]),
+        );
+        let artifact = CompromiseHfFirArtifact {
+            candidate_index: fixture.candidate_index,
+            system_delay_samples: fixture.system_delay_samples,
+            hf_taps: fixture.hf_taps,
+            source: CompromiseSolutionSource::StandardJointBaseline,
+            lf_taps: 0,
+            lf_filters: Vec::new(),
+            hf_fir: Vec::new(),
+            compromise: fixture.compromise.clone(),
+        };
+        AutomaticPreResponseSearchResult {
+            baseline: fixture,
+            attempts: Vec::new(),
+            selected_strength_index: None,
+            selected_target_weight_index: None,
+            selected_stage: stage,
+            baseline_within_internal_acoustic_limits: baseline_within,
+            selected_within_internal_acoustic_limits: selected_within,
+            artifact,
+        }
+    }
+
+    fn profile_result(
+        label: &str,
+        search: AutomaticPreResponseSearchResult,
+    ) -> AdaptivePreResponseProfileResult {
+        AdaptivePreResponseProfileResult {
+            label: label.to_string(),
+            hf: SystemHfOptions::default(),
+            exploration_quartic_weights: vec![250_000_000.0],
+            targeted_quadratic_weights: vec![2000.0],
+            search,
+        }
+    }
+
+    #[test]
+    fn adaptive_selection_ignores_baseline_fallback_and_ineligible_profiles() {
+        // 无论回退到“合格基线”还是某个低 cost 但没通过资格标志的候选，都不能作为自适应赢家。
+        let fallback_only = AdaptivePreResponseResult::from_profile_results(vec![
+            profile_result(
+                "原始配置",
+                search_result(3.5, PreResponseTrialStage::Baseline, true, true),
+            ),
+            profile_result(
+                "平衡配置",
+                search_result(3.2, PreResponseTrialStage::TargetedRefinement, true, false),
+            ),
+            profile_result(
+                "不合格基线",
+                search_result(3.1, PreResponseTrialStage::Exploration, false, true),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(fallback_only.selected_profile_index, None);
+        assert_eq!(fallback_only.selected_label, None);
+        assert!(fallback_only.artifact.is_none());
+        assert!(!fallback_only.has_guard_compliant_improvement());
+        assert_eq!(fallback_only.profiles.len(), 3);
+    }
+
+    #[test]
+    fn adaptive_selection_takes_lowest_cost_compliant_improvement_and_its_real_artifact() {
+        let chosen = AdaptivePreResponseResult::from_profile_results(vec![
+            profile_result(
+                "较贵改善",
+                search_result(4.0, PreResponseTrialStage::TargetedRefinement, true, true),
+            ),
+            profile_result(
+                "较便宜探索改善",
+                search_result(3.9, PreResponseTrialStage::Exploration, true, true),
+            ),
+            profile_result(
+                "较低价但基线不合格",
+                search_result(3.7, PreResponseTrialStage::TargetedRefinement, false, true),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(chosen.selected_profile_index, Some(1));
+        assert_eq!(chosen.selected_label.as_deref(), Some("较便宜探索改善"));
+        assert!(chosen.has_guard_compliant_improvement());
+        let artifact = chosen.artifact.as_ref().unwrap();
+        assert_eq!(artifact.compromise.weighted_cost_db, 3.9);
+        assert_eq!(artifact.candidate_index, 0);
+    }
+
+    #[test]
+    fn adaptive_selection_keeps_earlier_profile_on_equal_cost_and_rejects_empty_profiles() {
+        let chosen = AdaptivePreResponseResult::from_profile_results(vec![
+            profile_result(
+                "先列同等成本",
+                search_result(3.8, PreResponseTrialStage::Exploration, true, true),
+            ),
+            profile_result(
+                "后列同等成本",
+                search_result(3.8, PreResponseTrialStage::TargetedRefinement, true, true),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(chosen.selected_profile_index, Some(0));
+        assert_eq!(chosen.selected_label.as_deref(), Some("先列同等成本"));
+        assert!(AdaptivePreResponseResult::from_profile_results(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn adaptive_profile_validation_rejects_blank_labels_and_empty_profiles_without_solving(
+    ) -> Result<()> {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let sim = crate::sim::SimSpec {
+            n_positions: 3,
+            ..crate::sim::SimSpec::default()
+        };
+        let (plants, _) = crate::sim::synthetic_plants(&cfg, &sim)?;
+        let target = crate::sim::synthetic_target(&cfg);
+        let weights = Weights::default_for(&cfg);
+        let joint = JointOptions::from_config(&cfg);
+        let budget = SystemBudgetSearchOptions::new(60.0, 20.0);
+        let emphasis = CompromiseEmphasis {
+            reference: 1.0,
+            other_weighted_average: 1.0,
+            worst_other: 1.0,
+        };
+        let acoustic = AcousticReferenceCheckOptions::for_config(&cfg);
+        let blank = AdaptivePreResponseProfile {
+            label: "  ".into(),
+            hf: SystemHfOptions::default(),
+            exploration_quartic_weights: vec![250_000_000.0],
+            targeted_quadratic_weights: vec![2000.0],
+        };
+        assert!(solve_adaptive_pre_response_compromise_hf_fir(
+            &cfg,
+            &xover,
+            &target,
+            &plants,
+            &weights,
+            &joint,
+            &[blank],
+            &budget,
+            None,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+            &acoustic,
+        )
+        .is_err());
+        assert!(solve_adaptive_pre_response_compromise_hf_fir(
+            &cfg,
+            &xover,
+            &target,
+            &plants,
+            &weights,
+            &joint,
+            &[],
+            &budget,
+            None,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+            &acoustic,
+        )
+        .is_err());
+        Ok(())
     }
 }

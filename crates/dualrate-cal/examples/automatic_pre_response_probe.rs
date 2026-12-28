@@ -4,9 +4,10 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    plants_with_position_weights, solve_automatic_pre_response_compromise_hf_fir,
-    solve_automatic_pre_response_portfolio_hf_fir, CompromiseEmphasis,
-    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    plants_with_position_weights, solve_adaptive_pre_response_compromise_hf_fir,
+    solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
+    AdaptivePreResponseProfile, CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT,
+    COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -91,6 +92,121 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let started = std::time::Instant::now();
+    let adaptive_requested = std::env::var("ADAPTIVE_PROFILES")
+        .map(|raw| !raw.trim().is_empty() && raw.trim() != "0")
+        .unwrap_or(false);
+    if adaptive_requested {
+        // 显式有限研究配置集：来自默认/异种子的真实合成实验，非普适最优/生产默认。
+        // 每个配置都重新完整实算自己的基线/探索/定向；只从守卫合规改善中取真实加权 cost 最低者。
+        let profiles = vec![
+            AdaptivePreResponseProfile {
+                label: "original_no_phase_mag_training_quartic5e8_targets2000".into(),
+                hf: SystemHfOptions {
+                    log_mag_weight: 0.0,
+                    mag_dispersion_weight: 0.0,
+                    phase_rms_weight: 0.0,
+                    ..hf.clone()
+                },
+                exploration_quartic_weights: vec![500_000_000.0],
+                targeted_quadratic_weights: vec![2000.0],
+            },
+            AdaptivePreResponseProfile {
+                label: "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into(),
+                hf: SystemHfOptions {
+                    log_mag_weight: 0.1,
+                    mag_dispersion_weight: 0.0,
+                    phase_rms_weight: 0.05,
+                    ..hf.clone()
+                },
+                exploration_quartic_weights: vec![250_000_000.0],
+                targeted_quadratic_weights: vec![4000.0, 3000.0],
+            },
+        ];
+        let result = solve_adaptive_pre_response_compromise_hf_fir(
+            &cfg,
+            &xover,
+            &target,
+            &plants,
+            &weights,
+            &joint,
+            &profiles,
+            &budget,
+            None,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+            &acoustic,
+        )?;
+        let path = std::env::var("OUT_AUTO").unwrap_or_else(|_| "automatic-adaptive.json".into());
+        let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
+        let selected_profile_index = result.selected_profile_index;
+        let selected_label = result.selected_label.clone();
+        let summary = json!({
+            "schema": "khaen.adaptive-pre-response.v1",
+            "sim_seed": sim.seed,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；无合规改善时 artifact=null，调用方须保留自己的基线；非实测/生产默认/Dirac/声学合格认证",
+            "has_guard_compliant_improvement": has_guard_compliant_improvement,
+            "selected_profile_index": selected_profile_index,
+            "selected_label": selected_label,
+            "result": result,
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
+        for (profile_index, profile) in result.profiles.iter().enumerate() {
+            let search = &profile.search;
+            println!(
+                "profile_index={} label={} exploration_quartic_weights={:?} targeted_quadratic_weights={:?}",
+                profile_index,
+                profile.label,
+                profile.exploration_quartic_weights,
+                profile.targeted_quadratic_weights
+            );
+            println!(
+                "  baseline cost={:.9} worst_peak={:.6}@{:?} worst_energy={:.6}@{:?} baseline_within_internal_acoustic_limits={}",
+                search.baseline.compromise.weighted_cost_db,
+                search.baseline.acoustic_audit.worst_pre_peak_db,
+                search.baseline.acoustic_audit.worst_pre_peak_positions,
+                search.baseline.acoustic_audit.worst_pre_energy_db,
+                search.baseline.acoustic_audit.worst_pre_energy_positions,
+                search.baseline_within_internal_acoustic_limits
+            );
+            for (strength_index, attempt) in search.attempts.iter().enumerate() {
+                println!(
+                    "  strength_index={} quartic_weight={} exploration_cost={:.9} regressed={:?}",
+                    strength_index,
+                    attempt.quartic_weight,
+                    attempt.exploration.compromise.weighted_cost_db,
+                    attempt.regressed_energy_positions
+                );
+                for (target_index, refinement) in attempt.refinements.iter().enumerate() {
+                    println!(
+                        "    target_index={} target_weight={} cost={:.9} worst_peak={:.6} worst_energy={:.6}",
+                        target_index,
+                        refinement.target_quadratic_weight,
+                        refinement.trial.compromise.weighted_cost_db,
+                        refinement.trial.acoustic_audit.worst_pre_peak_db,
+                        refinement.trial.acoustic_audit.worst_pre_energy_db
+                    );
+                }
+            }
+            println!(
+                "  selected_strength_index={:?} selected_target_weight_index={:?} selected={:?} baseline_within_internal_acoustic_limits={} selected_within_internal_acoustic_limits={}",
+                search.selected_strength_index,
+                search.selected_target_weight_index,
+                search.selected_stage,
+                search.baseline_within_internal_acoustic_limits,
+                search.selected_within_internal_acoustic_limits
+            );
+        }
+        println!(
+            "selected_profile_index={:?} selected_label={:?} has_guard_compliant_improvement={} elapsed_s={:.3} out={}",
+            result.selected_profile_index,
+            result.selected_label,
+            result.has_guard_compliant_improvement(),
+            started.elapsed().as_secs_f64(),
+            path
+        );
+        return Ok(());
+    }
     if let Some(strengths) = portfolio_strengths {
         let result = solve_automatic_pre_response_portfolio_hf_fir(
             &cfg,
