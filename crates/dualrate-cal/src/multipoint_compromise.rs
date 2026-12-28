@@ -1638,8 +1638,48 @@ fn reference_frequency_nonregression(
     candidate_magnitude <= base_magnitude + 1e-12 && candidate_complex <= base_complex + 1e-12
 }
 
+/// 相位不是幅度罚项的副产品：候选每个已测座位的带内相位RMS都必须有限且不高于真实基线
+/// （固定1e-12数值容差）。不能用幅度/时域/其他座位的改善换取任一已测座位相位RMS上升；
+/// 缺失、重复、额外无对应基线的座位或非有限值一律拒绝。
+fn phase_rms_per_position_nonregression(
+    base: &MultipointCompromiseReport,
+    candidate: &MultipointCompromiseReport,
+) -> bool {
+    if base.positions.is_empty() || base.positions.len() != candidate.positions.len() {
+        return false;
+    }
+    for (index, base_pos) in base.positions.iter().enumerate() {
+        if !base_pos.phase_rms_err_deg.is_finite()
+            || base.positions[..index]
+                .iter()
+                .any(|earlier| earlier.position_index == base_pos.position_index)
+        {
+            return false;
+        }
+        let mut matched = None;
+        for candidate_pos in &candidate.positions {
+            if candidate_pos.position_index == base_pos.position_index {
+                if matched.is_some() {
+                    return false;
+                }
+                matched = Some(candidate_pos);
+            }
+        }
+        let Some(candidate_pos) = matched else {
+            return false;
+        };
+        if !candidate_pos.phase_rms_err_deg.is_finite()
+            || candidate_pos.phase_rms_err_deg > base_pos.phase_rms_err_deg + 1e-12
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// 只在固定基线加权频率代价、全局最差峰前瞬时/能量、**每个座位的**峰前瞬时时域指标，以及
-/// **皇帝位的**均值幅度/复数RMS频率误差相对真实基线均不回归的已实算阶段里，选频率代价最低
+/// **皇帝位的**均值幅度/复数RMS频率误差以及**每个已测座位的相位RMS**相对真实基线均不回归
+/// 的已实算阶段里，选频率代价最低
 /// （并列保留较早阶段）。基线始终是安全回退，不硬编码座位号/夹具。
 fn select_pre_response_trial_index(trials: &[PreResponseTrial]) -> Result<usize> {
     ensure!(
@@ -1672,7 +1712,8 @@ fn select_pre_response_trial_index(trials: &[PreResponseTrial]) -> Result<usize>
                 &base.acoustic_audit,
                 &trial.acoustic_audit,
             )
-            && reference_frequency_nonregression(base, trial);
+            && reference_frequency_nonregression(base, trial)
+            && phase_rms_per_position_nonregression(&base.compromise, &trial.compromise);
         if eligible && cost < best_cost - 1e-12 {
             best_index = index;
             best_cost = cost;
@@ -2723,6 +2764,48 @@ mod automatic_pre_response_tests {
         both_improved.compromise.positions[0].complex_rms_err_db = -20.1;
         assert_eq!(
             select_pre_response_trial_index(&[base, both_improved]).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn phase_guard_rejects_any_measured_position_phase_regression_even_with_lower_cost_and_time() {
+        let mut base = trial(
+            PreResponseTrialStage::Baseline,
+            4.050091,
+            audit(&[-52.0, -52.0], &[-44.0, -41.0]),
+        );
+        let mut other_on_base = base.compromise.positions[0].clone();
+        other_on_base.position_index = 1;
+        other_on_base.name = "其他座位".into();
+        other_on_base.is_reference = false;
+        other_on_base.phase_rms_err_deg = 1.2;
+        base.compromise.positions.push(other_on_base.clone());
+        let mut candidate = trial(
+            PreResponseTrialStage::TargetedRefinement,
+            4.040,
+            audit(&[-53.0, -53.0], &[-44.1, -41.1]),
+        );
+        candidate.compromise.positions[0].phase_rms_err_deg = 0.9;
+        let mut other_on_candidate = other_on_base;
+        other_on_candidate.phase_rms_err_deg = 1.21;
+        candidate.compromise.positions.push(other_on_candidate);
+        // 皇帝位和其他非相位指标都改善/更低cost，但非参考座位1相位RMS +0.01度退化→拒绝。
+        assert_eq!(
+            select_pre_response_trial_index(&[base.clone(), candidate.clone()]).unwrap(),
+            0
+        );
+        // 非参考座位相位不退化，但皇帝位相位从1.0上升到1.01度→仍拒绝。
+        candidate.compromise.positions[1].phase_rms_err_deg = 1.19;
+        candidate.compromise.positions[0].phase_rms_err_deg = 1.01;
+        assert_eq!(
+            select_pre_response_trial_index(&[base.clone(), candidate.clone()]).unwrap(),
+            0
+        );
+        // 两个已测座位相位都不退化且其余联合条件满足才可选。
+        candidate.compromise.positions[0].phase_rms_err_deg = 0.99;
+        assert_eq!(
+            select_pre_response_trial_index(&[base, candidate]).unwrap(),
             1
         );
     }
