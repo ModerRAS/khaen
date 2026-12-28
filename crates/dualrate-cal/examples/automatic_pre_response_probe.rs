@@ -143,19 +143,23 @@ fn main() -> Result<()> {
         // 同样以 profile 0 真实基线为公共参考，但候选扩大为每个 profile 的全部已实算试验
         // （含被自身内部选择拒绝的探索/定向候选）；只有真实 artifact 与解析出的 trial 一致才可入选。
         let common_reference_all_trials = result.select_all_trials_against_common_reference(0)?;
+        // 同一公共参考策略的最终 FIR 解析：有 eligible 候选用其真实 artifact；没有则显式回退到
+        // 参考 profile 自己保留的基线 artifact，并保留回退/内部线标记。
+        let resolved_common_reference = result.resolve_all_trials_against_common_reference(0)?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();
         let summary = json!({
-            "schema": "khaen.adaptive-pre-response.v3",
+            "schema": "khaen.adaptive-pre-response.v4",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），仍按同一联合非回归守卫取合格中最低真实 cost；三者都不是实测/生产默认/Dirac/声学合格认证",
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），仍按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退到 profile 0 自己的基线 FIR 并标记，均不是实测/生产默认/Dirac/声学合格认证",
             "has_guard_compliant_improvement": has_guard_compliant_improvement,
             "selected_profile_index": selected_profile_index,
             "selected_label": selected_label,
             "common_reference": common_reference,
             "common_reference_all_trials": common_reference_all_trials,
+            "resolved_common_reference": resolved_common_reference,
             "result": result,
         });
         fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
@@ -242,6 +246,19 @@ fn main() -> Result<()> {
             common_reference_all_trials.selected_strength_index,
             common_reference_all_trials.selected_target_weight_index,
             common_reference_all_trials.selected_weighted_cost_db
+        );
+        println!(
+            "resolved_common_reference fallback_to_reference_baseline={} within_internal_acoustic_limits={} selected_profile_index={:?} selected_stage={:?} resolved_cost={:.9}",
+            resolved_common_reference.fallback_to_reference_baseline,
+            resolved_common_reference.within_internal_acoustic_limits,
+            resolved_common_reference
+                .selection
+                .selected_profile_index,
+            resolved_common_reference.selection.selected_stage,
+            resolved_common_reference
+                .resolved_artifact
+                .compromise
+                .weighted_cost_db
         );
         return Ok(());
     }
