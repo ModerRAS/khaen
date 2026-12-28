@@ -6,6 +6,7 @@ use khaen_dualrate_cal::model::{DualRateConfig, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     plants_with_position_weights, research_adaptive_pre_response_profiles,
     solve_adaptive_pre_response_common_reference_for_profile_hf_fir,
+    solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     CompromiseEmphasis, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
@@ -175,21 +176,50 @@ fn main() -> Result<()> {
             Ok(raw) => raw.trim().parse::<usize>()?,
             Err(_) => 0,
         };
-        let solved = solve_adaptive_pre_response_common_reference_for_profile_hf_fir(
-            &cfg,
-            &xover,
-            &target,
-            &plants,
-            &weights,
-            &joint,
-            &profiles,
-            &budget,
-            None,
-            COMPROMISE_FULL_BAND_HZ,
-            &emphasis,
-            &acoustic,
-            reference_profile_index,
-        )?;
+        let allow_unqualified_reference =
+            match std::env::var("ADAPTIVE_ALLOW_UNQUALIFIED_REFERENCE") {
+                Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" | "" => false,
+                    _ => anyhow::bail!(
+                        "ADAPTIVE_ALLOW_UNQUALIFIED_REFERENCE 必须是 0/1/true/false 或留空"
+                    ),
+                },
+                Err(_) => false,
+            };
+        let solved = if allow_unqualified_reference {
+            solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir(
+                &cfg,
+                &xover,
+                &target,
+                &plants,
+                &weights,
+                &joint,
+                &profiles,
+                &budget,
+                None,
+                COMPROMISE_FULL_BAND_HZ,
+                &emphasis,
+                &acoustic,
+                reference_profile_index,
+            )?
+        } else {
+            solve_adaptive_pre_response_common_reference_for_profile_hf_fir(
+                &cfg,
+                &xover,
+                &target,
+                &plants,
+                &weights,
+                &joint,
+                &profiles,
+                &budget,
+                None,
+                COMPROMISE_FULL_BAND_HZ,
+                &emphasis,
+                &acoustic,
+                reference_profile_index,
+            )?
+        };
         let result = solved.result;
         // 推荐最终 FIR 已由 wrapper 按公共参考策略解析；无 eligible 时显式回退参考基线。
         let resolved_common_reference = solved.resolution;
@@ -199,8 +229,13 @@ fn main() -> Result<()> {
         let common_reference = result.select_against_common_reference(reference_profile_index)?;
         // 同样以 profile 0 真实基线为公共参考，但候选扩大为每个 profile 的全部已实算试验
         // （含被自身内部选择拒绝的探索/定向候选）；只有真实 artifact 与解析出的 trial 一致才可入选。
-        let common_reference_all_trials =
-            result.select_all_trials_against_common_reference(reference_profile_index)?;
+        let common_reference_all_trials = if allow_unqualified_reference {
+            result.select_all_trials_against_common_reference_requiring_qualified_candidate(
+                reference_profile_index,
+            )?
+        } else {
+            result.select_all_trials_against_common_reference(reference_profile_index)?
+        };
         // 同一只读评估对“每个 profile 的真实基线分别作为公共参考”各做一次，仅用于显示参考选择
         // 对合格集/最终候选的影响；推荐入口与 wrapper 仍固定 profile 0 为公共参考。
         let reference_sensitivity = result.select_all_trials_against_all_reference_baselines()?;
@@ -208,10 +243,12 @@ fn main() -> Result<()> {
         let selected_profile_index = result.selected_profile_index;
         let selected_label = result.selected_label.clone();
         let summary = json!({
-            "schema": "khaen.adaptive-pre-response.v5",
+            "schema": "khaen.adaptive-pre-response.v6",
             "sim_seed": sim.seed,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以 profile 0 真实基线为唯一公共参考评估全部最终产物（含其他配置的合格回退基线）；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），仍按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退到 profile 0 自己的基线 FIR 并标记；reference_sensitivity 对每个 profile 基线轮流作参考各评估一次以显示参考选择对合格集的影响，默认/推荐仍用 profile 0；均不是实测/生产默认/Dirac/声学合格认证",
+            "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；均不是实测/生产默认/Dirac/声学合格认证",
+            "allow_unqualified_reference": allow_unqualified_reference,
+            "reference_profile_index": reference_profile_index,
             "has_guard_compliant_improvement": has_guard_compliant_improvement,
             "selected_profile_index": selected_profile_index,
             "selected_label": selected_label,
@@ -222,6 +259,10 @@ fn main() -> Result<()> {
             "result": result,
         });
         fs::write(&path, serde_json::to_vec_pretty(&summary)?)?;
+        println!(
+            "admission_policy allow_unqualified_reference={} reference_profile_index={} schema=khaen.adaptive-pre-response.v6",
+            allow_unqualified_reference, reference_profile_index
+        );
         for (profile_index, profile) in result.profiles.iter().enumerate() {
             let search = &profile.search;
             println!(

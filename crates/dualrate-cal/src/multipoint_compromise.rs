@@ -1956,6 +1956,27 @@ impl AdaptivePreResponseResult {
         &self,
         reference_profile_index: usize,
     ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
+        self.select_all_trials_against_common_reference_inner(reference_profile_index, true)
+    }
+
+    /// 显式恢复准入：允许参考 profile 的真实基线自身未过内部线，但仍要求候选自身过内部线、
+    /// artifact 与 trial cost 一致且相对参考通过全部联合非回归守卫（cost/全局逐座时域/参考位
+    /// 幅度与复数/逐座相位）。用于参考基线不合格而存在合格非退化解时的恢复；
+    /// `reference_within_internal_acoustic_limits` 仍如实返回 false，调用方必须区分“候选合格”
+    /// 与“参考合格”。旧 `select_all_trials_against_common_reference` 的默认契约不变（要求参考
+    /// 自身也过内部线）。只读已算产物，不重算/不重打分/不改 FIR。
+    pub fn select_all_trials_against_common_reference_requiring_qualified_candidate(
+        &self,
+        reference_profile_index: usize,
+    ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
+        self.select_all_trials_against_common_reference_inner(reference_profile_index, false)
+    }
+
+    fn select_all_trials_against_common_reference_inner(
+        &self,
+        reference_profile_index: usize,
+        require_reference_within_internal_limits: bool,
+    ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
         let reference = self
             .profiles
             .get(reference_profile_index)
@@ -2013,7 +2034,8 @@ impl AdaptivePreResponseResult {
                     evaluation.per_position_phase_nonregression =
                         checks.per_position_phase_nonregression;
                     evaluation.eligible = artifact_matches_trial
-                        && reference_within_internal_acoustic_limits
+                        && (!require_reference_within_internal_limits
+                            || reference_within_internal_acoustic_limits)
                         && candidate_within
                         && checks.passes();
                     if evaluation.eligible
@@ -2076,6 +2098,31 @@ impl AdaptivePreResponseResult {
         reference_profile_index: usize,
     ) -> Result<AdaptiveCommonReferenceResolution> {
         let selection = self.select_all_trials_against_common_reference(reference_profile_index)?;
+        self.resolve_from_common_reference_selection(selection, reference_profile_index)
+    }
+
+    /// 与 `resolve_all_trials_against_common_reference` 相同的最终 FIR 解析，但候选准入使用
+    /// `select_all_trials_against_common_reference_requiring_qualified_candidate`：参考基线自身
+    /// 未过内部线时，只要有候选自身过内部线且相对参考全部守卫不退化，就返回该真实候选 artifact
+    /// （fallback=false、within=true；selection.reference_within_internal_acoustic_limits 仍为
+    /// false）。没有合格候选时按同样规则显式回退参考基线 artifact（fallback=true，within 取参考
+    /// 基线内部线标记）。调用方必须同时读取参考是否合格与选中候选是否合格，不能把参考不合格隐藏。
+    pub fn resolve_all_trials_against_common_reference_requiring_qualified_candidate(
+        &self,
+        reference_profile_index: usize,
+    ) -> Result<AdaptiveCommonReferenceResolution> {
+        let selection = self
+            .select_all_trials_against_common_reference_requiring_qualified_candidate(
+                reference_profile_index,
+            )?;
+        self.resolve_from_common_reference_selection(selection, reference_profile_index)
+    }
+
+    fn resolve_from_common_reference_selection(
+        &self,
+        selection: AdaptiveAllTrialsCommonReferenceSelection,
+        reference_profile_index: usize,
+    ) -> Result<AdaptiveCommonReferenceResolution> {
         if let Some(artifact) = selection.artifact.clone() {
             return Ok(AdaptiveCommonReferenceResolution {
                 selection,
@@ -3280,6 +3327,48 @@ pub fn solve_adaptive_pre_response_common_reference_for_profile_hf_fir(
         acoustic,
     )?;
     let resolution = result.resolve_all_trials_against_common_reference(reference_profile_index)?;
+    Ok(AdaptiveCommonReferenceSolved { result, resolution })
+}
+
+/// 与 `solve_adaptive_pre_response_common_reference_for_profile_hf_fir` 相同运行自适应搜索并指定
+/// 参考 profile，但使用显式恢复准入：允许参考基线自身未过内部线，只要候选自身过内部线且相对
+/// 参考全部联合非回归守卫合格即可被选中（例如当前原始基线略高于内部线但存在合格改善候选时）。
+/// 这是 opt-in 恢复策略，不改变默认/推荐 wrapper 的“参考也须过内部线”契约；没有合格候选时
+/// 仍显式回退参考基线 artifact（fallback=true、within=参考是否合格），不把未合格回退包装成成功。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_common_reference_requiring_qualified_candidate_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+    reference_profile_index: usize,
+) -> Result<AdaptiveCommonReferenceSolved> {
+    let result = solve_adaptive_pre_response_compromise_hf_fir(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+    )?;
+    let resolution = result
+        .resolve_all_trials_against_common_reference_requiring_qualified_candidate(
+            reference_profile_index,
+        )?;
     Ok(AdaptiveCommonReferenceSolved { result, resolution })
 }
 
@@ -4762,5 +4851,105 @@ mod automatic_pre_response_tests {
             vec![200_000_000.0, 500_000_000.0, 100_000_000.0, 300_000_000.0]
         );
         assert_eq!(profiles[2].targeted_quadratic_weights, vec![2000.0, 3000.0]);
+    }
+
+    #[test]
+    fn recovery_admission_accepts_qualified_nonregressing_candidate_against_unqualified_reference()
+    {
+        let unqualified_reference = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-39.0, -45.0]),
+        );
+        let qualified_candidate = trial(
+            PreResponseTrialStage::Baseline,
+            3.0,
+            audit(&[-55.0, -55.0], &[-46.0, -46.0]),
+        );
+        let unqualified_candidate = trial(
+            PreResponseTrialStage::Baseline,
+            2.5,
+            audit(&[-56.0, -56.0], &[-47.0, -39.5]),
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("参考基线未过内部线", unqualified_reference.clone(), false),
+            retained_baseline_profile("合格其他基线", qualified_candidate.clone(), true),
+            retained_baseline_profile("候选自身未过内部线", unqualified_candidate, false),
+        ])
+        .unwrap();
+
+        // 旧默认契约不变：参考自身不合格时一律无 eligible，解析回退参考基线且 within=false。
+        let strict = adaptive
+            .select_all_trials_against_common_reference(0)
+            .unwrap();
+        assert!(!strict.reference_within_internal_acoustic_limits);
+        assert!(strict
+            .evaluations
+            .iter()
+            .all(|evaluation| !evaluation.eligible));
+        let strict_resolved = adaptive
+            .resolve_all_trials_against_common_reference(0)
+            .unwrap();
+        assert!(strict_resolved.fallback_to_reference_baseline);
+        assert!(!strict_resolved.within_internal_acoustic_limits);
+
+        // 显式恢复准入：候选必须自身过内部线；参考基线自身不合格仍如实记录 false。
+        let recovery = adaptive
+            .select_all_trials_against_common_reference_requiring_qualified_candidate(0)
+            .unwrap();
+        assert!(!recovery.reference_within_internal_acoustic_limits);
+        assert_eq!(recovery.evaluated_candidates, 3);
+        assert!(!recovery.evaluations[0].eligible);
+        assert!(recovery.evaluations[1].eligible);
+        assert!(!recovery.evaluations[2].eligible);
+        assert_eq!(recovery.selected_profile_index, Some(1));
+        assert_eq!(
+            recovery.selected_stage,
+            Some(PreResponseTrialStage::Baseline)
+        );
+        assert_eq!(recovery.selected_weighted_cost_db, Some(3.0));
+        assert_eq!(
+            serde_json::to_value(recovery.artifact.as_ref().unwrap()).unwrap(),
+            serde_json::to_value(artifact_from_trial(&qualified_candidate)).unwrap()
+        );
+        let resolved = adaptive
+            .resolve_all_trials_against_common_reference_requiring_qualified_candidate(0)
+            .unwrap();
+        assert!(!resolved.fallback_to_reference_baseline);
+        assert!(resolved.within_internal_acoustic_limits);
+        assert!(!resolved.selection.reference_within_internal_acoustic_limits);
+        assert_eq!(resolved.selection.selected_profile_index, Some(1));
+        assert_eq!(
+            serde_json::to_value(&resolved.resolved_artifact).unwrap(),
+            serde_json::to_value(artifact_from_trial(&qualified_candidate)).unwrap()
+        );
+
+        // 所有候选都未过内部线时恢复准入也不能给出候选；回退参考基线并保持 within=false。
+        let only_unqualified = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("参考基线未过内部线", unqualified_reference, false),
+            retained_baseline_profile(
+                "候选也只会未过线",
+                trial(
+                    PreResponseTrialStage::Baseline,
+                    2.0,
+                    audit(&[-60.0, -60.0], &[-48.0, -39.2]),
+                ),
+                false,
+            ),
+        ])
+        .unwrap();
+        let none = only_unqualified
+            .resolve_all_trials_against_common_reference_requiring_qualified_candidate(0)
+            .unwrap();
+        assert!(none.fallback_to_reference_baseline);
+        assert!(!none.within_internal_acoustic_limits);
+        assert!(none.selection.selected_profile_index.is_none());
+        assert_eq!(
+            serde_json::to_value(&none.resolved_artifact).unwrap(),
+            serde_json::to_value(artifact_from_trial(
+                &only_unqualified.profiles[0].search.baseline
+            ))
+            .unwrap()
+        );
     }
 }
