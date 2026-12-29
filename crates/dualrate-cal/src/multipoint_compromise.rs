@@ -4554,6 +4554,41 @@ pub fn seat_pre_response_risk_rows(
     Ok(rows)
 }
 
+/// 返回越线最严重的座位风险行：按该座位峰前能量/峰值越线量中的较大者降序，完全相等保留
+/// 较小座位索引；没有任何越线时返回 None。只读选择已有风险行，不改变 FIR、守卫或判定。
+pub fn worst_seat_pre_response_risk_row(
+    rows: &[SeatPreResponseRiskRow],
+) -> Option<&SeatPreResponseRiskRow> {
+    let mut worst: Option<&SeatPreResponseRiskRow> = None;
+    for row in rows {
+        if !row.perturbed_peak_excess_db.is_finite() || !row.perturbed_energy_excess_db.is_finite()
+        {
+            continue;
+        }
+        let excess = row
+            .perturbed_peak_excess_db
+            .max(row.perturbed_energy_excess_db);
+        if excess <= 0.0 {
+            continue;
+        }
+        let replace = match worst {
+            None => true,
+            Some(current) => {
+                let current_excess = current
+                    .perturbed_peak_excess_db
+                    .max(current.perturbed_energy_excess_db);
+                excess > current_excess
+                    || (excess == current_excess
+                        && row.reference_position < current.reference_position)
+            }
+        };
+        if replace {
+            worst = Some(row);
+        }
+    }
+    worst
+}
+
 /// 确定性 splitmix64 映射到 [0,1)，用于可复现研究扰动；不使用系统随机数。
 fn research_perturbation_uniform(mut value: u64) -> f64 {
     value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -6581,6 +6616,44 @@ mod automatic_pre_response_tests {
         assert!(unretained
             .artifact_at_trial_coordinates(0, PreResponseTrialStage::Baseline, None, None)
             .is_err());
+    }
+
+    #[test]
+    fn worst_seat_risk_row_requires_excess_and_breaks_ties_by_lower_position() {
+        let make = |position: usize, peak_excess: f64, energy_excess: f64| SeatPreResponseRiskRow {
+            reference_position: position,
+            nominal_pre_peak_db: -50.0,
+            nominal_pre_energy_db: -42.0,
+            perturbed_worst_pre_peak_db: -50.0 - peak_excess,
+            perturbed_worst_pre_energy_db: -42.0 - energy_excess,
+            peak_limit_db: -40.0,
+            energy_limit_db: -40.0,
+            nominal_within_internal_limits: true,
+            perturbed_within_internal_limits: peak_excess == 0.0 && energy_excess == 0.0,
+            perturbed_peak_excess_db: peak_excess,
+            perturbed_energy_excess_db: energy_excess,
+        };
+        let clean = vec![make(0, 0.0, 0.0), make(1, 0.0, 0.0)];
+        assert!(worst_seat_pre_response_risk_row(&[]).is_none());
+        assert!(worst_seat_pre_response_risk_row(&clean).is_none());
+        let rows = vec![
+            make(0, 0.0, 0.0),
+            make(1, 0.5, 0.0),
+            make(2, 0.0, 0.5),
+            make(3, 0.0, 0.8),
+        ];
+        let worst = worst_seat_pre_response_risk_row(&rows).unwrap();
+        assert_eq!(worst.reference_position, 3);
+        let tied = vec![make(2, 0.0, 0.7), make(1, 0.7, 0.0), make(0, 0.0, 0.1)];
+        let worst = worst_seat_pre_response_risk_row(&tied).unwrap();
+        assert_eq!(worst.reference_position, 1);
+        let row_with_nan = vec![make(0, f64::NAN, 0.2), make(1, 0.0, 0.1)];
+        assert_eq!(
+            worst_seat_pre_response_risk_row(&row_with_nan)
+                .unwrap()
+                .reference_position,
+            1
+        );
     }
 
     #[test]

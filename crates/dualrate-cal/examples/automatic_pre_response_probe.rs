@@ -10,11 +10,12 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
-    AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
-    CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
-    PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
-    RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
-    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
+    AdaptiveAllTrialsCommonReferenceSelection, CommonReferenceAdmissionPolicy,
+    CommonReferenceGuardTolerance, CompromiseEmphasis, PerturbationGuidedMaskMode,
+    PerturbedPlantAcousticSummary, PreResponseTrialStage, RobustFallbackPolicy,
+    RobustReferenceChoice, RobustResolutionPolicy, BALANCED_PHASE_LOG_ABS_WEIGHT,
+    COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -561,6 +562,12 @@ fn main() -> Result<()> {
                 robustness["resolved_artifact"]["worst_internal_acoustic_margin_db"],
                 robustness["resolved_artifact"]["within_trial_count"]
             );
+                println!(
+                    "resolved_risk worst_position={} excess_db={} metric={}",
+                    robustness["resolved_worst_risk_position"],
+                    robustness["resolved_worst_risk_excess_db"],
+                    robustness["resolved_worst_risk_metric"]
+                );
             }
         }
         for (profile_index, profile) in result.profiles.iter().enumerate() {
@@ -1059,6 +1066,19 @@ fn compute_plant_perturbation_robustness(
         )?;
         let resolved_risk_rows =
             seat_pre_response_risk_rows(&nominal_resolved_audit, &robust.resolved_robustness)?;
+        let worst_risk_row = worst_seat_pre_response_risk_row(&resolved_risk_rows);
+        let worst_risk_position = worst_risk_row.map(|row| row.reference_position);
+        let worst_risk_excess_db = worst_risk_row.map(|row| {
+            row.perturbed_peak_excess_db
+                .max(row.perturbed_energy_excess_db)
+        });
+        let worst_risk_metric = worst_risk_row.map(|row| {
+            if row.perturbed_peak_excess_db >= row.perturbed_energy_excess_db {
+                "peak"
+            } else {
+                "energy"
+            }
+        });
         return Ok(json!({
             "amplitude_db": amplitude_db,
             "phase_deg": phase_deg,
@@ -1072,6 +1092,9 @@ fn compute_plant_perturbation_robustness(
             "eligible_candidate_robustness": rows,
             "robust_best_candidate": robust_best_candidate,
             "resolved_risk_rows": resolved_risk_rows,
+            "resolved_worst_risk_position": worst_risk_position,
+            "resolved_worst_risk_excess_db": worst_risk_excess_db,
+            "resolved_worst_risk_metric": worst_risk_metric,
             "robust_selection": selection,
             "robust_reference_choice": if robust_reference_choice_best {
                 "best_in_scan"
