@@ -1,4 +1,4 @@
-//! 闭环复测判定（T42 离线判定器）：三态、容差边界、缺数据、对齐错误、确定性。
+//! 闭环复测判定（离线判定器）：三态、容差边界、缺数据、对齐错误、确定性。
 
 use khaen_calibration::{
     compare, report_bytes, report_sha256, BandLevel, ClosedLoopConfig, LevelSet, PointLevels,

@@ -1,4 +1,4 @@
-//! `khaen-cal-job`：离线闭环校准 job 的命令行入口（T70h-b）。
+//! `khaen-cal-job`：离线闭环校准 job 的命令行入口。
 //!
 //! 走的是与 daemon REST 完全相同的 `JobManager + OfflineJobBackend` 路径：
 //! `validate -> compile -> levels -> closed_loop -> bundle`，证据包落 `--out`。

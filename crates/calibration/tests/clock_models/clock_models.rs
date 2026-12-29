@@ -1,4 +1,4 @@
-// T19（clock）离线模型测试：三域映射 / ppm+uncertainty / 唯一 servo / 合成漂移 / 失锁新 epoch。
+// 时钟离线模型测试：三域映射 / ppm+uncertainty / 唯一 servo / 合成漂移 / 失锁新 epoch。
 //
 // 本文件经 src/clock.rs 末尾的 cfg(test) mod clock_tests { include!(...) } 进入单测构建
 // （cargo 不自动发现 tests/<子目录>；公共注册属 integrator）。运行：
@@ -7,7 +7,7 @@
 // 离线：不打开任何声卡/PTP/AoIP 设备；只用合成时间戳模型。
 
 use super::*;
-// NOTE(port): legacy/pre-rewrite rt-stack/crates/rt-host/tests/T19/clock_models.rs —— 原样迁入，
+// NOTE(port): legacy/pre-rewrite 的时钟模型测试 —— 原样迁入，
 // 仅把 v1 core 类型改为 `legacy_contract` 契约替身（v2 core 无 abi/workers 模块）。
 use crate::legacy_contract::{KhaenRtControlV1, RtStatus};
 

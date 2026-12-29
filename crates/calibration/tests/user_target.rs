@@ -1,8 +1,8 @@
-//! T99 用户目标曲线（D-034 对用户裁决 F-15 的收窄）集成测试。
+//! 用户目标曲线（D-034 对用户裁决 F-15 的收窄）集成测试。
 //!
 //! 冻结口径：
 //! - 内置目标仍只认 flat/tilt10（sha256 反查），未知来源曲线**不**静默降级成 custom，
-//!   仍返回 E_FIT_TARGET（语义与数值不变，T64 用例保持原样）；
+//!   仍返回 E_FIT_TARGET（语义与数值不变，PEQ fit 用例保持原样）；
 //! - 用户手画、daemon 校验并落盘的曲线走 `TargetSource::UserCurve`，内容非法返回
 //!   E_TARGET_CURVE_INVALID（点数/覆盖范围/有限性/单调频率网格/相对 1 kHz 的 boost 上限）。
 //!
@@ -78,7 +78,7 @@ fn decade_grid(count: usize, lo_hz: f64, hi_hz: f64) -> Vec<f64> {
         .collect()
 }
 
-/// 目标草稿 JSON（与 T64 的 custom 夹具同 schema/字段）。
+/// 目标草稿 JSON（与 PEQ fit 的 custom 夹具同 schema/字段）。
 fn target_json(points: &[(f64, f64)], edge_policy: &str) -> String {
     let mut points_json = String::from("[");
     for (index, (freq_hz, mag_db)) in points.iter().enumerate() {
@@ -130,7 +130,7 @@ fn run_fit(
     target: &TargetCurve,
     source: TargetSource,
 ) -> Result<PeqFitOutput, PeqFitError> {
-    // 逐段关掉质量门/T6 最小值（与 cal-tools l2 求解入口同形），只留 255 taps 目标 FIR。
+    // 逐段关掉质量门与最小值（与 cal-tools l2 求解入口同形），只留 255 taps 目标 FIR。
     let mut options = PeqFitOptions {
         require_design_quality: false,
         require_t6_minimums: false,

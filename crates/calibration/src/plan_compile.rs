@@ -1,5 +1,5 @@
-//! 方案编译（T66 的 v2 部分）：把设计/校准产物编译成 plan 字节，并给出可复现摘要。
-//! T403b：可选追加 `post_fir`（每 lane 混合相位 FIR）时编码 ABI v4；不传时仍逐字节
+//! 方案编译（v2 部分）：把设计/校准产物编译成 plan 字节，并给出可复现摘要。
+//! 可选追加 `post_fir`（每 lane 混合相位 FIR）时编码 ABI v4；不传时仍逐字节
 //! 产出原来的 ABI v3 方案（既有调用方/字节/graph_id 不变）。
 //!
 //! 输入是生产链路里已有的 `khaen_designer::modal_peq::PeqDesign`（每通道对模态频段的
@@ -194,7 +194,7 @@ impl CompiledPlan {
     }
 }
 
-/// 把一个模态 PEQ 设计编译成 plan ABI v3 字节（不追加 post_fir；行为与 T403b 之前逐字节相同）。
+/// 把一个模态 PEQ 设计编译成 plan ABI v3 字节（不追加 post_fir；行为与未启用 post_fir 时逐字节相同）。
 ///
 /// 确定性：同一 `design` + 同一 `options` 永远产出同一 `bytes` / `sha256` / `graph_id`。
 pub fn compile_peq_design(

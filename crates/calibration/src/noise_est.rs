@@ -1,6 +1,6 @@
-//! 稳健噪声 / SNR 估计（meas-fix：T3 remeasure SNR 断崖的测量学修复）。
+//! 稳健噪声 / SNR 估计（SNR 断崖的测量学修复）。
 //!
-//! 背景（evidence/calib-chain-20261121/g0-g1-20261121/snr-cliff.json）：T3 apply 后
+//! 背景（evidence/calib-chain-20261121/g0-g1-20261121/snr-cliff.json）：重新测量（apply）后
 //! remeasure 的 SNR 从 15.99 掉到 0.98 dB，原因是 apply-host 退出时 MOTU 流切换在采集
 //! 开头 t≈6 ms 产生一个 pop（峰值 −31.57 dBFS，比扫频还高 9.9 dB）：
 //! 1. capture::seed_from_stream 把 seed 取了负号，compute_noise_floor 的窗口被
@@ -16,7 +16,7 @@
 //! - 信号：真实 onset + 单遍扫频中部（两侧各 trim signal_trim_fraction）；
 //! - SNR = 信号块 RMS − 稳健噪声 RMS。
 //!
-//! 纯函数、无设备依赖；T62 compute_noise_floor 与 stage backend compute_snr_db
+//! 纯函数、无设备依赖；采集侧 compute_noise_floor 与 stage backend compute_snr_db
 //! 共用。合成单测见 crates/calibration/tests/meas_fix/robust_snr.rs（**synthetic**，
 //! 不是真实板端证据）。
 
@@ -471,8 +471,8 @@ pub fn estimate(
 /// 复刻修复前的 stage_backend::compute_snr_db：噪声窗 [0, seed+first_frame)，
 /// 信号窗 onset+sweep/4 .. onset+3*sweep/4，seed 是 "render frame 0 对应的采集
 /// sample 索引"（采集先起时为正）。
-// 迁移注：v1 里唯一消费方是 `tests/meas_fix/robust_snr.rs`（挂在 capture.rs 的 T62 模块上）；
-// T62 capture 依赖重写中的 host，本 crate 未迁入该测试，故此处允许 dead_code（函数保留，
+// 迁移注：v1 里唯一消费方是 `tests/meas_fix/robust_snr.rs`（挂在 capture.rs 的采集模块上）；
+// capture 依赖重写中的 host，本 crate 未迁入该测试，故此处允许 dead_code（函数保留，
 // 待 host 侧模块迁入后测试恢复即自动使用）。
 #[cfg(test)]
 #[allow(dead_code)]

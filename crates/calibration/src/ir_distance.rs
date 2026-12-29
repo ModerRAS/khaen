@@ -1,4 +1,4 @@
-//! [NONRT] IR 到直达延迟/距离几何（task-229；时基语义与 sanity 门） - T60/T61/T62/T63/T67 消费。
+//! [NONRT] IR 到直达延迟/距离几何（时基语义与 sanity 门） - 供时间轴/采集/多点/阶段后端与几何口径消费。
 //!
 //! 起因（2026-11-18 sweep 验证事故）：task-227 的 sweep README/JSON 把
 //! ir.delay_ms_from_segment_start（IR 提取段内的相对峰值位置）当成绝对直达延迟，
@@ -10,7 +10,7 @@
 //! - 相对量：relative_to_segment = (peak_index + fractional_offset) / fs，只表示直达声在
 //!   IR 提取段内的位置，不得当绝对直达延迟，更不得换算距离。
 //! - 绝对量：t_direct = (t_ir_onset - t0) / fs，仅当存在公共时基（同一次采集内的
-//!   环回/参考通道扫频起点，或 T61 render frame 到 T62 capture sample 的已知播放起点
+//!   环回/参考通道扫频起点，或 render frame 到 capture sample 的已知播放起点
 //!   t0_sample）时成立；t_ir_onset 与 t0 必须同采样率/同采集域。
 //! - 距离：d = c * t_direct，c 默认 343 m/s（约 20 摄氏度空气），可用
 //!   sound_speed_mps() 按温度修正；分辨率 = c/fs（48 kHz 时 7.15 mm/样本）。未扣除
@@ -21,7 +21,7 @@
 //!   （先怀疑时基/峰值选错，绝不直接写 "近场/贴箱"）。近场/环回参考角色不设该下限。
 //!
 //! 写域：task-229（rt-stack/crates/calibration）；本模块不打开设备、不读文件，纯离线可测。
-//! 契约：calibration-spec/MICS.md 第 2 节（Lead 2026-11-18 口径）+ rt-stack/spec/mimo-t6.md T6 几何口径。
+//! 契约：calibration-spec/MICS.md 第 2 节（Lead 2026-11-18 口径）+ rt-stack/spec/mimo-t6.md MIMO 几何口径。
 
 use std::fmt;
 
@@ -78,11 +78,11 @@ impl MicRole {
 /// 公共时基来源（必须是能给出 "播放起点/参考直达" 在同一采集域采样的来源）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimebaseSource {
-    /// 同一次采集内记录的电学环回通道扫频起点（T1 partial；DAC 到 ADC 链路）。
+    /// 同一次采集内记录的电学环回通道扫频起点（部分实现；DAC 到 ADC 链路）。
     Loopback,
     /// 同一次采集内的参考通道/参考麦（已知几何或已知直达）。
     ReferenceChannel,
-    /// 已知播放起点：T61 render frame 与 T62 capture sample 映射给出的 t0。
+    /// 已知播放起点：render frame 与 capture sample 映射给出的 t0。
     KnownPlaybackStart,
 }
 

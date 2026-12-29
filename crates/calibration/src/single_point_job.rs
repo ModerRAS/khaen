@@ -1,4 +1,4 @@
-//! 单点 artifact 包 → 校准 job 证据链（T66v4）。
+//! 单点 artifact 包 → 校准 job 证据链。
 //!
 //! 把 [`PlanBundle`] 的每个文件写进 job 的 artifacts 目录并登记为 [`ArtifactRecord`]
 //! （不可变语义由 job 负责：同路径不同内容拒收），随后可用 [`verify_registered`]

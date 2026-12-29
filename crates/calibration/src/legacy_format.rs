@@ -2,14 +2,14 @@
 // 未用项不得在 -D warnings 下报错。
 #![allow(dead_code)]
 
-//! [IO] 格式转换（core-v1 §11.9 / §9.2 / §12.3）—— WBS T22 写域。
+//! [IO] 格式转换（core-v1 §11.9 / §9.2 / §12.3）。
 //!
 //! 设备侧 interleaved 原始字节 <-> core 侧 planar f32 的唯一转换点。本模块属 I/O 区
 //! （core-v1 §5/§9.2：I/O 区允许且预算必要 syscall 的层；format 自身不做 syscall），
 //! 不得进入 DSP 调用图。实现约束：无堆分配、无锁、无 syscall、无文件/网络/日志、
 //! 无主动 panic 路径（全部索引在进入转换循环前按长度/stride 封闭校验）；固定切片 + 定长循环。
 //!
-//! # T22 冻结语义（边界参考向量 = tests/T22/format_vectors.rs，测试名 t22_*）
+//! # 格式冻结语义（边界参考向量测试沿用功能命名）
 //!
 //! ## 1. 设备格式（v1 枚举 core-v1 §11.9；F32_PLANAR/F64/未知值一律 ERR_UNSUPPORTED）
 //!
@@ -62,19 +62,19 @@
 //!   convert_playback 无状态入口每次调用以同一种子重建状态（= 每个 period 重复同一噪声
 //!   序列，仅用于参考向量/离线单块工具；连续播放必须用 convert_playback_stateful）。
 //!
-//! ## 5. stride 与对齐（core-v1 §11.9；T17 已冻结 actual 参数口径）
+//! ## 5. stride 与对齐（core-v1 §11.9；actual 参数口径已冻结）
 //!
 //! - 设备侧（interleaved）：一个 period 的交错采样连续排放，样本步进 = bytes/sample；
 //!   hw.in_stride_bytes / hw.out_stride_bytes = 一个 period 的交错字节跨度
-//!   （T17 actual 实测 = period × 通道 × 字节：capture 20ch/128 帧/S24 = 7680，
+//!   （actual 实测 = period × 通道 × 字节：capture 20ch/128 帧/S24 = 7680，
 //!   playback 22ch/128 帧/S24 = 8448）。转换只读该 period 的前
 //!   period × 通道 × 字节 字节；stride 校验为 >= 该下界 且为 bytes 整数倍，尾部 padding 不写
 //!   （playback 保持调用方内容）。
 //! - core 侧（planar f32）：stride_samples 必须是 16 的倍数且 >= period_frames（§11.9），
 //!   通道基址 ch × stride × 4 字节；配合 64 B 对齐基址 -> 每通道 64 B 对齐。转换入口校验
 //!   stride 与切片长度；基址 64 B 对齐属缓冲区注册/plan 期契约，由 validate_planar_buffer()
-//!   在 T26 分配后校验一次（转换入口不重复检查指针，避免同一缓冲区每 period 重复判定；
-//!   T22 决策 D-2，见 evidence/T22/MANIFEST.md）。stride > period 的尾通道填充不读不写。
+//!   在缓冲区分配后校验一次（转换入口不重复检查指针，避免同一缓冲区每 period 重复判定；
+//!   见历史决策 D-2 与交接证据）。stride > period 的尾通道填充不读不写。
 //!
 //! ## 6. 拒绝码（core-v1 §9.2，非 RT 返回）
 //!
@@ -82,11 +82,11 @@
 //! ERR_STRIDE_ALIGN(109) / ERR_DEVICE_PARAMS(118) / ERR_UNSUPPORTED(122)。
 //! 209/210 是「计数并继续」的 RT 级事件，不通过 Result 返回。
 //!
-//! ## 7. 明确非目标（不属于 T22）
+//! ## 7. 明确非目标（格式转换模块不负责）
 //!
-//! 重采样/ASRC、声道映射与 role scatter（T25/T26）、通道路由/静音、S24-in-32、大端格式、
-//! 平面设备格式（ALSA v1 固定 RW_INTERLEAVED，T17）、噪声整形（v1 只有 TPDF）、
-//! 设备打开/恢复（T17）、SPSC 发布（T16）、文件 WAV 解析（T14）。
+//! 重采样/ASRC、声道映射与 role scatter、通道路由/静音、S24-in-32、大端格式、
+//! 平面设备格式（ALSA v1 固定 RW_INTERLEAVED）、噪声整形（v1 只有 TPDF）、
+//! 设备打开/恢复、SPSC 发布、文件 WAV 解析。
 //!
 //! 源码级自证：无 allocation/syscall/锁 token（测试
 //! t22_module_has_no_allocation_or_syscall_tokens）。
@@ -137,7 +137,7 @@ const PCG32_INCREMENT: u64 = 1_442_695_040_888_963_407;
 const UNIFORM_SCALE: f32 = 1.0 / 16_777_216.0;
 
 // ---------------------------------------------------------------------------
-// 配置/统计（T06 scaffold 冻结签名；本任务实现语义）
+// 配置/统计（公共契约已冻结签名；本模块实现语义）
 // ---------------------------------------------------------------------------
 
 /// dither 配置（repr(u8) POD；默认 off；种子在 HwParams.reserved[0]）。
@@ -153,7 +153,7 @@ pub enum DitherCfg {
 
 /// 格式转换配置（I/O 区持有；不得进入 DSP 调用图）。
 ///
-/// hw 必须是 T17 校验通过的 actual hwparams；dither 必须与 hw.flags bit0/bit1 一致
+/// hw 必须是已校验通过的 actual hwparams；dither 必须与 hw.flags bit0/bit1 一致
 /// （不一致 = ERR_DEVICE_PARAMS，避免两处配置漂移）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormatConfig {
@@ -326,7 +326,7 @@ pub fn effective_dither(cfg: &FormatConfig) -> Result<DitherCfg, RtStatus> {
     Ok(from_flags)
 }
 
-/// 缓冲区注册/plan 期的 planar f32 缓冲契约校验（T26 在分配后调用一次）。
+/// 缓冲区注册/plan 期的 planar f32 缓冲契约校验（缓冲区分配后调用一次）。
 ///
 /// 校验：stride_samples 是 16 的倍数且 >= period_frames；基址 64 B 对齐；
 /// len 足以覆盖最后一个通道的 period。错误码统一 ERR_STRIDE_ALIGN。
@@ -811,9 +811,8 @@ fn planar_required_len(
 }
 
 // ---------------------------------------------------------------------------
-// 测试注册（leaf 测试自注册，不经 public_registration.rs；WBS T06 纪律 / README §5）
+// 测试注册（leaf 测试自注册，不经 public_registration.rs；见 README §5）
 // ---------------------------------------------------------------------------
 
-// NOT_RUN(port): 原 `#[cfg(test)] mod format_tests { include!("../tests/T22/format_vectors.rs"); }`
-// 未迁入——T22 格式向量测试依赖 v1 rt-host 的 `crate::alsa`（DuplexSession/FakeBackend），
-// 属本次范围外的 host 侧模块。format 行为由 T62 的 S24/S32/F32 解码用例间接覆盖。
+// NOT_RUN(port): 原格式向量测试未迁入——依赖 v1 rt-host 的 `crate::alsa`（DuplexSession/FakeBackend），
+// 属本次范围外的 host 侧模块。format 行为由采集侧 S24/S32/F32 解码用例间接覆盖。

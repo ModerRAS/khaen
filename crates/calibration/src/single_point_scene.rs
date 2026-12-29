@@ -1,4 +1,4 @@
-//! T66v5：单点场景作业桥（合成场景跑批 → calibration job 证据链）。
+//! 单点场景作业桥（合成场景跑批 → calibration job 证据链）。
 //!
 //! 把 `khaen-mimo-design` 的场景级单点求解（质量门 4.1 / 权威加权 4.4 / 安全钳位三态 4.4）
 //! 接成一条可交付的作业：跑场景 → 产出 report/metrics/FIR 三类 artifact → 登记进校准 job。

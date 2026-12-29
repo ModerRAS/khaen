@@ -1,8 +1,8 @@
-// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/tests/T75/rt60_integration.rs —— 原样迁入；无改动。
-// T75：goal-6 RT60/CSD 接入 khaen-cal job 测量流水线（离线 fake；无板端/无声卡）。
+// NOTE(port): legacy/pre-rewrite 的 RT60 集成测试 —— 原样迁入；无改动。
+// RT60/CSD 接入 khaen-cal job 测量流水线（离线 fake；无板端/无声卡）。
 //
 // 注册方式：crates/calibration/src/stage_backend.rs 末尾
-//   #[cfg(test)] mod t75_rt60_tests { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/T75/rt60_integration.rs")); }
+//   （原 include! 注册已随迁入展开；现由本文件直接注册）
 // 运行：cargo test -p khaen-calibration t75
 
 use std::sync::atomic::{AtomicU64, Ordering};

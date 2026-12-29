@@ -1,7 +1,7 @@
-// T64 PEQ fit 私有单测（经 src/peq_fit.rs 的 #[cfg(test)] include! 进入单测构建）。
+// PEQ fit 私有单测（经 src/peq_fit.rs 的 #[cfg(test)] include! 进入单测构建）。
 //
 // 覆盖：约 10 段模态 PEQ / flat+tilt10 目标 / 目标 FIR / trim+headroom(D7) /
-// 基线 P 与 modal 残差单 owner / T63 多点 plan 与质量门 / 契约错误码 / artifact 发布。
+// 基线 P 与 modal 残差单 owner / 多点 plan 与质量门 / 契约错误码 / artifact 发布。
 
 use super::*;
 
@@ -37,7 +37,7 @@ const FIXTURE_MODES: [(f64, f64, f64); 8] = [
 
 fn plan_6_3(fs: u32) -> MultipointPlan {
     let mut positions = Vec::new();
-    // 听音位多点 plan：麦克风朝向必须是 90deg（ACCEPTANCE §0.1.2；T63 plan 校验）。
+    // 听音位多点 plan：麦克风朝向必须是 90deg（ACCEPTANCE §0.1.2；多点 plan 校验）。
     for index in 1..=6 {
         positions.push(
             MultipointPosition::design(format!("D{index}"), 1.0)
@@ -577,7 +577,7 @@ fn peq_fit_target_fir_group_delay_is_taps_minus_one_over_two() {
 }
 
 // ---------------------------------------------------------------------------
-// 6) T63 多点 plan：design / validation 分离（holdout 不参与拟合）
+// 6) 多点 plan：design / validation 分离（holdout 不参与拟合）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -636,7 +636,7 @@ fn peq_fit_holdout_does_not_change_baseline_p() {
 }
 
 // ---------------------------------------------------------------------------
-// 7) T63 质量门
+// 7) 多点质量门
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1139,7 +1139,7 @@ fn peq_fit_report_keeps_holdout_rules_separate_from_design_pass() {
 }
 
 // ---------------------------------------------------------------------------
-// 13) 证据样例（opt-in：KHAEN_T64_EVIDENCE_DIR 指向 evidence/T64 时写真实产物）
+// 13) 证据样例（opt-in：设置证据目录环境变量时写真实产物）
 // ---------------------------------------------------------------------------
 
 #[test]

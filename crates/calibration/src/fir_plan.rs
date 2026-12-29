@@ -9,7 +9,7 @@
 //!
 //! 这样 mimo 的质量门/权威加权/安全钳位结果第一次成为**可部署**的方案，而不再是只活在
 //! 报告里的 CSV。诚实边界：本模块只负责「FIR 系数 -> 方案」；FIR 的来源（合成场景或真机
-//! 测量）与真机下发/复测属于 T42 设备侧流程（NOT_RUN）。
+//! 测量）与真机下发/复测属于设备侧流程（NOT_RUN）。
 
 use khaen_core::plan::{CrossoverFilter, Plan, MAX_CROSSOVER_TAPS};
 use khaen_core::rt::{BLOCK_SIZES, SAMPLE_RATES_HZ};

@@ -1,4 +1,4 @@
-//! T70h-b：校准 Job 的**生产 backend**（离线闭环 pipeline，接 `JobManager`）。
+//! 校准 Job 的**生产 backend**（离线闭环 pipeline，接 `JobManager`）。
 //!
 //! 任务口径 = HANDOFF PLAN §4.7：REST 收到 `kind="single_point_offline"` 后，daemon 把
 //! 上传的方案（plan_sha）与两段 WAV（baseline/applied upload）落成路径，交给本 backend；
@@ -22,8 +22,8 @@
 //! - FAIL/INCOMPLETE 判定照样把 job 跑到 `complete`（step 都成功）；verdict 在
 //!   `closed-loop/report.json` 与 `bundle/manifest.json` 里，daemon 从产物读取。
 //!
-//! NOT_RUN（本任务边界）：真实 UMIK/MOTU 采集（T70f-c）、daemon REST 上传/进度（T36）、
-//! 设备侧 apply/rollback（T70h 之后）。
+//! NOT_RUN（当前边界）：真实 UMIK/MOTU 采集（进程内校准模式）、daemon REST 上传/进度、
+//! 设备侧 apply/rollback（后续接入）。
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -3,10 +3,10 @@
 //! 测量阶段（sweep_capture / remeasure / holdout）的 capture raw 是“已知对数扫频”
 //! 经房间/设备的响应；本模块用 Farina 式频谱除法把它变成每输出通道冲激响应：
 //!
-//! 1. 按 T61 时间轴重建该 slot 的精确播放波形（起点/终点频率、fade 包络、
+//! 1. 按渲染时间轴重建该 slot 的精确播放波形（起点/终点频率、fade 包络、
 //!    实际电平；与 SweepPlayer::sample_at 同一公式）；
 //! 2. 采集段 = [sweep 起点 + seed, sweep 帧数 + tail_s]（seed = render frame 0
-//!    对应的 capture 样本下标；T62 采集报告口径）；
+//!    对应的 capture 样本下标；采集报告口径）；
 //! 3. 频谱除法 H = Y*conj(X) / (|X|^2 + reg*max|X|^2)，ir = IFFT(H)，
 //!    截到 sweep_frames + tail_s（与 tools/sweep-analysis/analyze_sweep.py 的
 //!    deconvolve 完全同口径，reg=1e-5，tail_s=0.9 s）；
@@ -161,9 +161,9 @@ fn argmax_abs(values: &[f64]) -> usize {
 
 /// 从一次 job 采集反卷积出每输出通道 IR。
 ///
-/// - timeline：T61 时间轴（测量阶段同一条）；
-/// - capture：单通道 dense 采集样本（f32；T62 CapturedStream::samples）；
-/// - seed_render_frame：render frame 0 对应的 capture 样本下标（T62 采集报告）；
+/// - timeline：渲染时间轴（测量阶段同一条）；
+/// - capture：单通道 dense 采集样本（f32；CapturedStream::samples）；
+/// - seed_render_frame：render frame 0 对应的 capture 样本下标（采集报告）；
 /// - 每个 slot 的 repeats 对齐平均（峰值对齐到 [peak-2ms]）。
 pub fn extract_irs(
     timeline: &SweepTimeline,

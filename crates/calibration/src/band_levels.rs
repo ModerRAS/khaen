@@ -16,7 +16,7 @@
 //! - 相对电平 = 10 * log10(实测带功率 / 参考带功率)；任一侧带功率为 0 时记 None
 //!   （缺数据，闭环判定算 missing，绝不算通过）。
 //!
-//! 本模块不读写文件、不碰设备：WAV 解析在命令行工具里，设备采集是 T42 真机流程（NOT_RUN）。
+//! 本模块不读写文件、不碰设备：WAV 解析在命令行工具里，设备采集是真机流程（NOT_RUN）。
 
 use crate::closed_loop::BandLevel;
 use crate::microfft::rfft;

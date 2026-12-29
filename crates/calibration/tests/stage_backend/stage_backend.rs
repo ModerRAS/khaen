@@ -1,8 +1,8 @@
-// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/tests/T67/stage_backend.rs —— 原样迁入；无改动。
-// T67 前置：真实 stage backend 单测（离线 fake 抽象；无板端/无声卡）。
+// NOTE(port): legacy/pre-rewrite 的 stage backend 测试 —— 原样迁入；无改动。
+// 真实 stage backend 单测（离线 fake 抽象；无板端/无声卡）。
 //
 // 注册方式：crates/calibration/src/stage_backend.rs 末尾
-//   #[cfg(test)] mod t67_tests { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/T67/stage_backend.rs")); }
+//   （原 include! 注册已随迁入展开；现由本文件直接注册）
 // 运行：cargo test -p khaen-calibration stage_backend
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,7 +228,7 @@ fn config_validation_rejects_bad_geometry_and_mic_declaration() {
 }
 
 // ---------------------------------------------------------------------------
-// 测量核心（fake 设备抽象；真实 T61/T62 分析路径）
+// 测量核心（fake 设备抽象；真实时间轴/采集分析路径）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -260,7 +260,7 @@ fn fake_acoustic_measurement_passes_protection_and_produces_evidence() {
     assert!(output.capture_report_json.contains("khaen-umik-capture"));
     assert_eq!(output.raw_relative_path, ACOUSTIC_CAPTURE_RELATIVE_PATH);
     assert!(output.summary.capture_frames >= output.summary.timeline_frames);
-    // 驱动电平按 request 生效（默认 -50 dBFS；不是 T61 常量 -30）。
+    // 驱动电平按 request 生效（默认 -50 dBFS；不是时间轴常量 -30）。
     assert_eq!(output.summary.drive_level_dbfs, -50.0);
 }
 
@@ -414,7 +414,7 @@ fn snr_estimate_uses_pre_silence_noise_floor() {
     )
     .unwrap();
     let snr = output.summary.snr_db.expect("snr must be estimable");
-    // 健康合成信号：约 30+ dB（带限 T63 门另算）。
+    // 健康合成信号：约 30+ dB（带限质量门另算）。
     assert!(snr.is_finite() && snr >= 25.0, "unexpected snr {snr}");
     assert!(output.summary.noise_floor_dbfs.is_some());
 }
@@ -620,7 +620,7 @@ fn board_measurement_failure_keeps_evidence_and_returns_gate_code() {
 }
 
 // ---------------------------------------------------------------------------
-// T60 JobManager 接线（真实 backend + fake 引擎；fake 测试保持不变）
+// JobManager 接线（真实 backend + fake 引擎；fake 测试保持不变）
 // ---------------------------------------------------------------------------
 
 #[test]

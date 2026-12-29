@@ -140,7 +140,7 @@ pub struct SweepShape {
 }
 
 impl SweepShape {
-    /// 从 T61 时间轴取形状（与播放侧同一组 actual 值）。
+    /// 从渲染时间轴取形状（与播放侧同一组 actual 值）。
     pub fn from_timeline(timeline: &SweepTimeline) -> Result<Self, SweepThdError> {
         let frames = timeline.actual_stimulus.sweep_frames as usize;
         let shape = SweepShape {
@@ -836,7 +836,7 @@ pub fn analyze(
     analyze_with_stimulus(recording, shape, &stimulus, config)
 }
 
-/// 直接从 T61 时间轴分析一次录音（激励用播放侧同一份渲染）。
+/// 直接从渲染时间轴分析一次录音（激励用播放侧同一份渲染）。
 pub fn analyze_timeline(
     recording: &[f64],
     timeline: &SweepTimeline,

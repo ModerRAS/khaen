@@ -3,7 +3,7 @@
 //!
 //! 为什么需要这个文件：v2 的 `khaen_core` 只保留 `rt::{BlockDesc, BLOCK_ABI_VERSION, ...}`
 //! 与 plan ABI v3（`core::plan`），**没有** v1 的 `khaen_core::abi` / `khaen_core::workers`
-//! 模块。capture / format / clock / stage_backend（T62/T67/T19/T22 写域）是围绕 v1 的设备
+//! 模块。capture / format / clock / stage_backend 是围绕 v1 的设备
 //! 格式（`KhaenHwParamsV1` / `sample_format`）与 RT 控制块（`KhaenRtControlV1`）写的；
 //! 本次回迁 spike 的目标是"证明能搬回来"，故把**实际用到的 v1 POD/常量原样**集中在本文件，
 //! 作为唯一契约替身（不复制算法、不改字段/布局/错误码），供 `legacy_format` / `legacy_clock`
@@ -13,7 +13,7 @@
 //! - `rt-stack/crates/core/src/abi.rs`：`sample_format`、`ABI_VERSION`、`KHAEN_PLAN_MAGIC`、
 //!   `KHAEN_RING_MAGIC`、plan ABI 版本支持判定、`KhaenEpochInfoV1`、`KhaenHwParamsV1`；
 //! - `rt-stack/crates/core/src/rt.rs`：`RtStatus` 及其 §9.2 冻结错误码常量；
-//! - `rt-stack/crates/core/src/workers.rs`：`KhaenRtControlV1`（§11.13；T19 TickBudget 用）。
+//! - `rt-stack/crates/core/src/workers.rs`：`KhaenRtControlV1`（§11.13；TickBudget 用）。
 //!
 //! NOT_RUN：这些结构未与 v2 的 ABI v3 做布局等价校验（v3 目前没有硬件格式/RT 控制块定义）。
 
@@ -35,7 +35,7 @@ pub const KHAEN_RING_MAGIC: u32 = 0x5453_5052;
 pub const GRAPH_HASH_DOMAIN: &[u8] = b"khaen-plan/v1\x00";
 
 // ---------------------------------------------------------------------------
-// plan ABI 版本（GAP-T66-3：per-role IIR(PEQ) 区，ABI v2 扩展）
+// plan ABI 版本（per-role IIR(PEQ) 区，ABI v2 扩展）
 // ---------------------------------------------------------------------------
 //
 // v1：128 B header + path/diag/role/affinity 表 + ctl_meta + 系数 blob；role 只有
@@ -283,7 +283,7 @@ impl RtStatus {
 }
 
 // ---------------------------------------------------------------------------
-// KhaenRtControlV1（原样自 core/src/workers.rs；T19 TickBudget 需要）
+// KhaenRtControlV1（原样自 core/src/workers.rs；TickBudget 需要）
 // ---------------------------------------------------------------------------
 
 /// master 每 block spin 上界初值（原样自 workers.rs）。
@@ -328,7 +328,7 @@ pub struct KhaenRtControlV1 {
     ///
     /// 注：core-v1 §11.13 原文为 plain u32；本 leaf 用 AtomicU32 以便 control 在共享
     /// 引用（&KhaenRtControlV1）下发布/读取 two_worker profile，大小/偏移不变（4 B @76），
-    /// 待 T02 编辑者确认后由 integrator 同步到 core::abi（登记为 leaf 契约偏差）。
+    /// 待确认后由 integrator 同步到 core::abi（登记为 leaf 契约偏差）。
     pub flags: AtomicU32,
     /// master 每 block Release fetch_add；watchdog 只读。
     pub heartbeat_seq: AtomicU64,
