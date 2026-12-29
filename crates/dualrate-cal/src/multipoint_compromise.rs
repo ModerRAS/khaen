@@ -2254,6 +2254,33 @@ impl AdaptivePreResponseResult {
         perturbed_plants: &[PlantSet],
         acoustic: &AcousticReferenceCheckOptions,
     ) -> Result<AdaptiveRobustCommonReferenceResolution> {
+        self.resolve_robust_candidate_against_common_reference_with_fallback_policy(
+            cfg,
+            xover,
+            reference_profile_index,
+            policy,
+            RobustFallbackPolicy::NominalSelection,
+            perturbed_plants,
+            acoustic,
+        )
+    }
+
+    /// 与 `resolve_robust_candidate_against_common_reference_with_policy` 相同，但显式选择“无候选
+    /// 跨全部扰动 within”时的回退策略：默认 `NominalSelection` 保持旧行为；`BestEffortMargin` 在
+    /// nominal 有选中候选时返回跨全部扰动最差余量最大的真实 eligible 候选，并置
+    /// `outcome=BestEffortMargin`、`all_perturbed_trials_within_internal_acoustic_limits=false`，
+    /// 仍不冒充 `RobustCandidate`、不改 FIR/守卫/选择；nominal 本身无选中时两者都回退参考基线。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_robust_candidate_against_common_reference_with_fallback_policy(
+        &self,
+        cfg: &DualRateConfig,
+        xover: &Crossover,
+        reference_profile_index: usize,
+        policy: CommonReferenceAdmissionPolicy,
+        fallback_policy: RobustFallbackPolicy,
+        perturbed_plants: &[PlantSet],
+        acoustic: &AcousticReferenceCheckOptions,
+    ) -> Result<AdaptiveRobustCommonReferenceResolution> {
         ensure!(
             !perturbed_plants.is_empty(),
             "稳健解析至少需要一个扰动 plant"
@@ -2323,7 +2350,8 @@ impl AdaptivePreResponseResult {
                 .total_cmp(&left.robustness.worst_internal_acoustic_margin_db)
                 .then_with(|| left.weighted_cost_db.total_cmp(&right.weighted_cost_db))
         });
-        let robust_choice = decide_robust_selection(&nominal_selection, &robust_candidates);
+        let robust_choice =
+            decide_robust_selection(&nominal_selection, &robust_candidates, fallback_policy);
         let nominal_within = nominal_selection.selected_profile_index.is_some()
             || nominal_selection.reference_within_internal_acoustic_limits;
         if let Some(best) = robust_choice.robust_candidate_index {
@@ -2348,7 +2376,9 @@ impl AdaptivePreResponseResult {
                 selected_nominal_weighted_cost_db: Some(best.weighted_cost_db),
                 fallback_to_reference_baseline: false,
                 nominal_within_internal_acoustic_limits: nominal_within,
-                all_perturbed_trials_within_internal_acoustic_limits: true,
+                all_perturbed_trials_within_internal_acoustic_limits: best
+                    .robustness
+                    .all_within_internal_acoustic_limits,
                 resolved_robustness: best.robustness.clone(),
                 robust_candidates: robust_candidates.clone(),
                 resolved_artifact: artifact,
@@ -2423,6 +2453,7 @@ struct RobustSelectionDecision {
 fn decide_robust_selection(
     nominal_selection: &AdaptiveAllTrialsCommonReferenceSelection,
     robust_candidates: &[AdaptiveRobustCandidateEvaluation],
+    fallback_policy: RobustFallbackPolicy,
 ) -> RobustSelectionDecision {
     let robust_candidate_index = robust_candidates
         .iter()
@@ -2431,6 +2462,16 @@ fn decide_robust_selection(
         return RobustSelectionDecision {
             outcome: RobustSelectionOutcome::RobustCandidate,
             robust_candidate_index: Some(index),
+            nominal_candidate_index: None,
+        };
+    }
+    if fallback_policy == RobustFallbackPolicy::BestEffortMargin
+        && nominal_selection.selected_profile_index.is_some()
+        && !robust_candidates.is_empty()
+    {
+        return RobustSelectionDecision {
+            outcome: RobustSelectionOutcome::BestEffortMargin,
+            robust_candidate_index: Some(0),
             nominal_candidate_index: None,
         };
     }
@@ -2481,6 +2522,18 @@ pub struct AdaptiveRobustCandidateEvaluation {
     pub robustness: PerturbedPlantAcousticSummary,
 }
 
+/// 显式稳健解析在没有任何候选跨全部扰动 within 时的回退策略（只影响 opt-in 解析）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RobustFallbackPolicy {
+    /// 默认：保留名义公共参考策略选中的候选（`NominalCandidate`）；名义无选中则回退参考基线。
+    NominalSelection,
+    /// 若名义策略有选中候选但无跨全部扰动 within 候选，显式返回按扰动最差余量排序的第一名
+    /// （`BestEffortMargin`），仍如实标记 `all_perturbed_trials_within_internal_acoustic_limits=false`，
+    /// 不冒充 `RobustCandidate`；名义无选中时仍回退参考基线。
+    BestEffortMargin,
+}
+
 /// 显式稳健解析最终选中的是哪一类真实产物。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum RobustSelectionOutcome {
@@ -2488,6 +2541,9 @@ pub enum RobustSelectionOutcome {
     RobustCandidate,
     /// 没有任何 eligible 候选跨全部扰动 within：不伪造稳健升级，保留 nominal 选中候选的真实 FIR。
     NominalCandidate,
+    /// 显式 `BestEffortMargin` 回退：没有全过候选，但返回 nominal eligible 中扰动最差余量最大的
+    /// 真实 FIR；`all_perturbed_trials_within_internal_acoustic_limits` 必为 false。
+    BestEffortMargin,
     /// nominal 策略本身没有选中候选（例如严格参考不合格且无合格候选），回退参考基线真实 FIR。
     ReferenceBaselineFallback,
 }
@@ -6052,7 +6108,11 @@ mod automatic_pre_response_tests {
                 false,
             ),
         ];
-        let decision = decide_robust_selection(&selection, &candidates);
+        let decision = decide_robust_selection(
+            &selection,
+            &candidates,
+            RobustFallbackPolicy::NominalSelection,
+        );
         assert_eq!(decision.outcome, RobustSelectionOutcome::RobustCandidate);
         assert_eq!(decision.robust_candidate_index, Some(0));
         assert_eq!(decision.nominal_candidate_index, None);
@@ -6087,10 +6147,91 @@ mod automatic_pre_response_tests {
                 false,
             ),
         ];
-        let decision = decide_robust_selection(&selection, &candidates);
+        let decision = decide_robust_selection(
+            &selection,
+            &candidates,
+            RobustFallbackPolicy::NominalSelection,
+        );
         assert_eq!(decision.outcome, RobustSelectionOutcome::NominalCandidate);
         assert_eq!(decision.robust_candidate_index, None);
         assert_eq!(decision.nominal_candidate_index, Some(1));
+    }
+
+    #[test]
+    fn best_effort_margin_selects_sorted_first_candidate_without_claiming_all_within() {
+        let selection = nominal_robust_selection(
+            Some((
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+            )),
+            true,
+        );
+        // 已按扰动最差余量降序：两者均非全过，首位最差余量更大。
+        let candidates = vec![
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(1),
+                4.08,
+                false,
+            ),
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+                4.0,
+                false,
+            ),
+        ];
+        let decision = decide_robust_selection(
+            &selection,
+            &candidates,
+            RobustFallbackPolicy::BestEffortMargin,
+        );
+        assert_eq!(decision.outcome, RobustSelectionOutcome::BestEffortMargin);
+        assert_eq!(decision.robust_candidate_index, Some(0));
+        assert_eq!(decision.nominal_candidate_index, None);
+        // nominal 本身无选中时不得用 best-effort 绕过，仍回退参考基线。
+        let no_nominal = nominal_robust_selection(None, false);
+        let decision = decide_robust_selection(
+            &no_nominal,
+            &candidates,
+            RobustFallbackPolicy::BestEffortMargin,
+        );
+        assert_eq!(
+            decision.outcome,
+            RobustSelectionOutcome::ReferenceBaselineFallback
+        );
+        assert_eq!(decision.robust_candidate_index, None);
+        assert_eq!(decision.nominal_candidate_index, None);
+        // 存在跨全部扰动 within 候选时仍优先 RobustCandidate，不受 best-effort 策略影响。
+        let within = vec![
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(1),
+                4.10,
+                true,
+            ),
+            robust_candidate(
+                2,
+                PreResponseTrialStage::TargetedRefinement,
+                Some(2),
+                Some(0),
+                4.0,
+                false,
+            ),
+        ];
+        let decision =
+            decide_robust_selection(&selection, &within, RobustFallbackPolicy::BestEffortMargin);
+        assert_eq!(decision.outcome, RobustSelectionOutcome::RobustCandidate);
+        assert_eq!(decision.robust_candidate_index, Some(0));
+        assert_eq!(decision.nominal_candidate_index, None);
     }
 
     #[test]
@@ -6104,7 +6245,11 @@ mod automatic_pre_response_tests {
             4.05,
             false,
         )];
-        let decision = decide_robust_selection(&selection, &candidates);
+        let decision = decide_robust_selection(
+            &selection,
+            &candidates,
+            RobustFallbackPolicy::NominalSelection,
+        );
         assert_eq!(
             decision.outcome,
             RobustSelectionOutcome::ReferenceBaselineFallback
@@ -6133,7 +6278,11 @@ mod automatic_pre_response_tests {
             4.0,
             false,
         )];
-        let decision = decide_robust_selection(&selection, &candidates);
+        let decision = decide_robust_selection(
+            &selection,
+            &candidates,
+            RobustFallbackPolicy::NominalSelection,
+        );
         assert_eq!(
             decision.outcome,
             RobustSelectionOutcome::ReferenceBaselineFallback

@@ -11,8 +11,8 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
     CommonReferenceAdmissionPolicy, CompromiseEmphasis, PerturbationGuidedMaskMode,
-    PerturbedPlantAcousticSummary, PreResponseTrialStage, BALANCED_PHASE_LOG_ABS_WEIGHT,
-    COMPROMISE_FULL_BAND_HZ,
+    PerturbedPlantAcousticSummary, PreResponseTrialStage, RobustFallbackPolicy,
+    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -826,14 +826,26 @@ fn compute_plant_perturbation_robustness(
         } else {
             CommonReferenceAdmissionPolicy::RequireQualifiedReference
         };
-        let robust = result.resolve_robust_candidate_against_common_reference_with_policy(
-            cfg,
-            xover,
-            reference_profile_index,
-            policy,
-            &perturbed_plant_sets,
-            acoustic,
-        )?;
+        let fallback_policy = match std::env::var("ADAPTIVE_ROBUST_FALLBACK") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "nominal" | "nominal_selection" => RobustFallbackPolicy::NominalSelection,
+                "best_effort" | "best-effort" | "best_effort_margin" | "margin" => {
+                    RobustFallbackPolicy::BestEffortMargin
+                }
+                _ => anyhow::bail!("ADAPTIVE_ROBUST_FALLBACK 必须是 nominal 或 best_effort"),
+            },
+            Err(_) => RobustFallbackPolicy::NominalSelection,
+        };
+        let robust = result
+            .resolve_robust_candidate_against_common_reference_with_fallback_policy(
+                cfg,
+                xover,
+                reference_profile_index,
+                policy,
+                fallback_policy,
+                &perturbed_plant_sets,
+                acoustic,
+            )?;
         let rows: Vec<Value> = robust
             .robust_candidates
             .iter()
@@ -853,6 +865,7 @@ fn compute_plant_perturbation_robustness(
         let robust_best_candidate = rows.first().cloned().unwrap_or(Value::Null);
         let selection = json!({
             "outcome": robust.outcome,
+            "fallback_policy": fallback_policy,
             "selected_profile_index": robust.selected_profile_index,
             "selected_label": robust.selected_label,
             "selected_stage": robust.selected_stage,
