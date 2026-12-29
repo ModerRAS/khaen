@@ -1,4 +1,4 @@
-//! T06 自证：rt-check drop-audit 的类型清单与正/负 fixture（core-v1 §13.2/§13.6）。
+//! 自证：rt-check drop-audit 的类型清单与正/负 fixture（core-v1 §13.2/§13.6）。
 //!
 //! v2 迁移说明：fixture 从 legacy `rt-stack/ci/fixtures/` 迁入本 crate（`crates/rt-check/fixtures/`），
 //! 测试只读 crate 内路径，不再依赖仓库外目录。

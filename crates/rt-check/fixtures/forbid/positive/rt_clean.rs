@@ -1,6 +1,6 @@
 //! RT-MODULE: 正向 fixture（无禁止符号；rt-check forbid 必须 PASS）。
 //!
-//! 仅用于 T06 lint 自证，不参与生产构建。
+//! 仅用于 RT 契约 lint 自证，不参与生产构建。
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

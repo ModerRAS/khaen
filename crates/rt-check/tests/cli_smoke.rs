@@ -1,10 +1,10 @@
-//! T06 自证：rt-check CLI 真实进程入口/退出码（core-v1 §12.2/§12.4）。
+//! CLI 自证：rt-check 真实进程入口/退出码（core-v1 §12.2/§12.4）。
 //!
 //! v2 迁移说明：
 //! - fixture 随 crate 内置（`crates/rt-check/fixtures/`），不再读 legacy `rt-stack/ci/fixtures/`；
 //! - 扫描根改为本 crate 的 `src/`：原实现扫 legacy workspace 全部 crates 作为门禁自证，
 //!   但 v2 workspace 由多 agent 并行开发，跨 crate 扫描会把别人的在途状态耦合成本 crate 的
-//!   测试失败；真实代码的门禁扫描由 CI 的 "RT contract checks" 步骤执行（2026-12-12 T321 接线，
+//!   测试失败；真实代码的门禁扫描由 CI 的 "RT contract checks" 步骤执行（2026-12-12 接线，
 //!   root 限定 `crates/host` / `crates/rt-host` / `crates/core`，避开本 crate fixtures 里的
 //!   故意反例），不放在单元测试里。
 

@@ -1,4 +1,4 @@
-//! abi-layout：core-v1 §11 结构布局 + §3 时限/容量向量自检（T06）。
+//! abi-layout：core-v1 §11 结构布局 + §3 时限/容量向量自检。
 //!
 //! 期望值来源：core-v1 **v1.1.2** 附录 B.1/B.3/B.4（Python struct 独立复算）+ §11.2
 //! 布局常量表（errata E1/E2）。本文件断言数 = `RT_CHECK_ABI_LAYOUT_SCANNED`（§11.2）。
@@ -239,7 +239,7 @@ pub fn run() -> Report {
         reserved1,
         94
     );
-    // T105 errata E1（repr(C) 合法对齐版）：spec 字面 94/98/102/106 的 u32 不可表达。
+    // errata E1（repr(C) 合法对齐版）：spec 字面 94/98/102/106 的 u32 不可表达。
     check_offset!(
         report,
         "KhaenPlanHeaderV1",

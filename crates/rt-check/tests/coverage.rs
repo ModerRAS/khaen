@@ -1,4 +1,4 @@
-//! T321 自证：rt-check coverage —— RT 模块清单覆盖（新模块默认免检 = FAIL）。
+//! 自证：rt-check coverage —— RT 模块清单覆盖（新模块默认免检 = FAIL）。
 //!
 //! 覆盖点：
 //! - 纯函数 `check`：全部归类 PASS；未归类 / 清单失效 / 排除无理由 / 重复 / 越界 各自 FAIL；

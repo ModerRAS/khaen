@@ -1,4 +1,4 @@
-//! T06 自证：rt-check forbid 的正/负 fixture（core-v1 §12.4 / §13.6）。
+//! 自证：rt-check forbid 的正/负 fixture（core-v1 §12.4 / §13.6）。
 //!
 //! 要求：正 fixture PASS；4 类负 fixture（Vec::new / Arc clone / drop(Box) / 返回 Vec 错误）
 //! 必须 FAIL；全部为真实执行测试（executed test_count > 0）。

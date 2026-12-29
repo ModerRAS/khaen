@@ -1,9 +1,9 @@
-//! rt-check CLI 入口（WBS T06）。
+//! rt-check CLI 入口。
 //!
 //! 退出码：0 = PASS；1 = 检查失败；2 = 用法/未知命令；3 = 子命令尚未实现（有明确 owner）。
 //! 工具离线运行、无外部依赖、不参与 RT 路径。
 //!
-//! 已接 CI（2026-12-12，T321）：`.github/workflows/ci.yml` 的 "RT contract checks" 步骤执行
+//! 已接 CI（2026-12-12）：`.github/workflows/ci.yml` 的 "RT contract checks" 步骤执行
 //! abi-layout / forbid / drop-audit / coverage；RT 模块清单见 `crates/rt-check/rt-modules.txt`。
 
 use std::path::PathBuf;

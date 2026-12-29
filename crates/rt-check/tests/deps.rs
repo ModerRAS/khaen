@@ -1,4 +1,4 @@
-//! T21 自证：rt-check deps —— 依赖方向门禁（[scan] 的 RT 模块不得引用 [exclude] 的控制面模块）。
+//! 自证：rt-check deps —— 依赖方向门禁（[scan] 的 RT 模块不得引用 [exclude] 的控制面模块）。
 //!
 //! 覆盖点：
 //! - use 树展开 / 跨行 use / 最深模块文件解析（super::command 不算父模块 mod.rs）；

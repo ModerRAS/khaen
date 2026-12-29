@@ -24,7 +24,7 @@ pub struct Rule {
     pub why: &'static str,
 }
 
-/// T06 首批可执行规则（core-v1 §10/§13；完整 F-01..F-44 审查仍由 T07..T21 任务负责）。
+/// 首批可执行规则（core-v1 §10/§13；完整 F-01..F-44 审查由后续任务负责）。
 pub const RULES: &[Rule] = &[
     Rule {
         id: "F-01",

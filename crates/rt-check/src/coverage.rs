@@ -8,7 +8,7 @@
 //!
 //! 规则 ID：C-UNLISTED / C-MISSING / C-NOREASON / C-DUPLICATE / C-OUTOFSCOPE / C-SYNTAX / C-ROOT。
 //!
-//! 同一份清单还驱动 [crate::deps] 的依赖方向门禁（T21）：[scan] 的 RT 模块不得引用
+//! 同一份清单还驱动 [crate::deps] 的依赖方向门禁：[scan] 的 RT 模块不得引用
 //! [exclude] 的控制面模块；已评审的既有耦合写在 `[allow-dep]` 段（每行必须写理由，
 //! 失效的豁免 FAIL）。coverage 子命令把两类检查一起跑，所以 CI 现有的 coverage 步骤
 //! 同时覆盖依赖方向，不需要改工作流。

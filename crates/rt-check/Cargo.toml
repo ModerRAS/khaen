@@ -1,4 +1,4 @@
-# KHAEN 离线契约检查 CLI（ABI 布局 / 禁止调用 / 析构审计；WBS T06 迁入）。
+# KHAEN 离线契约检查 CLI（ABI 布局 / 禁止调用 / 析构审计）。
 # 纯 std、零外部依赖：不参与 RT 路径，可在任意控制区/CI 运行。
 [package]
 name = "khaen-rt-check"
