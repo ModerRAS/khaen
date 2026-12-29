@@ -13,8 +13,8 @@ use khaen_dualrate_cal::multipoint_compromise::{
     AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
     CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
     PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
-    RobustFallbackPolicy, RobustReferenceChoice, BALANCED_PHASE_LOG_ABS_WEIGHT,
-    COMPROMISE_FULL_BAND_HZ,
+    RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
+    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -932,6 +932,16 @@ fn compute_plant_perturbation_robustness(
         };
         let robust_reference_scan_requested =
             robust_reference_scan_flag || robust_reference_choice_best;
+        let resolution_policy = RobustResolutionPolicy {
+            admission_policy: policy,
+            fallback_policy,
+            reference_choice: if robust_reference_choice_best {
+                RobustReferenceChoice::BestInScan
+            } else {
+                RobustReferenceChoice::SelectedReference
+            },
+            guard_tolerance,
+        };
         let scanned_resolutions = if robust_reference_scan_requested {
             Some(
                 result
@@ -960,20 +970,16 @@ fn compute_plant_perturbation_robustness(
             .ok_or_else(|| anyhow::anyhow!("参考扫描没有可用的稳健解析结果"))?;
             (resolutions[chosen].clone(), chosen)
         } else {
-            (
-                result
-                    .resolve_robust_candidate_against_common_reference_with_fallback_policy_and_guard_tolerance(
-                        cfg,
-                        xover,
-                        reference_profile_index,
-                        policy,
-                        fallback_policy,
-                        guard_tolerance,
-                        &perturbed_plant_sets,
-                        acoustic,
-                    )?,
-                reference_profile_index,
-            )
+            let (chosen_reference, resolution) = result
+                .resolve_robust_candidate_with_policy_config(
+                    cfg,
+                    xover,
+                    reference_profile_index,
+                    resolution_policy.clone(),
+                    &perturbed_plant_sets,
+                    acoustic,
+                )?;
+            (resolution, chosen_reference)
         };
         let rows: Vec<Value> = robust
             .robust_candidates
