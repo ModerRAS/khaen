@@ -2943,6 +2943,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         acoustic_options,
         false,
         &[],
+        PerturbationGuidedMaskMode::UnionWithRegressed,
     )
 }
 
@@ -2966,6 +2967,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     acoustic_options: &crate::selected_plan_time_domain::AcousticReferenceCheckOptions,
     retain_trial_artifacts: bool,
     perturbation_guided_plants: &[PlantSet],
+    guided_mask_mode: PerturbationGuidedMaskMode,
 ) -> Result<AutomaticPreResponseSearchResult> {
     ensure!(
         !exploration_quartic_weights.is_empty()
@@ -3053,10 +3055,11 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
             &baseline_trial.acoustic_audit,
             &exploration_trial.acoustic_audit,
         )?;
-        // 可选扰动引导：在训练扰动 plant 上实算该探索候选的峰前审计，把越过内部线的座位并入
-        // 定向二次 mask，驱动后续真实重算生成更有余量的候选（不改守卫/名义选择/参考基线）。
-        let mut targeted_positions = regressed.clone();
-        if !perturbation_guided_plants.is_empty() {
+        // 可选扰动引导：在训练扰动 plant 上实算该探索候选的峰前审计，得到越过内部线的风险座位；
+        // 按显式 mask 模式并入或替换名义回退座位，驱动真实重算（不改守卫/名义选择/参考基线）。
+        let risk = if perturbation_guided_plants.is_empty() {
+            Vec::new()
+        } else {
             let mut risk_audits = Vec::with_capacity(perturbation_guided_plants.len());
             for perturbed in perturbation_guided_plants {
                 risk_audits.push(audit_compromise_hf_fir_acoustically(
@@ -3067,18 +3070,19 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                     acoustic_options,
                 )?);
             }
-            let risk = perturbation_risk_energy_positions(
+            perturbation_risk_energy_positions(
                 &risk_audits,
                 acoustic_options.max_pre_peak_db,
                 acoustic_options.max_pre_energy_db,
-            )?;
-            for position in risk {
-                if !targeted_positions.contains(&position) {
-                    targeted_positions.push(position);
-                }
-            }
-            targeted_positions.sort_unstable();
-        }
+            )?
+        };
+        let effective_mask_mode = if perturbation_guided_plants.is_empty() {
+            PerturbationGuidedMaskMode::UnionWithRegressed
+        } else {
+            guided_mask_mode
+        };
+        let targeted_positions =
+            merge_guided_target_positions(&regressed, &risk, effective_mask_mode);
         artifacts.push(artifact);
         trials.push(exploration_trial.clone());
         trial_strengths.push(Some(strength_index));
@@ -3648,14 +3652,45 @@ pub fn solve_adaptive_pre_response_compromise_hf_fir(
         emphasis,
         acoustic,
         &[],
+        PerturbationGuidedMaskMode::UnionWithRegressed,
     )
 }
 
+/// 扰动引导定向二次掩码的座位选择方式（只影响候选生成，不影响名义守卫/选择/基线）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerturbationGuidedMaskMode {
+    /// 名义回退座位与训练扰动越线风险座位的并集（旧行为）。
+    UnionWithRegressed,
+    /// 只对训练扰动实际越内部线的座位定向二次；名义回退座位不自动纳入。
+    RiskOnly,
+}
+
+/// 合并名义回退座位与训练扰动风险座位，去重升序；只能在风险座位非空时按给定模式使用。
+fn merge_guided_target_positions(
+    regressed: &[usize],
+    risk: &[usize],
+    mask_mode: PerturbationGuidedMaskMode,
+) -> Vec<usize> {
+    let mut positions = match mask_mode {
+        PerturbationGuidedMaskMode::UnionWithRegressed => {
+            let mut positions = regressed.to_vec();
+            positions.extend_from_slice(risk);
+            positions
+        }
+        PerturbationGuidedMaskMode::RiskOnly => risk.to_vec(),
+    };
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
 /// 与 `solve_adaptive_pre_response_compromise_hf_fir` 相同的自适应训练，但可选传入一组训练扰动
-/// plant（`perturbation_guided_plants`）：每个探索候选在这些扰动 plant 上实算峰前审计，把越过
-/// 显式内部线的座位并入该探索的定向二次 mask（与原名义回退座位取并集），再真实重算定向细化
-/// 候选。它只扩展候选生成，不改变名义守卫、加权代价、参考基线/选择或最终稳健判定；空切片时
-/// 与旧入口逐值一致。训练扰动应区别于后续评估扰动，仍是研究接口，不是实测/生产默认/Dirac。
+/// plant（`perturbation_guided_plants`）：每个探索候选在这些扰动 plant 上实算峰前审计，按
+/// `guided_mask_mode` 把越过显式内部线的风险座位并入名义回退 mask 或单独作为 mask，再真实重算
+/// 定向细化候选。它只扩展候选生成，不改变名义守卫、加权代价、参考基线/选择或最终稳健判定；
+/// 空切片时忽略 mask 模式并与旧入口逐值一致。训练扰动应区别于后续评估扰动，仍是研究接口，
+/// 不是实测/生产默认/Dirac。
 #[allow(clippy::too_many_arguments)]
 pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir(
     cfg: &DualRateConfig,
@@ -3671,6 +3706,7 @@ pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinemen
     emphasis: &CompromiseEmphasis,
     acoustic: &AcousticReferenceCheckOptions,
     perturbation_guided_plants: &[PlantSet],
+    guided_mask_mode: PerturbationGuidedMaskMode,
 ) -> Result<AdaptivePreResponseResult> {
     ensure!(!profiles.is_empty(), "自适应搜索至少需要一个训练配置");
     ensure!(
@@ -3699,6 +3735,7 @@ pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinemen
             acoustic,
             true,
             perturbation_guided_plants,
+            guided_mask_mode,
         )?;
         results.push(AdaptivePreResponseProfileResult {
             label: profile.label.clone(),
@@ -6188,5 +6225,33 @@ mod automatic_pre_response_tests {
         let mut non_finite = within.clone();
         non_finite.positions[0].max_pre_peak_db = f64::NAN;
         assert!(perturbation_risk_energy_positions(&[non_finite], -40.0, -40.0).is_err());
+    }
+
+    #[test]
+    fn guided_target_positions_merge_by_mode_and_deduplicate() {
+        assert_eq!(
+            merge_guided_target_positions(
+                &[2, 4],
+                &[4, 1],
+                PerturbationGuidedMaskMode::UnionWithRegressed
+            ),
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            merge_guided_target_positions(&[2, 4], &[4, 1], PerturbationGuidedMaskMode::RiskOnly),
+            vec![1, 4]
+        );
+        assert!(
+            merge_guided_target_positions(&[2, 4], &[], PerturbationGuidedMaskMode::RiskOnly)
+                .is_empty()
+        );
+        assert_eq!(
+            merge_guided_target_positions(
+                &[3, 2],
+                &[],
+                PerturbationGuidedMaskMode::UnionWithRegressed
+            ),
+            vec![2, 3]
+        );
     }
 }

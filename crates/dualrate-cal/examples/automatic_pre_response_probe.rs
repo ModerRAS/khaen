@@ -10,8 +10,9 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
-    CommonReferenceAdmissionPolicy, CompromiseEmphasis, PerturbedPlantAcousticSummary,
-    PreResponseTrialStage, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    CommonReferenceAdmissionPolicy, CompromiseEmphasis, PerturbationGuidedMaskMode,
+    PerturbedPlantAcousticSummary, PreResponseTrialStage, BALANCED_PHASE_LOG_ABS_WEIGHT,
+    COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -311,7 +312,7 @@ fn main() -> Result<()> {
             .as_ref()
             .and_then(|value| value["enabled"].as_bool())
             .unwrap_or(false);
-        let (guided_plant_sets, guided_refinement) = if guided_requested {
+        let (guided_plant_sets, guided_refinement, guided_mask_mode) = if guided_requested {
             ensure!(
                 !training_perturbation_requested,
                 "ADAPTIVE_TRAIN_PERTURBATION_SEED 与 ADAPTIVE_GUIDED_REFINEMENT_SEEDS 不能同时启用"
@@ -343,6 +344,14 @@ fn main() -> Result<()> {
                 (1..=8).contains(&trials_per_seed),
                 "ADAPTIVE_GUIDED_REFINEMENT_TRIALS 须在 1..=8"
             );
+            let mask_mode = match std::env::var("ADAPTIVE_GUIDED_REFINEMENT_MASK") {
+                Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "" | "union" => PerturbationGuidedMaskMode::UnionWithRegressed,
+                    "risk_only" | "risk-only" | "risk" => PerturbationGuidedMaskMode::RiskOnly,
+                    _ => anyhow::bail!("ADAPTIVE_GUIDED_REFINEMENT_MASK 必须是 union 或 risk_only"),
+                },
+                Err(_) => PerturbationGuidedMaskMode::UnionWithRegressed,
+            };
             let sets = research_perturbed_plant_sets(
                 &plants,
                 amplitude_db,
@@ -357,11 +366,16 @@ fn main() -> Result<()> {
                 "amplitude_db": amplitude_db,
                 "phase_deg": phase_deg,
                 "perturbation_count": sets.len(),
-                "note": "仅用于扩展候选生成：训练扰动 plant 上越过内部线的座位并入定向二次掩码并真实重算；名义守卫/选择/参考基线未改；种子与 ROBUSTNESS 测试集重叠时非留出"
+                "mask_mode": mask_mode,
+                "note": "仅用于扩展候选生成：训练扰动 plant 上越过内部线的座位（union=并入名义回退座位；risk_only=只取风险座位）写入定向二次掩码并真实重算；名义守卫/选择/参考基线未改；种子与 ROBUSTNESS 测试集重叠时非留出"
             });
-            (sets, metadata)
+            (sets, metadata, mask_mode)
         } else {
-            (Vec::new(), json!({"enabled": false}))
+            (
+                Vec::new(),
+                json!({"enabled": false}),
+                PerturbationGuidedMaskMode::UnionWithRegressed,
+            )
         };
         let admission_policy = if allow_unqualified_reference {
             CommonReferenceAdmissionPolicy::RequireQualifiedCandidate
@@ -384,6 +398,7 @@ fn main() -> Result<()> {
                     &emphasis,
                     &acoustic,
                     &guided_plant_sets,
+                    guided_mask_mode,
                 )?;
             let resolution = result.resolve_all_trials_against_common_reference_with_policy(
                 reference_profile_index,
