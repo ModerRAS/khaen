@@ -2699,6 +2699,22 @@ impl Default for RobustResolutionPolicy {
     }
 }
 
+impl RobustResolutionPolicy {
+    /// 显式“参考恢复 + 扫描择优 + 余量回退”预设：当调用方指定的公共参考基线自身未过内部线时，
+    /// 仍接纳自身合格且相对参考通过全部非回归守卫的候选（RequireQualifiedCandidate），扫描全部
+    /// 参考并按最差余量规则选参考，无全过候选时返回 nominal eligible 中余量最佳者
+    /// （BestEffortMargin，仍标 all_perturbed=false、非 RobustCandidate）。零名义容差；仅为显式
+    /// opt-in 恢复预设，不改变默认严格策略，也不代表实测/生产/Dirac 认证。
+    pub fn reference_recovery_best_effort() -> Self {
+        Self {
+            admission_policy: CommonReferenceAdmissionPolicy::RequireQualifiedCandidate,
+            fallback_policy: RobustFallbackPolicy::BestEffortMargin,
+            reference_choice: RobustReferenceChoice::BestInScan,
+            guard_tolerance: CommonReferenceGuardTolerance::default(),
+        }
+    }
+}
+
 impl AdaptivePreResponseResult {
     /// 用一个显式策略配置解析稳健候选，返回 (实际采用的参考 profile 索引, 该参考的稳健解析)。
     /// SelectedReference 只解析给定参考、不扫描；BestInScan 扫描全部参考后按
@@ -7102,6 +7118,30 @@ mod automatic_pre_response_tests {
         assert_eq!(value["fallback_policy"], "nominal_selection");
         assert_eq!(value["reference_choice"], "SelectedReference");
         assert_eq!(value["guard_tolerance"]["weighted_cost_db"], 0.0);
+        assert_eq!(value["guard_tolerance"]["pre_response_db"], 0.0);
+    }
+
+    #[test]
+    fn robust_resolution_policy_recovery_preset_is_explicit_and_zero_tolerance() {
+        let policy = RobustResolutionPolicy::reference_recovery_best_effort();
+        assert_eq!(
+            policy.admission_policy,
+            CommonReferenceAdmissionPolicy::RequireQualifiedCandidate
+        );
+        assert_eq!(
+            policy.fallback_policy,
+            RobustFallbackPolicy::BestEffortMargin
+        );
+        assert_eq!(policy.reference_choice, RobustReferenceChoice::BestInScan);
+        assert_eq!(
+            policy.guard_tolerance,
+            CommonReferenceGuardTolerance::default()
+        );
+        assert_ne!(policy, RobustResolutionPolicy::default());
+        let value = serde_json::to_value(&policy).unwrap();
+        assert_eq!(value["admission_policy"], "RequireQualifiedCandidate");
+        assert_eq!(value["fallback_policy"], "best_effort_margin");
+        assert_eq!(value["reference_choice"], "BestInScan");
         assert_eq!(value["guard_tolerance"]["pre_response_db"], 0.0);
     }
 
