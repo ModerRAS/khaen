@@ -9,6 +9,7 @@ use khaen_dualrate_cal::multipoint_compromise::{
     seat_pre_response_risk_rows, select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir,
+    solve_adaptive_pre_response_compromise_with_common_reference_residual_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
@@ -362,9 +363,38 @@ fn main() -> Result<()> {
             },
             Err(_) => false,
         };
+        let reference_residual_weights: Vec<f64> =
+            match std::env::var("ADAPTIVE_REFERENCE_RESIDUAL_WEIGHTS") {
+                Ok(raw) => {
+                    let mut parsed = Vec::new();
+                    for part in raw.split(',') {
+                        let trimmed = part.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        parsed.push(trimmed.parse::<f64>()?);
+                    }
+                    ensure!(
+                        parsed.len() <= 8,
+                        "ADAPTIVE_REFERENCE_RESIDUAL_WEIGHTS 最多 8 个"
+                    );
+                    ensure!(
+                        parsed
+                            .iter()
+                            .all(|weight| weight.is_finite() && *weight > 0.0),
+                        "ADAPTIVE_REFERENCE_RESIDUAL_WEIGHTS 必须全部为有限正数"
+                    );
+                    parsed
+                }
+                Err(_) => Vec::new(),
+            };
         ensure!(
             !(reference_refinement_requested && guided_requested),
             "ADAPTIVE_REFERENCE_REFINEMENT 与 ADAPTIVE_GUIDED_REFINEMENT_SEEDS 不能同时启用"
+        );
+        ensure!(
+            reference_residual_weights.is_empty() || reference_refinement_requested,
+            "ADAPTIVE_REFERENCE_RESIDUAL_WEIGHTS 需要 ADAPTIVE_REFERENCE_REFINEMENT=1"
         );
         let (guided_plant_sets, guided_refinement, guided_mask_mode) = if guided_requested {
             ensure!(
@@ -465,7 +495,7 @@ fn main() -> Result<()> {
             )?;
             (result, resolution)
         } else if reference_refinement_requested {
-            let result =
+            let result = if reference_residual_weights.is_empty() {
                 solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir(
                     &cfg,
                     &xover,
@@ -479,7 +509,24 @@ fn main() -> Result<()> {
                     COMPROMISE_FULL_BAND_HZ,
                     &emphasis,
                     &acoustic,
-                )?;
+                )?
+            } else {
+                solve_adaptive_pre_response_compromise_with_common_reference_residual_refinement_hf_fir(
+                    &cfg,
+                    &xover,
+                    &target,
+                    &training_plants,
+                    &weights,
+                    &joint,
+                    &profiles,
+                    &budget,
+                    None,
+                    COMPROMISE_FULL_BAND_HZ,
+                    &emphasis,
+                    &acoustic,
+                    &reference_residual_weights,
+                )?
+            };
             let resolution = result.resolve_all_trials_against_common_reference_with_policy(
                 reference_profile_index,
                 admission_policy,
@@ -553,6 +600,7 @@ fn main() -> Result<()> {
             "training_perturbation": training_perturbation,
             "guided_refinement": guided_refinement,
             "reference_refinement": reference_refinement_requested,
+            "reference_residual_weights": reference_residual_weights,
             "final_resolved_artifact_source": if robust_selection_requested {
                 "robustness.resolved_artifact"
             } else {
@@ -580,6 +628,12 @@ fn main() -> Result<()> {
         }
         println!("guided_refinement {}", guided_refinement);
         println!("reference_refinement {}", reference_refinement_requested);
+        if !reference_residual_weights.is_empty() {
+            println!(
+                "reference_residual_weights {:?}",
+                reference_residual_weights
+            );
+        }
         if !robustness.is_null() {
             println!("robustness {}", robustness);
             if robust_selection_requested {

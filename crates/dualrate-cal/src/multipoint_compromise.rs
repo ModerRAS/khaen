@@ -1506,6 +1506,8 @@ pub struct AutomaticPreResponseResult {
 pub struct AutomaticPreResponseRefinement {
     pub target_quadratic_weight: f64,
     pub trial: PreResponseTrial,
+    /// 非 None 表示这是公共参考残余定向细化的第几轮（1 起）；None 为常规按 profile 回退/引导 mask 的定向细化。
+    pub reference_residual_round: Option<usize>,
 }
 
 /// 一组全局四次探索强度中的一次真实试验；仅当本强度探索出现能量回退时，才对调用方给定的
@@ -3012,6 +3014,62 @@ fn reference_regressed_positions(
     Ok(union_regressed_positions(&energy, &peak))
 }
 
+/// 候选相对公共参考基线在给定回退座位上的最大峰前能量/峰值回退幅度（dB，正数或 0）。
+/// 仅用于残余参考细化挑选初始候选与记录，不改变守卫、容差或门槛。
+fn reference_regression_max_excess_db(
+    reference_baseline: &AcousticCompromiseAudit,
+    candidate: &AcousticCompromiseAudit,
+    positions: &[usize],
+) -> Result<f64> {
+    if positions.is_empty() {
+        return Ok(0.0);
+    }
+    ensure!(
+        reference_baseline.positions.len() >= 2
+            && reference_baseline.positions.len() == candidate.positions.len(),
+        "逐座回退幅度检测要求两轮完整同座位数审计"
+    );
+    let count = reference_baseline.positions.len();
+    let mut reference_energy = vec![f64::NAN; count];
+    let mut reference_peak = vec![f64::NAN; count];
+    let mut candidate_energy = vec![f64::NAN; count];
+    let mut candidate_peak = vec![f64::NAN; count];
+    for report in &reference_baseline.positions {
+        ensure!(
+            report.reference_position < count
+                && reference_energy[report.reference_position].is_nan(),
+            "参考基线审计座位索引越界或重复"
+        );
+        reference_energy[report.reference_position] = report.max_pre_energy_db;
+        reference_peak[report.reference_position] = report.max_pre_peak_db;
+    }
+    for report in &candidate.positions {
+        ensure!(
+            report.reference_position < count
+                && candidate_energy[report.reference_position].is_nan(),
+            "候选审计座位索引越界或重复"
+        );
+        candidate_energy[report.reference_position] = report.max_pre_energy_db;
+        candidate_peak[report.reference_position] = report.max_pre_peak_db;
+    }
+    ensure!(
+        reference_energy.iter().all(|value| value.is_finite())
+            && reference_peak.iter().all(|value| value.is_finite())
+            && candidate_energy.iter().all(|value| value.is_finite())
+            && candidate_peak.iter().all(|value| value.is_finite()),
+        "逐座回退幅度检测的峰前指标非有限或未覆盖全部座位"
+    );
+    let mut max_excess = 0.0f64;
+    for &position in positions {
+        ensure!(position < count, "逐座回退幅度检测座位索引越界");
+        max_excess = max_excess
+            .max(candidate_energy[position] - reference_energy[position])
+            .max(candidate_peak[position] - reference_peak[position]);
+    }
+    ensure!(max_excess.is_finite(), "逐座回退幅度非有限");
+    Ok(max_excess)
+}
+
 /// 合并能量与峰值回退座位并去重升序，用作同一次定向二次重算的掩码。
 fn union_regressed_positions(energy: &[usize], peak: &[usize]) -> Vec<usize> {
     let mut positions = energy.to_vec();
@@ -3428,6 +3486,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         &[],
         PerturbationGuidedMaskMode::UnionWithRegressed,
         None,
+        &[],
     )
 }
 
@@ -3453,6 +3512,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     perturbation_guided_plants: &[PlantSet],
     guided_mask_mode: PerturbationGuidedMaskMode,
     reference_baseline_audit: Option<&AcousticCompromiseAudit>,
+    reference_residual_weights: &[f64],
 ) -> Result<AutomaticPreResponseSearchResult> {
     ensure!(
         !exploration_quartic_weights.is_empty()
@@ -3467,6 +3527,12 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                 .iter()
                 .all(|weight| weight.is_finite() && *weight > 0.0),
         "定向二次时域权重列表必须非空且全部为有限正数"
+    );
+    ensure!(
+        reference_residual_weights
+            .iter()
+            .all(|weight| weight.is_finite() && *weight > 0.0),
+        "参考残余定向二次权重必须全部为有限正数"
     );
     ensure!(
         hf.pre_response_weight.is_finite()
@@ -3612,7 +3678,79 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                 refinements.push(AutomaticPreResponseRefinement {
                     target_quadratic_weight: target_weight,
                     trial,
+                    reference_residual_round: None,
                 });
+            }
+        }
+        // 可选公共参考残余迭代细化：初始定向细化后仍相对公共参考基线逐座回退时，挑出当前自身已过
+        // 内部线且残余回退最少/幅度最小/加权代价最低的一个已实算细化，按残余回退座位重新定向二次
+        // 重算；若仍回退则用下一权重继续，最多使用 reference_residual_weights 个数轮。只为显式
+        // opt-in，全部仍真实求 FIR 并进入公共参考守卫/稳健解析，不修改任何守卫或基线。
+        if !reference_residual_weights.is_empty() {
+            if let Some(reference) = reference_baseline_audit {
+                let mut best_seed: Option<(usize, f64, f64, Vec<usize>)> = None;
+                for refinement in &refinements {
+                    if refinement.reference_residual_round.is_some()
+                        || !refinement
+                            .trial
+                            .acoustic_audit
+                            .all_positions_within_internal_limits
+                    {
+                        continue;
+                    }
+                    let residual =
+                        reference_regressed_positions(reference, &refinement.trial.acoustic_audit)?;
+                    if residual.is_empty() {
+                        continue;
+                    }
+                    let excess = reference_regression_max_excess_db(
+                        reference,
+                        &refinement.trial.acoustic_audit,
+                        &residual,
+                    )?;
+                    let cost = refinement.trial.compromise.weighted_cost_db;
+                    let is_better = match &best_seed {
+                        None => true,
+                        Some((best_count, best_excess, best_cost, _)) => {
+                            residual.len() < *best_count
+                                || (residual.len() == *best_count
+                                    && (excess < *best_excess - 1e-12
+                                        || ((excess - *best_excess).abs() <= 1e-12
+                                            && cost < *best_cost)))
+                        }
+                    };
+                    if is_better {
+                        best_seed = Some((residual.len(), excess, cost, residual));
+                    }
+                }
+                if let Some((_, _, _, mut residual_positions)) = best_seed {
+                    for (round, &residual_weight) in reference_residual_weights.iter().enumerate() {
+                        if residual_positions.is_empty() {
+                            break;
+                        }
+                        let mut mask = vec![0.0; effective_plants.n_positions()];
+                        for &position in &residual_positions {
+                            mask[position] = 1.0;
+                        }
+                        let mut residual_hf = exploration_hf.clone();
+                        residual_hf.pre_response_weight = residual_weight;
+                        residual_hf.pre_response_quadratic_seat_weights = mask;
+                        let (artifact, trial) =
+                            run(PreResponseTrialStage::TargetedRefinement, &residual_hf)?;
+                        let target_index = refinements.len();
+                        artifacts.push(artifact);
+                        trials.push(trial.clone());
+                        trial_strengths.push(Some(strength_index));
+                        trial_targets.push(Some(target_index));
+                        residual_positions =
+                            reference_regressed_positions(reference, &trial.acoustic_audit)?;
+                        refinements.push(AutomaticPreResponseRefinement {
+                            target_quadratic_weight: residual_weight,
+                            trial,
+                            reference_residual_round: Some(round + 1),
+                        });
+                    }
+                }
             }
         }
         attempts.push(AutomaticPreResponseSearchAttempt {
@@ -4235,6 +4373,7 @@ pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinemen
         perturbation_guided_plants,
         guided_mask_mode,
         false,
+        &[],
     )
 }
 
@@ -4275,6 +4414,59 @@ pub fn solve_adaptive_pre_response_compromise_with_common_reference_refinement_h
         &[],
         PerturbationGuidedMaskMode::UnionWithRegressed,
         true,
+        &[],
+    )
+}
+
+/// 在 `solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir` 基础上
+/// 增加公共参考残余迭代细化：每个探索强度先按现有 union/公共参考 mask 对给定定向权重全部真实
+/// 重算；若某个自身已过内部线的定向候选仍相对公共参考基线逐座回退，挑选残余回退座位最少、最大
+/// 回退幅度最小、加权代价最低者，按当前残余回退座位重新定向二次，并依 `reference_residual_weights`
+/// 逐轮用更强权重继续，直到无残余回退或权重用完。仅扩展候选生成；所有候选仍进入同一名义守卫/
+/// 公共参考解析/稳健判定，不改变默认策略、参考基线或守卫容差，也不是实测/生产默认/Dirac。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_compromise_with_common_reference_residual_refinement_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+    reference_residual_weights: &[f64],
+) -> Result<AdaptivePreResponseResult> {
+    ensure!(
+        !reference_residual_weights.is_empty(),
+        "公共参考残余细化至少需要一个定向二次权重"
+    );
+    ensure!(
+        reference_residual_weights
+            .iter()
+            .all(|weight| weight.is_finite() && *weight > 0.0),
+        "参考残余定向二次权重必须全部为有限正数"
+    );
+    solve_adaptive_pre_response_compromise_guided_impl(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+        &[],
+        PerturbationGuidedMaskMode::UnionWithRegressed,
+        true,
+        reference_residual_weights,
     )
 }
 
@@ -4295,6 +4487,7 @@ fn solve_adaptive_pre_response_compromise_guided_impl(
     perturbation_guided_plants: &[PlantSet],
     guided_mask_mode: PerturbationGuidedMaskMode,
     reference_refinement: bool,
+    reference_residual_weights: &[f64],
 ) -> Result<AdaptivePreResponseResult> {
     ensure!(!profiles.is_empty(), "自适应搜索至少需要一个训练配置");
     ensure!(
@@ -4331,6 +4524,11 @@ fn solve_adaptive_pre_response_compromise_guided_impl(
             perturbation_guided_plants,
             guided_mask_mode,
             reference_audit,
+            if reference_refinement {
+                reference_residual_weights
+            } else {
+                &[]
+            },
         )?;
         if reference_refinement && reference_baseline_audit.is_none() {
             reference_baseline_audit = Some(search.baseline.acoustic_audit.clone());
@@ -5403,6 +5601,7 @@ mod automatic_pre_response_tests {
                     refinements: vec![AutomaticPreResponseRefinement {
                         target_quadratic_weight: 2000.0,
                         trial: refined,
+                        reference_residual_round: None,
                     }],
                 }],
                 selected_strength_index: Some(0),
@@ -5773,6 +5972,7 @@ mod automatic_pre_response_tests {
                         refinements: vec![AutomaticPreResponseRefinement {
                             target_quadratic_weight: 2000.0,
                             trial: refinement,
+                            reference_residual_round: None,
                         }],
                     },
                     AutomaticPreResponseSearchAttempt {
@@ -7457,6 +7657,30 @@ mod automatic_pre_response_tests {
             ),
             vec![3]
         );
+    }
+
+    #[test]
+    fn reference_regression_max_excess_reports_largest_positive_regression() {
+        let public_reference = audit(&[-52.0, -50.0, -48.0], &[-46.0, -44.0, -42.0]);
+        let candidate = audit(&[-50.0, -48.0, -46.0], &[-44.0, -42.0, -40.0]);
+        assert_eq!(
+            reference_regressed_positions(&public_reference, &candidate).unwrap(),
+            vec![0, 1, 2]
+        );
+        let excess =
+            reference_regression_max_excess_db(&public_reference, &candidate, &[0, 1, 2]).unwrap();
+        assert!((excess - 2.0).abs() < 1e-12, "excess={excess}");
+        let mixed = audit(&[-53.0, -51.0, -47.0], &[-47.0, -43.5, -42.5]);
+        let residual = reference_regressed_positions(&public_reference, &mixed).unwrap();
+        assert_eq!(residual, vec![1, 2]);
+        let mixed_excess =
+            reference_regression_max_excess_db(&public_reference, &mixed, &residual).unwrap();
+        assert!((mixed_excess - 1.0).abs() < 1e-12, "excess={mixed_excess}");
+        assert_eq!(
+            reference_regression_max_excess_db(&public_reference, &mixed, &[]).unwrap(),
+            0.0
+        );
+        assert!(reference_regression_max_excess_db(&public_reference, &mixed, &[3]).is_err());
     }
 
     #[test]
