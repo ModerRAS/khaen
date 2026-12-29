@@ -63,6 +63,7 @@ pub mod ir_extract;
 pub mod job;
 pub mod level_ramp;
 pub mod measure;
+pub mod mic_calibration;
 pub mod microfft;
 pub mod noise_est;
 pub mod offline_job;

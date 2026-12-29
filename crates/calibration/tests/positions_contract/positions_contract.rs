@@ -309,8 +309,8 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
         .unwrap_err();
         assert_eq!(err.code(), "E_POS_PLAN_PHASE_REF");
     }
-    // design/validation 两组都必须在预声明中出现。
-    let err = MultipointPlan::new(
+    // design-only（没有 validation/holdout）必须合法：holdout 可选，不得强制第二点。
+    let plan = MultipointPlan::new(
         T63_SESSION,
         "4.1.2",
         48_000,
@@ -318,6 +318,21 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
         CommonD0::new(0).unwrap(),
         T63_PHASE_REF,
         vec![MultipointPosition::design("D0", 1.0)
+            .unwrap()
+            .with_mic_orientation(T63_MIC_ORIENTATION)],
+    )
+    .expect("design-only plan is valid");
+    assert_eq!(plan.design_count(), 1);
+    assert_eq!(plan.validation_count(), 0);
+    // 只有 validation、没有 design：没有可拟合点，必须拒绝。
+    let err = MultipointPlan::new(
+        T63_SESSION,
+        "4.1.3",
+        48_000,
+        positions_participants(),
+        CommonD0::new(0).unwrap(),
+        T63_PHASE_REF,
+        vec![MultipointPosition::validation("V0", 1.0)
             .unwrap()
             .with_mic_orientation(T63_MIC_ORIENTATION)],
     )

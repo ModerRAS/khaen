@@ -1218,10 +1218,10 @@ impl MultipointPlan {
                 PositionRole::Validation => validation += 1,
             }
         }
-        if design == 0 || validation == 0 {
+        if design == 0 {
             return Err(PositionsError::InvalidConfig {
                 field: "plan.positions",
-                detail: "both design and validation/holdout groups must be declared (pre-declared split; holdout never used for tuning)".to_string(),
+                detail: "at least one design position must be declared; validation/holdout positions are optional (holdout never used for tuning)".to_string(),
             });
         }
         if design > MAX_DESIGN_POINTS {
