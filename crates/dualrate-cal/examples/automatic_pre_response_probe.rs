@@ -6,6 +6,7 @@ use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     audit_compromise_hf_fir_acoustically, plants_with_position_weights,
     research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
+    select_best_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
@@ -856,16 +857,61 @@ fn compute_plant_perturbation_robustness(
             },
             Err(_) => RobustFallbackPolicy::NominalSelection,
         };
-        let robust = result
-            .resolve_robust_candidate_against_common_reference_with_fallback_policy(
-                cfg,
-                xover,
+        let robust_reference_choice_best = match std::env::var("ADAPTIVE_ROBUST_REFERENCE_CHOICE") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "selected" | "given" => false,
+                "best" | "best_in_scan" | "best-in-scan" => true,
+                _ => anyhow::bail!(
+                    "ADAPTIVE_ROBUST_REFERENCE_CHOICE 必须是 selected 或 best_in_scan"
+                ),
+            },
+            Err(_) => false,
+        };
+        let robust_reference_scan_flag = match std::env::var("ADAPTIVE_ROBUST_REFERENCE_SCAN") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" | "" => false,
+                _ => anyhow::bail!("ADAPTIVE_ROBUST_REFERENCE_SCAN 必须是 0/1/true/false 或留空"),
+            },
+            Err(_) => false,
+        };
+        let robust_reference_scan_requested =
+            robust_reference_scan_flag || robust_reference_choice_best;
+        let scanned_resolutions = if robust_reference_scan_requested {
+            Some(
+                result.resolve_robust_candidate_scanning_reference_profiles_with_policy(
+                    cfg,
+                    xover,
+                    policy,
+                    fallback_policy,
+                    &perturbed_plant_sets,
+                    acoustic,
+                )?,
+            )
+        } else {
+            None
+        };
+        let (robust, resolution_reference_profile_index) = if robust_reference_choice_best {
+            let resolutions = scanned_resolutions
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("best_in_scan 需要参考扫描结果"))?;
+            let chosen = select_best_robust_resolution_index(resolutions)
+                .ok_or_else(|| anyhow::anyhow!("参考扫描没有可用的稳健解析结果"))?;
+            (resolutions[chosen].clone(), chosen)
+        } else {
+            (
+                result.resolve_robust_candidate_against_common_reference_with_fallback_policy(
+                    cfg,
+                    xover,
+                    reference_profile_index,
+                    policy,
+                    fallback_policy,
+                    &perturbed_plant_sets,
+                    acoustic,
+                )?,
                 reference_profile_index,
-                policy,
-                fallback_policy,
-                &perturbed_plant_sets,
-                acoustic,
-            )?;
+            )
+        };
         let rows: Vec<Value> = robust
             .robust_candidates
             .iter()
@@ -886,6 +932,12 @@ fn compute_plant_perturbation_robustness(
         let selection = json!({
             "outcome": robust.outcome,
             "fallback_policy": fallback_policy,
+            "reference_choice": if robust_reference_choice_best {
+                "best_in_scan"
+            } else {
+                "selected"
+            },
+            "resolution_reference_profile_index": resolution_reference_profile_index,
             "selected_profile_index": robust.selected_profile_index,
             "selected_label": robust.selected_label,
             "selected_stage": robust.selected_stage,
@@ -897,53 +949,37 @@ fn compute_plant_perturbation_robustness(
             "all_perturbed_trials_within_internal_acoustic_limits": robust.all_perturbed_trials_within_internal_acoustic_limits,
             "resolved_artifact_cost_db": robust.resolved_artifact.compromise.weighted_cost_db,
         });
-        let robust_reference_scan_requested = match std::env::var("ADAPTIVE_ROBUST_REFERENCE_SCAN")
-        {
-            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" => true,
-                "0" | "false" | "no" | "" => false,
-                _ => anyhow::bail!("ADAPTIVE_ROBUST_REFERENCE_SCAN 必须是 0/1/true/false 或留空"),
-            },
-            Err(_) => false,
-        };
-        let robust_reference_scan = if robust_reference_scan_requested {
-            result
-                .resolve_robust_candidate_scanning_reference_profiles_with_policy(
-                    cfg,
-                    xover,
-                    policy,
-                    fallback_policy,
-                    &perturbed_plant_sets,
-                    acoustic,
-                )?
-                .into_iter()
-                .enumerate()
-                .map(|(reference_profile_index, resolution)| {
-                    json!({
-                        "reference_profile_index": reference_profile_index,
-                        "outcome": resolution.outcome,
-                        "selected_profile_index": resolution.selected_profile_index,
-                        "selected_stage": resolution.selected_stage,
-                        "selected_strength_index": resolution.selected_strength_index,
-                        "selected_target_index": resolution.selected_target_index,
-                        "selected_nominal_weighted_cost_db": resolution.selected_nominal_weighted_cost_db,
-                        "resolved_artifact_cost_db": resolution.resolved_artifact.compromise.weighted_cost_db,
-                        "fallback_to_reference_baseline": resolution.fallback_to_reference_baseline,
-                        "nominal_within_internal_acoustic_limits": resolution.nominal_within_internal_acoustic_limits,
-                        "all_perturbed_trials_within_internal_acoustic_limits": resolution.all_perturbed_trials_within_internal_acoustic_limits,
-                        "worst_internal_acoustic_margin_db": resolution.resolved_robustness.worst_internal_acoustic_margin_db,
-                        "within_trial_count": resolution.resolved_robustness.within_trial_count,
-                        "overall_worst_pre_peak_db": resolution.resolved_robustness.overall_worst_pre_peak_db,
-                        "overall_worst_pre_energy_db": resolution.resolved_robustness.overall_worst_pre_energy_db,
-                        "resolved_artifact": &resolution.resolved_artifact,
-                        "resolved_robustness": &resolution.resolved_robustness,
-                        "reference_baseline_robustness": &resolution.reference_baseline_robustness,
+        let robust_reference_scan = scanned_resolutions
+            .as_ref()
+            .map(|resolutions| {
+                resolutions
+                    .iter()
+                    .enumerate()
+                    .map(|(reference_profile_index, resolution)| {
+                        json!({
+                            "reference_profile_index": reference_profile_index,
+                            "outcome": resolution.outcome,
+                            "selected_profile_index": resolution.selected_profile_index,
+                            "selected_stage": resolution.selected_stage,
+                            "selected_strength_index": resolution.selected_strength_index,
+                            "selected_target_index": resolution.selected_target_index,
+                            "selected_nominal_weighted_cost_db": resolution.selected_nominal_weighted_cost_db,
+                            "resolved_artifact_cost_db": resolution.resolved_artifact.compromise.weighted_cost_db,
+                            "fallback_to_reference_baseline": resolution.fallback_to_reference_baseline,
+                            "nominal_within_internal_acoustic_limits": resolution.nominal_within_internal_acoustic_limits,
+                            "all_perturbed_trials_within_internal_acoustic_limits": resolution.all_perturbed_trials_within_internal_acoustic_limits,
+                            "worst_internal_acoustic_margin_db": resolution.resolved_robustness.worst_internal_acoustic_margin_db,
+                            "within_trial_count": resolution.resolved_robustness.within_trial_count,
+                            "overall_worst_pre_peak_db": resolution.resolved_robustness.overall_worst_pre_peak_db,
+                            "overall_worst_pre_energy_db": resolution.resolved_robustness.overall_worst_pre_energy_db,
+                            "resolved_artifact": &resolution.resolved_artifact,
+                            "resolved_robustness": &resolution.resolved_robustness,
+                            "reference_baseline_robustness": &resolution.reference_baseline_robustness,
+                        })
                     })
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         return Ok(json!({
             "amplitude_db": amplitude_db,
             "phase_deg": phase_deg,
@@ -956,6 +992,12 @@ fn compute_plant_perturbation_robustness(
             "eligible_candidate_robustness": rows,
             "robust_best_candidate": robust_best_candidate,
             "robust_selection": selection,
+            "robust_reference_choice": if robust_reference_choice_best {
+                "best_in_scan"
+            } else {
+                "selected"
+            },
+            "robust_resolution_reference_profile_index": resolution_reference_profile_index,
             "robust_reference_scan_requested": robust_reference_scan_requested,
             "robust_reference_scan": if robust_reference_scan_requested {
                 Value::Array(robust_reference_scan)
