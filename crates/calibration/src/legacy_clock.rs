@@ -2,9 +2,9 @@
 // 其余 ClockMap/servo/TickBudget 暂未接线），未用项不得在 -D warnings 下报错。
 #![allow(dead_code)]
 
-//! 时钟域映射 / tick 源 / ppm 估计 / 唯一 servo / discontinuity -> 新 epoch（core-v1 §6.4/§11.4）——WBS T19 写域。
+//! 时钟域映射 / tick 源 / ppm 估计 / 唯一 servo / discontinuity -> 新 epoch（core-v1 §6.4/§11.4）。
 //!
-//! 本模块覆盖 runtime 侧时钟（不是设计期 T49 的 render/capture 时轴重建）：
+//! 本模块覆盖 runtime 侧时钟（不是设计期的 render/capture 时轴重建）：
 //!
 //! - 三个时间域分别保留（DSP-HOST-DECISION §5 时间域）：MOTU/ADC sample frame、
 //!   AoIP/PTP timestamp、CLOCK_MONOTONIC ns。三者用仿射映射关联，禁止把 PTP 已锁
@@ -34,7 +34,7 @@
 //!   clock_gettime；Windows/macOS 开发用进程内 Instant 锚点，仅开发/CI）。
 //!   calibrate_tick_source 在 admission（NONRT）标定 tick 频率，ticks_to_ns 用
 //!   标定频率换算；TickBudget 强制每 block <= 3 次预算内 tick（core-v1 §3.4 I04；
-//!   纯 worker 0 次）。probe_clock_support() 给 T18 admission 的 clock_source_ok
+//!   纯 worker 0 次）。probe_clock_support() 给 admission 的 clock_source_ok
 //!   提供真实探测结果。
 //!
 //! ## 错误映射（core-v1 §9.2 冻结码；不新增码）
@@ -56,7 +56,7 @@
 //! 都是 POD/Copy 或固定数组，无 Drop、无堆分配、无锁、无日志；运行期热路径
 //! （ClockMap 查询、TickBudget::read）不分配。
 //!
-//! 未测项：真实 MOTU/AoIP/PTP 硬件（T43/T74）、板端 clock_gettime 精度与
+//! 未测项：真实 MOTU/AoIP/PTP 硬件、板端 clock_gettime 精度与
 //! _rdtsc/cntvct 标定、USB/PTP 双域实流、2 核重准入下的新 epoch 均由板端窗口
 //! 验收；本模块只保证离线模型/合成漂移/失锁语义。
 
@@ -73,7 +73,7 @@ use khaen_core::rt::SAMPLE_RATES_HZ;
 use crate::legacy_contract::{KhaenEpochInfoV1, KhaenRtControlV1, RtStatus};
 
 // ---------------------------------------------------------------------------
-// 常量（core-v1 §3.4/§6.4/§12.3；T19 运行期阈值在此冻结）
+// 常量（core-v1 §3.4/§6.4/§12.3；运行期阈值在此冻结）
 // ---------------------------------------------------------------------------
 
 /// 1 秒的纳秒数。
@@ -340,7 +340,7 @@ pub fn rt_tick() -> u64 {
 
 /// core-v1 §12.3 冻结签名：rt_tick_budgeted(ctl) 的预算上限来自 ctl.tick_read_budget。
 ///
-/// T06 scaffold 只冻结了无参 rt_tick()。按规范签名补此入口；具体"本 block 已读
+/// 初始 scaffold 只冻结了无参 rt_tick()。按规范签名补此入口；具体"本 block 已读
 /// 几次"的计数状态属于 master 热路径（不放进共享 ctl，避免给 ctl 增加未冻结字段），
 /// 由 TickBudget 维护。预算非法（0）时按 SPEC_TICK_READS_PER_BLOCK_MAX=3 解释。
 #[inline]
@@ -432,7 +432,7 @@ pub fn tick_frequency_hz() -> Option<u64> {
     (freq != 0).then_some(freq)
 }
 
-/// [NONRT] admission 安装标定频率（T26 从 AdmissionReport.tick_freq_hz 回填）。
+/// [NONRT] admission 安装标定频率（从 AdmissionReport.tick_freq_hz 回填）。
 pub fn install_tick_frequency_hz(freq_hz: u64) -> Result<(), ClockError> {
     if !(MIN_TICK_FREQ_HZ..=MAX_TICK_FREQ_HZ).contains(&freq_hz) {
         return Err(ClockError::TickCalibrationFailed);
@@ -455,8 +455,8 @@ pub fn ticks_to_ns_with_freq(ticks: u64, freq_hz: u64) -> Result<u64, ClockError
 
 /// [NONRT] 把 tick 差换算为 ns（admission 标定的频率）。
 ///
-/// 未标定时退回 T06 scaffold 的恒等语义（ticks 当 ns），只为兼容旧 scaffold；
-/// T26 生产入口必须先 calibrate_tick_source/install_tick_frequency_hz，否则
+/// 未标定时退回旧 scaffold 的恒等语义（ticks 当 ns），只为兼容旧 scaffold；
+/// 生产入口必须先 calibrate_tick_source/install_tick_frequency_hz，否则
 /// admission 的 clock 项不得置 OK。
 pub fn ticks_to_ns(ticks: u64) -> u64 {
     match tick_frequency_hz() {
@@ -524,7 +524,7 @@ pub fn calibrate_tick_source(min_window_ns: u64) -> Result<TickCalibration, Cloc
     })
 }
 
-/// 时钟源探测结果（T18 AdmissionEnv.clock_source_ok 的真实输入）。
+/// 时钟源探测结果（AdmissionEnv.clock_source_ok 的真实输入）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClockSupport {
     /// mono_now_ns 可读且单调。
@@ -538,7 +538,7 @@ pub struct ClockSupport {
 }
 
 impl ClockSupport {
-    /// T18 AdmissionEnv.clock_source_ok 的判据：mono/tick 可读且标定已完成。
+    /// AdmissionEnv.clock_source_ok 的判据：mono/tick 可读且标定已完成。
     pub const fn rt_ready(&self) -> bool {
         self.mono_clock_ok && self.raw_tick_ok && !self.needs_calibration
     }
@@ -573,7 +573,7 @@ pub enum DiscontinuityReason {
     PtpStep,
     /// 连续质量不达标（ppm/不确定度/residual）。
     Quality,
-    /// 设备重开/拔插恢复（T17 状态机要求新 epoch）。
+    /// 设备重开/拔插恢复（状态机要求新 epoch）。
     DeviceReopen,
     /// control 显式请求（如不可恢复 xrun/队列溢出策略）。
     Explicit,
@@ -1389,7 +1389,7 @@ impl LockState {
     }
 }
 
-/// servo 阈值（T19 定义；core-v1 §5.2 只要求"判定为 discontinuity 即新 epoch"）。
+/// servo 阈值（core-v1 §5.2 只要求"判定为 discontinuity 即新 epoch"）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServoConfig {
     /// 锁定所需的连续好样本数。
@@ -1847,7 +1847,7 @@ pub struct ClockUpdate {
 
 /// runtime 时钟：epoch 计数器 + 当前 mapping + 唯一 servo + 计数。
 ///
-/// 调用顺序（T26）：start_stream（epoch 1，mapping）→ claim_servo →
+/// 调用顺序：start_stream（epoch 1，mapping）→ claim_servo →
 /// observe/poll（锁定时只把 owner 域的 ppm 写回 mapping）→ 失锁时自动新 epoch
 /// 并清空 mapping → reanchor_after_discontinuity 建新 epoch mapping
 /// （KhaenEpochInfoV1.flags bit0=1）。

@@ -1,4 +1,4 @@
-//! `/api/status` 聚合（M2 / T35 + T70f-b）：PLAN §4.4 的 `khaen-status/v1`（页面唯一数据源）。
+//! `/api/status` 聚合（M2）：PLAN §4.4 的 `khaen-status/v1`（页面唯一数据源）。
 //!
 //! 数据来源全部真实，不编造（优先级从高到低）：
 //! - **rt-host 控制 socket status**（`host_link` 模块；`KHAEN_RT_SOCKET`，默认
@@ -24,7 +24,7 @@
 //! 对象/schema 不认识/过期（mtime 与 now 之差 > [`FRESH_MS`]）时逐级降级，
 //! `host_link.connected` 如实为 false 时 rt-host 字段一律 `null` + `reasons`，daemon 自身
 //! 字段照常返回；HTTP 状态码永远是 200。`host_link.mode`（socket/file/none）与
-//! `reasons`/`not_wired` 随实况变化，不再写死“T70f 未实现”。
+//! `reasons`/`not_wired` 随实况变化，不再写死“未实现”。
 //!
 //! `reasons` 是“字段路径 → 原因”的映射（例如 `{"format.device_rate": "rt-host ..."}`）；
 //! 未实现的能力进 `not_wired`（元素 `{path, reason}`，与 `reasons` 同形）。拿不到的数据一律
@@ -34,7 +34,7 @@
 //! 对应字段，本模块不为了“用上数据”而加 schema 之外的字段；`output.blocks` 取文件顶层的
 //! `blocks`（rt-host 已处理块数）。
 
-/// AES67 自适应缓冲的调整记录 → journal（T49）：实现在同目录的 `aes67_adapt_log.rs`，
+/// AES67 自适应缓冲的调整记录 → journal：实现在同目录的 `aes67_adapt_log.rs`，
 /// 用 `#[path]` 挂在这里，这样不必改 `lib.rs`（模块注册是共享文件，见 AGENTS.md §2）。
 #[path = "aes67_adapt_log.rs"]
 mod aes67_adapt_log;
@@ -101,21 +101,21 @@ struct StatusSources<'a> {
     target: Target,
     /// 控制通道快照（socket status / socket 不可用 / process）；每次聚合现取。
     link: &'a LinkSnapshot,
-    /// 启动下发结果（T303，`/api/status.startup_apply`）：`ok:null` = 还没跑出结论。
+    /// 启动下发结果（`/api/status.startup_apply`）：`ok:null` = 还没跑出结论。
     startup_apply: &'a Value,
-    /// 引擎方案看门狗状态（T318x，`/api/status.plan_watch`）：引擎跑的是不是 model 的方案。
+    /// 引擎方案看门狗状态（`/api/status.plan_watch`）：引擎跑的是不是 model 的方案。
     plan_watch: &'a Value,
-    /// 用户期望的静音状态（T42，`model.json` 的 `desired_mute`；`None` = 用户从没表过态）。
+    /// 用户期望的静音状态（`model.json` 的 `desired_mute`；`None` = 用户从没表过态）。
     desired_mute: Option<bool>,
-    /// 静音恢复看门狗状态（T42，`/api/status.mute_restore`）。
+    /// 静音恢复看门狗状态（`/api/status.mute_restore`）。
     mute_restore: &'a Value,
-    /// 静音状态审计最近事件（T47，`/api/status.mute_audit`）。
+    /// 静音状态审计最近事件（`/api/status.mute_audit`）。
     mute_audit: &'a Value,
 }
 
 /// 从 daemon 状态构造 `khaen-status/v1` 聚合对象（`now` 由调用方给出）。
 ///
-/// 副作用（T49）：第一次被调用（`/api/status` 或 SSE）时启动 daemon 侧的 AES67 自适应缓冲调整
+/// 副作用：第一次被调用（`/api/status` 或 SSE）时启动 daemon 侧的 AES67 自适应缓冲调整
 /// 轮询线程（`aes67_adapt_log::ensure_watcher`）。它每 1 s 读一次 rt-host 状态文件，把
 /// `input_buffers[].adjustments[]` 里**新增**的调整逐条 `println!` 进 journal（systemd 收 stdout）。
 /// 线程只起一次，之后与有没有客户端连着无关：没人看页面也照样记日志；线程起不来只是少了这一路
@@ -125,14 +125,14 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
     let engine = state.engine_config();
     let device = state.device_json();
     let calibration = state.calibration_status();
-    // T303：启动下发结果（daemon 进程内状态，不读环境变量）。
+    // 启动下发结果（daemon 进程内状态，不读环境变量）。
     let startup_apply = state.startup_apply_status();
-    // T318x：看门狗对“引擎跑的是不是 model 的方案”的最近一轮结论（同样是进程内状态）。
+    // 看门狗对“引擎跑的是不是 model 的方案”的最近一轮结论（同样是进程内状态）。
     let plan_watch = state.plan_watch_status();
-    // T42：用户期望的静音状态（持久在 model.json 的加法字段）与恢复看门狗的最近一轮结论。
+    // 用户期望的静音状态（持久在 model.json 的加法字段）与恢复看门狗的最近一轮结论。
     let desired_mute = state.model().desired_mute();
     let mute_restore = state.mute_restore_status();
-    // T47：静音状态审计（谁把静音改了）——进程内环形缓冲，不读环境、不碰设备。
+    // 静音状态审计（谁把静音改了）——进程内环形缓冲，不读环境、不碰设备。
     let mute_audit = state.mute_audit().to_json();
     // socket status 往返（含至多一次重试）在这里发生；同步函数，调用方（handler）放到 blocking 线程池。
     let link = state.host_link().status_snapshot();
@@ -254,7 +254,7 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
                     .clone()
                     .unwrap_or_else(|| "rt-host status file is not readable".to_string()),
             };
-            // age_ms 是 T70f-b 的新字段名；status_age_ms 保留 v1 兼容，两个路径都要能读到原因。
+            // age_ms 是新字段名；status_age_ms 保留 v1 兼容，两个路径都要能读到原因。
             insert_reason(&mut reasons, "host_link.age_ms", reason.clone());
             insert_reason(&mut reasons, "host_link.status_age_ms", reason);
             Value::Null
@@ -498,7 +498,7 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
             "the current rt-host status source does not expose reconfigure (generation/last_gap_ms/last_result); only M3b rt-host builds report it",
         );
     }
-    // 测试音状态（T71 加法字段）：socket status 优先；文件回退里 speaker_test=null / 缺失时
+    // 测试音状态（加法字段）：socket status 优先；文件回退里 speaker_test=null / 缺失时
     // 给全 null + 原因（控制通道未启用时状态文件写不出真实状态），绝不编 active:false。
     let speaker_socket_document = match &sources.link {
         LinkSnapshot::Socket { status, .. } => Some(status),
@@ -534,11 +534,11 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
     // 合同 §3 的顶层 muted/safe 别名（真实值来自 state 块，同源不重造）。
     let state_muted = rt.state_muted.clone();
     let state_safe = rt.state_safe.clone();
-    // 启动下发结果（T303，加法字段）：由 daemon 自己记录，见 crates/daemon/src/startup_apply.rs。
+    // 启动下发结果（加法字段）：由 daemon 自己记录，见 crates/daemon/src/startup_apply.rs。
     let startup_apply = sources.startup_apply.clone();
-    // 引擎方案看门狗（T318x，加法字段）：本进程最近一轮检查的结论，见 crates/daemon/src/plan_watch.rs。
+    // 引擎方案看门狗（加法字段）：本进程最近一轮检查的结论，见 crates/daemon/src/plan_watch.rs。
     let plan_watch = sources.plan_watch.clone();
-    // 用户静音意图（T42，加法字段）：desired_mute 来自 model.json（用户意图），actual_mute 与
+    // 用户静音意图（加法字段）：desired_mute 来自 model.json（用户意图），actual_mute 与
     // 顶层 muted 同源（rt-host 自报的 mute）；恢复状态机由 crate::mute_restore 维护。
     let desired_mute = json!(sources.desired_mute);
     let actual_mute = state_muted.clone();
@@ -551,7 +551,7 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
         .get("restore_state")
         .cloned()
         .unwrap_or(Value::Null);
-    // T47：这一轮恢复的依据（config = 配置里真存着开关；default = 配置缺失按默认有声音；
+    // 这一轮恢复的依据（config = 配置里真存着开关；default = 配置缺失按默认有声音；
     // null = 看门狗还没跑出结论）。让用户不用猜“为什么现在有声音/没声音”。
     let restore_basis = mute_restore
         .get("restore_basis")
@@ -577,14 +577,14 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
             "uptime_s": sources.uptime_s,
             "bind": sources.bind.to_string(),
         },
-        // 启动下发（T303，加法字段）：ok=true 表示引擎现在跑的就是启动时 model.json 编译出的方案；
+        // 启动下发（加法字段）：ok=true 表示引擎现在跑的就是启动时 model.json 编译出的方案；
         // ok=false+skipped=true = 按开关/草稿主动跳过；ok=false+skipped=false = 失败（reason 是真实原因，
         // daemon 继续服务）；ok=null = 还没跑出结论（还在等 host link）。
         "startup_apply": startup_apply,
-        // 引擎方案看门狗（T318x，加法字段）：in_sync=true 表示引擎此刻跑的正是 daemon 最后一次
+        // 引擎方案看门狗（加法字段）：in_sync=true 表示引擎此刻跑的正是 daemon 最后一次
         // 成功下发的方案；phase=offline/deferred/failed 时 detail 里有真实原因（不编状态）。
         "plan_watch": plan_watch,
-        // 用户静音意图（T42，加法字段）：顶层四个字段是合同/验收直接读的名字；同一份数据也在
+        // 用户静音意图（加法字段）：顶层四个字段是合同/验收直接读的名字；同一份数据也在
         // mute_restore 对象里（含 attempts/last_attempt_at/restored_at/detail/enabled/interval_ms）。
         "desired_mute": desired_mute,
         "actual_mute": actual_mute,
@@ -592,7 +592,7 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
         "restore_basis": restore_basis,
         "blocked_reason": blocked_reason,
         "mute_restore": mute_restore,
-        // 静音状态审计（T47，加法字段）：每次**真的**改了静音都有一条带稳定 source 的记录
+        // 静音状态审计（加法字段）：每次**真的**改了静音都有一条带稳定 source 的记录
         // （user:/api/mute、user:/api/volume、mute_restore、poll_device:requires_mute、
         // poll_device:intent_priority）；journal 里同一份数据也逐条打印。
         "mute_audit": sources.mute_audit.clone(),
@@ -902,7 +902,7 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
 
 /// rt-host 状态文件的判定结果。
 ///
-/// T46 起 system 模块复用同一份读取/新鲜度判定（/api/system/info 与 /api/status 同口径）。
+/// system 模块复用同一份读取/新鲜度判定（/api/system/info 与 /api/status 同口径）。
 pub(crate) enum RtFile {
     /// 文件不存在或 stat 失败（连 mtime 都拿不到）。
     Missing {
@@ -1696,7 +1696,7 @@ fn insert_reason(reasons: &mut Map<String, Value>, path: &str, reason: impl Into
 /// plan 元数据（sha256/latency_samples/...）拿不到的统一原因。
 ///
 /// socket 模式：rt-host 的 status op 只报 graph_id/actual_version，没有 sha256/延迟/生效时刻/来源；
-/// 文件/无来源：状态文件只写 graph_id，而且控制通道当前不可用（如实说明，不写死“T70f 未实现”）。
+/// 文件/无来源：状态文件只写 graph_id，而且控制通道当前不可用（如实说明，不写死“未实现”）。
 fn plan_metadata_reason(field: &str, mode: &str, socket_source: bool) -> String {
     if socket_source {
         format!(
@@ -2202,28 +2202,28 @@ mod tests {
             "host_link",
             "input",
             "mode",
-            // T47：静音状态审计（谁把静音改了；加法字段）。
+            // 静音状态审计（谁把静音改了；加法字段）。
             "mute_audit",
-            // T42：静音开关与恢复状态（顶层四个字段 + 同一份数据的 mute_restore 对象）。
+            // 静音开关与恢复状态（顶层四个字段 + 同一份数据的 mute_restore 对象）。
             "mute_restore",
             "muted",
             "not_wired",
             "ok",
             "output",
             "plan",
-            // T318x：引擎方案看门狗（加法字段；phase/in_sync 说明引擎跑的是不是 model 的方案）。
+            // 引擎方案看门狗（加法字段；phase/in_sync 说明引擎跑的是不是 model 的方案）。
             "plan_watch",
             "ptp",
             "readback",
             "reasons",
             "reconfigure",
-            // T47：这一轮恢复的依据（config/default；加法字段）。
+            // 这一轮恢复的依据（config/default；加法字段）。
             "restore_basis",
             "restore_state",
             "safe",
             "schema",
             "speaker_test",
-            // T303：启动下发结果（加法字段；ok:null = 还没跑出结论）。
+            // 启动下发结果（加法字段；ok:null = 还没跑出结论）。
             "startup_apply",
             "state",
         ]

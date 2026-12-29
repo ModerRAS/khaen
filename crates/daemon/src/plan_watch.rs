@@ -1,4 +1,4 @@
-//! 引擎方案看门狗（T318x）：引擎重启后自动把 **daemon 最后一次成功下发的方案** 推回去。
+//! 引擎方案看门狗：引擎重启后自动把 **daemon 最后一次成功下发的方案** 推回去。
 //!
 //! # 为什么需要（现场 P1，2026-12-12 实测）
 //!
@@ -76,7 +76,7 @@
 //! - `KHAEN_RT_TARGET=process`（进程内引擎）没有“引擎进程重启”这回事，看门狗如实报 unsupported
 //!   并且不发任何控制请求。
 //!
-//! # 引擎重启检测与强制重推（T384，2026-12-14 真机）
+//! # 引擎重启检测与强制重推（2026-12-14 真机）
 //!
 //! 只比 graph_id 还有一个洞：**rt-host 重启后按 `KHAEN_PLAN` 载入的方案，graph_id 可能与上一次
 //! 完全一样**。2026-12-14 N150 实测：单独 `systemctl restart khaen-rt-host` 之后引擎从同一份
@@ -370,9 +370,9 @@ pub struct WatchStatus {
     /// 引擎当前自报的 graph_id。
     engine_graph_id: Option<String>,
     pushes: u64,
-    /// 本进程检测到的引擎重启次数（累计块数回退/刚起；T384）。
+    /// 本进程检测到的引擎重启次数（累计块数回退/刚起）。
     engine_restarts: u64,
-    /// 其中“graph 相同、为引擎重启强制重推同一份方案”的次数（T384）。
+    /// 其中“graph 相同、为引擎重启强制重推同一份方案”的次数。
     restart_pushes: u64,
     consecutive_failures: u32,
     total_failures: u64,
@@ -489,7 +489,7 @@ pub struct Tick {
     pub line: Option<String>,
 }
 
-/// “引擎看起来是新起的进程”的证据（T384；判据见模块文档）。
+/// “引擎看起来是新起的进程”的证据（判据见模块文档）。
 ///
 /// 与 graph_id 无关：rt-host 重启后按 `KHAEN_PLAN` 载入的方案 graph_id 可能一模一样，
 /// 累计块数却是从 0 重新长的。
@@ -518,7 +518,7 @@ pub struct WatchLoop {
     last_blocks: Option<u64>,
     /// 上一段离线持续了几轮（控制链路断过的峰值；不报 blocks 的旧 rt-host 用它做兜底证据）。
     link_gap_misses: u32,
-    /// 引擎重启代数：每检测到一次**新的**重启 +1；同一代只强制重推一次（T384 的有界性）。
+    /// 引擎重启代数：每检测到一次**新的**重启 +1；同一代只强制重推一次（有界性）。
     restart_generation: u64,
     /// 检测到、但还没被一次成功下发“服务”掉的引擎重启：成功即清，失败留着按退避重试。
     pending_restart: Option<EngineRestart>,
@@ -637,7 +637,7 @@ impl WatchLoop {
             );
         }
 
-        // 引擎身份观测（T384）：累计块数单调回退/刚起 = 引擎进程重启过——graph_id 可能一模一样。
+        // 引擎身份观测：累计块数单调回退/刚起 = 引擎进程重启过——graph_id 可能一模一样。
         self.observe_engine(&status);
 
         let desired = state.applied_plan_graph_id();
@@ -809,7 +809,7 @@ impl WatchLoop {
         }
     }
 
-    /// 观测一轮引擎身份（T384），发现新的引擎重启就记进 `pending_restart`。
+    /// 观测一轮引擎身份，发现新的引擎重启就记进 `pending_restart`。
     ///
     /// 判据只看**单调回退**，与 `graph_id` 无关：rt-host 重启后从 `KHAEN_PLAN` 载入的方案
     /// graph_id 可能与上一次完全一样，而累计块数是从 0 重新长的。
@@ -1329,7 +1329,7 @@ mod tests {
         reconfigure_in_flight: bool,
         /// 已生效版本（commit 回执里自增）。
         version: u64,
-        /// 累计块数（rt-host status 顶层 `blocks`；引擎重启检测 T384 的判据）。
+        /// 累计块数（rt-host status 顶层 `blocks`；引擎重启检测的判据）。
         blocks: u64,
         /// 是否在 status 里报 `blocks`（false = 模拟不报块数的旧 rt-host）。
         report_blocks: bool,
@@ -1377,7 +1377,7 @@ mod tests {
             self.lock().prepare_ok = ok;
         }
 
-        /// 引擎自报的累计块数（重启后从 0 重新长；T384 的单调回退判据）。
+        /// 引擎自报的累计块数（重启后从 0 重新长；单调回退判据）。
         fn set_blocks(&self, blocks: u64) {
             self.lock().blocks = blocks;
         }
@@ -1461,7 +1461,7 @@ mod tests {
                     "runtime_state": if state.muted { "muted" } else { "running" },
                     "graph_id": state.engine_graph,
                     "actual_version": state.version,
-                    // T384：累计块数（引擎重启的单调回退判据）；旧 rt-host 不报时是 null。
+                    // 累计块数（引擎重启的单调回退判据）；旧 rt-host 不报时是 null。
                     "blocks": if state.report_blocks { json!(state.blocks) } else { Value::Null },
                     "mute": state.muted,
                     "silent": state.muted,
@@ -2002,11 +2002,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // T384：引擎重启检测与强制重推（2026-12-14 N150 真机：restart khaen-rt-host 之后
+    // 引擎重启检测与强制重推（2026-12-14 N150 真机：restart khaen-rt-host 之后
     // graph_id 不变、引擎停在 fail-closed 的 muted，看门狗判 in_sync 就不再下发）
     // -----------------------------------------------------------------------
 
-    /// T384 ①：graph_id 一模一样、但引擎累计块数回退（rt-host 重启后从同一份 KHAEN_PLAN 载入）
+    /// ①：graph_id 一模一样、但引擎累计块数回退（rt-host 重启后从同一份 KHAEN_PLAN 载入）
     /// ⇒ 仍强制重推一次；同一代重启**只推一次**，之后的轮次只探测。
     #[test]
     fn a_restarted_engine_on_the_same_graph_is_repushed_exactly_once() {
@@ -2067,7 +2067,7 @@ mod tests {
         assert_eq!(status["plan_watch"]["consecutive_failures"], json!(0));
     }
 
-    /// T384 ②（回归）：graph 一致且累计块数**单调增长** ⇒ 一次都不推（不能打断实时输出）。
+    /// ②（回归）：graph 一致且累计块数**单调增长** ⇒ 一次都不推（不能打断实时输出）。
     #[test]
     fn a_growing_block_counter_on_the_same_graph_is_never_pushed() {
         let engine = FakeEngine::new();
@@ -2096,7 +2096,7 @@ mod tests {
         assert_eq!(status["plan_watch"]["pushes"], json!(0));
     }
 
-    /// T384 ③：引擎正常启动（累计块数从 0 开始）⇒ 首次观测就强制重推一次；块数随后增长不再推。
+    /// ③：引擎正常启动（累计块数从 0 开始）⇒ 首次观测就强制重推一次；块数随后增长不再推。
     #[test]
     fn a_freshly_started_engine_is_repushed_on_first_sight() {
         let engine = FakeEngine::new();
@@ -2138,7 +2138,7 @@ mod tests {
         assert_eq!(status["plan_watch"]["restart_pushes"], json!(1));
     }
 
-    /// T384 ④：强制重推失败 ⇒ 错误如实记录、退避后仍会重试（不放弃），退避不超过上限；
+    /// ④：强制重推失败 ⇒ 错误如实记录、退避后仍会重试（不放弃），退避不超过上限；
     /// 引擎恢复接收后推成功，这一代重启才算了结。
     #[test]
     fn a_failed_restart_repush_is_retried_after_the_backoff() {
@@ -2200,7 +2200,7 @@ mod tests {
         assert_eq!(status["plan_watch"]["consecutive_failures"], json!(0));
     }
 
-    /// T384 ⑤：用户静音态（mute=true / runtime_state=muted）下**不跳过**强制重推——重推是安全的
+    /// ⑤：用户静音态（mute=true / runtime_state=muted）下**不跳过**强制重推——重推是安全的
     /// （输出仍静音），跳过只会让引擎一直停在 fail-closed 的 muted。
     #[test]
     fn a_user_muted_engine_still_gets_the_restart_repush() {
@@ -2241,7 +2241,7 @@ mod tests {
         assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
     }
 
-    /// T384 ⑥（兜底）：引擎不报 `blocks`（旧 rt-host）时，用“控制链路连续断过 2 轮以上又回来”
+    /// ⑥（兜底）：引擎不报 `blocks`（旧 rt-host）时，用“控制链路连续断过 2 轮以上又回来”
     /// 判引擎重启，恢复后强制重推一次；单轮瞬时超时不算。
     #[test]
     fn an_engine_without_a_block_counter_is_repushed_after_a_link_gap() {
@@ -2298,7 +2298,7 @@ mod tests {
         assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
     }
 
-    /// T474：看门狗重推 plan 必须与合并/回滚 FLOW_LOCK 串行，不能在持锁的 HTTP merged apply
+    /// 看门狗重推 plan 必须与合并/回滚 FLOW_LOCK 串行，不能在持锁的 HTTP merged apply
     /// prepare 与 commit 之间抢走 engine_token 草稿；被持锁阻塞期间不得发出任何 prepare。
     #[test]
     fn plan_watch_repush_waits_for_the_calibration_flow_lock_before_preparing() {
