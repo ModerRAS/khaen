@@ -377,6 +377,7 @@ fn request(project: &str, group_curves: BTreeMap<String, String>) -> SolveReques
         channels: None,
         fir: None,
         total_latency_budget_ms: None,
+        mic_calibration: None,
     }
 }
 

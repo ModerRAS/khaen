@@ -564,6 +564,10 @@ async fn put_saves_profile_and_get_returns_it_after_restart() {
             "serno": SERNO,
             "sens_factor_db": -0.0109999,
             "points": 5,
+            "format": "umik_txt",
+            "reference_mv_per_pa": null,
+            "sensitivity_dbv_per_pa": null,
+            "source_was_inverted": false,
         },
     });
 
