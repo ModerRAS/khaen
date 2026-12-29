@@ -517,6 +517,23 @@ fn main() -> Result<()> {
         println!("guided_refinement {}", guided_refinement);
         if !robustness.is_null() {
             println!("robustness {}", robustness);
+            if robust_selection_requested {
+                let selection = &robustness["robust_selection"];
+                println!(
+                "robust_selection outcome={} reference_choice={} resolution_reference_profile_index={} selected_profile={:?} selected_stage={:?} selected_cost={:?} fallback={:?} nominal_within={:?} all_perturbed_within={:?} margin={:?} within_trial_count={:?}",
+                selection["outcome"],
+                selection["reference_choice"],
+                selection["resolution_reference_profile_index"],
+                selection["selected_profile_index"],
+                selection["selected_stage"],
+                selection["selected_nominal_weighted_cost_db"],
+                selection["fallback_to_reference_baseline"],
+                selection["nominal_within_internal_acoustic_limits"],
+                selection["all_perturbed_trials_within_internal_acoustic_limits"],
+                robustness["resolved_artifact"]["worst_internal_acoustic_margin_db"],
+                robustness["resolved_artifact"]["within_trial_count"]
+            );
+            }
         }
         for (profile_index, profile) in result.profiles.iter().enumerate() {
             let search = &profile.search;
