@@ -4482,6 +4482,78 @@ impl PerturbedPlantAcousticSummary {
     }
 }
 
+/// 逐座合并名义审计与跨扰动最差摘要的一行风险；只读汇总，不改变 FIR/判定，内部上限不是 Dirac 认证。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SeatPreResponseRiskRow {
+    /// 座位索引；与名义审计数组顺序一致（函数要求 reference_position == 数组下标）。
+    pub reference_position: usize,
+    pub nominal_pre_peak_db: f64,
+    pub nominal_pre_energy_db: f64,
+    pub perturbed_worst_pre_peak_db: f64,
+    pub perturbed_worst_pre_energy_db: f64,
+    pub peak_limit_db: f64,
+    pub energy_limit_db: f64,
+    pub nominal_within_internal_limits: bool,
+    pub perturbed_within_internal_limits: bool,
+    /// 超过内部限量的 dB 数；未超为 0。
+    pub perturbed_peak_excess_db: f64,
+    pub perturbed_energy_excess_db: f64,
+}
+
+/// 按座位合并名义声学审计与跨扰动最差摘要，返回逐座风险行（含名义/扰动 within 与扰动越线量）。
+/// 只汇总已有实算结果，不重算、不改 FIR/守卫；要求名义 positions 按座位索引 0..n 排列、两摘要
+/// 座位数一致且数值有限，否则报错而不是猜测对齐。阈值仍只是项目内部参考，不是 Dirac 认证。
+pub fn seat_pre_response_risk_rows(
+    nominal: &AcousticCompromiseAudit,
+    perturbed: &PerturbedPlantAcousticSummary,
+) -> Result<Vec<SeatPreResponseRiskRow>> {
+    ensure!(!nominal.positions.is_empty(), "逐座风险表至少需要一个座位");
+    ensure!(
+        nominal.positions.len() == perturbed.worst_pre_peak_db_by_position.len()
+            && nominal.positions.len() == perturbed.worst_pre_energy_db_by_position.len(),
+        "名义审计与扰动摘要的座位数不一致"
+    );
+    ensure!(
+        nominal.limit_pre_peak_db.is_finite() && nominal.limit_pre_energy_db.is_finite(),
+        "逐座风险表的内部参考线必须有限"
+    );
+    let mut rows = Vec::with_capacity(nominal.positions.len());
+    for (index, position) in nominal.positions.iter().enumerate() {
+        ensure!(
+            position.reference_position == index,
+            "名义审计座位必须按座位索引升序排列"
+        );
+        ensure!(
+            position.max_pre_peak_db.is_finite() && position.max_pre_energy_db.is_finite(),
+            "名义审计逐座峰前数值必须有限"
+        );
+        let perturbed_peak = perturbed.worst_pre_peak_db_by_position[index];
+        let perturbed_energy = perturbed.worst_pre_energy_db_by_position[index];
+        ensure!(
+            perturbed_peak.is_finite() && perturbed_energy.is_finite(),
+            "扰动摘要逐座峰前数值必须有限"
+        );
+        let nominal_within = position.max_pre_peak_db <= nominal.limit_pre_peak_db
+            && position.max_pre_energy_db <= nominal.limit_pre_energy_db;
+        let perturbed_within = perturbed_peak <= nominal.limit_pre_peak_db
+            && perturbed_energy <= nominal.limit_pre_energy_db;
+        rows.push(SeatPreResponseRiskRow {
+            reference_position: index,
+            nominal_pre_peak_db: position.max_pre_peak_db,
+            nominal_pre_energy_db: position.max_pre_energy_db,
+            perturbed_worst_pre_peak_db: perturbed_peak,
+            perturbed_worst_pre_energy_db: perturbed_energy,
+            peak_limit_db: nominal.limit_pre_peak_db,
+            energy_limit_db: nominal.limit_pre_energy_db,
+            nominal_within_internal_limits: nominal_within,
+            perturbed_within_internal_limits: perturbed_within,
+            perturbed_peak_excess_db: (perturbed_peak - nominal.limit_pre_peak_db).max(0.0),
+            perturbed_energy_excess_db: (perturbed_energy - nominal.limit_pre_energy_db).max(0.0),
+        });
+    }
+    Ok(rows)
+}
+
 /// 确定性 splitmix64 映射到 [0,1)，用于可复现研究扰动；不使用系统随机数。
 fn research_perturbation_uniform(mut value: u64) -> f64 {
     value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -6509,6 +6581,43 @@ mod automatic_pre_response_tests {
         assert!(unretained
             .artifact_at_trial_coordinates(0, PreResponseTrialStage::Baseline, None, None)
             .is_err());
+    }
+
+    #[test]
+    fn seat_pre_response_risk_rows_align_nominal_and_perturbed_and_report_excess() {
+        let nominal = audit(&[-45.0, -41.0], &[-44.0, -39.5]);
+        let mut perturbed = robust_summary(false, -39.2);
+        perturbed.worst_pre_peak_db_by_position = vec![-44.5, -39.8];
+        perturbed.worst_pre_energy_db_by_position = vec![-43.0, -39.2];
+        let rows = seat_pre_response_risk_rows(&nominal, &perturbed).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].reference_position, 0);
+        assert_eq!(rows[1].reference_position, 1);
+        assert!(rows[0].nominal_within_internal_limits);
+        assert!(rows[0].perturbed_within_internal_limits);
+        assert_eq!(rows[0].perturbed_peak_excess_db, 0.0);
+        assert_eq!(rows[0].perturbed_energy_excess_db, 0.0);
+        assert_eq!(rows[0].peak_limit_db, -40.0);
+        assert_eq!(rows[0].energy_limit_db, -40.0);
+        assert!(!rows[1].nominal_within_internal_limits);
+        assert_eq!(rows[1].nominal_pre_peak_db, -41.0);
+        assert_eq!(rows[1].nominal_pre_energy_db, -39.5);
+        assert_eq!(rows[1].perturbed_worst_pre_peak_db, -39.8);
+        assert_eq!(rows[1].perturbed_worst_pre_energy_db, -39.2);
+        assert!(!rows[1].perturbed_within_internal_limits);
+        assert!((rows[1].perturbed_peak_excess_db - 0.2).abs() < 1e-12);
+        assert!((rows[1].perturbed_energy_excess_db - 0.8).abs() < 1e-12);
+        assert!(!rows[1].nominal_within_internal_limits);
+        let mut bad = perturbed.clone();
+        bad.worst_pre_peak_db_by_position.pop();
+        assert!(seat_pre_response_risk_rows(&nominal, &bad).is_err());
+        assert!(seat_pre_response_risk_rows(&audit(&[], &[]), &perturbed).is_err());
+        let mut reordered = nominal.clone();
+        reordered.positions.swap(0, 1);
+        assert!(seat_pre_response_risk_rows(&reordered, &perturbed).is_err());
+        let mut non_finite = perturbed.clone();
+        non_finite.worst_pre_energy_db_by_position[1] = f64::NAN;
+        assert!(seat_pre_response_risk_rows(&nominal, &non_finite).is_err());
     }
 
     fn robust_summary(all_within: bool, worst_energy_db: f64) -> PerturbedPlantAcousticSummary {
