@@ -348,7 +348,12 @@ fn main() -> Result<()> {
                 Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                     "" | "union" => PerturbationGuidedMaskMode::UnionWithRegressed,
                     "risk_only" | "risk-only" | "risk" => PerturbationGuidedMaskMode::RiskOnly,
-                    _ => anyhow::bail!("ADAPTIVE_GUIDED_REFINEMENT_MASK 必须是 union 或 risk_only"),
+                    "worst_seat" | "worst-seat" | "worst_risk_seat" => {
+                        PerturbationGuidedMaskMode::WorstRiskSeatOnly
+                    }
+                    _ => anyhow::bail!(
+                        "ADAPTIVE_GUIDED_REFINEMENT_MASK 必须是 union、risk_only 或 worst_seat"
+                    ),
                 },
                 Err(_) => PerturbationGuidedMaskMode::UnionWithRegressed,
             };
@@ -367,7 +372,7 @@ fn main() -> Result<()> {
                 "phase_deg": phase_deg,
                 "perturbation_count": sets.len(),
                 "mask_mode": mask_mode,
-                "note": "仅用于扩展候选生成：训练扰动 plant 上越过内部线的座位（union=并入名义回退座位；risk_only=只取风险座位）写入定向二次掩码并真实重算；名义守卫/选择/参考基线未改；种子与 ROBUSTNESS 测试集重叠时非留出"
+                "note": "仅用于扩展候选生成：训练扰动 plant 上越过内部线的座位（union=并入名义回退座位；risk_only=只取风险座位；worst_seat=只取越线最严重单座）写入定向二次掩码并真实重算；名义守卫/选择/参考基线未改；种子与 ROBUSTNESS 测试集重叠时非留出"
             });
             (sets, metadata, mask_mode)
         } else {

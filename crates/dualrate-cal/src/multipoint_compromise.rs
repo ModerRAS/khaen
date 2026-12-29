@@ -2591,11 +2591,14 @@ fn pre_response_energy_regressed_positions(
 /// 峰前能量任一严格大于对应内部线即纳入（等于线内）；要求审计非空、座位数一致、逐审计座位
 /// 索引不越界/不重复/全覆盖且指标有限。仅作扰动引导候选生成的风险座位选择，不改变审计/名义
 /// 守卫，也不代表实测或 Dirac 认证。
-fn perturbation_risk_energy_positions(
+/// 跨一组扰动 plant 的审计，逐座位返回“峰前瞬时/能量越过对应内部线的最大超出量(dB)”，
+/// 未越线时为负；要求审计非空、座位数一致、逐审计座位不越界/不重复/全覆盖且指标有限。
+/// 仅作扰动引导候选生成的风险/严重度选择，不改变审计/名义守卫或实测/Dirac 结论。
+fn perturbation_risk_excess_by_position(
     audits: &[AcousticCompromiseAudit],
     limit_peak_db: f64,
     limit_energy_db: f64,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<f64>> {
     ensure!(!audits.is_empty(), "扰动引导细化至少需要一个扰动审计");
     ensure!(
         limit_peak_db.is_finite() && limit_energy_db.is_finite(),
@@ -2606,7 +2609,7 @@ fn perturbation_risk_energy_positions(
         count > 0 && audits.iter().all(|audit| audit.positions.len() == count),
         "扰动引导细化审计座位数不一致"
     );
-    let mut risk = vec![false; count];
+    let mut excess = vec![f64::NEG_INFINITY; count];
     for audit in audits {
         let mut seen = vec![false; count];
         for report in &audit.positions {
@@ -2620,9 +2623,10 @@ fn perturbation_risk_energy_positions(
                 report.max_pre_peak_db.is_finite() && report.max_pre_energy_db.is_finite(),
                 "扰动引导细化审计指标非有限"
             );
-            if report.max_pre_peak_db > limit_peak_db || report.max_pre_energy_db > limit_energy_db
-            {
-                risk[position] = true;
+            let over = (report.max_pre_peak_db - limit_peak_db)
+                .max(report.max_pre_energy_db - limit_energy_db);
+            if over > excess[position] {
+                excess[position] = over;
             }
         }
         ensure!(
@@ -2630,7 +2634,43 @@ fn perturbation_risk_energy_positions(
             "扰动引导细化审计未覆盖全部座位"
         );
     }
-    Ok((0..count).filter(|&position| risk[position]).collect())
+    ensure!(
+        excess.iter().all(|value| value.is_finite()),
+        "扰动引导细化座位超出量非有限"
+    );
+    Ok(excess)
+}
+
+/// 至少越过一次显式内部线的座位索引（按升序）。仅作扰动引导候选生成的风险座位选择，
+/// 不改变审计/名义守卫，也不代表实测或 Dirac 认证。
+fn perturbation_risk_energy_positions(
+    audits: &[AcousticCompromiseAudit],
+    limit_peak_db: f64,
+    limit_energy_db: f64,
+) -> Result<Vec<usize>> {
+    let excess = perturbation_risk_excess_by_position(audits, limit_peak_db, limit_energy_db)?;
+    Ok(excess
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| **value > 0.0)
+        .map(|(position, _)| position)
+        .collect())
+}
+
+/// 越线最严重的风险座位（最大超出量；并列取较小座位索引）；无越线座位返回 None。
+fn perturbation_worst_risk_position(
+    audits: &[AcousticCompromiseAudit],
+    limit_peak_db: f64,
+    limit_energy_db: f64,
+) -> Result<Option<usize>> {
+    let excess = perturbation_risk_excess_by_position(audits, limit_peak_db, limit_energy_db)?;
+    let mut worst = None;
+    for (position, value) in excess.iter().enumerate() {
+        if *value > 0.0 && worst.is_none_or(|index: usize| *value > excess[index]) {
+            worst = Some(position);
+        }
+    }
+    Ok(worst)
 }
 
 /// 逐参考位核对两轮审计；任一座位缺失、重复、非有限，或任一座位的峰前瞬时/能量比真实基线
@@ -3057,8 +3097,8 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
         )?;
         // 可选扰动引导：在训练扰动 plant 上实算该探索候选的峰前审计，得到越过内部线的风险座位；
         // 按显式 mask 模式并入或替换名义回退座位，驱动真实重算（不改守卫/名义选择/参考基线）。
-        let risk = if perturbation_guided_plants.is_empty() {
-            Vec::new()
+        let (risk, worst_risk) = if perturbation_guided_plants.is_empty() {
+            (Vec::new(), None)
         } else {
             let mut risk_audits = Vec::with_capacity(perturbation_guided_plants.len());
             for perturbed in perturbation_guided_plants {
@@ -3070,11 +3110,17 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                     acoustic_options,
                 )?);
             }
-            perturbation_risk_energy_positions(
+            let risk = perturbation_risk_energy_positions(
                 &risk_audits,
                 acoustic_options.max_pre_peak_db,
                 acoustic_options.max_pre_energy_db,
-            )?
+            )?;
+            let worst = perturbation_worst_risk_position(
+                &risk_audits,
+                acoustic_options.max_pre_peak_db,
+                acoustic_options.max_pre_energy_db,
+            )?;
+            (risk, worst)
         };
         let effective_mask_mode = if perturbation_guided_plants.is_empty() {
             PerturbationGuidedMaskMode::UnionWithRegressed
@@ -3082,7 +3128,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
             guided_mask_mode
         };
         let targeted_positions =
-            merge_guided_target_positions(&regressed, &risk, effective_mask_mode);
+            merge_guided_target_positions(&regressed, &risk, worst_risk, effective_mask_mode);
         artifacts.push(artifact);
         trials.push(exploration_trial.clone());
         trial_strengths.push(Some(strength_index));
@@ -3664,12 +3710,15 @@ pub enum PerturbationGuidedMaskMode {
     UnionWithRegressed,
     /// 只对训练扰动实际越内部线的座位定向二次；名义回退座位不自动纳入。
     RiskOnly,
+    /// 只对训练扰动中越线最严重（最大超出量，并列取小索引）的单个风险座位定向二次。
+    WorstRiskSeatOnly,
 }
 
-/// 合并名义回退座位与训练扰动风险座位，去重升序；只能在风险座位非空时按给定模式使用。
+/// 合并名义回退座位、训练扰动风险座位与最严重风险座位（由调用方按模式取用），去重升序。
 fn merge_guided_target_positions(
     regressed: &[usize],
     risk: &[usize],
+    worst_risk: Option<usize>,
     mask_mode: PerturbationGuidedMaskMode,
 ) -> Vec<usize> {
     let mut positions = match mask_mode {
@@ -3679,6 +3728,7 @@ fn merge_guided_target_positions(
             positions
         }
         PerturbationGuidedMaskMode::RiskOnly => risk.to_vec(),
+        PerturbationGuidedMaskMode::WorstRiskSeatOnly => worst_risk.into_iter().collect(),
     };
     positions.sort_unstable();
     positions.dedup();
@@ -3687,7 +3737,7 @@ fn merge_guided_target_positions(
 
 /// 与 `solve_adaptive_pre_response_compromise_hf_fir` 相同的自适应训练，但可选传入一组训练扰动
 /// plant（`perturbation_guided_plants`）：每个探索候选在这些扰动 plant 上实算峰前审计，按
-/// `guided_mask_mode` 把越过显式内部线的风险座位并入名义回退 mask 或单独作为 mask，再真实重算
+/// `guided_mask_mode` 把越过显式内部线的风险座位并入名义回退 mask、单独作为 mask 或只取最严重风险座位，再真实重算
 /// 定向细化候选。它只扩展候选生成，不改变名义守卫、加权代价、参考基线/选择或最终稳健判定；
 /// 空切片时忽略 mask 模式并与旧入口逐值一致。训练扰动应区别于后续评估扰动，仍是研究接口，
 /// 不是实测/生产默认/Dirac。
@@ -6233,25 +6283,90 @@ mod automatic_pre_response_tests {
             merge_guided_target_positions(
                 &[2, 4],
                 &[4, 1],
+                Some(1),
                 PerturbationGuidedMaskMode::UnionWithRegressed
             ),
             vec![1, 2, 4]
         );
         assert_eq!(
-            merge_guided_target_positions(&[2, 4], &[4, 1], PerturbationGuidedMaskMode::RiskOnly),
+            merge_guided_target_positions(
+                &[2, 4],
+                &[4, 1],
+                Some(1),
+                PerturbationGuidedMaskMode::RiskOnly
+            ),
             vec![1, 4]
         );
-        assert!(
-            merge_guided_target_positions(&[2, 4], &[], PerturbationGuidedMaskMode::RiskOnly)
-                .is_empty()
+        assert!(merge_guided_target_positions(
+            &[2, 4],
+            &[],
+            None,
+            PerturbationGuidedMaskMode::RiskOnly
+        )
+        .is_empty());
+        assert_eq!(
+            merge_guided_target_positions(
+                &[2, 4],
+                &[4, 1],
+                Some(4),
+                PerturbationGuidedMaskMode::WorstRiskSeatOnly
+            ),
+            vec![4]
         );
+        assert!(merge_guided_target_positions(
+            &[3, 2],
+            &[],
+            None,
+            PerturbationGuidedMaskMode::WorstRiskSeatOnly
+        )
+        .is_empty());
         assert_eq!(
             merge_guided_target_positions(
                 &[3, 2],
                 &[],
+                None,
                 PerturbationGuidedMaskMode::UnionWithRegressed
             ),
             vec![2, 3]
         );
+    }
+
+    #[test]
+    fn worst_risk_position_uses_excess_severity_and_lower_index_on_ties() {
+        let within = audit(&[-50.0, -48.0, -46.0], &[-44.0, -42.0, -43.0]);
+        let energy_fail = audit(&[-55.0, -48.0, -47.0], &[-44.0, -39.5, -43.0]);
+        let peak_fail = audit(&[-54.0, -49.0, -39.0], &[-44.0, -42.0, -43.0]);
+        assert_eq!(
+            perturbation_worst_risk_position(&[within.clone(), energy_fail.clone()], -40.0, -40.0)
+                .unwrap(),
+            Some(1)
+        );
+        // 座位1能量越线0.5dB，座位2峰前瞬时越线1.0dB：取更严重的座位2。
+        assert_eq!(
+            perturbation_worst_risk_position(
+                &[within.clone(), energy_fail.clone(), peak_fail.clone()],
+                -40.0,
+                -40.0
+            )
+            .unwrap(),
+            Some(2)
+        );
+        // 并列越线量取较小座位索引；等于/低于线内不产生风险。
+        let equal_energy_fail = audit(&[-55.0, -48.0, -40.0], &[-44.0, -39.5, -39.5]);
+        assert_eq!(
+            perturbation_worst_risk_position(
+                &[within.clone(), energy_fail.clone(), equal_energy_fail],
+                -40.0,
+                -40.0
+            )
+            .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            perturbation_worst_risk_position(std::slice::from_ref(&within), -40.0, -40.0).unwrap(),
+            None
+        );
+        assert!(perturbation_worst_risk_position(&[], -40.0, -40.0).is_err());
+        assert!(perturbation_worst_risk_position(&[within], f64::NAN, -40.0).is_err());
     }
 }
