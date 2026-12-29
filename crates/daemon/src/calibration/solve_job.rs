@@ -105,6 +105,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use khaen_calibration::job::sha256_hex;
+use khaen_calibration::mic_calibration::{MicResponseCurve, MicResponseSource, SplCalibration};
 use khaen_calibration::microfft::{next_pow2_at_least, rfft};
 use khaen_calibration::peq_fit::{
     fit_peq, PeqFitOptions, PeqFitRequest, PositionCurve, TargetSource, E_TARGET_CURVE_INVALID,
@@ -122,12 +123,13 @@ use khaen_host::admission::{admit, AdmissionLimits, DEFAULT_MAX_DAC_CHANNELS};
 
 use crate::audio_profile::model::SpeakerRole;
 use crate::calibration::analysis::{
-    analyze_project, AnalysisRequest, IrArtifact, QualityThresholds, StimulusSpec,
+    analyze_project_with_calibration, AnalysisRequest, IrArtifact, QualityThresholds, StimulusSpec,
 };
 use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
 };
 use crate::calibration::measure_tool::TOOL_RECEIPT_FILE;
+use crate::calibration::mic::MicProfileStore;
 use crate::calibration::post_fir::{
     design_post_fir_lanes, post_fir_section_from_outcomes, PostFirLaneInput, PostFirLaneOutcome,
 };
@@ -221,9 +223,9 @@ pub const CURVE_MIN_HZ: f64 = 20.0;
 pub const CURVE_MAX_HZ: f64 = 20_000.0;
 /// 幅度曲线的对数频率分辨率（1/48 oct，与 PEQ fit 的拟合网格同量级）。
 pub const CURVE_OCTAVE: f64 = 1.0 / 48.0;
-/// 设计测点名（单点测量：D1 与 H1 别名同一份曲线）。
+/// 单点测量的设计测点名（不再别名 validation 点）。
 pub const DESIGN_POSITION: &str = "D1";
-/// 复核测点名（同上；只是 plan 契约要求的 validation 组占位）。
+/// 历史单点 validation 别名；现仅保留给旧产物/测试引用，单点求解不再声明此点。
 pub const HOLD_POSITION: &str = "H1";
 /// 麦朝向声明（听音位 session 必须是 90deg，见 MultipointPlan::validate）。
 pub const MIC_ORIENTATION: &str = "90deg";
@@ -1256,6 +1258,237 @@ pub struct SolveRequest {
     pub fir: Option<SolveFirInputs>,
     /// 可选总延迟预算（ms；求解准入按它收紧，None = host 默认上限）。
     pub total_latency_budget_ms: Option<f64>,
+    /// 受理时冻结的麦克风/接口标定与频响修正曲线（旧快照缺省 None = 未标定 legacy）。
+    pub mic_calibration: Option<FrozenMicCalibration>,
+}
+
+/// 求解输入快照里冻结的标定链：solve 只读这一份，不再回查工程当前 mic.json。
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrozenMicCalibration {
+    pub calibrated: bool,
+    pub offset_db: f64,
+    pub source: String,
+    pub mic_sens_factor_db: Option<f64>,
+    pub mic_sensitivity_dbv_per_pa: Option<f64>,
+    pub interface_gain_db: Option<f64>,
+    pub adc_reference_dbv: Option<f64>,
+    pub mic_cal_sha256: Option<String>,
+    pub interface_cal_sha256: Option<String>,
+    pub reasons: Vec<String>,
+    pub profile_id: Option<String>,
+    pub profile_version: Option<String>,
+    pub response_curve: Option<MicResponseCurve>,
+}
+
+impl FrozenMicCalibration {
+    pub fn legacy(reason: impl Into<String>) -> Self {
+        let spl = SplCalibration::uncalibrated_legacy(&reason.into());
+        Self {
+            calibrated: spl.calibrated,
+            offset_db: spl.offset_db,
+            source: spl.source,
+            mic_sens_factor_db: spl.mic_sens_factor_db,
+            mic_sensitivity_dbv_per_pa: spl.mic_sensitivity_dbv_per_pa,
+            interface_gain_db: spl.interface_gain_db,
+            adc_reference_dbv: spl.adc_reference_dbv,
+            mic_cal_sha256: spl.mic_cal_sha256,
+            interface_cal_sha256: spl.interface_cal_sha256,
+            reasons: spl.reasons,
+            profile_id: None,
+            profile_version: None,
+            response_curve: None,
+        }
+    }
+
+    /// 非曲线摘要（solution/report 用；避免把整条曲线点复制进每个报告）。
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "calibrated": self.calibrated,
+            "offset_db": self.offset_db,
+            "source": self.source,
+            "mic_sens_factor_db": self.mic_sens_factor_db,
+            "mic_sensitivity_dbv_per_pa": self.mic_sensitivity_dbv_per_pa,
+            "interface_gain_db": self.interface_gain_db,
+            "adc_reference_dbv": self.adc_reference_dbv,
+            "mic_cal_sha256": self.mic_cal_sha256,
+            "interface_cal_sha256": self.interface_cal_sha256,
+            "reasons": self.reasons,
+            "profile_id": self.profile_id,
+            "profile_version": self.profile_version,
+            "response_curve_applied": self.response_curve.is_some(),
+            "response_curve_sha256": self.response_curve.as_ref().map(curve_sha256),
+            "response_curve_points": self.response_curve.as_ref().map(|curve| curve.points().len()),
+            "response_curve_source": self.response_curve.as_ref().map(|curve| curve.source().as_str()),
+            "response_curve_source_was_inverted": self.response_curve.as_ref().map(|curve| curve.source_was_inverted()),
+        })
+    }
+
+    fn to_snapshot_json(&self) -> Value {
+        let mut value = self.summary_json();
+        if let Some(curve) = &self.response_curve {
+            value["response_curve"] = json!({
+                "source": curve.source().as_str(),
+                "source_was_inverted": curve.source_was_inverted(),
+                "points": curve.points().iter().map(|(freq, db)| json!([freq, db])).collect::<Vec<Value>>(),
+            });
+        }
+        value
+    }
+
+    pub(crate) fn from_snapshot_json(value: &Value) -> Result<Self, SolveError> {
+        let invalid = |message: String| SolveError::new(E_SOLVE_INPUT, STAGE_VALIDATE, message);
+        let object = value.as_object().ok_or_else(|| {
+            invalid("frozen snapshot request.mic_calibration must be an object".to_string())
+        })?;
+        let bool_field = |key: &str| -> Result<bool, SolveError> {
+            object.get(key).and_then(Value::as_bool).ok_or_else(|| {
+                invalid(format!(
+                    "frozen snapshot request.mic_calibration.{key} must be a boolean"
+                ))
+            })
+        };
+        let opt_number = |key: &str| -> Result<Option<f64>, SolveError> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Number(number)) => number
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .map(Some)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "frozen snapshot request.mic_calibration.{key} must be a finite number"
+                        ))
+                    }),
+                Some(_) => Err(invalid(format!(
+                    "frozen snapshot request.mic_calibration.{key} must be a number or null"
+                ))),
+            }
+        };
+        let opt_str = |key: &str| -> Result<Option<String>, SolveError> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                Some(_) => Err(invalid(format!(
+                    "frozen snapshot request.mic_calibration.{key} must be a string or null"
+                ))),
+            }
+        };
+        let offset_db = opt_number("offset_db")?.ok_or_else(|| {
+            invalid("frozen snapshot request.mic_calibration.offset_db is required".to_string())
+        })?;
+        let source = opt_str("source")?.ok_or_else(|| {
+            invalid("frozen snapshot request.mic_calibration.source is required".to_string())
+        })?;
+        let reasons = match object.get("reasons") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str().map(str::to_string).ok_or_else(|| {
+                        invalid(
+                            "frozen snapshot request.mic_calibration.reasons must contain strings"
+                                .to_string(),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<String>, SolveError>>()?,
+            Some(_) => {
+                return Err(invalid(
+                    "frozen snapshot request.mic_calibration.reasons must be an array".to_string(),
+                ))
+            }
+        };
+        let response_curve = match object.get("response_curve") {
+            None | Some(Value::Null) => None,
+            Some(curve_value) => {
+                let curve = curve_value.as_object().ok_or_else(|| {
+                    invalid(
+                        "frozen snapshot request.mic_calibration.response_curve must be an object"
+                            .to_string(),
+                    )
+                })?;
+                let source_text = curve.get("source").and_then(Value::as_str).ok_or_else(|| {
+                    invalid("frozen response_curve.source is required".to_string())
+                })?;
+                let source = MicResponseSource::parse(source_text).ok_or_else(|| {
+                    invalid(format!(
+                        "frozen response_curve.source {source_text:?} is not supported"
+                    ))
+                })?;
+                let inverted = curve
+                    .get("source_was_inverted")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        invalid(
+                            "frozen response_curve.source_was_inverted must be a boolean"
+                                .to_string(),
+                        )
+                    })?;
+                let points = curve
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        invalid("frozen response_curve.points must be an array".to_string())
+                    })?;
+                let mut parsed = Vec::with_capacity(points.len());
+                for point in points {
+                    let pair = point.as_array().ok_or_else(|| {
+                        invalid(
+                            "frozen response_curve.points entries must be [freq, db] pairs"
+                                .to_string(),
+                        )
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(invalid(
+                            "frozen response_curve.points entries must have exactly two numbers"
+                                .to_string(),
+                        ));
+                    }
+                    let freq = pair[0].as_f64().ok_or_else(|| {
+                        invalid(
+                            "frozen response_curve point frequency must be a number".to_string(),
+                        )
+                    })?;
+                    let db = pair[1].as_f64().ok_or_else(|| {
+                        invalid("frozen response_curve point gain must be a number".to_string())
+                    })?;
+                    parsed.push((freq, db));
+                }
+                Some(MicResponseCurve::new(parsed, source, inverted).map_err(invalid)?)
+            }
+        };
+        Ok(Self {
+            calibrated: bool_field("calibrated")?,
+            offset_db,
+            source,
+            mic_sens_factor_db: opt_number("mic_sens_factor_db")?,
+            mic_sensitivity_dbv_per_pa: opt_number("mic_sensitivity_dbv_per_pa")?,
+            interface_gain_db: opt_number("interface_gain_db")?,
+            adc_reference_dbv: opt_number("adc_reference_dbv")?,
+            mic_cal_sha256: opt_str("mic_cal_sha256")?,
+            interface_cal_sha256: opt_str("interface_cal_sha256")?,
+            reasons,
+            profile_id: opt_str("profile_id")?,
+            profile_version: opt_str("profile_version")?,
+            response_curve,
+        })
+    }
+}
+
+fn curve_sha256(curve: &MicResponseCurve) -> String {
+    let mut canonical = String::with_capacity(curve.points().len() * 48 + 64);
+    canonical.push_str("khaen-mic-response-curve/v1\n");
+    canonical.push_str(curve.source().as_str());
+    canonical.push('\n');
+    canonical.push_str(if curve.source_was_inverted() {
+        "inverted\n"
+    } else {
+        "normal\n"
+    });
+    for (freq, db) in curve.points() {
+        canonical.push_str(&format!("{freq:.17e}:{db:.17e};"));
+    }
+    sha256_hex(canonical.as_bytes())
 }
 
 /// 输入形状校验（API 层已校验；服务层/backend 不信任调用方）。
@@ -1411,6 +1644,7 @@ pub fn resolve_solve_request(
         channels: inputs.channels,
         fir: inputs.fir.clone(),
         total_latency_budget_ms: inputs.total_latency_budget_ms,
+        mic_calibration: None,
     })
 }
 
@@ -1753,7 +1987,18 @@ fn curve_digest(grid: &[f64], values_db: &[f64]) -> String {
 /// 值"之后的相对形状，两边同一锚点，残差才可比（与 cal-tools 的 L2 步骤同口径）。
 ///
 /// pub(crate)：第 4 步对比端点复用同一条口径（见 `calibration::compare`）。
+#[allow(dead_code)]
 pub(crate) fn measured_curve(ir: &[f64], sample_rate_hz: u32) -> Result<MeasuredCurve, SolveError> {
+    measured_curve_with_correction(ir, sample_rate_hz, None)
+}
+
+/// [`measured_curve`] 的频响修正版本：把 ADD 语义的校准曲线加到实测曲线上，
+/// 再以 1 kHz 处的修正后响应为相对锚点（保证与目标曲线的相对形状同口径）。
+pub(crate) fn measured_curve_with_correction(
+    ir: &[f64],
+    sample_rate_hz: u32,
+    response_curve: Option<&MicResponseCurve>,
+) -> Result<MeasuredCurve, SolveError> {
     if ir.is_empty() {
         return Err(SolveError::new(
             E_SOLVE_MEASUREMENT,
@@ -1794,6 +2039,12 @@ pub(crate) fn measured_curve(ir: &[f64], sample_rate_hz: u32) -> Result<Measured
             ));
         }
         values_db.push(value);
+    }
+    if let Some(curve) = response_curve {
+        let reference = curve.correction_db_at(REFERENCE_FREQ_HZ);
+        for (freq, value) in grid.iter().zip(values_db.iter_mut()) {
+            *value += curve.correction_db_at(*freq) - reference;
+        }
     }
     let sha256 = curve_digest(&grid, &values_db);
     Ok(MeasuredCurve {
@@ -2363,7 +2614,7 @@ fn build_multipoint_fit_inputs(
             E_SOLVE_MEASUREMENT,
             STAGE_SOLVE_G,
             format!(
-                "the multipoint plan derived from the measurement is not valid ({error}); actual positions from the measurement: [{actual_positions}] ({design_count} design, {validation_count} validation/holdout); both a design position and a validation/holdout position are required"
+                "the multipoint plan derived from the measurement is not valid ({error}); actual positions from the measurement: [{actual_positions}] ({design_count} design, {validation_count} validation/holdout); at least one design position is required and validation/holdout is optional"
             ),
         )
     })?;
@@ -2471,17 +2722,6 @@ fn fit_group(
                         format!("cannot declare the design position {DESIGN_POSITION:?}: {error}"),
                     )
                 })?;
-            let hold_position = MultipointPosition::validation(HOLD_POSITION, 1.0)
-                .map(|position| position.with_mic_orientation(MIC_ORIENTATION))
-                .map_err(|error| {
-                    SolveError::new(
-                        E_SOLVE_FIT,
-                        STAGE_SOLVE_G,
-                        format!(
-                            "cannot declare the validation position {HOLD_POSITION:?}: {error}"
-                        ),
-                    )
-                })?;
             let plan = MultipointPlan {
                 session_id: project.to_string(),
                 layout: layout.to_string(),
@@ -2489,7 +2729,8 @@ fn fit_group(
                 participants: vec![names[0].clone()],
                 common_d0: Default::default(),
                 phase_ref: PHASE_REF.to_string(),
-                positions: vec![design_position, hold_position],
+                // 原生 design-only：单点实测仅作为设计输入；不再伪造 validation/holdout 点。
+                positions: vec![design_position],
             };
             plan.validate().map_err(|error| {
                 SolveError::new(
@@ -2498,8 +2739,8 @@ fn fit_group(
                     format!("the PEQ fit plan is not valid: {error}"),
                 )
             })?;
-            // 旧单点：D1 / H1 是同一张实测曲线的两个 plan 别名（保持旧行为不变）。
-            let mut curves = Vec::with_capacity(channels.len() * 2);
+            // 原生单点：只给 D1 设计曲线；validation/holdout 可选，不借位。
+            let mut curves = Vec::with_capacity(channels.len());
             for (channel, name) in channels.iter().zip(names.iter()) {
                 let Some(curve) = measured.get(&channel.dac) else {
                     return Err(SolveError::new(
@@ -2514,12 +2755,7 @@ fn fit_group(
                     .zip(curve.values_db.iter())
                     .map(|(freq, db)| CurvePoint::new(*freq, *db))
                     .collect();
-                curves.push(PositionCurve::new(
-                    DESIGN_POSITION,
-                    name.clone(),
-                    points.clone(),
-                ));
-                curves.push(PositionCurve::new(HOLD_POSITION, name.clone(), points));
+                curves.push(PositionCurve::new(DESIGN_POSITION, name.clone(), points));
             }
             (plan, curves)
         }
@@ -2899,13 +3135,32 @@ pub fn solve_project_with_stimulus(
         thresholds: QualityThresholds::default(),
         channels: None,
     };
-    let analysis = analyze_project(project_dir, &analysis_request).map_err(|error| {
-        SolveError::new(
-            error.code(),
-            STAGE_QUALITY_CHECK,
-            format!("analysis failed: {}", error.message()),
+    let frozen_calibration = request.mic_calibration.clone().unwrap_or_else(|| {
+        FrozenMicCalibration::legacy(
+            "solve request carries no frozen microphone calibration (legacy snapshot)",
         )
-    })?;
+    });
+    let spl_calibration = SplCalibration {
+        calibrated: frozen_calibration.calibrated,
+        offset_db: frozen_calibration.offset_db,
+        source: frozen_calibration.source.clone(),
+        mic_sens_factor_db: frozen_calibration.mic_sens_factor_db,
+        mic_sensitivity_dbv_per_pa: frozen_calibration.mic_sensitivity_dbv_per_pa,
+        interface_gain_db: frozen_calibration.interface_gain_db,
+        adc_reference_dbv: frozen_calibration.adc_reference_dbv,
+        mic_cal_sha256: frozen_calibration.mic_cal_sha256.clone(),
+        interface_cal_sha256: frozen_calibration.interface_cal_sha256.clone(),
+        reasons: frozen_calibration.reasons.clone(),
+    };
+    let analysis =
+        analyze_project_with_calibration(project_dir, &analysis_request, &spl_calibration)
+            .map_err(|error| {
+                SolveError::new(
+                    error.code(),
+                    STAGE_QUALITY_CHECK,
+                    format!("analysis failed: {}", error.message()),
+                )
+            })?;
     if analysis.project != request.project {
         return Err(SolveError::new(
             E_SOLVE_PROJECT,
@@ -3003,7 +3258,11 @@ pub fn solve_project_with_stimulus(
         })?;
         let samples = read_ir_f32le(&ir.path, &ir.sha256)?;
         let raw_f32: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
-        let curve = measured_curve(&samples, sample_rate_hz)?;
+        let curve = measured_curve_with_correction(
+            &samples,
+            sample_rate_hz,
+            frozen_calibration.response_curve.as_ref(),
+        )?;
         let mut entry = json!({
             "channel": ir.channel,
             "artifact": relative_to(project_dir, &ir.path),
@@ -3322,11 +3581,12 @@ pub fn solve_project_with_stimulus(
     // （pre_seconds 是否叠加了 settle、为什么叠加，都在这里）。
     let positions_json = match &positioning {
         IrPositioning::Legacy => json!({
+            "mode": "single_position",
             "design": DESIGN_POSITION,
-            "validation": HOLD_POSITION,
+            "validation": Value::Null,
             "mic_orientation": MIC_ORIENTATION,
             "phase_ref": PHASE_REF,
-            "note": "the measure-only job records one microphone position; D1 and H1 alias the same measured curve, so this is a single-position fit (the validation position carries no independent data and is not a holdout)",
+            "note": "the measure-only job records one microphone position; D1 is the only design position and validation/holdout is omitted (never aliased or fabricated)",
         }),
         IrPositioning::Multipoint(positions) => {
             let declared: Vec<Value> = positions
@@ -3346,7 +3606,7 @@ pub fn solve_project_with_stimulus(
                 "mic_orientation": MIC_ORIENTATION,
                 "phase_ref": PHASE_REF,
                 "positions": declared,
-                "note": "multipoint fit consumes the real measured positions listed here: weighted design positions feed the PEQ fit, validation positions are independent holdout measurements (never fit inputs and never part of the design pass bits); order is deterministic by position_id",
+                "note": "multipoint fit consumes the real measured positions listed here: weighted design positions feed the PEQ fit; validation positions are optional independent holdout measurements (never fit inputs); order is deterministic by position_id",
             })
         }
     };
@@ -3417,6 +3677,7 @@ pub fn solve_project_with_stimulus(
             "stimulus": stimulus_json(&stimulus.spec),
             "block_size": request.block_size,
             "channels": plan_channels,
+            "mic_calibration": frozen_calibration.summary_json(),
         },
         "stimulus_source": stimulus.source_json(),
         "measurement": {
@@ -3868,6 +4129,57 @@ pub struct StagedSolveInputs {
 }
 
 /// 受理时冻结全部求解输入：同一临界区读取工程测量、按组曲线、配置/布局与预算，
+/// 从状态目录读取当前已保存 MicProfile 并冻结 SPL 标定链 + 频响修正曲线；
+/// 没有 profile 的旧工程仍可用（明确写入未标定 legacy，不伪造已标定）。
+fn load_frozen_mic_calibration(state_dir: &Path) -> Result<FrozenMicCalibration, SolveError> {
+    let store = MicProfileStore::new(state_dir);
+    let load = store.load();
+    let Some(profile) = load.profile else {
+        return Ok(FrozenMicCalibration::legacy(if load.reasons.is_empty() {
+            "no saved microphone profile; solver has no calibrated microphone response or SPL chain"
+                .to_string()
+        } else {
+            load.reasons.join("; ")
+        }));
+    };
+    let response_curve = profile.response_curve().map_err(|error| {
+        SolveError::new(
+            E_SOLVE_INPUT,
+            STAGE_VALIDATE,
+            format!(
+                "the saved microphone profile's calibration file cannot be applied as a response correction: {}",
+                error.message()
+            ),
+        )
+    })?;
+    let spl = profile.spl_calibration();
+    let identity_material = format!(
+        "khaen-mic-profile-id/v1\0{}\0{}\0{}",
+        profile.serial, profile.orientation, profile.cal_sha256
+    );
+    let profile_id = sha256_hex(identity_material.as_bytes());
+    let version_material = format!(
+        "khaen-mic-profile-version/v1\0{profile_id}\0{}\0{}",
+        profile.device, profile.updated_at
+    );
+    Ok(FrozenMicCalibration {
+        calibrated: spl.calibrated,
+        offset_db: spl.offset_db,
+        source: spl.source,
+        mic_sens_factor_db: spl.mic_sens_factor_db,
+        mic_sensitivity_dbv_per_pa: spl.mic_sensitivity_dbv_per_pa,
+        interface_gain_db: spl.interface_gain_db,
+        adc_reference_dbv: spl.adc_reference_dbv,
+        mic_cal_sha256: spl.mic_cal_sha256,
+        interface_cal_sha256: spl.interface_cal_sha256,
+        reasons: spl.reasons,
+        profile_id: Some(profile_id),
+        profile_version: Some(sha256_hex(version_material.as_bytes())),
+        response_curve: Some(response_curve),
+    })
+}
+
+/// 受理时冻结全部求解输入：同一临界区读取工程测量、按组曲线、配置/布局与预算，
 /// 逐文件真实写入 staging 并回读 sha256；求解器之后只读这份冻结副本。
 ///
 /// 本函数不启动 job（job_id 由 JobManager.start 分配）；成功后必须调用
@@ -3879,7 +4191,8 @@ pub fn prepare_solve_inputs(
     inputs: &SolveJobInputs,
 ) -> Result<StagedSolveInputs, SolveError> {
     let request = resolve_solve_request(inputs, default_project)?;
-    let request = settle_plan_channels(request, runtime_plan_channels(state_dir))?;
+    let mut request = settle_plan_channels(request, runtime_plan_channels(state_dir))?;
+    request.mic_calibration = Some(load_frozen_mic_calibration(state_dir)?);
     let derivation = groups_from_state_dir(state_dir);
     let project_dir = projects_root.join(&request.project);
     let project_present = project_dir.is_dir();
@@ -4022,6 +4335,7 @@ pub fn prepare_solve_inputs(
             "channels": request.channels,
             "fir": request.fir.clone(),
             "total_latency_budget_ms": request.total_latency_budget_ms,
+            "mic_calibration": request.mic_calibration.as_ref().map(FrozenMicCalibration::to_snapshot_json),
             "source": {
                 "default_project": default_project,
                 "project_present": project_present,
@@ -4144,6 +4458,10 @@ fn request_from_snapshot(
             invalid("frozen snapshot request.total_latency_budget_ms is invalid".to_string())
         })?),
     };
+    let mic_calibration = match request.get("mic_calibration") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(FrozenMicCalibration::from_snapshot_json(value)?),
+    };
     Ok((
         SolveRequest {
             project,
@@ -4153,6 +4471,7 @@ fn request_from_snapshot(
             channels,
             fir,
             total_latency_budget_ms,
+            mic_calibration,
         },
         stimulus,
     ))
@@ -5088,7 +5407,7 @@ mod tests {
             m.insert(0, measured_curve_at(1.0));
             m
         });
-        let error = build_multipoint_fit_inputs(
+        let (plan, curves) = build_multipoint_fit_inputs(
             "demo",
             "stereo",
             48_000,
@@ -5096,18 +5415,12 @@ mod tests {
             &design_only,
             &measured,
         )
-        .expect_err("missing validation must fail");
-        assert_eq!(error.code, E_SOLVE_MEASUREMENT);
-        assert!(error.message.contains("validation"), "{}", error.message);
-        // 错误不只说缺哪类：带本次真实已有的 position_id/label/角色与计数。
-        assert!(error.message.contains("\"front\""), "{}", error.message);
-        assert!(error.message.contains("Front"), "{}", error.message);
-        assert!(error.message.contains("design"), "{}", error.message);
-        assert!(
-            error.message.contains("1 design, 0 validation/holdout"),
-            "{}",
-            error.message
-        );
+        .expect("design-only multipoint must be valid without validation/holdout");
+        assert_eq!(plan.design_count(), 1);
+        assert_eq!(plan.validation_count(), 0);
+        assert_eq!(plan.positions.len(), 1);
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].position, "Front");
 
         // 只有 validation 没有 design 点：同样把真实测点列出来，不伪造 design 点。
         let validation_only = vec![ResolvedPosition {
@@ -5805,5 +6118,52 @@ mod tests {
             .expect("design residuals");
         assert_eq!(residuals.len(), 1);
         assert_eq!(residuals[0]["label"], json!("Front seat"));
+    }
+
+    #[test]
+    fn measured_curve_applies_frozen_response_curve_as_add_relative_to_1khz() {
+        use khaen_calibration::mic_calibration::{MicResponseCurve, MicResponseSource};
+
+        let impulse = [1.0_f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let raw = measured_curve(&impulse, 48_000).expect("raw curve");
+        let curve = MicResponseCurve::new(
+            vec![(20.0, 1.0), (1000.0, 2.0), (20_000.0, 6.0)],
+            MicResponseSource::Ma1Frd,
+            false,
+        )
+        .expect("valid response curve");
+        let corrected = measured_curve_with_correction(&impulse, 48_000, Some(&curve))
+            .expect("corrected curve");
+        assert_eq!(corrected.grid, raw.grid);
+        assert_ne!(
+            corrected.sha256, raw.sha256,
+            "curve must reach provenance hash"
+        );
+        let reference = curve.correction_db_at(REFERENCE_FREQ_HZ);
+        for ((freq, before), after) in raw
+            .grid
+            .iter()
+            .zip(raw.values_db.iter())
+            .zip(corrected.values_db.iter())
+        {
+            let expected = before + curve.correction_db_at(*freq) - reference;
+            assert!(
+                (after - expected).abs() < 1e-12,
+                "{freq} Hz: {after} vs {expected}"
+            );
+        }
+        // 1 kHz 附近相对修正应约为 0（锚点不变），而低频得到 +1-2 = -1 dB、高频得到 6-2 = +4 dB 的相对偏移。
+        let low = corrected
+            .grid
+            .iter()
+            .position(|freq| (*freq - 20.0).abs() < 1.0)
+            .expect("20 Hz grid point");
+        assert!((corrected.values_db[low] - raw.values_db[low] + 1.0).abs() < 1e-9);
+        let high = corrected
+            .grid
+            .iter()
+            .position(|freq| (*freq - 20_000.0).abs() < 200.0)
+            .expect("20 kHz grid point");
+        assert!((corrected.values_db[high] - raw.values_db[high] - 4.0).abs() < 0.15);
     }
 }

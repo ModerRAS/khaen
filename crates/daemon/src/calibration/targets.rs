@@ -985,7 +985,7 @@ fn parse_points(value: Option<&Value>) -> Result<Vec<CurvePoint>, CalibrationErr
             Value::Object(object) => object,
             _ => {
                 return Err(CalibrationError::invalid_request(
-                    &format!("points[{index}]"),
+                    format!("points[{index}]"),
                     "each point must be an object {hz, db}",
                 ))
             }

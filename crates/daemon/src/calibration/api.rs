@@ -141,10 +141,11 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
         // 第 4 步「对比」：三条曲线（measured / target / predicted）的只读视图。
         // 纯加法：不写盘、不碰设备；缺项一律 null + 稳定原因码，实现在 calib/compare.rs。
         .route("/api/calibration/compare", get(super::compare::get_compare))
-        // 已保存测量位置（多点）：刷新后仍能列出工程 measurement.json 里的测点，只读。
+        // 测点布局与已保存测点：GET 读布局+索引，PUT 校验并持久化布局计划。
         .route(
             "/api/calibration/measurement/positions",
-            get(super::measurement_positions::get_measurement_positions),
+            get(super::measurement_positions::get_measurement_positions)
+                .put(super::measurement_positions::put_measurement_positions),
         )
 }
 
@@ -3812,10 +3813,20 @@ fn measurement_draft(
 // ---------------------------------------------------------------------------
 
 fn mic_profile_json(load: &mic::MicProfileLoad) -> Value {
+    let calibration = match &load.profile {
+        Some(profile) => profile.calibration_state_json(),
+        None => json!({
+            "state": "uncalibrated",
+            "calibrated": false,
+            "absolute_spl": false,
+            "reasons": load.reasons,
+        }),
+    };
     json!({
         "schema": mic::MIC_PROFILE_SCHEMA,
         "profile": load.profile.as_ref().map(|profile| profile.to_json()),
         "reasons": load.reasons,
+        "calibration": calibration,
     })
 }
 
@@ -4036,6 +4047,9 @@ pub(crate) async fn upload_mic_calibration(
             "filename": record.filename,
             "bytes": record.bytes,
             "serial": record.parsed.serno,
+            "format": record.parsed.format,
+            "sensitivity_dbv_per_pa": record.parsed.sensitivity_dbv_per_pa,
+            "reference_mv_per_pa": record.parsed.reference_mv_per_pa,
             "parsed": record.parsed.to_json(),
         })),
         Ok(Err(error)) => error.into_response(),

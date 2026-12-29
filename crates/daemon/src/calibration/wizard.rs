@@ -683,7 +683,7 @@ fn apply_single_point_patch(
             }
             other => {
                 return Err(CalibrationError::invalid_request(
-                    &format!("single_point.{other}"),
+                    format!("single_point.{other}"),
                     format!(
                         "unknown field single_point.{other:?}: allowed fields are centers_hz, tolerance_db, min_bands"
                     ),
@@ -767,7 +767,7 @@ fn parse_measurement_patch(
             }
             other => {
                 return Err(CalibrationError::invalid_request(
-                    &format!("measurement.{other}"),
+                    format!("measurement.{other}"),
                     format!(
                         "unknown field measurement.{other:?}: allowed fields are baseline_upload_id, applied_upload_id, plan_sha"
                     ),

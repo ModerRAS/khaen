@@ -151,8 +151,8 @@ use khaen_calibration::job::{
     sha256_hex, ArtifactKind, CalibrationJobBackend, FailureDetail, JobStage, StageCtx,
     StageFailure,
 };
-// T372b：dBFS -> dB SPL 的唯一口径（与 analysis 的 spl_peak_db / measure-tool 的平均口径同一份常数）。
-use khaen_calibration::measure::{spl_from_dbfs, UMIK_SENS_FACTOR_DB};
+// T372b/校准链：dBFS -> dB SPL 只走麦克风/接口标定链（未标定时明确 calibrated=false）。
+use khaen_calibration::mic_calibration::SplCalibration;
 // T372b：探针采集 WAV 只在这里读峰值（不重做 IR/质量门；那是分析侧的活）。
 use khaen_calibration::wav::parse_wav;
 
@@ -1029,11 +1029,11 @@ const POSITION_ID_MAX_BYTES: usize = 64;
 /// 多测点 position_label trim 后的最大字符数。
 const POSITION_LABEL_MAX_CHARS: usize = 128;
 /// 多测点 position_weight 允许区间。
-const POSITION_WEIGHT_MIN: f64 = 0.05;
-const POSITION_WEIGHT_MAX: f64 = 2.0;
+pub(crate) const POSITION_WEIGHT_MIN: f64 = 0.05;
+pub(crate) const POSITION_WEIGHT_MAX: f64 = 2.0;
 
 /// position_id：1..=64 字节 ASCII [A-Za-z0-9_-]。
-fn is_valid_position_id(value: &str) -> bool {
+pub(crate) fn is_valid_position_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= POSITION_ID_MAX_BYTES
         && value
@@ -1042,18 +1042,18 @@ fn is_valid_position_id(value: &str) -> bool {
 }
 
 /// position_label：trim 后非空且 <=128 字符。
-fn is_valid_position_label(value: &str) -> bool {
+pub(crate) fn is_valid_position_label(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty() && trimmed.chars().count() <= POSITION_LABEL_MAX_CHARS
 }
 
 /// position_role：恰好 "design" 或 "validation"。
-fn is_valid_position_role(value: &str) -> bool {
+pub(crate) fn is_valid_position_role(value: &str) -> bool {
     value == "design" || value == "validation"
 }
 
 /// position_weight：有限数且在 0.05..=2.0。
-fn is_valid_position_weight(value: f64) -> bool {
+pub(crate) fn is_valid_position_weight(value: f64) -> bool {
     value.is_finite() && (POSITION_WEIGHT_MIN..=POSITION_WEIGHT_MAX).contains(&value)
 }
 
@@ -1403,6 +1403,16 @@ impl MeasureJobBackend {
         // T372b：闭环探针每一轮都会出声，总时长必须在**碰设备之前**核过预算。
         self.validate_probe_budget()?;
         let project = self.project()?;
+        let project_dir = self.project_dir(&project);
+        super::measurement_positions::validate_measurement_position(
+            &project_dir,
+            &project,
+            self.inputs.position_id.as_deref(),
+            self.inputs.position_role.as_deref(),
+            self.inputs.position_label.as_deref(),
+            self.inputs.position_weight,
+        )
+        .map_err(|error| StageFailure::failed(E_MEASURE_INPUT, error.message()))?;
         let measurement_dir = self.measurement_dir(&project);
         fs::create_dir_all(&measurement_dir).map_err(|error| {
             StageFailure::failed(
@@ -1431,6 +1441,16 @@ impl MeasureJobBackend {
         measurement_dir: &Path,
         plan: &MeasureLevelPlan,
     ) -> MeasureRequest {
+        let route = self
+            .config
+            .mic_profile
+            .load()
+            .profile
+            .map(|profile| profile.capture_route);
+        let (capture_channels, capture_channel) = route
+            .as_ref()
+            .map(super::mic::CaptureRoute::worker_capture_selection)
+            .unwrap_or((None, None));
         MeasureRequest {
             project: project.to_string(),
             measurement_dir: measurement_dir.to_path_buf(),
@@ -1445,7 +1465,12 @@ impl MeasureJobBackend {
             sample_rate_hz: self.inputs.sample_rate_hz,
             audible: true,
             playback_device: playback_device_from_env(),
-            capture_device: self.config.capture_device(),
+            capture_device: route
+                .as_ref()
+                .map(|route| route.device.clone())
+                .or_else(|| self.config.capture_device()),
+            capture_channels,
+            capture_channel,
             channel_levels: plan.channel_levels.clone(),
             channel_bands: plan.channel_bands.clone(),
             sweep_seconds: plan.sweep_seconds,
@@ -1504,31 +1529,46 @@ impl MeasureJobBackend {
         &mut self,
         ctx: &mut StageCtx<'_>,
         project: &str,
+        mic_profile: &super::mic::MicProfile,
     ) -> Result<MeasureLevelPlan, StageFailure> {
         let bands = self.level_inputs.channel_bands();
         // 显式 levels > 闭环 > T371 行为（决策是纯函数，单测直接断言；这里只执行）。
-        let target_spl_db =
-            match level_plan_decision(&self.level_inputs, self.inputs.channels.as_deref()) {
-                // ① 显式逐通道电平：完全不跑闭环（只跑一次正式测量）。
-                LevelPlanDecision::Explicit(levels) => {
-                    return Ok(MeasureLevelPlan {
-                        channel_levels: levels,
-                        channel_bands: bands,
-                        sweep_seconds: None,
-                        repeats: None,
-                    })
+        let target_spl_db = match level_plan_decision(
+            &self.level_inputs,
+            self.inputs.channels.as_deref(),
+        ) {
+            // ① 显式逐通道电平：完全不跑闭环（只跑一次正式测量）。
+            LevelPlanDecision::Explicit(levels) => {
+                return Ok(MeasureLevelPlan {
+                    channel_levels: levels,
+                    channel_bands: bands,
+                    sweep_seconds: None,
+                    repeats: None,
+                })
+            }
+            // ② 都没给：T371 的行为（不传逐通道电平；带限照传）。
+            LevelPlanDecision::Plain => {
+                return Ok(MeasureLevelPlan {
+                    channel_levels: Vec::new(),
+                    channel_bands: bands,
+                    sweep_seconds: None,
+                    repeats: None,
+                })
+            }
+            LevelPlanDecision::ClosedLoop { target_spl_db, .. } => {
+                let calibration = mic_profile.spl_calibration();
+                if !calibration.calibrated {
+                    return Err(StageFailure::failed(
+                            E_MEASURE_INPUT,
+                            format!(
+                                "target_spl_db={target_spl_db} requires a calibrated microphone/interface chain (sensitivity + preamp gain + ADC reference); current chain is uncalibrated: {}",
+                                calibration.reasons.join("; ")
+                            ),
+                        ));
                 }
-                // ② 都没给：T371 的行为（不传逐通道电平；带限照传）。
-                LevelPlanDecision::Plain => {
-                    return Ok(MeasureLevelPlan {
-                        channel_levels: Vec::new(),
-                        channel_bands: bands,
-                        sweep_seconds: None,
-                        repeats: None,
-                    })
-                }
-                LevelPlanDecision::ClosedLoop { target_spl_db, .. } => target_spl_db,
-            };
+                target_spl_db
+            }
+        };
 
         // ③ 闭环：从允许的最低驱动电平往上逼近目标声压。
         let channels = self.inputs.channels.clone().unwrap_or_default();
@@ -1536,7 +1576,9 @@ impl MeasureJobBackend {
         let probe_spec = self.level_inputs.probe_spec();
         let probe_root = ctx.artifacts_dir().join(PROBE_SUBDIR);
         let tool = self.config.tool.clone();
-        let capture_device = self.config.capture_device();
+        let calibration = mic_profile.spl_calibration();
+        let route = &mic_profile.capture_route;
+        let (capture_channels, capture_channel) = route.worker_capture_selection();
         let playback_device = playback_device_from_env();
         let context = ProbeContext {
             tool: &tool,
@@ -1544,7 +1586,10 @@ impl MeasureJobBackend {
             project,
             sample_rate_hz: self.inputs.sample_rate_hz,
             playback_device: playback_device.as_deref(),
-            capture_device: capture_device.as_deref(),
+            capture_device: Some(route.device.as_str()),
+            capture_channels,
+            capture_channel,
+            calibration: Some(&calibration),
         };
         let start_level_dbfs = config.start_level_dbfs();
         let total_rounds = config.max_rounds.max(1);
@@ -1613,7 +1658,7 @@ impl MeasureJobBackend {
         })?;
         // T372b：先决定驱动计划（显式逐通道电平 / 目标声压闭环 / 都不给 = T371 行为）。
         // 闭环的探针会出声，所以计划定完再检查一次取消（预算已在 validate 里核过）。
-        let plan = self.level_plan(ctx, &project)?;
+        let plan = self.level_plan(ctx, &project, &mic_profile)?;
         ctx.cancel_token().check()?;
         ctx.report_progress(0.5);
         // 每次采集写入按 job 隔离的不可变目录，成功校验后才更新有效索引；
@@ -1713,6 +1758,13 @@ impl MeasureJobBackend {
                     "orientation": mic_profile.orientation,
                     "cal_sha256": mic_profile.cal_sha256,
                     "updated_at": mic_profile.updated_at,
+                    "format": mic_profile.format,
+                    "vendor": mic_profile.vendor,
+                    "model": mic_profile.model,
+                    "sensitivity_dbv_per_pa": mic_profile.sensitivity_dbv_per_pa,
+                    "capture_route": mic_profile.capture_route.to_json(),
+                    "interface_calibration": mic_profile.interface_calibration.as_ref().map(super::mic::InterfaceCalibration::to_json),
+                    "calibration": mic_profile.calibration_state_json(),
                     "source": "saved-profile",
                 }),
             );
@@ -2221,6 +2273,12 @@ struct ProbeContext<'a> {
     playback_device: Option<&'a str>,
     /// 采集设备（None = 不传，worker 用自己的缺省）。
     capture_device: Option<&'a str>,
+    /// 采集宽度（None = worker 缺省 2）。
+    capture_channels: Option<u16>,
+    /// 单一输入端物理通道索引（None = worker 缺省 0）。
+    capture_channel: Option<u16>,
+    /// 本轮探针使用的标定链（None = 旧默认常数，仅测试/兼容路径）。
+    calibration: Option<&'a SplCalibration>,
 }
 
 /// 跑一轮探针：worker 写进 `<job artifacts>/probe/round-<N>/`（**不进**工程 measurement 索引），
@@ -2258,6 +2316,8 @@ fn probe_round(
         audible: true,
         playback_device: context.playback_device.map(str::to_string),
         capture_device: context.capture_device.map(str::to_string),
+        capture_channels: context.capture_channels,
+        capture_channel: context.capture_channel,
         channel_levels: plan.channel_levels.clone(),
         channel_bands: plan.channel_bands.clone(),
         sweep_seconds: Some(plan.seconds),
@@ -2301,7 +2361,7 @@ fn probe_round(
                 ),
             ));
         }
-        let spl_peak_db = probe_capture_peak_spl(&round_dir, capture)?;
+        let spl_peak_db = probe_capture_peak_spl(&round_dir, capture, context.calibration)?;
         probes.push(LevelProbe {
             channel: capture.channel,
             level_dbfs: plan.level_for(capture.channel, fallback_level_dbfs),
@@ -2333,6 +2393,7 @@ fn probe_round(
 fn probe_capture_peak_spl(
     round_dir: &Path,
     capture: &MeasuredCapture,
+    calibration: Option<&SplCalibration>,
 ) -> Result<f64, StageFailure> {
     let relative = capture.path.strip_prefix(round_dir).map_err(|_| {
         StageFailure::failed(
@@ -2399,7 +2460,15 @@ fn probe_capture_peak_spl(
             ),
         ));
     }
-    Ok(spl_from_dbfs(peak.peak_dbfs, UMIK_SENS_FACTOR_DB))
+    let legacy;
+    let calibration = match calibration {
+        Some(calibration) => calibration,
+        None => {
+            legacy = SplCalibration::from_umik_sens_factor(None, None);
+            &legacy
+        }
+    };
+    Ok(calibration.spl_from_dbfs(peak.peak_dbfs))
 }
 
 /// 读回 measure stage 写下的电平搜索证据（文件不存在 = 本 job 没走闭环）。
@@ -3843,7 +3912,7 @@ mod tests {
 
     /// 往注入的 store 里写一份已保存的 MicProfile（T366b：采集设备只认这个 store）。
     fn save_profile(store: &MicProfileStore, device: &str) {
-        use crate::calibration::mic::{MicParsed, MicProfile};
+        use crate::calibration::mic::{CaptureRoute, MicParsed, MicProfile};
         let cal_sha256 = "a".repeat(64);
         let profile = MicProfile {
             device: device.to_string(),
@@ -3860,8 +3929,18 @@ mod tests {
                 serno: "7187696".to_string(),
                 sens_factor_db: None,
                 points: 2,
+                format: "umik_txt".to_string(),
+                reference_mv_per_pa: None,
+                sensitivity_dbv_per_pa: None,
+                source_was_inverted: false,
             },
             updated_at: "2026-12-14T00:00:00Z".to_string(),
+            format: "umik_txt".to_string(),
+            vendor: None,
+            model: None,
+            sensitivity_dbv_per_pa: None,
+            capture_route: CaptureRoute::legacy(device.to_string()),
+            interface_calibration: None,
         };
         store.save(profile).expect("save microphone profile");
     }
@@ -5306,6 +5385,9 @@ mod tests {
             sample_rate_hz: Some(48_000),
             playback_device: None,
             capture_device: Some("hw:CARD=U18dB,DEV=0"),
+            capture_channels: None,
+            capture_channel: None,
+            calibration: None,
         };
         let plan = ProbeRoundPlan {
             round: 1,
@@ -5356,6 +5438,9 @@ mod tests {
             sample_rate_hz: None,
             playback_device: None,
             capture_device: None,
+            capture_channels: None,
+            capture_channel: None,
+            calibration: None,
         };
         let plan = ProbeRoundPlan {
             round: 1,
@@ -5508,7 +5593,7 @@ mod tests {
                 // daemon 读回的口径：SPL = peak_dbfs + SPL_OFFSET_DB + sens；这里反推峰值。
                 let peak_dbfs = level_dbfs + self.gain_db
                     - khaen_calibration::measure::SPL_OFFSET_DB
-                    - UMIK_SENS_FACTOR_DB;
+                    - khaen_calibration::measure::UMIK_SENS_FACTOR_DB;
                 let bytes = wav_with_peak_dbfs(peak_dbfs, capture_channels, sample_rate_hz, frames);
                 let path = capture_dir.join(format!("ch{channel}.wav"));
                 fs::write(&path, &bytes).map_err(|error| {
@@ -5761,6 +5846,9 @@ mod tests {
             sample_rate_hz: Some(48_000),
             playback_device: None,
             capture_device: None,
+            capture_channels: None,
+            capture_channel: None,
+            calibration: None,
         };
         let plan = ProbeRoundPlan {
             round: 1,

@@ -49,6 +49,9 @@ use std::path::{Path, PathBuf};
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::{json, Map, Value};
 
+use khaen_calibration::mic_calibration::{
+    mv_per_pa_to_dbv_per_pa, MicResponseCurve, MicResponseSource, SplCalibration,
+};
 use khaen_core::sha256::sha256_hex;
 
 use super::service::CalibrationError;
@@ -73,6 +76,8 @@ pub const MAX_CAL_POINTS: usize = 100_000;
 pub const MIC_ORIENTATIONS: [&str; 2] = ["0deg", "90deg"];
 /// 默认校准文件名（请求没给 `X-KHAEN-FILENAME` 时）。
 pub const DEFAULT_CAL_FILENAME: &str = "umik.txt";
+pub const MIC_FORMAT_UMIK: &str = "umik_txt";
+pub const MIC_FORMAT_MA1: &str = "ma1_frd";
 /// 校准文件名最大长度。
 pub const MAX_CAL_FILENAME_LEN: usize = 128;
 /// ALSA 设备名最大长度。
@@ -201,6 +206,14 @@ pub struct MicParsed {
     pub sens_factor_db: Option<f64>,
     /// 数据点数（1..=MAX_CAL_POINTS）。
     pub points: usize,
+    /// 文件格式："umik_txt"（旧 profile 缺省）或 "ma1_frd"。
+    pub format: String,
+    /// MA1 文件头 `relative to X mV/Pa` 的 X；UMIK 为 None。
+    pub reference_mv_per_pa: Option<f64>,
+    /// 由文件头换算出的灵敏度（dBV/Pa）；UMIK 文件不声明绝对灵敏度为 None。
+    pub sensitivity_dbv_per_pa: Option<f64>,
+    /// 原始 MA1 文件是否是 `Inverted ...` 头（解析时已把点归一成 ADD 语义）。
+    pub source_was_inverted: bool,
 }
 
 impl MicParsed {
@@ -210,6 +223,10 @@ impl MicParsed {
             "serno": self.serno,
             "sens_factor_db": self.sens_factor_db,
             "points": self.points,
+            "format": self.format,
+            "reference_mv_per_pa": self.reference_mv_per_pa,
+            "sensitivity_dbv_per_pa": self.sensitivity_dbv_per_pa,
+            "source_was_inverted": self.source_was_inverted,
         })
     }
 
@@ -218,11 +235,23 @@ impl MicParsed {
         let object = value
             .as_object()
             .ok_or_else(|| "parsed must be a JSON object".to_string())?;
+        let format = match object.get("format") {
+            None | Some(Value::Null) => MIC_FORMAT_UMIK.to_string(),
+            Some(Value::String(format))
+                if format == MIC_FORMAT_UMIK || format == MIC_FORMAT_MA1 =>
+            {
+                format.clone()
+            }
+            Some(_) => return Err("parsed.format must be 'umik_txt' or 'ma1_frd'".to_string()),
+        };
         let serno = required_str_field(object, "parsed", "serno")?;
-        if !is_valid_serial(serno) {
+        if format == MIC_FORMAT_UMIK && !is_valid_serial(serno) {
             return Err(format!(
                 "parsed.serno is not a valid UMIK serial: {serno:?}"
             ));
+        }
+        if format == MIC_FORMAT_MA1 && !serno.is_empty() && !is_valid_serial(serno) {
+            return Err(format!("parsed.serno is not a valid serial: {serno:?}"));
         }
         let serno = serno.to_string();
         let sens_factor_db = match object.get("sens_factor_db") {
@@ -242,18 +271,63 @@ impl MicParsed {
                 "parsed.points must be in 1..={MAX_CAL_POINTS}, got {points}"
             ));
         }
+        let reference_mv_per_pa = parse_optional_finite(object, "reference_mv_per_pa")?;
+        let sensitivity_dbv_per_pa = parse_optional_finite(object, "sensitivity_dbv_per_pa")?;
+        let source_was_inverted = match object.get("source_was_inverted") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err("parsed.source_was_inverted must be a boolean".to_string()),
+        };
         Ok(Self {
             serno,
             sens_factor_db,
             points,
+            format,
+            reference_mv_per_pa,
+            sensitivity_dbv_per_pa,
+            source_was_inverted,
         })
+    }
+}
+
+fn parse_optional_finite(object: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(value) if value.is_finite() => Ok(Some(value)),
+            _ => Err(format!("parsed.{key} must be a finite number or null")),
+        },
+        Some(_) => Err(format!("parsed.{key} must be a finite number or null")),
     }
 }
 
 const SENS_FACTOR_TYPE: &str = "parsed.sens_factor_db must be a finite number or null";
 
-/// 解析一份 UMIK 校准 txt（规则见模块 docs；失败返回 M1 稳定错误）。
-pub fn parse_umik_calibration(bytes: &[u8]) -> Result<MicParsed, CalibrationError> {
+/// 已解析的校准文件（摘要 + ADD 语义曲线点，供真实测量/求解链路使用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedCalibrationFile {
+    pub parsed: MicParsed,
+    /// 频点 Hz -> 修正 dB（ADD：corrected = measured + correction）；MA1 inverted 已归一。
+    pub points: Vec<(f64, f64)>,
+    pub source: MicResponseSource,
+}
+
+impl ParsedCalibrationFile {
+    /// 构造严格校验过的修正曲线（重复频率/非法点会被拒）。
+    pub fn curve(&self) -> Result<MicResponseCurve, CalibrationError> {
+        MicResponseCurve::new(
+            self.points.clone(),
+            self.source,
+            self.parsed.source_was_inverted,
+        )
+        .map_err(|reason| invalid_field("calibration", reason))
+    }
+}
+
+/// 解析一份校准文件：真实 miniDSP UMIK-1 txt，或 Neumann MA1 原始频响 txt
+/// （`"Frequency in Hz" "Frequency response in dB relative to 31.3 mV/Pa"`）。
+/// 失败返回 M1 稳定错误，不静默跳过坏行。
+pub fn parse_calibration_file(bytes: &[u8]) -> Result<ParsedCalibrationFile, CalibrationError> {
     if bytes.is_empty() {
         return Err(invalid_field("calibration", "calibration file is empty"));
     }
@@ -289,8 +363,39 @@ pub fn parse_umik_calibration(bytes: &[u8]) -> Result<MicParsed, CalibrationErro
             "calibration file must start with the SERNO header line (miniDSP UMIK format, e.g. \"Sens Factor =-0.011dB, SERNO: 7187696\")",
         ));
     }
-    let (serno, sens_factor_db) = parse_umik_header(header)?;
-    let mut points = 0usize;
+    let ma1 = parse_ma1_header(header)?;
+    let (
+        serno,
+        sens_factor_db,
+        format,
+        reference_mv_per_pa,
+        sensitivity_dbv_per_pa,
+        source_was_inverted,
+        source,
+    ) = match ma1 {
+        Some((reference_mv_per_pa, inverted)) => (
+            String::new(),
+            None,
+            MIC_FORMAT_MA1.to_string(),
+            Some(reference_mv_per_pa),
+            Some(mv_per_pa_to_dbv_per_pa(reference_mv_per_pa)),
+            inverted,
+            MicResponseSource::Ma1Frd,
+        ),
+        None => {
+            let (serno, sens_factor_db) = parse_umik_header(header)?;
+            (
+                serno,
+                sens_factor_db,
+                MIC_FORMAT_UMIK.to_string(),
+                None,
+                None,
+                false,
+                MicResponseSource::UmikTxt,
+            )
+        }
+    };
+    let mut points: Vec<(f64, f64)> = Vec::new();
     for (index, raw_line) in lines {
         let line = raw_line.trim();
         if line.is_empty() || is_comment_line(line) {
@@ -335,22 +440,96 @@ pub fn parse_umik_calibration(bytes: &[u8]) -> Result<MicParsed, CalibrationErro
                 line,
             ));
         }
-        points += 1;
-        if points > MAX_CAL_POINTS {
-            return Err(too_many_points(points));
+        let corrected = if source_was_inverted {
+            -sensitivity
+        } else {
+            sensitivity
+        };
+        points.push((frequency, corrected));
+        if points.len() > MAX_CAL_POINTS {
+            return Err(too_many_points(points.len()));
         }
     }
-    if points == 0 {
+    if points.is_empty() {
         return Err(invalid_field(
             "calibration",
             "calibration file has no frequency/sensitivity data points after the SERNO header",
         ));
     }
-    Ok(MicParsed {
+    // 严格校验曲线（重复频率/非法值）；同时验证可构造。
+    MicResponseCurve::new(points.clone(), source, source_was_inverted)
+        .map_err(|reason| invalid_field("calibration", reason))?;
+    let parsed = MicParsed {
         serno,
         sens_factor_db,
+        points: points.len(),
+        format,
+        reference_mv_per_pa,
+        sensitivity_dbv_per_pa,
+        source_was_inverted,
+    };
+    Ok(ParsedCalibrationFile {
+        parsed,
         points,
+        source,
     })
+}
+
+/// 旧入口：解析并只返回摘要（UMIK 测试/旧代码复用）。
+pub fn parse_umik_calibration(bytes: &[u8]) -> Result<MicParsed, CalibrationError> {
+    parse_calibration_file(bytes).map(|file| file.parsed)
+}
+
+/// 识别 Neumann MA1 原始频响文件头并返回 (参考灵敏度 mV/Pa, 是否 inverted)。
+/// 非 MA1 头返回 None（交给 UMIK 解析器并给出其稳定错误）。
+fn parse_ma1_header(header: &str) -> Result<Option<(f64, bool)>, CalibrationError> {
+    let lower = header.to_ascii_lowercase();
+    if !lower.starts_with("\"frequency in hz\"") {
+        return Ok(None);
+    }
+    let rest = header["\"Frequency in Hz\"".len()..].trim();
+    let second = rest
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .ok_or_else(|| {
+            invalid_field(
+                "calibration",
+                "MA1 header must be two quoted columns: \"Frequency in Hz\" \"Frequency response in dB relative to <X> mV/Pa\"",
+            )
+        })?;
+    let second_lower = second.to_ascii_lowercase();
+    let (inverted, tail) = if let Some(tail) =
+        second_lower.strip_prefix("inverted frequency response in db relative to ")
+    {
+        (true, tail)
+    } else if let Some(tail) = second_lower.strip_prefix("frequency response in db relative to ") {
+        (false, tail)
+    } else {
+        return Err(invalid_field(
+            "calibration",
+            format!("unrecognized MA1 response header: {second:?}"),
+        ));
+    };
+    let tail = tail.trim();
+    let Some(number_text) = tail.strip_suffix("mv/pa").map(str::trim) else {
+        return Err(invalid_field(
+            "calibration",
+            format!("MA1 header reference must be in mV/Pa, got {second:?}"),
+        ));
+    };
+    let reference: f64 = number_text.parse().map_err(|_| {
+        invalid_field(
+            "calibration",
+            format!("MA1 header reference is not a number: {second:?}"),
+        )
+    })?;
+    if !reference.is_finite() || reference <= 0.0 {
+        return Err(invalid_field(
+            "calibration",
+            format!("MA1 header reference must be finite and > 0 mV/Pa, got {reference}"),
+        ));
+    }
+    Ok(Some((reference, inverted)))
 }
 
 /// 首行：必须声明 SERNO（大小写不敏感），可选 `Sens Factor=<f64>dB`。
@@ -495,6 +674,278 @@ pub struct MicCalRecord {
     pub parsed: MicParsed,
 }
 
+pub const CAPTURE_ROUTE_SCHEMA: &str = "khaen-capture-route/v1";
+pub const INTERFACE_CALIBRATION_SCHEMA: &str = "khaen-interface-calibration/v1";
+
+/// 采集路由：ALSA 设备 + 候选输入通道集合（0-based 物理通道）+ 读取宽度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureRoute {
+    pub device: String,
+    pub input_channels: Vec<u16>,
+    pub capture_channels: Option<u16>,
+}
+
+impl CaptureRoute {
+    pub fn legacy(device: String) -> Self {
+        Self {
+            device,
+            input_channels: vec![0],
+            capture_channels: None,
+        }
+    }
+
+    pub fn primary_channel(&self) -> u16 {
+        self.input_channels.first().copied().unwrap_or(0)
+    }
+
+    /// worker 需要读的通道宽度：未显式给定时至少 2（旧默认），并覆盖最大候选通道。
+    pub fn effective_capture_channels(&self) -> u16 {
+        let max_input = self.input_channels.iter().copied().max().unwrap_or(0);
+        self.capture_channels
+            .unwrap_or_else(|| (max_input + 1).max(2))
+    }
+
+    /// 传给测量 worker 的 (capture_width, selected_channel) 选项。
+    /// 默认宽度 2 且 ch0 时两者都不传，保持旧 worker argv/env 完全不变；
+    /// 多通道接口（如 MOTU 20ch 中选 ch0）必须同时传宽度与通道，worker 才会抽取单声道 WAV，
+    /// 不会把整块 20 通道直接写成 daemon 不接受的 WAV。
+    pub fn worker_capture_selection(&self) -> (Option<u16>, Option<u16>) {
+        let width = self.effective_capture_channels();
+        let channel = self.primary_channel();
+        (
+            (width != 2).then_some(width),
+            (width != 2 || channel != 0).then_some(channel),
+        )
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "schema": CAPTURE_ROUTE_SCHEMA,
+            "device": self.device,
+            "input_channels": self.input_channels,
+            "capture_channels": self.capture_channels,
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| "capture_route must be a JSON object".to_string())?;
+        if let Some(schema) = object.get("schema") {
+            if schema.as_str() != Some(CAPTURE_ROUTE_SCHEMA) {
+                return Err(format!(
+                    "capture_route.schema must be {CAPTURE_ROUTE_SCHEMA:?}"
+                ));
+            }
+        }
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "schema" | "device" | "input_channels" | "capture_channels"
+            ) {
+                return Err(format!("capture_route.{key} is not a known field"));
+            }
+        }
+        let device = required_str_field(object, "capture_route", "device")?;
+        if device.is_empty() || device.len() > MAX_DEVICE_LEN {
+            return Err(format!(
+                "capture_route.device must be 1..={MAX_DEVICE_LEN} bytes"
+            ));
+        }
+        let input_channels = match object.get("input_channels") {
+            None | Some(Value::Null) => vec![0],
+            Some(Value::Array(items)) => {
+                if items.is_empty() || items.len() > 8 {
+                    return Err(
+                        "capture_route.input_channels must contain 1..=8 channels".to_string()
+                    );
+                }
+                let mut channels = Vec::with_capacity(items.len());
+                for item in items {
+                    let channel = item
+                        .as_u64()
+                        .and_then(|number| u16::try_from(number).ok())
+                        .filter(|channel| *channel < 20)
+                        .ok_or_else(|| {
+                            "capture_route.input_channels entries must be integers in 0..20"
+                                .to_string()
+                        })?;
+                    if channels.contains(&channel) {
+                        return Err("capture_route.input_channels contains duplicates".to_string());
+                    }
+                    channels.push(channel);
+                }
+                channels
+            }
+            Some(_) => return Err("capture_route.input_channels must be an array".to_string()),
+        };
+        let capture_channels = match object.get("capture_channels") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => {
+                let width = number
+                    .as_u64()
+                    .and_then(|value| u16::try_from(value).ok())
+                    .filter(|value| (1..=20).contains(value))
+                    .ok_or_else(|| {
+                        "capture_route.capture_channels must be in 1..=20".to_string()
+                    })?;
+                Some(width)
+            }
+            Some(_) => return Err("capture_route.capture_channels must be an integer".to_string()),
+        };
+        let route = Self {
+            device: device.to_string(),
+            input_channels,
+            capture_channels,
+        };
+        let width = route.effective_capture_channels();
+        if route.input_channels.iter().any(|channel| *channel >= width) {
+            return Err(format!(
+                "capture_route.input_channels must be below capture width {width}"
+            ));
+        }
+        Ok(route)
+    }
+}
+
+/// 音频接口（前放 + ADC）电平标定；灵敏度与接口增益分开记录。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceCalibration {
+    pub label: Option<String>,
+    /// 前放增益（dB）；缺失即未标定。
+    pub gain_db: Option<f64>,
+    /// ADC 满度参考（dBV）；缺失即未标定。
+    pub adc_reference_dbv: Option<f64>,
+    pub uncertainty_db: Option<f64>,
+    pub source: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl InterfaceCalibration {
+    pub fn calibrated(&self) -> bool {
+        self.gain_db.is_some() && self.adc_reference_dbv.is_some()
+    }
+
+    pub fn reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.gain_db.is_none() {
+            reasons.push(
+                "interface preamp gain (interface_calibration.gain_db) is not declared".to_string(),
+            );
+        }
+        if self.adc_reference_dbv.is_none() {
+            reasons.push(
+                "interface ADC reference (interface_calibration.adc_reference_dbv) is not declared"
+                    .to_string(),
+            );
+        }
+        reasons
+    }
+
+    pub fn canonical_json(&self) -> Value {
+        json!({
+            "schema": INTERFACE_CALIBRATION_SCHEMA,
+            "label": self.label,
+            "gain_db": self.gain_db,
+            "adc_reference_dbv": self.adc_reference_dbv,
+            "uncertainty_db": self.uncertainty_db,
+            "source": self.source,
+        })
+    }
+
+    pub fn content_sha256(&self) -> String {
+        sha256_hex(self.canonical_json().to_string().as_bytes())
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut value = self.canonical_json();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("calibrated".to_string(), json!(self.calibrated()));
+            object.insert("sha256".to_string(), json!(self.content_sha256()));
+            object.insert("updated_at".to_string(), json!(self.updated_at));
+        }
+        value
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| "interface_calibration must be a JSON object".to_string())?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "schema"
+                    | "label"
+                    | "gain_db"
+                    | "adc_reference_dbv"
+                    | "uncertainty_db"
+                    | "source"
+                    | "calibrated"
+                    | "sha256"
+                    | "updated_at"
+            ) {
+                return Err(format!("interface_calibration.{key} is not a known field"));
+            }
+        }
+        if let Some(schema) = object.get("schema") {
+            if schema.as_str() != Some(INTERFACE_CALIBRATION_SCHEMA) {
+                return Err(format!(
+                    "interface_calibration.schema must be {INTERFACE_CALIBRATION_SCHEMA:?}"
+                ));
+            }
+        }
+        let optional_text = |key: &str, max: usize| -> Result<Option<String>, String> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text))
+                    if !text.is_empty()
+                        && text.len() <= max
+                        && !text.contains('\n')
+                        && !text.contains('\r') =>
+                {
+                    Ok(Some(text.clone()))
+                }
+                Some(_) => Err(format!(
+                    "interface_calibration.{key} must be a non-empty string up to {max} bytes"
+                )),
+            }
+        };
+        let label = optional_text("label", 128)?;
+        let source = optional_text("source", 128)?;
+        let gain_db = parse_optional_finite(object, "gain_db")?;
+        let adc_reference_dbv = parse_optional_finite(object, "adc_reference_dbv")?;
+        let uncertainty_db = parse_optional_finite(object, "uncertainty_db")?;
+        if let Some(uncertainty) = uncertainty_db {
+            if uncertainty < 0.0 {
+                return Err("interface_calibration.uncertainty_db must be >= 0".to_string());
+            }
+        }
+        let calibrated = gain_db.is_some() && adc_reference_dbv.is_some();
+        if let Some(declared) = object.get("calibrated") {
+            if declared.as_bool() != Some(calibrated) {
+                return Err("interface_calibration.calibrated is read-only and must match gain_db+adc_reference_dbv".to_string());
+            }
+        }
+        let updated_at = optional_text("updated_at", 64)?;
+        let calibration = Self {
+            label,
+            gain_db,
+            adc_reference_dbv,
+            uncertainty_db,
+            source,
+            updated_at,
+        };
+        if let Some(declared) = object.get("sha256") {
+            if declared.as_str() != Some(calibration.content_sha256().as_str()) {
+                return Err(
+                    "interface_calibration.sha256 does not match its canonical content".to_string(),
+                );
+            }
+        }
+        Ok(calibration)
+    }
+}
+
 /// 当前 MicProfile（`<state_dir>/calibration/mic.json`；字段见 HANDOFF REPORT §4）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicProfile {
@@ -514,6 +965,18 @@ pub struct MicProfile {
     pub parsed: MicParsed,
     /// 保存时刻（RFC3339 UTC）。
     pub updated_at: String,
+    /// 校准文件格式（`umik_txt` / `ma1_frd`）。
+    pub format: String,
+    /// 厂商（可选，客户提供/保留；不靠猜测补值）。
+    pub vendor: Option<String>,
+    /// 型号（可选，客户提供/保留；不靠猜测补值）。
+    pub model: Option<String>,
+    /// 麦克风灵敏度（dBV/Pa；MA1 来自文件头 `relative to X mV/Pa`，UMIK 为 None）。
+    pub sensitivity_dbv_per_pa: Option<f64>,
+    /// 采集路由（设备 + 输入通道集合 + 宽度）。
+    pub capture_route: CaptureRoute,
+    /// 接口标定（仅 XLR/模拟麦需要；USB UMIK 可为 None）。
+    pub interface_calibration: Option<InterfaceCalibration>,
 }
 
 impl MicProfile {
@@ -529,7 +992,94 @@ impl MicProfile {
             "cal_path": self.cal_path,
             "parsed": self.parsed.to_json(),
             "updated_at": self.updated_at,
+            "format": self.format,
+            "vendor": self.vendor,
+            "model": self.model,
+            "sensitivity_dbv_per_pa": self.sensitivity_dbv_per_pa,
+            "capture_route": self.capture_route.to_json(),
+            "interface_calibration": self.interface_calibration.as_ref().map(InterfaceCalibration::to_json),
         })
+    }
+
+    /// dBFS → dB SPL 的真实换算链（UMIK 用 Sens Factor + USB 链常数；MA1 用文件头灵敏度
+    /// + 接口增益 + ADC 参考）。缺任何一项明确返回 calibrated=false，不冒充已标定。
+    pub fn spl_calibration(&self) -> SplCalibration {
+        if self.format == MIC_FORMAT_MA1 {
+            let sensitivity = self
+                .sensitivity_dbv_per_pa
+                .or(self.parsed.sensitivity_dbv_per_pa);
+            let (gain_db, adc_reference_dbv, interface_sha) = match &self.interface_calibration {
+                Some(interface) => (
+                    interface.gain_db,
+                    interface.adc_reference_dbv,
+                    Some(interface.content_sha256()),
+                ),
+                None => (None, None, None),
+            };
+            SplCalibration::from_sensitivity_and_interface(
+                sensitivity,
+                gain_db,
+                adc_reference_dbv,
+                Some(self.cal_sha256.clone()),
+                interface_sha,
+            )
+        } else {
+            SplCalibration::from_umik_sens_factor(
+                self.parsed.sens_factor_db,
+                Some(self.cal_sha256.clone()),
+            )
+        }
+    }
+
+    /// 给 REST/报告用的标定状态（不含曲线点）。
+    pub fn calibration_state_json(&self) -> Value {
+        let calibration = self.spl_calibration();
+        json!({
+            "state": if calibration.calibrated { "calibrated" } else { "uncalibrated" },
+            "calibrated": calibration.calibrated,
+            "absolute_spl": calibration.calibrated,
+            "offset_db": calibration.offset_db,
+            "source": calibration.source,
+            "reasons": calibration.reasons,
+            "mic_format": self.format,
+            "mic_sens_factor_db": calibration.mic_sens_factor_db,
+            "mic_sensitivity_dbv_per_pa": calibration.mic_sensitivity_dbv_per_pa,
+            "interface_gain_db": calibration.interface_gain_db,
+            "adc_reference_dbv": calibration.adc_reference_dbv,
+            "mic_cal_sha256": calibration.mic_cal_sha256,
+            "interface_cal_sha256": calibration.interface_cal_sha256,
+            "response_curve_available": self.response_curve().is_ok(),
+            "response_curve_semantics": "ADD",
+            "response_curve_source_was_inverted": self.parsed.source_was_inverted,
+            "capture_route": self.capture_route.to_json(),
+        })
+    }
+
+    /// 读取并校验内容寻址的原始校准文件，返回 ADD 语义频响修正曲线。
+    /// 文件缺失、sha256 不符、格式与 profile 不符或曲线点非法都返回结构化错误；
+    /// 调用方不得静默忽略已经声明的校准文件。
+    pub fn response_curve(&self) -> Result<MicResponseCurve, CalibrationError> {
+        let bytes = std::fs::read(&self.cal_path).map_err(|error| {
+            invalid(format!(
+                "cannot read calibration file {} referenced by the microphone profile: {error}",
+                self.cal_path
+            ))
+        })?;
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(&self.cal_sha256) {
+            return Err(invalid(format!(
+                "calibration file {} hashes to {actual} but the profile records {}: refusing to apply an unverified calibration curve",
+                self.cal_path, self.cal_sha256
+            )));
+        }
+        let file = parse_calibration_file(&bytes)?;
+        if file.parsed.format != self.format {
+            return Err(invalid(format!(
+                "calibration file format {} does not match the profile format {}",
+                file.parsed.format, self.format
+            )));
+        }
+        file.curve()
     }
 
     /// 从磁盘 JSON 恢复（严格：缺字段/类型错/取值越界返回原因，按 corrupt 降级）。
@@ -548,11 +1098,24 @@ impl MicProfile {
             return Err("profile.device must not be empty".to_string());
         }
         let device = device.to_string();
+        let parsed = MicParsed::from_json(
+            object
+                .get("parsed")
+                .ok_or_else(|| "profile.parsed is missing".to_string())?,
+        )?;
+        let format = match object.get("format") {
+            None | Some(Value::Null) => parsed.format.clone(),
+            Some(Value::String(format)) if *format == parsed.format => format.clone(),
+            Some(_) => return Err("profile.format must match profile.parsed.format".to_string()),
+        };
         let serial = required_str_field(object, "profile", "serial")?;
-        if !is_valid_serial(serial) {
+        if format == MIC_FORMAT_UMIK && !is_valid_serial(serial) {
             return Err(format!(
                 "profile.serial is not a valid UMIK serial: {serial:?}"
             ));
+        }
+        if format == MIC_FORMAT_MA1 && !is_valid_serial(serial) {
+            return Err(format!("profile.serial is not a valid serial: {serial:?}"));
         }
         let serial = serial.to_string();
         let orientation = required_str_field(object, "profile", "orientation")?;
@@ -581,15 +1144,43 @@ impl MicProfile {
             return Err("profile.cal_path must not be empty".to_string());
         }
         let cal_path = cal_path.to_string();
-        let parsed = MicParsed::from_json(
-            object
-                .get("parsed")
-                .ok_or_else(|| "profile.parsed is missing".to_string())?,
-        )?;
         let updated_at = required_str_field(object, "profile", "updated_at")?;
         if updated_at.is_empty() {
             return Err("profile.updated_at must not be empty".to_string());
         }
+        let optional_text = |key: &str| -> Result<Option<String>, String> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) if !text.is_empty() && text.len() <= 64 => {
+                    Ok(Some(text.clone()))
+                }
+                Some(_) => Err(format!(
+                    "profile.{key} must be a non-empty string up to 64 bytes"
+                )),
+            }
+        };
+        let vendor = optional_text("vendor")?;
+        let model = optional_text("model")?;
+        let explicit_sensitivity = parse_optional_finite(object, "sensitivity_dbv_per_pa")?;
+        if let (Some(explicit), Some(declared)) =
+            (explicit_sensitivity, parsed.sensitivity_dbv_per_pa)
+        {
+            if (explicit - declared).abs() > 1e-9 {
+                return Err(
+                    "profile.sensitivity_dbv_per_pa conflicts with parsed.sensitivity_dbv_per_pa"
+                        .to_string(),
+                );
+            }
+        }
+        let sensitivity_dbv_per_pa = explicit_sensitivity.or(parsed.sensitivity_dbv_per_pa);
+        let capture_route = match object.get("capture_route") {
+            None | Some(Value::Null) => CaptureRoute::legacy(device.clone()),
+            Some(value) => CaptureRoute::from_json(value)?,
+        };
+        let interface_calibration = match object.get("interface_calibration") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(InterfaceCalibration::from_json(value)?),
+        };
         Ok(Self {
             device,
             serial,
@@ -599,6 +1190,12 @@ impl MicProfile {
             cal_path,
             parsed,
             updated_at: updated_at.to_string(),
+            format,
+            vendor,
+            model,
+            sensitivity_dbv_per_pa,
+            capture_route,
+            interface_calibration,
         })
     }
 }
@@ -778,7 +1375,7 @@ impl MicProfileStore {
                 format!("filename must be a bare file name, got {filename:?}"),
             ));
         }
-        let parsed = parse_umik_calibration(bytes)?;
+        let parsed = parse_calibration_file(bytes)?.parsed;
         let sha256 = sha256_hex(bytes);
         let path = self.calibration_path(&sha256)?;
         write_atomic(&path, bytes, MIC_FILE_MODE).map_err(|error| {
@@ -868,6 +1465,37 @@ impl MicProfileStore {
         }))
     }
 
+    /// 按 profile 引用的内容寻址路径读取并复核校准文件，返回完整解析结果（含 ADD 曲线点）。
+    /// 文件缺失 / sha 不符 / 格式与 profile 不一致一律结构化错误，不默默降级。
+    pub fn load_parsed_calibration(
+        &self,
+        profile: &MicProfile,
+    ) -> Result<ParsedCalibrationFile, CalibrationError> {
+        let expected = self.calibration_path(&profile.cal_sha256)?;
+        let bytes = std::fs::read(&expected).map_err(|error| {
+            CalibrationError::internal(format!(
+                "cannot read microphone calibration file {}: {error}",
+                expected.display()
+            ))
+        })?;
+        let actual = sha256_hex(&bytes);
+        if actual != profile.cal_sha256 {
+            return Err(CalibrationError::internal(format!(
+                "microphone calibration file {} hashes to {actual}, but the profile records {}",
+                expected.display(),
+                profile.cal_sha256
+            )));
+        }
+        let file = parse_calibration_file(&bytes)?;
+        if file.parsed.format != profile.format {
+            return Err(CalibrationError::internal(format!(
+                "microphone calibration file format {:?} does not match profile format {:?}",
+                file.parsed.format, profile.format
+            )));
+        }
+        Ok(file)
+    }
+
     fn read_cal_meta_filename(&self, sha256: &str) -> Option<String> {
         let text = std::fs::read_to_string(self.calibration_meta_path(sha256)).ok()?;
         let document: Value = serde_json::from_str(&text).ok()?;
@@ -914,7 +1542,16 @@ impl MicProfileStore {
 // ---------------------------------------------------------------------------
 
 /// PUT 允许的字段（未知字段 400 `calibration_mic_unknown_field`）。
-pub const ALLOWED_PROFILE_FIELDS: [&str; 4] = ["device", "serial", "orientation", "cal_sha256"];
+pub const ALLOWED_PROFILE_FIELDS: [&str; 8] = [
+    "device",
+    "serial",
+    "orientation",
+    "cal_sha256",
+    "vendor",
+    "model",
+    "capture_route",
+    "interface_calibration",
+];
 
 /// 应用一次 PUT 载荷（部分更新；未知字段/取值非法 400；引用的校准文件必须已上传）。
 ///
@@ -944,12 +1581,34 @@ pub fn apply_profile_patch(
     let mut serial = current.map(|profile| profile.serial.clone());
     let mut orientation = current.map(|profile| profile.orientation.clone());
     let mut cal_sha256 = current.map(|profile| profile.cal_sha256.clone());
+    let mut vendor = current.and_then(|profile| profile.vendor.clone());
+    let mut model = current.and_then(|profile| profile.model.clone());
+    let mut capture_route = current.map(|profile| profile.capture_route.clone());
+    let mut interface_calibration =
+        current.and_then(|profile| profile.interface_calibration.clone());
     for (key, value) in object {
         match key.as_str() {
             "device" => device = Some(parse_device(value)?),
             "serial" => serial = Some(parse_serial(value)?),
             "orientation" => orientation = Some(parse_orientation(value)?),
             "cal_sha256" => cal_sha256 = Some(parse_cal_sha256(value)?),
+            "vendor" => vendor = parse_optional_text_field("vendor", value, 64)?,
+            "model" => model = parse_optional_text_field("model", value, 64)?,
+            "capture_route" => {
+                capture_route = Some(
+                    CaptureRoute::from_json(value)
+                        .map_err(|reason| invalid_field("capture_route", reason))?,
+                );
+            }
+            "interface_calibration" => {
+                interface_calibration = match value {
+                    Value::Null => None,
+                    other => Some(
+                        InterfaceCalibration::from_json(other)
+                            .map_err(|reason| invalid_field("interface_calibration", reason))?,
+                    ),
+                };
+            }
             other => return Err(unknown_field(other)),
         }
     }
@@ -962,18 +1621,23 @@ pub fn apply_profile_patch(
     let Some(record) = store.lookup_calibration(&cal_sha256)? else {
         return Err(calibration_not_found(&cal_sha256));
     };
+    let file_serial = record.parsed.serno.as_str();
     let serial = match serial {
         Some(declared) => {
-            if declared != record.parsed.serno {
-                return Err(serial_mismatch(
-                    &declared,
-                    &record.parsed.serno,
-                    &cal_sha256,
-                ));
+            if !file_serial.is_empty() && declared != file_serial {
+                return Err(serial_mismatch(&declared, file_serial, &cal_sha256));
             }
             declared
         }
-        None => record.parsed.serno.clone(),
+        None => {
+            if file_serial.is_empty() {
+                return Err(invalid_field(
+                    "serial",
+                    "serial is required when the calibration file does not declare a SERNO (Neumann MA1 file)",
+                ));
+            }
+            file_serial.to_string()
+        }
     };
     let Some(orientation) = orientation else {
         return Err(invalid_field(
@@ -983,12 +1647,45 @@ pub fn apply_profile_patch(
             ),
         ));
     };
-    let Some(device) = device else {
+    let Some(mut device) = device else {
         return Err(invalid_field(
             "device",
             "device is required when no microphone profile exists yet: pass the UMIK ALSA device, e.g. \"hw:CARD=U18dB,DEV=0\"",
         ));
     };
+    let route_given = object.contains_key("capture_route");
+    let device_given = object.contains_key("device");
+    let mut route = capture_route.unwrap_or_else(|| CaptureRoute::legacy(device.clone()));
+    if route_given {
+        if device_given && device != route.device {
+            return Err(invalid_field(
+                "capture_route.device",
+                "capture_route.device must equal device when both are provided",
+            ));
+        }
+        device = route.device.clone();
+    } else if device_given {
+        route.device = device.clone();
+    }
+    // 换校准文件格式时，旧厂商/型号不可继续沿用（未在本次显式提供就清空）。
+    let format_changed = current
+        .map(|profile| profile.format != record.parsed.format)
+        .unwrap_or(false);
+    if format_changed {
+        if !object.contains_key("vendor") {
+            vendor = None;
+        }
+        if !object.contains_key("model") {
+            model = None;
+        }
+    }
+    if let Some(interface) = interface_calibration.as_mut() {
+        if interface.updated_at.is_none() {
+            interface.updated_at = Some(now_rfc3339());
+        }
+    }
+    let format = record.parsed.format.clone();
+    let sensitivity_dbv_per_pa = record.parsed.sensitivity_dbv_per_pa;
     store.save(MicProfile {
         device,
         serial,
@@ -998,7 +1695,35 @@ pub fn apply_profile_patch(
         cal_path: record.path.to_string_lossy().into_owned(),
         parsed: record.parsed,
         updated_at: String::new(),
+        format,
+        vendor,
+        model,
+        sensitivity_dbv_per_pa,
+        capture_route: route,
+        interface_calibration,
     })
+}
+
+fn parse_optional_text_field(
+    field: &str,
+    value: &Value,
+    max: usize,
+) -> Result<Option<String>, CalibrationError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text)
+            if !text.is_empty()
+                && text.len() <= max
+                && !text.contains('\n')
+                && !text.contains('\r') =>
+        {
+            Ok(Some(text.clone()))
+        }
+        _ => Err(invalid_field(
+            field,
+            format!("{field} must be a non-empty string up to {max} bytes, or null"),
+        )),
+    }
 }
 
 fn parse_device(value: &Value) -> Result<String, CalibrationError> {
@@ -1241,6 +1966,10 @@ mod tests {
             serno: "7187696".to_string(),
             sens_factor_db: Some(-0.0109999),
             points: 2,
+            format: "umik_txt".to_string(),
+            reference_mv_per_pa: None,
+            sensitivity_dbv_per_pa: None,
+            source_was_inverted: false,
         };
         let profile = MicProfile {
             device: "hw:CARD=U18dB,DEV=0".to_string(),
@@ -1251,6 +1980,12 @@ mod tests {
             cal_path: format!("/tmp/calibration/mics/{}.txt", "a".repeat(64)),
             parsed: parsed.clone(),
             updated_at: "2026-11-27T09:30:00Z".to_string(),
+            format: "umik_txt".to_string(),
+            vendor: None,
+            model: None,
+            sensitivity_dbv_per_pa: None,
+            capture_route: CaptureRoute::legacy("hw:CARD=U18dB,DEV=0".to_string()),
+            interface_calibration: None,
         };
         let json = profile.to_json();
         assert_eq!(json["schema"], json!(MIC_PROFILE_SCHEMA));
@@ -1279,6 +2014,10 @@ mod tests {
             serno: "1".to_string(),
             sens_factor_db: None,
             points: 1,
+            format: "umik_txt".to_string(),
+            reference_mv_per_pa: None,
+            sensitivity_dbv_per_pa: None,
+            source_was_inverted: false,
         }
         .to_json();
         bad_sens["sens_factor_db"] = json!("loud");
@@ -1345,6 +2084,12 @@ mod tests {
             cal_path: record.path.to_string_lossy().into_owned(),
             parsed: record.parsed.clone(),
             updated_at: String::new(),
+            format: "umik_txt".to_string(),
+            vendor: None,
+            model: None,
+            sensitivity_dbv_per_pa: None,
+            capture_route: CaptureRoute::legacy("hw:CARD=U18dB,DEV=0".to_string()),
+            interface_calibration: None,
         };
         let saved = store.save(profile).expect("save");
         assert!(saved.updated_at.ends_with('Z'));
@@ -1511,5 +2256,106 @@ mod tests {
             calibration_filename_from_headers(&headers).expect("present"),
             "umik.txt"
         );
+    }
+    #[test]
+    fn ma1_real_header_parses_add_curve_and_requires_interface_calibration() {
+        let normal = concat!(
+            "\"Frequency in Hz\" \"Frequency response in dB relative to 31.3 mV/Pa\"\n",
+            "100 1.5\n",
+            "1000 0.0\n",
+            "10000 -1.25\n"
+        );
+        let inverted = normal
+            .replace("\"Frequency response", "\"Inverted frequency response")
+            .replace("100 1.5", "100 -1.5")
+            .replace("10000 -1.25", "10000 1.25");
+        let parsed = parse_calibration_file(normal.as_bytes()).expect("MA1 normal");
+        assert_eq!(parsed.parsed.format, MIC_FORMAT_MA1);
+        assert_eq!(parsed.parsed.serno, "");
+        assert_eq!(parsed.parsed.reference_mv_per_pa, Some(31.3));
+        assert_eq!(parsed.parsed.points, 3);
+        assert!(!parsed.parsed.source_was_inverted);
+        let sensitivity = parsed.parsed.sensitivity_dbv_per_pa.expect("sensitivity");
+        assert!(
+            (sensitivity - (-30.089_113_249_071_03)).abs() < 1e-9,
+            "{sensitivity}"
+        );
+        let curve = parsed.curve().expect("normal curve");
+        let mut values = [0.0_f64, 0.0, 0.0];
+        curve.apply_add(&[100.0, 1000.0, 10_000.0], &mut values);
+        assert!((values[0] - 1.5).abs() < 1e-12);
+        assert!((values[2] + 1.25).abs() < 1e-12);
+
+        let parsed_inverted = parse_calibration_file(inverted.as_bytes()).expect("MA1 inverted");
+        assert!(parsed_inverted.parsed.source_was_inverted);
+        let curve_inverted = parsed_inverted.curve().expect("inverted normalized curve");
+        let mut values = [0.0_f64, 0.0, 0.0];
+        curve_inverted.apply_add(&[100.0, 1000.0, 10_000.0], &mut values);
+        assert!((values[0] - 1.5).abs() < 1e-12);
+        assert!((values[2] + 1.25).abs() < 1e-12);
+
+        // 通过 store 保存真实 MA1 原始文件 + 用户给 serial：接口标定缺失时明确未标定。
+        let (dir, store) = sample_store("ma1-profile");
+        let record = store
+            .store_calibration("ma1_frequency_response.txt", normal.as_bytes())
+            .expect("store MA1");
+        let saved = apply_profile_patch(
+            None,
+            &store,
+            &json!({
+                "device": "hw:CARD=MOTU,DEV=0",
+                "serial": "6086517654",
+                "orientation": "90deg",
+                "cal_sha256": record.sha256,
+                "capture_route": {
+                    "schema": CAPTURE_ROUTE_SCHEMA,
+                    "device": "hw:CARD=MOTU,DEV=0",
+                    "input_channels": [0],
+                },
+                "interface_calibration": {
+                    "schema": INTERFACE_CALIBRATION_SCHEMA,
+                    "label": "MOTU mic in 1",
+                },
+            }),
+        )
+        .expect("create MA1 profile");
+        assert_eq!(saved.format, MIC_FORMAT_MA1);
+        let uncalibrated = saved.spl_calibration();
+        assert!(
+            !uncalibrated.calibrated,
+            "MA1 without interface gain cannot be absolute SPL"
+        );
+        assert!(uncalibrated
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("gain")));
+        assert!(uncalibrated
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("ADC")));
+        assert_eq!(saved.response_curve().expect("curve").points().len(), 3);
+
+        // 显式给前放增益与 ADC 参考后才算已标定，offset = 94 - sens - gain + ref。
+        let calibrated = apply_profile_patch(
+            Some(&saved),
+            &store,
+            &json!({
+                "interface_calibration": {
+                    "schema": INTERFACE_CALIBRATION_SCHEMA,
+                    "label": "MOTU mic in 1",
+                    "gain_db": -8.0,
+                    "adc_reference_dbv": -19.9,
+                },
+            }),
+        )
+        .expect("calibrate interface");
+        let spl = calibrated.spl_calibration();
+        assert!(spl.calibrated);
+        assert!((spl.offset_db - (94.0 - sensitivity + 8.0 - 19.9)).abs() < 1e-9);
+        assert_eq!(
+            calibrated.response_curve().expect("curve").source(),
+            MicResponseSource::Ma1Frd
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

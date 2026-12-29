@@ -83,6 +83,7 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use khaen_calibration::job::sha256_hex;
+use khaen_calibration::mic_calibration::MicResponseCurve;
 
 use crate::calibration::analysis::{
     ANALYSIS_DIR, ANALYSIS_IR_SUBDIR, ANALYSIS_REPORT_FILE, ANALYSIS_REPORT_SCHEMA,
@@ -93,7 +94,8 @@ use crate::calibration::measure_job::{
 };
 use crate::calibration::service::CalibrationError;
 use crate::calibration::solve_job::{
-    measured_curve, read_ir_f32le, MeasuredCurve, SOLUTION_DIR, SOLUTION_FILE, SOLUTION_SCHEMA,
+    measured_curve_with_correction, read_ir_f32le, FrozenMicCalibration, MeasuredCurve,
+    SOLUTION_DIR, SOLUTION_FILE, SOLUTION_SCHEMA,
 };
 use crate::calibration::targets::{
     groups_from_state, read_curve_file, CurveReadError, GroupsDerivation, TargetCurveFile,
@@ -183,6 +185,37 @@ type BundleSelection = (bool, Option<PinnedCompareBundle>, Option<(String, Strin
 
 /// M1-08：对比优先固定在一次求解的不可变 bundle。旧夹具没有 solves/ 目录时保留 legacy 读法；
 /// 只要工程出现过 solve 产物，就绝不因后续另存目标/新求解而偷偷切换来源。
+/// 本次对比使用的频响修正曲线：pinned 求解绑定读取 bundle 快照内冻结的曲线，
+/// 不使用工程当前文件；legacy 工程路径才读取当前 MicProfile 的已校验曲线。
+fn response_curve_for_compare(
+    state: &DaemonState,
+    pinned: Option<&PinnedCompareBundle>,
+) -> Result<Option<MicResponseCurve>, CalibrationError> {
+    if let Some(pinned) = pinned {
+        return match pinned.snapshot.request.get("mic_calibration") {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => FrozenMicCalibration::from_snapshot_json(value)
+                .map(|frozen| frozen.response_curve)
+                .map_err(|error| {
+                    CalibrationError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "calibration_compare_snapshot_invalid",
+                        format!(
+                            "pinned solve bundle {} has an invalid frozen mic_calibration snapshot: {}",
+                            pinned.job_id,
+                            error.message()
+                        ),
+                    )
+                }),
+        };
+    }
+    let load = state.calibration().mic().load();
+    match load.profile {
+        Some(profile) => profile.response_curve().map(Some),
+        None => Ok(None),
+    }
+}
+
 fn select_pinned_bundle(
     project_dir: &Path,
     requested: Option<&str>,
@@ -497,6 +530,7 @@ fn build_positioned_compare(
     pinned: Option<&PinnedCompareBundle>,
     bundle_error: Option<&(String, String)>,
     report: Result<AnalysisReportEntries, AnalysisReadFailure>,
+    response_curve: Option<&MicResponseCurve>,
     requested_position: Option<&str>,
     requested_dac: Option<u16>,
     mut reasons: BTreeMap<String, String>,
@@ -732,6 +766,7 @@ fn build_positioned_compare(
             &channels,
             &mut local_m_reasons,
             &mut local_m_details,
+            response_curve,
         );
         let mut local_p_reasons: BTreeMap<String, String> = BTreeMap::new();
         let mut local_p_details: BTreeMap<String, String> = BTreeMap::new();
@@ -1217,6 +1252,7 @@ fn build_compare(
         .unwrap_or(project_dir.as_path());
     let probe = read_analysis_entries(probe_root);
     let probe_multipoint = matches!(&probe, Ok(data) if data.multipoint);
+    let response_curve = response_curve_for_compare(state, pinned.as_ref())?;
     if probe_multipoint || requested_position.is_some() || requested_dac.is_some() {
         return build_positioned_compare(
             &project,
@@ -1228,6 +1264,7 @@ fn build_compare(
             pinned.as_ref(),
             bundle_error.as_ref(),
             probe,
+            response_curve.as_ref(),
             requested_position,
             requested_dac,
             reasons,
@@ -1251,9 +1288,21 @@ fn build_compare(
     } else if bundle_error.is_some() {
         (None, BTreeMap::new())
     } else if let Some(pinned) = &pinned {
-        measured_block(&pinned.dir, &channels, &mut reasons, &mut reason_details)
+        measured_block(
+            &pinned.dir,
+            &channels,
+            &mut reasons,
+            &mut reason_details,
+            response_curve.as_ref(),
+        )
     } else {
-        measured_block(&project_dir, &channels, &mut reasons, &mut reason_details)
+        measured_block(
+            &project_dir,
+            &channels,
+            &mut reasons,
+            &mut reason_details,
+            response_curve.as_ref(),
+        )
     };
 
     let target_value = if bundle_error.is_some() {
@@ -1876,6 +1925,7 @@ fn measured_for_position(
     group_channels: &[u16],
     reasons: &mut BTreeMap<String, String>,
     details: &mut BTreeMap<String, String>,
+    response_curve: Option<&MicResponseCurve>,
 ) -> PositionMeasured {
     let analysis_dir = root.join(ANALYSIS_DIR);
     let by_channel: BTreeMap<u32, &AnalysisChannelEntry> =
@@ -1915,7 +1965,11 @@ fn measured_for_position(
                 continue;
             }
         };
-        let curve = match measured_curve(&samples, reference.sample_rate_hz) {
+        let curve = match measured_curve_with_correction(
+            &samples,
+            reference.sample_rate_hz,
+            response_curve,
+        ) {
             Ok(curve) => curve,
             Err(error) => {
                 let detail = format!("channel {channel}: {}", error.message());
@@ -2087,6 +2141,7 @@ fn measured_block(
     channels: &[u16],
     reasons: &mut BTreeMap<String, String>,
     details: &mut BTreeMap<String, String>,
+    response_curve: Option<&MicResponseCurve>,
 ) -> (Option<Value>, BTreeMap<u32, MeasuredCurve>) {
     let measurement_index = project_dir
         .join(PROJECT_MEASUREMENT_DIR)
@@ -2163,7 +2218,11 @@ fn measured_block(
                 continue;
             }
         };
-        let curve = match measured_curve(&samples, reference.sample_rate_hz) {
+        let curve = match measured_curve_with_correction(
+            &samples,
+            reference.sample_rate_hz,
+            response_curve,
+        ) {
             Ok(curve) => curve,
             Err(error) => {
                 failures.push((

@@ -67,6 +67,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -78,7 +79,9 @@ use crate::calibration::analysis::{
     parse_measurement_index, MeasurementIndex, E_ANALYSIS_MEASUREMENT,
 };
 use crate::calibration::measure_job::{
-    is_valid_project_id, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
+    is_valid_position_id, is_valid_position_label, is_valid_position_role,
+    is_valid_position_weight, is_valid_project_id, PROJECT_MEASUREMENT_DIR,
+    PROJECT_MEASUREMENT_INDEX,
 };
 use crate::calibration::service::{code, CalibrationError};
 use crate::calibration::targets::project_root;
@@ -209,12 +212,392 @@ pub fn build_positions_body(index: &MeasurementIndex) -> Value {
     })
 }
 
-/// `GET /api/calibration/measurement/positions?project=<id>`：只读列出已保存测点。
+/// 测点布局计划 schema（写入 `projects/<id>/measurement/layout-plan.json`）。
+pub const LAYOUT_PLAN_SCHEMA: &str = "khaen-measurement-layout/v1";
+/// 测点布局文件名（与 measurement.json 同目录，同一工程真源）。
+pub const LAYOUT_PLAN_FILE: &str = "layout-plan.json";
+/// PUT 布局请求体上限。
+pub const MAX_LAYOUT_BODY_BYTES: usize = 64 * 1024;
+/// 单个布局最大测点数。
+pub const MAX_LAYOUT_POSITIONS: usize = 64;
+
+/// 严格校验并规范化一份测点布局（纯函数，不读盘）。
+///
+/// 规则：
+/// - 至少 1 个测点、至多 [`MAX_LAYOUT_POSITIONS`] 个；position_id 唯一且合法；
+/// - 角色只能 design/validation，缺省 design；权重缺省 1.0，须在合法范围；
+/// - 至少一个 design（只有 validation 的计划没有可拟合点，拒绝）；
+/// - validation/holdout 可选；没有 design-only 强制第二点；
+/// - 同一物理点（`physical_point_id`，缺省 = position_id）只能声明一次：
+///   同一物理麦复测同一点只能作为重测，不得冒充独立的 validation 位置。
+pub fn validate_layout_plan(payload: &Value) -> Result<Value, CalibrationError> {
+    let object = payload.as_object().ok_or_else(|| {
+        CalibrationError::invalid_request("<body>", "layout body must be a JSON object")
+    })?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "schema" | "layout_id" | "positions") {
+            return Err(CalibrationError::invalid_request(
+                key,
+                format!(
+                    "unknown layout field {key:?}: allowed fields are schema, layout_id, positions"
+                ),
+            ));
+        }
+    }
+    match object.get("schema") {
+        Some(Value::String(schema)) if schema == LAYOUT_PLAN_SCHEMA => {}
+        Some(Value::String(schema)) => {
+            return Err(CalibrationError::invalid_request(
+                "schema",
+                format!("layout schema must be {LAYOUT_PLAN_SCHEMA:?}, got {schema:?}"),
+            ))
+        }
+        _ => {
+            return Err(CalibrationError::invalid_request(
+                "schema",
+                format!("layout schema is required and must be {LAYOUT_PLAN_SCHEMA:?}"),
+            ))
+        }
+    }
+    let layout_id = match object.get("layout_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if is_valid_position_id(text) => Some(text.clone()),
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "layout_id",
+                "layout_id must be 1..=64 ASCII [A-Za-z0-9_-]",
+            ))
+        }
+    };
+    let positions = object
+        .get("positions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CalibrationError::invalid_request("positions", "positions must be a non-empty array")
+        })?;
+    if positions.is_empty() || positions.len() > MAX_LAYOUT_POSITIONS {
+        return Err(CalibrationError::invalid_request(
+            "positions",
+            format!("positions must contain 1..={MAX_LAYOUT_POSITIONS} entries"),
+        ));
+    }
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_physical = BTreeSet::new();
+    let mut design_count = 0usize;
+    let mut validation_count = 0usize;
+    let mut normalized = Vec::with_capacity(positions.len());
+    for (index, item) in positions.iter().enumerate() {
+        let entry = item.as_object().ok_or_else(|| {
+            CalibrationError::invalid_request(
+                format!("positions[{index}]"),
+                "each layout position must be a JSON object",
+            )
+        })?;
+        for key in entry.keys() {
+            if !matches!(
+                key.as_str(),
+                "position_id" | "label" | "role" | "weight" | "physical_point_id"
+            ) {
+                return Err(CalibrationError::invalid_request(
+                    format!("positions[{index}].{key}"),
+                    format!("unknown layout position field {key:?}"),
+                ));
+            }
+        }
+        let position_id = entry
+            .get("position_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CalibrationError::invalid_request(
+                    format!("positions[{index}].position_id"),
+                    "position_id is required and must be a string",
+                )
+            })?;
+        if !is_valid_position_id(position_id) {
+            return Err(CalibrationError::invalid_request(
+                format!("positions[{index}].position_id"),
+                format!("position_id must be 1..=64 ASCII [A-Za-z0-9_-], got {position_id:?}"),
+            ));
+        }
+        if !seen_ids.insert(position_id.to_string()) {
+            return Err(CalibrationError::invalid_request(
+                format!("positions[{index}].position_id"),
+                format!("duplicate position_id {position_id:?} in layout"),
+            ));
+        }
+        let label = match entry.get("label") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if is_valid_position_label(text) => {
+                Some(text.trim().to_string())
+            }
+            Some(_) => {
+                return Err(CalibrationError::invalid_request(
+                    format!("positions[{index}].label"),
+                    "label must be a non-empty string of at most 128 characters",
+                ))
+            }
+        };
+        let role = match entry.get("role") {
+            None | Some(Value::Null) => "design",
+            Some(Value::String(text)) if is_valid_position_role(text) => text.as_str(),
+            Some(_) => {
+                return Err(CalibrationError::invalid_request(
+                    format!("positions[{index}].role"),
+                    "role must be \"design\" or \"validation\"",
+                ))
+            }
+        };
+        let weight = match entry.get("weight") {
+            None | Some(Value::Null) => 1.0,
+            Some(Value::Number(number)) => match number.as_f64() {
+                Some(value) if is_valid_position_weight(value) => value,
+                _ => {
+                    return Err(CalibrationError::invalid_request(
+                        format!("positions[{index}].weight"),
+                        "weight must be a finite number in [0.05, 2.0]",
+                    ))
+                }
+            },
+            Some(_) => {
+                return Err(CalibrationError::invalid_request(
+                    format!("positions[{index}].weight"),
+                    "weight must be a finite number in [0.05, 2.0]",
+                ))
+            }
+        };
+        let physical_point_id = match entry.get("physical_point_id") {
+            None | Some(Value::Null) => position_id,
+            Some(Value::String(text)) if is_valid_position_id(text) => text.as_str(),
+            Some(_) => {
+                return Err(CalibrationError::invalid_request(
+                    format!("positions[{index}].physical_point_id"),
+                    "physical_point_id must be 1..=64 ASCII [A-Za-z0-9_-]",
+                ))
+            }
+        };
+        if !seen_physical.insert(physical_point_id.to_string()) {
+            return Err(CalibrationError::invalid_request(
+                format!("positions[{index}].physical_point_id"),
+                format!(
+                    "physical point {physical_point_id:?} is declared more than once: remeasuring the same physical point is a retake, not a new or validation position"
+                ),
+            ));
+        }
+        match role {
+            "design" => design_count += 1,
+            _ => validation_count += 1,
+        }
+        let mut normalized_entry = serde_json::Map::new();
+        normalized_entry.insert("position_id".to_string(), json!(position_id));
+        normalized_entry.insert(
+            "label".to_string(),
+            label.map(Value::String).unwrap_or(Value::Null),
+        );
+        normalized_entry.insert("role".to_string(), json!(role));
+        normalized_entry.insert("weight".to_string(), json!(weight));
+        normalized_entry.insert("physical_point_id".to_string(), json!(physical_point_id));
+        normalized.push(Value::Object(normalized_entry));
+    }
+    if design_count == 0 {
+        return Err(CalibrationError::invalid_request(
+            "positions",
+            "layout must contain at least one design position (validation/holdout alone cannot be fitted)",
+        ));
+    }
+    let layout_id = layout_id.unwrap_or_else(|| {
+        if design_count == 1 && validation_count == 0 {
+            "single".to_string()
+        } else {
+            "multi".to_string()
+        }
+    });
+    Ok(json!({
+        "schema": LAYOUT_PLAN_SCHEMA,
+        "layout_id": layout_id,
+        "positions": normalized,
+    }))
+}
+
+fn layout_plan_path(project_dir: &Path) -> std::path::PathBuf {
+    project_dir
+        .join(PROJECT_MEASUREMENT_DIR)
+        .join(LAYOUT_PLAN_FILE)
+}
+
+fn load_layout_plan(project_dir: &Path, project: &str) -> Result<Option<Value>, CalibrationError> {
+    let path = layout_plan_path(project_dir);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path).map_err(|error| {
+        CalibrationError::internal(format!(
+            "cannot read layout plan {}: {error}",
+            path.display()
+        ))
+    })?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "calibration_layout_corrupt",
+            format!(
+                "saved layout plan {} is not valid JSON: {error}",
+                path.display()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })?;
+    validate_layout_plan(&raw).map(Some).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "calibration_layout_corrupt",
+            format!(
+                "saved layout plan {} is invalid: {}",
+                path.display(),
+                error.message()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })
+}
+
+/// `GET /api/calibration/measurement/positions?project=<id>`：列出已保存测点与布局计划。
+/// 当一个测量 job 声明了 position_id 且工程存在已保存布局时，要求该测点已在布局里声明，
+/// 且角色/标签/权重不与布局矛盾。没有布局的旧工程保持原有行为（不强制迁移）。
+pub fn validate_measurement_position(
+    project_dir: &Path,
+    project: &str,
+    position_id: Option<&str>,
+    role: Option<&str>,
+    label: Option<&str>,
+    weight: Option<f64>,
+) -> Result<(), CalibrationError> {
+    let Some(position_id) = position_id else {
+        return Ok(());
+    };
+    let Some(plan) = load_layout_plan(project_dir, project)? else {
+        return Ok(());
+    };
+    let declared = plan["positions"]
+        .as_array()
+        .and_then(|positions| {
+            positions
+                .iter()
+                .find(|item| item["position_id"].as_str() == Some(position_id))
+        })
+        .ok_or_else(|| {
+            CalibrationError::invalid_request(
+                "inputs.position_id",
+                format!(
+                    "position_id {position_id:?} is not declared in the saved layout plan for project {project:?}; save the layout first or choose a declared position"
+                ),
+            )
+        })?;
+    if let Some(role) = role {
+        if declared["role"].as_str() != Some(role) {
+            return Err(CalibrationError::invalid_request(
+                "inputs.position_role",
+                format!(
+                    "position_role {role:?} contradicts the saved layout role {:?} for {position_id:?}: repeating a measurement does not change a design point into a validation point",
+                    declared["role"].as_str()
+                ),
+            ));
+        }
+    }
+    if let Some(label) = label {
+        let declared_label = declared["label"].as_str().map(str::trim);
+        if declared_label != Some(label.trim()) {
+            return Err(CalibrationError::invalid_request(
+                "inputs.position_label",
+                format!(
+                    "position_label {label:?} contradicts the saved layout label {:?} for {position_id:?}",
+                    declared["label"]
+                ),
+            ));
+        }
+    }
+    if let Some(weight) = weight {
+        let declared_weight = declared["weight"].as_f64();
+        if declared_weight
+            .map(|value| (value - weight).abs() > 1e-9)
+            .unwrap_or(true)
+        {
+            return Err(CalibrationError::invalid_request(
+                "inputs.position_weight",
+                format!(
+                    "position_weight {weight} contradicts the saved layout weight {:?} for {position_id:?}",
+                    declared["weight"]
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `GET /api/calibration/measurement/positions?project=<id>`：列出已保存测点与布局计划。
 pub(crate) async fn get_measurement_positions(
     State(state): State<Arc<DaemonState>>,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
     match build_positions_response(state.state_dir(), query) {
+        Ok(value) => ok_json(value),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `PUT /api/calibration/measurement/positions?project=<id>`：校验并持久化测点布局计划。
+/// 单点 design-only 合法；validation/holdout 可选；同一物理点重复声明被拒绝。
+pub(crate) async fn put_measurement_positions(
+    State(state): State<Arc<DaemonState>>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    body: Bytes,
+) -> Response {
+    let result = (|| -> Result<Value, CalibrationError> {
+        let params = query_params(query)?;
+        reject_unknown_query(&params)?;
+        let project = required_project(&params)?;
+        let project_dir = project_root(state.state_dir(), &project);
+        if !project_dir.is_dir() {
+            return Err(project_not_found(&project, &project_dir));
+        }
+        if body.len() > MAX_LAYOUT_BODY_BYTES {
+            return Err(CalibrationError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "calibration_layout_too_large",
+                format!("layout body exceeds the {MAX_LAYOUT_BODY_BYTES}-byte limit"),
+            ));
+        }
+        let raw: Value = serde_json::from_slice(&body).map_err(|error| {
+            CalibrationError::invalid_request(
+                "<body>",
+                format!("request body must be valid JSON: {error}"),
+            )
+        })?;
+        let plan = validate_layout_plan(&raw)?;
+        let path = layout_plan_path(&project_dir);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                CalibrationError::internal(format!(
+                    "cannot create layout directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let bytes = serde_json::to_vec_pretty(&plan).map_err(|error| {
+            CalibrationError::internal(format!("cannot serialize layout plan: {error}"))
+        })?;
+        super::store::write_atomic(&path, &bytes, 0o644).map_err(|error| {
+            CalibrationError::internal(format!(
+                "cannot write layout plan {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "project": project,
+            "layout": plan,
+        }))
+    })();
+    match result {
         Ok(value) => ok_json(value),
         Err(error) => error.into_response(),
     }
@@ -316,10 +699,21 @@ fn build_positions_response(
     if !project_dir.is_dir() {
         return Err(project_not_found(&project, &project_dir));
     }
+    let layout = load_layout_plan(&project_dir, &project)?;
     let index_path = project_dir
         .join(PROJECT_MEASUREMENT_DIR)
         .join(PROJECT_MEASUREMENT_INDEX);
     if !index_path.is_file() {
+        if let Some(layout) = layout {
+            return Ok(json!({
+                "schema": MEASURE_POSITIONS_SCHEMA,
+                "project": project,
+                "mode": "none",
+                "positions": [],
+                "unpositioned_channels": [],
+                "layout": layout,
+            }));
+        }
         return Err(measurement_not_found(&project, &index_path));
     }
     let bytes = fs::read(&index_path).map_err(|error| {
@@ -367,7 +761,11 @@ fn build_positions_response(
             .with_detail("index_project", json!(index.project)),
         );
     }
-    Ok(build_positions_body(&index))
+    let mut body = build_positions_body(&index);
+    if let Some(object) = body.as_object_mut() {
+        object.insert("layout".to_string(), layout.unwrap_or(Value::Null));
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -794,5 +1192,61 @@ mod tests {
         assert_eq!(body["error"]["code"], json!(E_ANALYSIS_MEASUREMENT));
         assert_eq!(body["error"]["details"]["project"], json!("demo"));
         assert_eq!(body["error"]["details"]["index_project"], json!("other"));
+    }
+
+    #[test]
+    fn layout_validation_accepts_single_design_only_and_rejects_fake_validation_points() {
+        let single = validate_layout_plan(&json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [{"position_id": "MLP", "label": "Main listening position"}]
+        }))
+        .expect("single design-only layout is valid");
+        assert_eq!(single["layout_id"], json!("single"));
+        assert_eq!(single["positions"][0]["role"], json!("design"));
+        assert_eq!(single["positions"][0]["weight"], json!(1.0));
+
+        // 同一物理点换个 position_id 冒充 validation：必须拒绝（重测≠第二个验证点）。
+        let duplicate_physical = validate_layout_plan(&json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "D1", "label": "Seat", "role": "design", "physical_point_id": "seat-a"},
+                {"position_id": "V1", "label": "Seat retake", "role": "validation", "physical_point_id": "seat-a"}
+            ]
+        }))
+        .expect_err("same physical point cannot be both design and validation");
+        assert_eq!(duplicate_physical.code(), code::INVALID_REQUEST);
+        assert_eq!(
+            duplicate_physical.details()["field"],
+            json!("positions[1].physical_point_id")
+        );
+
+        // 只有 validation、没有 design：拒绝。
+        assert!(validate_layout_plan(&json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [{"position_id": "V1", "role": "validation"}]
+        }))
+        .is_err());
+
+        // 真正的多点 design + 可选 validation 合法；不要求 holdout。
+        let multi = validate_layout_plan(&json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "layout_id": "multi",
+            "positions": [
+                {"position_id": "D1", "label": "Left seat", "role": "design", "weight": 1.0},
+                {"position_id": "D2", "label": "Right seat", "role": "design", "weight": 0.5}
+            ]
+        }))
+        .expect("multi design-only without holdout is valid");
+        assert_eq!(multi["layout_id"], json!("multi"));
+
+        // 重复 position_id 拒绝。
+        assert!(validate_layout_plan(&json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "D1", "label": "Seat 1"},
+                {"position_id": "D1", "label": "Seat 2"}
+            ]
+        }))
+        .is_err());
     }
 }

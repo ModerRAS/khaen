@@ -126,7 +126,8 @@ use serde_json::{json, Value};
 use khaen_calibration::band_levels::{band_powers, BandLevelsConfig};
 use khaen_calibration::deconvolve::deconvolve_with_nfft;
 use khaen_calibration::ir_extract::{DEFAULT_REG, DEFAULT_TAIL_S, IR_PRE_MARGIN_S};
-use khaen_calibration::measure::{spl_from_dbfs, spl_summary, UMIK_SENS_FACTOR_DB};
+use khaen_calibration::measure::{spl_summary, UMIK_SENS_FACTOR_DB};
+use khaen_calibration::mic_calibration::SplCalibration;
 use khaen_calibration::microfft::next_pow2_at_least;
 use khaen_calibration::noise_est::{self, OnsetSource, RobustSnrConfig, SILENCE_DBFS};
 use khaen_calibration::plan_levels::DEFAULT_CENTERS_HZ;
@@ -1440,6 +1441,28 @@ pub fn analyze_channel(
     thresholds: &QualityThresholds,
     coverage_rule: CoverageRule,
 ) -> Result<ChannelAnalysis, AnalysisError> {
+    let legacy = SplCalibration::from_umik_sens_factor(None, None);
+    analyze_channel_with_calibration(
+        channel,
+        capture,
+        stimulus,
+        thresholds,
+        coverage_rule,
+        &legacy,
+    )
+}
+
+/// [`analyze_channel`] 的显式标定版本：SPL 使用注入的麦克风/接口标定链；
+/// 未标定时 `mic_calibration.calibrated=false`，不得把默认常数当已标定值。
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_channel_with_calibration(
+    channel: u32,
+    capture: &[f64],
+    stimulus: &StimulusSpec,
+    thresholds: &QualityThresholds,
+    coverage_rule: CoverageRule,
+    calibration: &SplCalibration,
+) -> Result<ChannelAnalysis, AnalysisError> {
     let frames = stimulus.validate()?;
     thresholds.validate()?;
     if capture.is_empty() {
@@ -1490,8 +1513,9 @@ pub fn analyze_channel(
 
     // 声压与麦克风余量（声压余量）：采集就是麦克风的数字信号，"数字上没削波"不等于"没超压"。
     // 峰值取整个采集（与报告里的 capture.peak_dbfs 同源），RMS 取分析窗里的"有声部分"。
-    let spl_peak_db = spl_from_dbfs(clip.peak_dbfs, UMIK_SENS_FACTOR_DB);
-    let spl_rms_db = spl_summary(&capture[..window_frames], UMIK_SENS_FACTOR_DB).active_rms_spl_db;
+    let spl_peak_db = calibration.spl_from_dbfs(clip.peak_dbfs);
+    let summary = spl_summary(&capture[..window_frames], UMIK_SENS_FACTOR_DB);
+    let spl_rms_db = calibration.spl_from_dbfs(summary.active_rms_dbfs);
     // 数字满量程余量 = 0 - 峰值 dBFS（负值只可能出现在硬削波里，那时已被 E_ANALYSIS_CLIP 拒掉）。
     let mic_headroom_db = -clip.peak_dbfs;
 
@@ -2210,6 +2234,16 @@ pub fn analyze_project(
     project_dir: &Path,
     request: &AnalysisRequest,
 ) -> Result<AnalysisOutcome, AnalysisError> {
+    let legacy = SplCalibration::from_umik_sens_factor(None, None);
+    analyze_project_with_calibration(project_dir, request, &legacy)
+}
+
+/// [`analyze_project`] 的显式标定版本：分析报告与逐通道 SPL 使用同一注入标定链。
+pub fn analyze_project_with_calibration(
+    project_dir: &Path,
+    request: &AnalysisRequest,
+    calibration: &SplCalibration,
+) -> Result<AnalysisOutcome, AnalysisError> {
     let frames = request.stimulus.validate()?;
     request.thresholds.validate()?;
     let measurement_dir = project_dir.join(PROJECT_MEASUREMENT_DIR);
@@ -2397,12 +2431,13 @@ pub fn analyze_project(
         }
         // 逐采集声明：解析该通道自己的生效声明（逐字段 capture > 请求 > 缺省），并据此分析。
         let resolved = resolve_stimulus(capture, &request.stimulus)?;
-        let mut analysis = analyze_channel(
+        let mut analysis = analyze_channel_with_calibration(
             capture.channel,
             &wav.samples,
             &resolved.spec,
             &request.thresholds,
             resolved.coverage_rule,
+            calibration,
         )?;
         analysis.position_id = capture.position_id.clone();
         analysis.position_label = capture.position_label.clone();
@@ -2515,7 +2550,7 @@ pub fn analyze_project(
     }
 
     let verdict_pass = analysed.iter().all(|analysis| analysis.pass);
-    let report = report_json(
+    let mut report = report_json(
         &analysis_dir,
         &index,
         request,
@@ -2527,6 +2562,18 @@ pub fn analyze_project(
         &irs,
         verdict_pass,
     );
+    report["mic_calibration"] = json!({
+        "calibrated": calibration.calibrated,
+        "offset_db": calibration.offset_db,
+        "source": calibration.source,
+        "mic_sens_factor_db": calibration.mic_sens_factor_db,
+        "mic_sensitivity_dbv_per_pa": calibration.mic_sensitivity_dbv_per_pa,
+        "interface_gain_db": calibration.interface_gain_db,
+        "adc_reference_dbv": calibration.adc_reference_dbv,
+        "mic_cal_sha256": calibration.mic_cal_sha256,
+        "interface_cal_sha256": calibration.interface_cal_sha256,
+        "reasons": calibration.reasons,
+    });
     let report_bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
         AnalysisError::new(
             E_ANALYSIS_IO,

@@ -195,6 +195,10 @@ pub struct MeasureRequest {
     /// Some = daemon 显式把 `--capture-device <dev>` 传给 worker；None = 不传，
     /// 保留 worker 自己的缺省（`KHAEN_UMIK_DEVICE`，再缺省 `hw:0,0`——新装机器上通常是错的）。
     pub capture_device: Option<String>,
+    /// 采集读取宽度（`--capture-channels`；None = worker 缺省 2）。
+    pub capture_channels: Option<u16>,
+    /// 单一输入端物理通道索引（`KHAEN_CAL_CAPTURE_CHANNEL`；None = worker 缺省 ch0）。
+    pub capture_channel: Option<u16>,
     /// 逐通道驱动电平（dBFS；T372b：闭环搜索给出的每通道电平）。
     ///
     /// 空 = 不传 `--channel-level-dbfs`，该通道走 `level_dbfs` / worker 缺省（旧行为逐字不变）。
@@ -1524,6 +1528,12 @@ impl ExternalTool {
         if let Some(device) = &request.capture_device {
             command.arg("--capture-device").arg(device);
         }
+        if let Some(width) = request.capture_channels {
+            command.arg("--capture-channels").arg(width.to_string());
+        }
+        if let Some(channel) = request.capture_channel {
+            command.env("KHAEN_CAL_CAPTURE_CHANNEL", channel.to_string());
+        }
         if let Some(channels) = &request.channels {
             let list = channels
                 .iter()
@@ -2368,6 +2378,8 @@ mod tests {
             // T366：默认请求不传设备（保留 worker 自己的缺省，与旧行为一致）。
             playback_device: None,
             capture_device: None,
+            capture_channels: None,
+            capture_channel: None,
             // T372b：默认请求不带逐通道电平/带限，也不覆盖扫频形状（= T371 的 argv）。
             channel_levels: Vec::new(),
             channel_bands: Vec::new(),
@@ -3257,6 +3269,8 @@ mod tests {
             audible: true,
             playback_device: None,
             capture_device: None,
+            capture_channels: None,
+            capture_channel: None,
             channel_levels: plan.channel_levels.clone(),
             channel_bands: plan.channel_bands.clone(),
             sweep_seconds: Some(plan.seconds),
@@ -3487,6 +3501,8 @@ mod tests {
             audible: true,
             playback_device: None,
             capture_device: None,
+            capture_channels: None,
+            capture_channel: None,
             channel_levels: vec![(0, -40.0), (7, -52.375)],
             channel_bands: vec![(7, 20.0, 200.0)],
             sweep_seconds: Some(1.0),

@@ -123,7 +123,8 @@ impl CalibrationError {
     }
 
     /// 请求字段非法（400）。
-    pub fn invalid_request(field: &str, reason: impl Into<String>) -> Self {
+    pub fn invalid_request(field: impl AsRef<str>, reason: impl Into<String>) -> Self {
+        let field = field.as_ref();
         Self::new(
             StatusCode::BAD_REQUEST,
             code::INVALID_REQUEST,
