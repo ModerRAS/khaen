@@ -1,6 +1,6 @@
 //! 控制通道行为测试：协议核心 + 假块线程/真 SlotEngine + 内存双工/回环/Unix socket。
 //!
-//! 覆盖点（对应 T70f-a 验收）：
+//! 覆盖点：
 //! - 协议错误码：坏 JSON / 未知 op / 字段缺失与类型 / 超长行 / 未接通界面；
 //! - 能力上报：status.wired / not_wired / surfaces / reasons 与快照 age；
 //! - mute 块边界生效与幂等；prepare -> commit 在块边界换图（真 SlotEngine 验证）；
@@ -277,7 +277,7 @@ fn status_reports_snapshot_fields_capabilities_and_age() {
         response["protocol_version"],
         json!(khaen_host::control::PROTOCOL_VERSION)
     );
-    // T403b：控制面能力——运行中的 rt-host 能解码的最高 plan ABI（daemon 用它做 v4 版本门）。
+    // 控制面能力——运行中的 rt-host 能解码的最高 plan ABI（daemon 用它做 v4 版本门）。
     assert_eq!(
         response["plan_abi_max"],
         json!(khaen_core::plan::PLAN_ABI_MAX),
@@ -656,7 +656,7 @@ fn prepare_then_commit_switches_graph_at_block_boundary() {
 
 #[test]
 fn prepare_commit_abi_v4_post_fir_plan_applies_at_block_boundary() {
-    // T403b：控制面/控制核必须接受 ABI v4 plan（post_fir = 每 lane δ@D 延迟占位，D=4）。
+    // 控制面/控制核必须接受 ABI v4 plan（post_fir = 每 lane δ@D 延迟占位，D=4）。
     // prepare 走解码→准入→图编译；commit 在块边界换图；status 报 v4 plan 的 graph_id。
     let mut harness = Harness::new();
     let plan = post_fir_identity_plan(4);
@@ -1702,7 +1702,7 @@ fn control_config_parses_env_values() {
     );
 }
 
-/// T21 / D-037：rt_purity 报的是块线程登记的实测值（这里是夹具登记的值）；
+/// D-037：rt_purity 报的是块线程登记的实测值（这里是夹具登记的值）；
 /// 平台相关的调度/内存锁读数在非 Linux 上必须 supported=false + 原因，不许编数。
 #[test]
 fn rt_purity_reports_audio_thread_facts_and_block_window() {
@@ -1842,7 +1842,7 @@ fn rt_purity_without_probe_slot_is_unsupported() {
 }
 
 // ===========================================================================
-// T392：设备实际播放速率回读（status 的 device_rate / rate_asserted / rate_mismatch）
+// 设备实际播放速率回读（status 的 device_rate / rate_asserted / rate_mismatch）
 // ===========================================================================
 
 /// 现场形态的 `/proc/asound/cards`（N150：MOTU UltraLite-mk5 在 card2）。
@@ -1910,7 +1910,7 @@ fn rate_status(core: &mut ControlCore) -> Value {
     serde_json::from_str(&core.handle_line(r#"{"op":"status"}"#)).expect("status json")
 }
 
-/// T392：读到 48000 Hz == plan 48000 Hz -> device_rate/rate_asserted 断言成功（来源 hw_params）。
+/// 读到 48000 Hz == plan 48000 Hz -> device_rate/rate_asserted 断言成功（来源 hw_params）。
 #[test]
 fn status_asserts_the_device_rate_read_from_proc_asound() {
     let root = rate_fixture(
@@ -1949,7 +1949,7 @@ fn status_asserts_the_device_rate_read_from_proc_asound() {
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
-/// T392：设备被外部改到 192 kHz -> rate_asserted=false + rate_mismatch 点名两个数值 + 一行日志。
+/// 设备被外部改到 192 kHz -> rate_asserted=false + rate_mismatch 点名两个数值 + 一行日志。
 #[test]
 fn status_reports_a_device_rate_mismatch_with_both_numbers() {
     let root = rate_fixture(
@@ -1985,7 +1985,7 @@ fn status_reports_a_device_rate_mismatch_with_both_numbers() {
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
-/// T392：只有 stream0（hw_params 报 closed）时兜底读到速率。
+/// 只有 stream0（hw_params 报 closed）时兜底读到速率。
 #[test]
 fn status_falls_back_to_stream0_when_hw_params_is_closed() {
     let root = rate_fixture(
@@ -2012,7 +2012,7 @@ fn status_falls_back_to_stream0_when_hw_params_is_closed() {
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
-/// T392：读不到（本平台没有 /proc/asound，例如 Windows 开发机）-> null/false + 原因，**不编**。
+/// 读不到（本平台没有 /proc/asound，例如 Windows 开发机）-> null/false + 原因，**不编**。
 #[test]
 fn status_without_a_readback_source_reports_null_and_a_reason() {
     let probe =
@@ -2033,7 +2033,7 @@ fn status_without_a_readback_source_reports_null_and_a_reason() {
     assert!(log.contains("unavailable"), "{log}");
 }
 
-/// T392：设备名不是 `hw:` / 卡在 cards 里但 PCM 节点读不到 -> null + 点名原因（如实失败）。
+/// 设备名不是 `hw:` / 卡在 cards 里但 PCM 节点读不到 -> null + 点名原因（如实失败）。
 #[test]
 fn status_reports_why_the_device_rate_cannot_be_read() {
     let root = rate_fixture("absent", &[("cards", RATE_CARDS)]);
@@ -2066,7 +2066,7 @@ fn status_reports_why_the_device_rate_cannot_be_read() {
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
-/// T392：设备监督器接线时以它的口径为准（探测不被采信，也不去读 /proc）。
+/// 设备监督器接线时以它的口径为准（探测不被采信，也不去读 /proc）。
 #[test]
 fn status_keeps_the_device_supervisor_readback_when_it_is_wired() {
     // fixture 说 48000，但监督器回读 48000 且“连续稳定回读还没凑齐”（asserted=false）：
@@ -2096,7 +2096,7 @@ fn status_keeps_the_device_supervisor_readback_when_it_is_wired() {
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
-/// T392：还没有快照（方案速率未知）时仍如实回读设备速率，但**不许断言**。
+/// 还没有快照（方案速率未知）时仍如实回读设备速率，但**不许断言**。
 #[test]
 fn status_without_a_snapshot_still_reports_the_read_rate_but_never_asserts() {
     let root = rate_fixture(

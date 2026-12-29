@@ -1,4 +1,4 @@
-//! 设备掉线不退出（T42o）：PCM 输出设备的缺失监督与按退避自动重开。
+//! 设备掉线不退出：PCM 输出设备的缺失监督与按退避自动重开。
 //!
 //! 真机背景：MOTU 被拔掉/重新枚举后，ALSA 写返回 `alsa pcm disconnected`，旧实现让
 //! `run_block` 的错误直接冒到块循环并退出 1；设备不在位时启动也直接失败退出。用户要求：
@@ -296,13 +296,13 @@ fn persist_status<P: PcmOutput>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let test_tone = bridge.test_tone().map(|slot| slot.as_ref());
-    // T311/T311b：input_buffers 的标识来自当前生效的输入表（与 input_streams 同序）；
+    // input_buffers 的标识来自当前生效的输入表（与 input_streams 同序）；
     // 数值来自块线程发布的无锁快照单元。**每次取当前单元**：热重配会重建输入总线
     // （Runtime::reconfigure → Aes67InputBus::new），缓存启动时的 Arc 会把状态冻结在重配前。
     let input_ids = input_stream_ids(runtime.config());
     let cells = adaptive_snapshot_cells(runtime);
     let views = input_buffer_views(&cells, &options.input_mode_sources);
-    // T342：到达形态快照（只读累计值；与 input_streams 同序）。
+    // 到达形态快照（只读累计值；与 input_streams 同序）。
     let gaps = runtime.rx_gap_stats();
     let input_buffers = InputBuffersStatus {
         ids: &input_ids,
@@ -369,11 +369,11 @@ fn enqueue_status<P: PcmOutput>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let tone = bridge.test_tone().cloned();
-    // T311/T311b：块线程只做 '取标识 + Arc clone 快照单元'（无锁、不读快照值）；
+    // 块线程只做 '取标识 + Arc clone 快照单元'（无锁、不读快照值）；
     // 快照读取与视图分配都在写盘线程完成，块线程不额外做工作。
     let input_ids = input_stream_ids(runtime.config());
     let cells = adaptive_snapshot_cells(runtime);
-    // T342：到达形态是纯累计值，块线程只做一次拷贝（与 views 同样在写盘线程里渲染）。
+    // 到达形态是纯累计值，块线程只做一次拷贝（与 views 同样在写盘线程里渲染）。
     let gaps = runtime.rx_gap_stats();
     let mode_sources = options.input_mode_sources.clone();
     let job: StatusJob = Box::new(move || {
@@ -404,7 +404,7 @@ fn enqueue_status<P: PcmOutput>(
 /// 数据面主循环（平台无关；`P` 为 PCM 设备类型，真机是 AlsaPcm，测试用脚本化假设备）。
 ///
 /// 无控制通道的入口：等价于 [drive_loop_with_control] + 一个 disabled 的控制桥
-/// （既有 T42o 行为与测试不变；生产只用带控制通道的入口，本函数仅测试用）。
+/// （既有行为与测试不变；生产只用带控制通道的入口，本函数仅测试用）。
 #[cfg(test)]
 pub fn drive_loop<P: PcmOutput + 'static, C: LoopPacer>(
     runtime: &mut Runtime<P>,
@@ -415,7 +415,7 @@ pub fn drive_loop<P: PcmOutput + 'static, C: LoopPacer>(
     drive_loop_with_control(runtime, options, pacer, &mut bridge)
 }
 
-/// 数据面主循环 + 跨进程控制通道（T70f-a）。
+/// 数据面主循环 + 跨进程控制通道。
 ///
 /// 行为（顺序即优先级）：
 /// 1. 每轮块边界前 poll 控制命令（mute/换图）并回执；命令后用一次性 ack 唤醒控制线程；
@@ -538,7 +538,7 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
         if runtime.device_started() {
             let block_started = std::time::Instant::now();
             let pre_ns = block_started.duration_since(iter_start).as_nanos();
-            // 校准播放（T70f-c）优先：音频线程只把预渲染扫频块写到设备，不跑节目图；
+            // 校准播放优先：音频线程只把预渲染扫频块写到设备，不跑节目图；
             // 扫频写完后继续写收尾静音，直到控制面显式 CalPlaybackEnd（引擎侧收完尾巴）。
             let calibration = runtime.calibration_playback_active();
             let result = if calibration {
@@ -1149,7 +1149,7 @@ mod tests {
         );
     }
 
-    /// T21 / D-037：块循环真的把块时长写进 rt_purity 的自检窗口（不是只报告装配好的字段）。
+    /// D-037：块循环真的把块时长写进 rt_purity 的自检窗口（不是只报告装配好的字段）。
     #[test]
     fn drive_loop_records_rt_purity_block_window() {
         let device = format!("rt-host-test-purity-{}", std::process::id());
@@ -1199,7 +1199,7 @@ mod tests {
         assert!(!report["blocking"]["covered_ms"].is_null());
     }
 
-    /// T70f-a：控制通道与 T42o 恢复循环共存——设备 absent 期间命令照常受理，
+    /// 控制通道与 T42o 恢复循环共存——设备 absent 期间命令照常受理，
     /// 图/静音在恢复出块后的第一个块边界生效；status 快照照常发布（设备字段如实 absent）。
     #[test]
     fn drive_loop_with_control_serves_commands_while_device_absent() {
@@ -1276,7 +1276,7 @@ mod tests {
         assert!(!snapshot.status.switch_pending);
     }
 
-    /// T70f-c：校准播放期间块循环走 Runtime::run_calibration_block（不跑节目图），
+    /// 校准播放期间块循环走 Runtime::run_calibration_block（不跑节目图），
     /// 扫频块写完后转收尾静音；结束后回到节目块路径。脚本化假 PCM 逐块校验字节长度
     /// （脏写/长度错会 panic），因此这里同时覆盖 "run_block 在 cal 模式不 panic/不脏写"。
     #[test]
@@ -1366,7 +1366,7 @@ mod tests {
         assert!(snapshot.status.blocks > 375);
     }
 
-    /// T73 / SPEAKER-MAPPING P3.5：test_tone 经控制核心 -> 块边界命令 -> host 校准播放 seam，
+    /// SPEAKER-MAPPING P3.5：test_tone 经控制核心 -> 块边界命令 -> host 校准播放 seam，
     /// 在真实 Runtime 块循环里写满整段（只有目标 DAC），播完由看门狗自动 CalPlaybackEnd，
     /// 数据面回到节目路径（不是靠 stop，也不是留在收尾静音）。
     #[test]
