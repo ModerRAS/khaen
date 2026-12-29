@@ -2439,6 +2439,45 @@ impl AdaptivePreResponseResult {
             resolved_artifact: baseline_artifact,
         })
     }
+
+    /// 显式扫描把每个 profile 的保留基线轮流作为公共参考时的稳健解析结果（按参考 profile 索引升序）。
+    /// 复用同一已算 result 与扰动 plant 集合，不重新求解/不改 FIR；每个参考独立按同一 `policy`/
+    /// `fallback_policy` 判定是否升级 RobustCandidate、保留 nominal 或回退参考基线，绝不跨参考混选
+    /// 候选或伪造全过。仅研究接口；扰动仍是合成压力测试，非实测/生产默认/Dirac。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_robust_candidate_scanning_reference_profiles_with_policy(
+        &self,
+        cfg: &DualRateConfig,
+        xover: &Crossover,
+        policy: CommonReferenceAdmissionPolicy,
+        fallback_policy: RobustFallbackPolicy,
+        perturbed_plants: &[PlantSet],
+        acoustic: &AcousticReferenceCheckOptions,
+    ) -> Result<Vec<AdaptiveRobustCommonReferenceResolution>> {
+        ensure!(
+            !self.profiles.is_empty(),
+            "稳健参考扫描至少需要一个 profile"
+        );
+        ensure!(
+            !perturbed_plants.is_empty(),
+            "稳健参考扫描至少需要一个扰动 plant"
+        );
+        let mut resolutions = Vec::with_capacity(self.profiles.len());
+        for reference_profile_index in 0..self.profiles.len() {
+            resolutions.push(
+                self.resolve_robust_candidate_against_common_reference_with_fallback_policy(
+                    cfg,
+                    xover,
+                    reference_profile_index,
+                    policy,
+                    fallback_policy,
+                    perturbed_plants,
+                    acoustic,
+                )?,
+            );
+        }
+        Ok(resolutions)
+    }
 }
 
 /// 稳健选择的纯决策结果：决定选中扰动最优候选、保留 nominal 选中候选，还是回退参考基线。
@@ -6424,6 +6463,30 @@ mod automatic_pre_response_tests {
         let mut non_finite = within.clone();
         non_finite.positions[0].max_pre_peak_db = f64::NAN;
         assert!(perturbation_risk_energy_positions(&[non_finite], -40.0, -40.0).is_err());
+    }
+
+    #[test]
+    fn plants_with_position_weights_validates_and_sets_explicit_weights() {
+        let mut plants = tiny_perturbation_plant();
+        let second = plants.positions[0].clone();
+        plants.positions.push(second);
+        plants.positions[0].weight = 1.0;
+        plants.positions[1].weight = 0.6;
+        // None 保持已有权重（默认合成 [1,.7,.7,.6,.6] 的机理）；显式全 1 合法（参考位不低）。
+        let unchanged = plants_with_position_weights(&plants, None).unwrap();
+        assert_eq!(unchanged.positions[0].weight, 1.0);
+        assert_eq!(unchanged.positions[1].weight, 0.6);
+        let equal = plants_with_position_weights(&plants, Some(&[1.0, 1.0])).unwrap();
+        assert_eq!(equal.positions[0].weight, 1.0);
+        assert_eq!(equal.positions[1].weight, 1.0);
+        let partial = plants_with_position_weights(&plants, Some(&[1.0, 0.5])).unwrap();
+        assert_eq!(partial.positions[1].weight, 0.5);
+        // 长度不符、负数、NaN、全零、参考位权重小于其他座位均拒绝。
+        assert!(plants_with_position_weights(&plants, Some(&[1.0])).is_err());
+        assert!(plants_with_position_weights(&plants, Some(&[1.0, -0.1])).is_err());
+        assert!(plants_with_position_weights(&plants, Some(&[1.0, f64::NAN])).is_err());
+        assert!(plants_with_position_weights(&plants, Some(&[0.0, 0.0])).is_err());
+        assert!(plants_with_position_weights(&plants, Some(&[0.5, 1.0])).is_err());
     }
 
     #[test]

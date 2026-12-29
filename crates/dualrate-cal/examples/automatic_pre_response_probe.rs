@@ -897,6 +897,53 @@ fn compute_plant_perturbation_robustness(
             "all_perturbed_trials_within_internal_acoustic_limits": robust.all_perturbed_trials_within_internal_acoustic_limits,
             "resolved_artifact_cost_db": robust.resolved_artifact.compromise.weighted_cost_db,
         });
+        let robust_reference_scan_requested = match std::env::var("ADAPTIVE_ROBUST_REFERENCE_SCAN")
+        {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" | "" => false,
+                _ => anyhow::bail!("ADAPTIVE_ROBUST_REFERENCE_SCAN 必须是 0/1/true/false 或留空"),
+            },
+            Err(_) => false,
+        };
+        let robust_reference_scan = if robust_reference_scan_requested {
+            result
+                .resolve_robust_candidate_scanning_reference_profiles_with_policy(
+                    cfg,
+                    xover,
+                    policy,
+                    fallback_policy,
+                    &perturbed_plant_sets,
+                    acoustic,
+                )?
+                .into_iter()
+                .enumerate()
+                .map(|(reference_profile_index, resolution)| {
+                    json!({
+                        "reference_profile_index": reference_profile_index,
+                        "outcome": resolution.outcome,
+                        "selected_profile_index": resolution.selected_profile_index,
+                        "selected_stage": resolution.selected_stage,
+                        "selected_strength_index": resolution.selected_strength_index,
+                        "selected_target_index": resolution.selected_target_index,
+                        "selected_nominal_weighted_cost_db": resolution.selected_nominal_weighted_cost_db,
+                        "resolved_artifact_cost_db": resolution.resolved_artifact.compromise.weighted_cost_db,
+                        "fallback_to_reference_baseline": resolution.fallback_to_reference_baseline,
+                        "nominal_within_internal_acoustic_limits": resolution.nominal_within_internal_acoustic_limits,
+                        "all_perturbed_trials_within_internal_acoustic_limits": resolution.all_perturbed_trials_within_internal_acoustic_limits,
+                        "worst_internal_acoustic_margin_db": resolution.resolved_robustness.worst_internal_acoustic_margin_db,
+                        "within_trial_count": resolution.resolved_robustness.within_trial_count,
+                        "overall_worst_pre_peak_db": resolution.resolved_robustness.overall_worst_pre_peak_db,
+                        "overall_worst_pre_energy_db": resolution.resolved_robustness.overall_worst_pre_energy_db,
+                        "resolved_artifact": &resolution.resolved_artifact,
+                        "resolved_robustness": &resolution.resolved_robustness,
+                        "reference_baseline_robustness": &resolution.reference_baseline_robustness,
+                    })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         return Ok(json!({
             "amplitude_db": amplitude_db,
             "phase_deg": phase_deg,
@@ -909,6 +956,12 @@ fn compute_plant_perturbation_robustness(
             "eligible_candidate_robustness": rows,
             "robust_best_candidate": robust_best_candidate,
             "robust_selection": selection,
+            "robust_reference_scan_requested": robust_reference_scan_requested,
+            "robust_reference_scan": if robust_reference_scan_requested {
+                Value::Array(robust_reference_scan)
+            } else {
+                Value::Null
+            },
         }));
     }
     let mut resolved_audits = Vec::with_capacity(total_trials);
