@@ -79,6 +79,22 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
     Router::new()
         .route("/api/calibration/uploads", post(upload))
         .route("/api/calibration/jobs", get(list_jobs).post(create_job))
+        .route(
+            "/api/calibration/projects/{project_id}/state",
+            get(project_state),
+        )
+        .route(
+            "/api/calibration/projects/{project_id}/operations",
+            get(operation_by_intent),
+        )
+        .route(
+            "/api/calibration/projects/{project_id}/operations/{operation_id}",
+            get(operation_by_id),
+        )
+        .route(
+            "/api/calibration/projects/{project_id}/operations/{operation_id}/reconcile",
+            post(operation_reconcile),
+        )
         .route("/api/calibration/jobs/{job_id}", get(job_detail))
         .route("/api/calibration/jobs/{job_id}/cancel", post(cancel_job))
         .route("/api/calibration/jobs/{job_id}/apply", post(apply_job))
@@ -654,6 +670,7 @@ pub(crate) async fn create_job(
                     "block_size",
                     "channels",
                     "fir",
+                    "total_latency_budget_ms",
                 ],
                 "inputs",
             ) {
@@ -683,6 +700,18 @@ pub(crate) async fn create_job(
 /// 复用 `SolveJobInputs` 的 serde 定义（`deny_unknown_fields`）：嵌套对象（stimulus/group_curves）
 /// 的字段类型也在这里被拒收；顶层未知字段已由调用方的 `reject_unknown_fields` 给出字段级错误。
 fn parse_solve_inputs(object: &Map<String, Value>) -> Result<SolveJobInputs, CalibrationError> {
+    if let Some(value) = object.get("total_latency_budget_ms") {
+        match value {
+            Value::Null => {}
+            Value::Number(number) if number.as_f64().is_some_and(f64::is_finite) => {}
+            _ => {
+                return Err(CalibrationError::invalid_request(
+                    "inputs.total_latency_budget_ms",
+                    "must be a finite number of milliseconds or null",
+                ))
+            }
+        }
+    }
     let inputs: SolveJobInputs =
         serde_json::from_value(Value::Object(object.clone())).map_err(|error| {
             CalibrationError::invalid_request(
@@ -1298,6 +1327,612 @@ fn resolve_uploads(hub: &CalibrationHub, inputs: &JobInputs) -> Result<NewJob, C
 // job 详情 / 取消
 // ---------------------------------------------------------------------------
 
+/// GET /api/calibration/projects/{project_id}/state
+///
+/// 只读聚合：模型版本/落盘摘要、最近 job 事实、持久化的合并应用/回滚操作及当前
+/// 可回滚性。用于刷新、第二客户端与重启后的状态恢复；不触发出声、求解或写入。
+pub(crate) async fn project_state(
+    State(state): State<std::sync::Arc<DaemonState>>,
+    Path(project_id): Path<String>,
+) -> Response {
+    let valid_project = !project_id.is_empty()
+        && project_id.len() <= 64
+        && project_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid_project {
+        return CalibrationError::invalid_request(
+            "project",
+            "project id must be 1-64 ASCII letters, digits, '-' or '_'",
+        )
+        .into_response();
+    }
+    let snapshot = state.model().snapshot();
+    let model_path = state.state_dir().join("model.json");
+    let model_sha256 = std::fs::read(&model_path)
+        .ok()
+        .map(|bytes| khaen_host::sha256_hex(&bytes));
+    let hub = state.calibration();
+    let calibration = hub.status();
+    let page = match hub.service().list_jobs(&JobQuery {
+        limit: 100,
+        offset: 0,
+    }) {
+        Ok(page) => page,
+        Err(error) => return error.into_response(),
+    };
+    // 工程聚合只包含属于 <project_id> 的 job：求解从冻结 summary.project 判定，测量从持久化
+    // inputs_measure.project 判定（缺省 project=default 与测量写盘口径一致）；未知归属不臆测。
+    let service = hub.service();
+    let project_jobs: Vec<&super::service::JobSummary> = page
+        .jobs
+        .iter()
+        .filter(|job| {
+            if job.kind == JOB_KIND_CALIBRATION_SOLVE {
+                service
+                    .solve_summary(&job.job_id)
+                    .map(|summary| summary.project == project_id)
+                    .unwrap_or(false)
+            } else if job.kind.contains("measure") {
+                service
+                    .measure_inputs(&job.job_id)
+                    .map(|inputs| inputs.project.as_deref().unwrap_or("default") == project_id)
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        })
+        .collect();
+    let jobs: Vec<Value> = project_jobs
+        .iter()
+        .map(|job| {
+            json!({
+                "id": job.job_id,
+                "kind": job.kind,
+                "status": job.state.as_str(),
+                "progress": job.progress,
+                "verdict": job.verdict,
+                "created_unix": job.created_unix,
+                "updated_unix": job.updated_unix,
+                "finished_at": job.finished_at,
+                "duration_ms": job.duration_ms,
+                "error": job.error,
+            })
+        })
+        .collect();
+    let latest_measure_job = project_jobs
+        .iter()
+        .find(|job| job.kind.contains("measure"))
+        .map(|job| job.job_id.clone());
+    let operations = super::operations::list(state.state_dir());
+    let latest_operation = operations.first().cloned();
+    let active_job_id = calibration.active_job.clone();
+    let active_task = active_job_id.as_ref().and_then(|active_id| {
+        project_jobs
+            .iter()
+            .find(|job| &job.job_id == active_id)
+            .map(|job| {
+                json!({
+                    "job_id": job.job_id,
+                    "kind": job.kind,
+                    "status": job.state.as_str(),
+                        "progress": job.progress,
+                    "created_unix": job.created_unix,
+                    "updated_unix": job.updated_unix,
+                    "project": project_id,
+                })
+            })
+    });
+    // 世代是可重读的磁盘/任务事实摘要，不是猜测的客户端计时器。
+    let latest_job_updated_unix = project_jobs.iter().filter_map(|job| job.updated_unix).max();
+    let job_generation = json!({
+        "project_jobs": project_jobs.len(),
+        "latest_measure_job_id": latest_measure_job,
+        "latest_job_updated_unix": latest_job_updated_unix,
+        "active_job_id": active_job_id,
+    });
+    let rollback = match &latest_operation {
+        Some(op) if op["kind"] == json!("apply") => {
+            let job_id = op["job_id"].as_str().unwrap_or_default();
+            match super::merged_rollback::load(&state, job_id) {
+                super::merged_rollback::MergedRollbackLookup::Ready(loaded) => json!({
+                    "can_rollback": active_job_id.is_none(),
+                    "job_id": job_id,
+                    "restore_version": loaded.record.model_before_version,
+                    "reason": if active_job_id.is_none() { Value::Null } else { json!("another calibration job is active; wait for its terminal state") },
+                }),
+                super::merged_rollback::MergedRollbackLookup::Stale(reason) => json!({
+                    "can_rollback": false, "job_id": job_id, "restore_version": Value::Null,
+                    "reason": reason,
+                }),
+                super::merged_rollback::MergedRollbackLookup::Missing => json!({
+                    "can_rollback": false, "job_id": job_id, "restore_version": Value::Null,
+                    "reason": "the merged rollback snapshot is missing or was already consumed; apply a new solution before rolling back",
+                }),
+            }
+        }
+        Some(op) if op["kind"] == json!("rollback") => json!({
+            "can_rollback": false,
+            "job_id": op["job_id"],
+            "restore_version": Value::Null,
+            "reason": "the latest operation is already a successful rollback; there is no later applied calibration to roll back",
+        }),
+        _ => json!({
+            "can_rollback": false,
+            "job_id": Value::Null,
+            "restore_version": Value::Null,
+            "reason": "no merged calibration apply has been recorded yet",
+        }),
+    };
+    let operation_views: Vec<Value> =
+        super::operations::list_project(state.state_dir(), &project_id)
+            .iter()
+            .map(|operation| calibration_operation_view(&state, &project_id, operation))
+            .collect();
+    let latest_operation_view = operation_views.first().cloned();
+    let latest_solve_job = project_jobs
+        .iter()
+        .find(|job| job.kind == JOB_KIND_CALIBRATION_SOLVE)
+        .map(|job| job.job_id.clone());
+    let latest_solve = latest_solve_job.as_ref().and_then(|job_id| {
+        let summary = hub.service().solve_summary(job_id)?;
+        (summary.project == project_id).then(|| {
+            json!({
+                "job_id": job_id,
+                "project": summary.project,
+                "solution_sha256": summary.solution_sha256,
+                "plan_sha256": summary.plan_sha256,
+                "plan_graph_id": summary.plan_graph_id,
+                "manifest_sha256": summary.manifest_sha256,
+                "channels": summary.channels,
+                "admission_accepted": summary.admission_accepted,
+                "verdict": summary.verdict,
+                "fit_warnings": summary.fit_warnings,
+                "predicted_only": true,
+                "remeasured_after_apply": false,
+            })
+        })
+    });
+    let measurement_path = state
+        .state_dir()
+        .join("projects")
+        .join(&project_id)
+        .join("measurement")
+        .join("measurement.json");
+    // 最近一次成功测量作业是“可能等待用户移麦确认”的候选。守护进程不持久物理移麦确认，
+    // 该事实必须保持 null 并由客户端在用户明确确认后才允许排队下一点；绝不伪造确认成功。
+    let mut awaiting_confirmation = project_jobs
+        .iter()
+        .find(|job| job.kind.contains("measure") && job.state == JobState::Succeeded)
+        .map(|job| {
+            let inputs = service.measure_inputs(&job.job_id);
+            json!({
+                "job_id": job.job_id,
+                "project": project_id,
+                "status": job.state.as_str(),
+                "position_id": inputs.as_ref().and_then(|value| value.position_id.clone()),
+                "position_label": inputs.as_ref().and_then(|value| value.position_label.clone()),
+                "position_role": inputs.as_ref().and_then(|value| value.position_role.clone()),
+                "channels": inputs.as_ref().and_then(|value| value.channels.clone()),
+                "capture_persisted": Value::Null,
+                "physical_move_confirmed": Value::Null,
+                "physical_move_confirmed_source": Value::Null,
+                "requires_client_confirmation": true,
+                "reason": "the daemon persists measurement captures but no physical microphone-move acknowledgement; the client must not queue the next position until the user confirms",
+            })
+        })
+        .unwrap_or(Value::Null);
+    let measurements = match std::fs::read(&measurement_path) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|raw| {
+                super::analysis::parse_measurement_index(&raw).map_err(|error| error.to_string())
+            }) {
+            Ok(index) => {
+                if awaiting_confirmation.is_object() {
+                    let wanted = awaiting_confirmation["position_id"]
+                        .as_str()
+                        .map(str::to_string);
+                    let recorded_for_position = index
+                        .captures
+                        .iter()
+                        .filter(|capture| match &wanted {
+                            Some(position) => {
+                                capture.position_id.as_deref() == Some(position.as_str())
+                            }
+                            None => true,
+                        })
+                        .count();
+                    awaiting_confirmation["capture_persisted"] = json!(recorded_for_position > 0);
+                    awaiting_confirmation["recorded_captures_for_position"] =
+                        json!(recorded_for_position);
+                }
+                json!({
+                    "state": "persisted",
+                    "capture_count": index.captures.len(),
+                    "captures": index.captures.iter().map(|capture| json!({
+                        "channel": capture.channel,
+                        "position_id": capture.position_id,
+                        "position_label": capture.position_label,
+                        "position_role": capture.position_role,
+                        "sha256": capture.sha256,
+                        "bytes": capture.bytes,
+                        "artifact": capture.artifact,
+                        "confirmation": "recorded_capture",
+                    })).collect::<Vec<_>>(),
+                    "pending_confirmation": if awaiting_confirmation.is_object() { vec![awaiting_confirmation.clone()] } else { Vec::new() },
+                    "awaiting_confirmation": awaiting_confirmation.clone(),
+                    "note": "a persisted capture is recorded input, not acoustic re-verification or proof that a measurement position was physically moved; physical_move_confirmed remains null on the daemon",
+                })
+            }
+            Err(reason) => json!({
+                "state": "invalid",
+                "capture_count": null,
+                "captures": [],
+                "reason": reason,
+            }),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({
+            "state": "none",
+            "capture_count": 0,
+            "captures": [],
+            "pending_confirmation": [],
+        }),
+        Err(error) => json!({
+            "state": "unreadable",
+            "capture_count": null,
+            "captures": [],
+            "reason": error.to_string(),
+        }),
+    };
+    Json(json!({
+        "schema": "khaen-calibration-project-state/v1",
+        "project": project_id,
+        "active_job_id": active_job_id,
+        "measurement_backend_wired": calibration.wired,
+        "jobs": jobs,
+        "latest_measure_job_id": latest_measure_job,
+        "latest_solve_job_id": latest_solve_job,
+        "model": {
+            "version": snapshot.model.version,
+            "sha256": model_sha256,
+            "path": model_path.file_name().and_then(|name| name.to_str()),
+            "reason": if snapshot.error.is_some() { json!("model snapshot reported an error; version comes from the daemon snapshot") } else { Value::Null },
+        },
+        "latest_operation": latest_operation,
+        "operations": operations,
+        "latest_operation_v2": latest_operation_view,
+        "operation_views": operation_views,
+        "runtime": project_runtime_facts(&state),
+        "active_task": active_task,
+        "job_generation": job_generation,
+        "latest_solve": latest_solve,
+        "measurements": measurements,
+        "awaiting_confirmation": awaiting_confirmation,
+        "rollback": rollback,
+    }))
+    .into_response()
+}
+
+fn valid_project_id(project_id: &str) -> bool {
+    !project_id.is_empty()
+        && project_id.len() <= 64
+        && project_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn project_runtime_facts(state: &DaemonState) -> Value {
+    let runtime = super::model_artifact::runtime_control_identity(state);
+    let graph_id = runtime.as_ref().and_then(|value| value.0.clone());
+    let version = runtime.as_ref().and_then(|value| value.1);
+    json!({
+        "graph_id": graph_id,
+        "version": version,
+        "source": match state.host_link().target() {
+            Target::Process => "process control status",
+            Target::RtHost => "rt-host link snapshot",
+        },
+        "model_version": state.model().snapshot().model.version,
+    })
+}
+
+/// 只读操作对账视图：持久化阶段 + 当前真实运行图 + 可回滚性。
+/// 查询本身绝不改变阶段；observed_matches 只给事实，不能把 applied_unverified 冒充 succeeded。
+pub(crate) fn calibration_operation_view(
+    state: &DaemonState,
+    project: &str,
+    op: &super::operations::Operation,
+) -> Value {
+    let snapshot = state.model().snapshot();
+    let runtime = super::model_artifact::runtime_control_identity(state);
+    let actual_graph = runtime.as_ref().and_then(|value| value.0.clone());
+    let actual_version = runtime.as_ref().and_then(|value| value.1);
+    let observed_available = actual_graph.is_some() && actual_version.is_some();
+    let graph_matches = op.graph_id.is_some() && op.graph_id == actual_graph;
+    // actual_version 是控制面运行图版本；updated_at/模型 config_version 不参与该比较。
+    let version_matches = op.runtime_version.is_some() && op.runtime_version == actual_version;
+    let observed_matches = observed_available && graph_matches && version_matches;
+    let verified = op.status == "succeeded";
+    let (verified_effective, reconcile_reason) = if verified {
+        (true, Value::Null)
+    } else if observed_matches
+        && matches!(
+            op.status.as_str(),
+            "applied_unverified" | "failed_verify" | "needs_reconcile"
+        )
+    {
+        (false, json!("runtime now matches the committed graph and version, but this read-only query does not advance the operation status; an explicit reconciliation is required"))
+    } else if !observed_available {
+        (false, json!("runtime graph/version is unavailable; do not assume the applied calibration is active"))
+    } else if matches!(
+        op.status.as_str(),
+        "failed" | "prepared" | "committing" | "rolled_back"
+    ) {
+        (
+            false,
+            json!(format!(
+                "operation is {}; it is not a verified applied calibration",
+                op.status
+            )),
+        )
+    } else {
+        (
+            false,
+            json!("runtime graph/version does not match this operation's committed target"),
+        )
+    };
+    let active_job = state.calibration().status().active_job;
+    let latest_v2 = super::operations::list_project(state.state_dir(), project);
+    let newer_success = latest_v2.iter().any(|other| {
+        other.operation_id != op.operation_id
+            && other.kind == "apply"
+            && other.status == "succeeded"
+            && other.new_model_version.unwrap_or(0) > op.new_model_version.unwrap_or(0)
+    });
+    let (mut can_rollback, rollback_job_id, mut rollback_reason, restore_version) =
+        if op.kind != "apply" {
+            (
+                false,
+                Value::Null,
+                json!("this operation is not a merged calibration apply"),
+                Value::Null,
+            )
+        } else if op.status != "succeeded" || !verified_effective {
+            (
+                false,
+                json!(op.job_id),
+                json!("only a succeeded apply with verified runtime readback can be rolled back"),
+                Value::Null,
+            )
+        } else if newer_success || snapshot.model.version != op.new_model_version.unwrap_or(0) {
+            (
+                false,
+                json!(op.job_id),
+                json!("a newer model/apply is current; blind rollback is refused"),
+                Value::Null,
+            )
+        } else {
+            match super::merged_rollback::load(state, &op.job_id) {
+                super::merged_rollback::MergedRollbackLookup::Ready(loaded) => (
+                    true,
+                    json!(op.job_id),
+                    Value::Null,
+                    json!(loaded.record.model_before_version),
+                ),
+                super::merged_rollback::MergedRollbackLookup::Stale(reason) => {
+                    (false, json!(op.job_id), json!(reason), Value::Null)
+                }
+                super::merged_rollback::MergedRollbackLookup::Missing => (
+                    false,
+                    json!(op.job_id),
+                    json!("rollback snapshot is missing or already consumed"),
+                    Value::Null,
+                ),
+            }
+        };
+    if active_job.is_some() {
+        can_rollback = false;
+        rollback_reason = json!("another calibration job is active; wait for its terminal state");
+    }
+    json!({
+        "schema": "khaen-calibration-operation-view/v1",
+        "project": project,
+        "operation": op,
+        "runtime": project_runtime_facts(state),
+        "reconcile": {
+            "verified": verified_effective,
+            "persisted_status": op.status,
+            "observed_matches": observed_matches,
+            "graph_matches": observed_available && graph_matches,
+            "version_matches": observed_available && version_matches,
+            "reason": reconcile_reason,
+        },
+        "can_rollback": can_rollback,
+        "rollback_job_id": rollback_job_id,
+        "rollback_reason": rollback_reason,
+        "rollback_restore_version": restore_version,
+    })
+}
+
+/// GET /api/calibration/projects/{project_id}/operations/{operation_id}
+pub(crate) async fn operation_by_id(
+    State(state): State<std::sync::Arc<DaemonState>>,
+    Path((project_id, operation_id)): Path<(String, String)>,
+) -> Response {
+    if !valid_project_id(&project_id) {
+        return CalibrationError::invalid_request(
+            "project",
+            "project id must be 1-64 ASCII letters, digits, '-' or '_'",
+        )
+        .into_response();
+    }
+    let valid_operation = !operation_id.is_empty()
+        && operation_id.len() <= 128
+        && operation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == ':');
+    if !valid_operation {
+        return CalibrationError::invalid_request(
+            "operation_id",
+            "operation id must be 1-128 ASCII letters, digits, '-', '_', ':' or '.'",
+        )
+        .into_response();
+    }
+    match super::operations::list_project(state.state_dir(), &project_id)
+        .into_iter()
+        .find(|op| op.operation_id == operation_id)
+    {
+        Some(op) => Json(calibration_operation_view(&state, &project_id, &op)).into_response(),
+        None => CalibrationError::new(
+            StatusCode::NOT_FOUND,
+            "operation_not_found",
+            "no persisted calibration operation with this id in this project",
+        )
+        .into_response(),
+    }
+}
+
+/// GET /api/calibration/projects/{project_id}/operations?intent_id=...
+pub(crate) async fn operation_by_intent(
+    State(state): State<std::sync::Arc<DaemonState>>,
+    Path(project_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !valid_project_id(&project_id) {
+        return CalibrationError::invalid_request(
+            "project",
+            "project id must be 1-64 ASCII letters, digits, '-' or '_'",
+        )
+        .into_response();
+    }
+    let Some(intent_id) = query
+        .get("intent_id")
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+    else {
+        return CalibrationError::invalid_request(
+            "intent_id",
+            "intent_id query parameter is required and must be 1-128 characters",
+        )
+        .into_response();
+    };
+    match super::operations::find_intent(state.state_dir(), &project_id, intent_id) {
+        Some(op) => Json(calibration_operation_view(&state, &project_id, &op)).into_response(),
+        None => CalibrationError::new(
+            StatusCode::NOT_FOUND,
+            "operation_not_found",
+            "no persisted calibration operation for this intent in this project",
+        )
+        .into_response(),
+    }
+}
+
+/// POST /api/calibration/projects/{project_id}/operations/{operation_id}/reconcile
+///
+/// 显式对账是唯一会把未确认操作推进为 succeeded 的入口：必须重新读到实际运行图/版本同时等于
+/// 已提交目标；读不到或不一致不改阶段、不报成功。不重写模型、不触发引擎/测量。
+pub(crate) async fn operation_reconcile(
+    State(state): State<std::sync::Arc<DaemonState>>,
+    Path((project_id, operation_id)): Path<(String, String)>,
+) -> Response {
+    if !valid_project_id(&project_id) {
+        return CalibrationError::invalid_request(
+            "project",
+            "project id must be 1-64 ASCII letters, digits, '-' or '_'",
+        )
+        .into_response();
+    }
+    let valid_operation = !operation_id.is_empty()
+        && operation_id.len() <= 128
+        && operation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == ':');
+    if !valid_operation {
+        return CalibrationError::invalid_request(
+            "operation_id",
+            "operation id must be 1-128 ASCII letters, digits, '-', '_', ':' or '.'",
+        )
+        .into_response();
+    }
+    let _flow = super::merged_rollback::lock_flow().await;
+    let Some(mut operation) = super::operations::list_project(state.state_dir(), &project_id)
+        .into_iter()
+        .find(|operation| operation.operation_id == operation_id)
+    else {
+        return CalibrationError::new(
+            StatusCode::NOT_FOUND,
+            "operation_not_found",
+            "no persisted calibration operation with this id in this project",
+        )
+        .into_response();
+    };
+    if operation.status == "succeeded" {
+        return Json(calibration_operation_view(&state, &project_id, &operation)).into_response();
+    }
+    if !matches!(
+        operation.status.as_str(),
+        "applied_unverified" | "failed_verify" | "needs_reconcile"
+    ) {
+        return CalibrationError::new(
+            StatusCode::CONFLICT,
+            "operation_not_reconcilable",
+            format!(
+                "operation {} is {}; only a committed but unverified apply can be reconciled",
+                operation.operation_id, operation.status
+            ),
+        )
+        .with_detail("operation_id", json!(operation.operation_id))
+        .with_detail("status", json!(operation.status))
+        .into_response();
+    }
+    let (Some(expected_runtime_version), Some(expected_graph)) =
+        (operation.runtime_version, operation.graph_id.clone())
+    else {
+        return CalibrationError::new(
+            StatusCode::CONFLICT,
+            "operation_still_unverified",
+            "the operation has no committed runtime graph version and graph target to verify; it must not be reported as applied",
+        )
+        .with_detail("operation_id", json!(operation.operation_id))
+        .with_detail("status", json!(operation.status))
+        .into_response();
+    };
+    let readback = super::model_artifact::runtime_control_identity(&state);
+    let actual_graph = readback.as_ref().and_then(|value| value.0.clone());
+    let actual_version = readback.as_ref().and_then(|value| value.1);
+    if actual_graph.as_deref() != Some(expected_graph.as_str())
+        || actual_version != Some(expected_runtime_version)
+    {
+        return CalibrationError::new(
+            StatusCode::CONFLICT,
+            "operation_still_unverified",
+            format!("runtime readback still does not confirm graph {expected_graph} / runtime version {expected_runtime_version}; operation remains {}", operation.status),
+        )
+        .with_detail("operation_id", json!(operation.operation_id))
+        .with_detail("status", json!(operation.status))
+        .with_detail("expected_graph_id", json!(expected_graph))
+        .with_detail("actual_graph_id", json!(actual_graph))
+        .with_detail("expected_version", json!(expected_runtime_version))
+        .with_detail("actual_version", json!(actual_version))
+        .into_response();
+    }
+    let mut receipt = operation
+        .original_response
+        .clone()
+        .unwrap_or_else(|| json!({}));
+    if let Some(object) = receipt.as_object_mut() {
+        object.insert("operation_id".to_string(), json!(operation.operation_id));
+        object.insert("operation_status".to_string(), json!("succeeded"));
+        object.insert("reconciled_after_readback".to_string(), json!(true));
+    }
+    if let Err(error) =
+        super::operations::record_success(state.state_dir(), &mut operation, receipt)
+    {
+        return CalibrationError::internal(format!("runtime confirmed the operation, but its succeeded status could not be persisted: {error}")).into_response();
+    }
+    Json(calibration_operation_view(&state, &project_id, &operation)).into_response()
+}
+
 /// GET /api/calibration/jobs/{id}
 pub(crate) async fn job_detail(
     State(state): State<std::sync::Arc<DaemonState>>,
@@ -1359,6 +1994,69 @@ pub(crate) async fn job_detail(
                         "applied": record.apply.state == ApplyState::Applied,
                         "note": "the verdict is PREDICTED_ONLY (fit residual + admission budget): no remeasure/holdout was run, so this is not a measured PASS; the job itself never applies the plan (applying is a separate explicit two-phase control-plane operation on projects/<project>/plan/plan.bin, with solution.json / manifest.sha256 / job-report reconciliation first)",
                     });
+                    // M1-13：派生自真实冻结请求/求解配置/产物，显示请求值、有效限额及其来源；
+                    // 不把缺省硬上限说成用户预算，也不把实际消耗冒充限额。
+                    let requested_ms = hub
+                        .service()
+                        .solve_inputs(&record.job_id)
+                        .and_then(|inputs| inputs.total_latency_budget_ms);
+                    let solution_path = state
+                        .state_dir()
+                        .join("projects")
+                        .join(&summary.project)
+                        .join("solves")
+                        .join(&record.job_id)
+                        .join("solution")
+                        .join("solution.json");
+                    let solution = std::fs::read(&solution_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                    let sample_rate_hz = solution
+                        .as_ref()
+                        .and_then(|value| value.pointer("/plan/sample_rate_hz"))
+                        .and_then(Value::as_u64)
+                        .filter(|rate| *rate > 0);
+                    let hard_limit_samples =
+                        khaen_host::AdmissionLimits::default().max_latency_samples;
+                    let requested_samples = solution.as_ref().map(|_| {
+                        requested_ms.map(|ms| {
+                            (ms * sample_rate_hz.unwrap_or(0) as f64 / 1000.0).floor() as u64
+                        })
+                    });
+                    let effective_samples = if requested_ms.is_some() {
+                        requested_samples.flatten()
+                    } else {
+                        Some(hard_limit_samples)
+                    };
+                    let effective_ms = if let Some(ms) = requested_ms {
+                        Some(ms)
+                    } else {
+                        sample_rate_hz.map(|rate| hard_limit_samples as f64 * 1000.0 / rate as f64)
+                    };
+                    let measured_latency_samples = solution
+                        .as_ref()
+                        .and_then(|value| value.pointer("/admission/budget/latency_samples"))
+                        .and_then(Value::as_u64);
+                    body["solve"]["budget_echo"] = json!({
+                        "requested_ms": requested_ms,
+                        "requested_present": requested_ms.is_some(),
+                        "effective_limit_ms": effective_ms,
+                        "effective_limit_samples": effective_samples,
+                        "source": if requested_ms.is_some() { "solve_request.total_latency_budget_ms" } else { "host_admission_hard_limit" },
+                        "host_hard_limit_samples": hard_limit_samples,
+                        "sample_rate_hz": sample_rate_hz,
+                        "plan_latency_samples": measured_latency_samples,
+                        "plan_latency_ms": measured_latency_samples.zip(sample_rate_hz).map(|(samples, rate)| samples as f64 * 1000.0 / rate as f64),
+                        "basis": "solve job admission: requested explicit budget tightens the host hard limit; omitted means host hard limit. Final merged apply may additionally be constrained by the current model budget; inspect its receipt final_graph.budget_ms/budget_source for that separate operation.",
+                    });
+                    // M2-03：同一对象已落盘于本 job 不可变 solution.json；只读透传，不从当前工程/新解猜测。
+                    if let Some(preview) = solution
+                        .as_ref()
+                        .and_then(|value| value.pointer("/solve/group_mapping_preview"))
+                        .cloned()
+                    {
+                        body["solve"]["group_mapping_preview"] = preview;
+                    }
                 }
             }
             // T97/D-038 加法：measure-only job 的工程与会话输入（不读上传、不碰 rt-host）。
@@ -1492,6 +2190,7 @@ fn solve_inputs_json(inputs: &SolveJobInputs) -> Value {
         "block_size": inputs.block_size,
         "channels": inputs.channels,
         "fir": inputs.fir,
+        "total_latency_budget_ms": inputs.total_latency_budget_ms,
     })
 }
 
@@ -2062,11 +2761,160 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
 /// 顺序：先按合并前的控制面版本 prepare（拿不到 token 时不改磁盘）→ 恢复旧产物/旧 model →
 /// commit 引擎；commit 失败则把 model/产物恢复成合并后的快照。成功后 job 以 rolled_back 记账，
 /// 并删除快照；响应形状与 raw rollback 的 legacy 流程一致。
+/// 合并应用之前没有控制面版本（离线/一次性栈）：恢复旧 model 与旧产物，重新编译并下发旧模型，
+/// 再核对实际运行图；最后把磁盘 model.json 恢复成逐字节旧版本。失败不留下半回滚。
+async fn rollback_merged_without_prior_control_version(
+    state: &std::sync::Arc<DaemonState>,
+    job_id: &str,
+    loaded: super::merged_rollback::LoadedMergedRollback,
+) -> Response {
+    let current = match super::merged_rollback::capture_state(state) {
+        Ok(current) => current,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = super::merged_rollback::restore_state(
+        state,
+        &loaded.previous_model_bytes,
+        loaded.previous_artifact.as_deref(),
+    ) {
+        return error.into_response();
+    }
+    let restored_model: crate::model::Model =
+        match serde_json::from_slice(&loaded.previous_model_bytes) {
+            Ok(model) => model,
+            Err(error) => {
+                let _ = super::merged_rollback::restore_state(
+                    state,
+                    &current.model_bytes,
+                    current.artifact.as_deref(),
+                );
+                return CalibrationError::internal(format!(
+                    "cannot parse rollback model backup: {error}"
+                ))
+                .into_response();
+            }
+        };
+    let applied = match crate::model::apply_model(state, restored_model) {
+        Ok(applied) => applied,
+        Err(error) => {
+            let _ = super::merged_rollback::restore_state(
+                state,
+                &current.model_bytes,
+                current.artifact.as_deref(),
+            );
+            return error.into_response();
+        }
+    };
+    if let Err(error) = super::merged_rollback::restore_state(
+        state,
+        &loaded.previous_model_bytes,
+        loaded.previous_artifact.as_deref(),
+    ) {
+        let _ = super::merged_rollback::restore_state(
+            state,
+            &current.model_bytes,
+            current.artifact.as_deref(),
+        );
+        return error.into_response();
+    }
+    let mut readback = control_status(state).await;
+    if readback.get("graph_id").and_then(Value::as_str).is_none()
+        && state.host_link().target() == Target::Process
+    {
+        // 进程内测试引擎没有音频驱动线程：真实处理一块，使已 commit 的方案在块边界生效后再读回。
+        let mut control = state.control();
+        let format = control
+            .status_json()
+            .get("format")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let frames = format
+            .get("block_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let channels = format
+            .get("input_channels")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        if frames > 0 && channels > 0 {
+            let input = vec![0.0f32; frames * channels];
+            if control.engine_mut().run_block(&input).is_ok() {
+                readback = control.status_json();
+            }
+        }
+    }
+    let actual_graph = readback.get("graph_id").and_then(Value::as_str);
+    if actual_graph != Some(applied.graph_id.as_str()) {
+        let _ = super::merged_rollback::restore_state(
+            state,
+            &current.model_bytes,
+            current.artifact.as_deref(),
+        );
+        return CalibrationError::internal(format!(
+            "restored plan graph {} was not confirmed by the engine (actual {:?}, status={}); original state restored",
+            applied.graph_id, actual_graph, readback
+        )).into_response();
+    }
+    let rolled_back_at = now_rfc3339();
+    let mut reasons = std::collections::BTreeMap::new();
+    let applied_record = AppliedVersion {
+        version: applied.model.version,
+        graph_id: applied.graph_id.clone(),
+        previous_version: Some(loaded.record.model_before_version),
+    };
+    let job_value = match state
+        .calibration()
+        .service()
+        .rollback_committed(job_id, &applied_record)
+    {
+        Ok(record) => json!({"schema": JOB_SCHEMA, "job": job_json(&record)}),
+        Err(error) => {
+            reasons.insert(
+                "job".to_string(),
+                format!(
+                    "the restored model is running, but rollback bookkeeping failed: {}",
+                    error.message()
+                ),
+            );
+            Value::Null
+        }
+    };
+    let response = json!({
+        "rolled_back": true,
+        "job_id": job_id,
+        "restored_version": loaded.record.model_before_version,
+        "applied_version": applied.model.version,
+        "graph_id": applied.graph_id,
+        "sha256": Value::Null,
+        "readback": readback,
+        "rolled_back_at": rolled_back_at,
+        "job": job_value,
+        "reasons": reasons,
+    });
+    if let Err(error) = super::operations::record(state.state_dir(), "rollback", job_id, &response)
+    {
+        return CalibrationError::internal(format!(
+            "rollback succeeded but its receipt could not be persisted: {error}"
+        ))
+        .into_response();
+    }
+    if let Err(error) = super::operations::mark_rolled_back(state.state_dir(), job_id) {
+        return CalibrationError::internal(format!(
+            "rollback succeeded but its v2 operation state could not be persisted: {error}"
+        ))
+        .into_response();
+    }
+    ok_json(response)
+}
+
 async fn rollback_merged_flow(
     state: &std::sync::Arc<DaemonState>,
     job_id: &str,
     loaded: super::merged_rollback::LoadedMergedRollback,
 ) -> Response {
+    if loaded.record.previous_control_version == 0 {
+        return rollback_merged_without_prior_control_version(state, job_id, loaded).await;
+    }
     let current = match super::merged_rollback::capture_state(state) {
         Ok(current) => current,
         Err(error) => return error.into_response(),
@@ -2162,7 +3010,7 @@ async fn rollback_merged_flow(
             Value::Null
         }
     };
-    ok_json(json!({
+    let response = json!({
         "rolled_back": true,
         "job_id": job_id,
         "restored_version": loaded.record.previous_control_version,
@@ -2173,7 +3021,21 @@ async fn rollback_merged_flow(
         "rolled_back_at": rolled_back_at,
         "job": job_value,
         "reasons": reasons.into_iter().map(|(key, value)| (key, Value::String(value))).collect::<Map<String, Value>>(),
-    }))
+    });
+    if let Err(error) = super::operations::record(state.state_dir(), "rollback", job_id, &response)
+    {
+        return CalibrationError::internal(format!(
+            "rollback succeeded but its durable operation receipt could not be written: {error}"
+        ))
+        .into_response();
+    }
+    if let Err(error) = super::operations::mark_rolled_back(state.state_dir(), job_id) {
+        return CalibrationError::internal(format!(
+            "rollback succeeded but its v2 operation state could not be persisted: {error}"
+        ))
+        .into_response();
+    }
+    ok_json(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -2339,6 +3201,17 @@ async fn control_rollback(
 /// 当前控制面 status 快照（拿不到返回 null，由调用方如实处理）。
 async fn control_status(state: &std::sync::Arc<DaemonState>) -> Value {
     if state.host_link().target() == Target::Process {
+        // 与 runtime_control_identity 同一隔离替身规则：仅 debug + 显式验收开关时驱动一个零块，
+        // 让 rollback commit 的待生效图真实跨过块边界；生产/一般开发读状态绝不驱动引擎。
+        #[cfg(debug_assertions)]
+        {
+            let mut control = state.control();
+            if std::env::var_os("KHAEN_CALIBRATION_E2E_PUMP_GRAPH").is_some() {
+                let _ = control.run_one_block_for_isolated_calibration_test();
+            }
+            return control.status_json();
+        }
+        #[cfg(not(debug_assertions))]
         return state.control().status_json();
     }
     let worker = std::sync::Arc::clone(state);

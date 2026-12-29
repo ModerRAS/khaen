@@ -125,9 +125,11 @@ fn realistic_2048_tap_fir_is_admitted_and_executable() {
     assert_eq!(admission.budget.convolution_taps, 4100);
     assert_eq!(admission.budget.coefficients, 4100);
 
-    // 准入预算里的延迟含 crossover（(2048-1)/2 = 1023）；图执行器的
+    // 准入预算里的延迟含 crossover（(2048-1)/2 = 1023），并按整图实际单位脉冲
+    // 峰值取较大者：非零抽头在 1024 号位置，实测电峰 1024 覆盖估算的 1023
+    // （host 准入 gate admission on measured electrical peak）。图执行器的
     // estimated_latency_samples() 只估算 matrix 段，恒等矩阵下为 0，不要混用。
-    assert_eq!(admission.budget.latency_samples, 1023);
+    assert_eq!(admission.budget.latency_samples, 1024);
     let mut graph = PlanGraph::compile(
         compiled.plan(),
         &host_config(2),

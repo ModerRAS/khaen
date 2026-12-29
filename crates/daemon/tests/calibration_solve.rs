@@ -1062,8 +1062,9 @@ async fn solve_job_runs_the_pipeline_and_exposes_solution_and_plan() {
 
     // ---- 工程目录：solution + plan（唯一副本）----
     let project_dir = state.path().join("projects").join("demo");
-    let solution_bytes = fs::read(project_dir.join("solution/solution.json")).expect("solution");
-    let plan_bytes = fs::read(project_dir.join("plan/plan.bin")).expect("plan");
+    let bundle_dir = project_dir.join("solves").join(&job_id);
+    let solution_bytes = fs::read(bundle_dir.join("solution/solution.json")).expect("solution");
+    let plan_bytes = fs::read(bundle_dir.join("plan/plan.bin")).expect("plan");
     let solution: Value = serde_json::from_slice(&solution_bytes).expect("solution json");
     assert_eq!(solution["schema"], json!("khaen-calibration-solution/v1"));
     assert_eq!(solution["project"], json!("demo"));
@@ -1080,8 +1081,8 @@ async fn solve_job_runs_the_pipeline_and_exposes_solution_and_plan() {
     assert_eq!(solution["plan"]["graph_id"], json!(plan.graph_id_hex()));
 
     // ---- 工程 manifest：solution/plan 行与磁盘逐字节相符 ----
-    let manifest = fs::read_to_string(project_dir.join("manifest.sha256")).expect("manifest");
-    let entries = verify_manifest(&project_dir);
+    let manifest = fs::read_to_string(bundle_dir.join("manifest.sha256")).expect("manifest");
+    let entries = verify_manifest(&bundle_dir);
     assert!(manifest.contains("plan/plan.bin"), "{manifest}");
     let find = |relative: &str| {
         entries
@@ -1094,10 +1095,10 @@ async fn solve_job_runs_the_pipeline_and_exposes_solution_and_plan() {
         find("solution/solution.json"),
         Some(sha256_hex(&solution_bytes))
     );
-    assert!(
-        find("measurement/measurement.json").is_some(),
-        "{entries:?}"
-    );
+    // 旧工程的 manifest.sha256 只封存 plan+solution；M1-04 的冻结输入与快照由
+    // job bundle 自己封存/校验（bundle manifest 与 snapshot.json 均在 solves/<job_id>/）。
+    assert!(bundle_dir.join("snapshot.json").is_file());
+    assert!(bundle_dir.join("manifest.json").is_file());
 
     // ---- job 目录：有 report.json，**没有**第二份 plan/solution ----
     let job_dir = state.path().join("calibration").join("jobs").join(&job_id);
@@ -1230,6 +1231,69 @@ async fn solve_job_runs_the_pipeline_and_exposes_solution_and_plan() {
 }
 
 // ---------------------------------------------------------------------------
+// 1b) 预算输入：合法 60 ms 必须穿过 HTTP 白名单、回显、真实求解并以该限额编译
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_accepts_and_echoes_sixty_ms_budget_through_real_http() {
+    let state = support::TempStateDir::new("solve-job-budget");
+    prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+    let group = derivation();
+    let layout = group.layout.clone().expect("layout");
+    let curve = default_curve_group(&state.path().join("projects/demo"), "front", &layout);
+    let mut body = solve_body("demo", "front", &curve);
+    body["inputs"]["total_latency_budget_ms"] = json!(60.0);
+    let created = create_solve_job(&server, &body).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    let terminal = wait_solve_terminal(&server, &job_id).await;
+    assert_eq!(terminal["job"]["status"], json!("succeeded"), "{terminal}");
+    assert_eq!(
+        terminal["inputs_solve"]["total_latency_budget_ms"],
+        json!(60.0)
+    );
+    let solution = download(&server, &job_id, "solution.json").await;
+    assert_eq!(solution.status, 200, "{}", solution.body_text());
+    let solution_json: Value = serde_json::from_slice(&solution.body).expect("solution json");
+    assert_eq!(solution_json["plan"]["sample_rate_hz"], json!(48000));
+    assert!(
+        solution_json["admission"]["budget"]["latency_samples"]
+            .as_u64()
+            .is_some_and(|samples| samples <= 2_880),
+        "60 ms at 48 kHz must bound the compiled solution: {solution_json}"
+    );
+    // 非法值：不能静默忽略，不能受理。
+    for bad in [json!(-1.0), json!(0.0), json!("60")] {
+        let mut invalid = solve_body("demo", "front", &curve);
+        invalid["inputs"]["total_latency_budget_ms"] = bad.clone();
+        let response = create_solve_job(&server, &invalid).await;
+        assert_eq!(
+            response.status,
+            400,
+            "bad budget {bad}: {}",
+            response.body_text()
+        );
+        let error = response.json();
+        assert!(
+            error.to_string().contains("total_latency_budget_ms"),
+            "bad budget {bad}: {error}"
+        );
+    }
+    let mut absent = solve_body("demo", "front", &curve);
+    absent["inputs"]["total_latency_budget_ms"] = Value::Null;
+    let created = create_solve_job(&server, &absent).await;
+    assert_eq!(
+        created.status,
+        202,
+        "explicit null should stay compatible: {}",
+        created.body_text()
+    );
+}
+// ---------------------------------------------------------------------------
 // 2) 缺曲线：求解器的稳定码透传（E_SOLVE_CURVE_MISSING）
 // ---------------------------------------------------------------------------
 
@@ -1311,6 +1375,15 @@ async fn solve_job_passes_a_failing_quality_gate_through() {
     let message = body["job"]["error"]["message"].as_str().unwrap_or("");
     assert!(
         message.contains("quality_check") || message.contains("headroom"),
+        "{message}"
+    );
+    // M2-02：质量不足的错误不只给检查项，还列出真实测到的 channels 与位置来源；
+    // 这个旧单点夹具没有 position_id/label，必须如实说没有，不能编造位置。
+    assert!(message.contains("measured channels {0}"), "{message}");
+    assert!(
+        message.contains(
+            "positions [no position_id/position_label on the measured IRs (legacy single-point)]"
+        ),
         "{message}"
     );
     assert_eq!(step_status(&body, "solve_g").as_deref(), Some("failed"));
@@ -1412,6 +1485,7 @@ async fn solve_job_is_idempotent_for_the_same_inputs() {
     let project_dir = state.path().join("projects").join("demo");
 
     let mut shas = Vec::new();
+    let mut canonical_solutions: Vec<Vec<u8>> = Vec::new();
     for _ in 0..2 {
         let body = solve_body("demo", "front", &curve);
         let mut created = create_solve_job(&server, &body).await;
@@ -1434,9 +1508,19 @@ async fn solve_job_is_idempotent_for_the_same_inputs() {
             .to_string();
         let body = wait_solve_terminal(&server, &job_id).await;
         assert_eq!(body["job"]["status"], json!("succeeded"), "{body}");
-        let solution_bytes =
-            fs::read(project_dir.join("solution/solution.json")).expect("solution");
-        let plan_bytes = fs::read(project_dir.join("plan/plan.bin")).expect("plan");
+        let bundle_dir = project_dir.join("solves").join(&job_id);
+        let solution_bytes = fs::read(bundle_dir.join("solution/solution.json")).expect("solution");
+        let plan_bytes = fs::read(bundle_dir.join("plan/plan.bin")).expect("plan");
+        let mut canonical: Value = serde_json::from_slice(&solution_bytes).expect("solution json");
+        canonical
+            .as_object_mut()
+            .expect("solution object")
+            .remove("job_id");
+        canonical
+            .as_object_mut()
+            .expect("solution object")
+            .remove("snapshot_sha256");
+        canonical_solutions.push(serde_json::to_vec(&canonical).expect("canonical solution bytes"));
         shas.push((sha256_hex(&solution_bytes), sha256_hex(&plan_bytes)));
         // 每个 job 自己登记的产物 sha 必须与磁盘一致（两个 job 因此登记同一对 sha）。
         assert_eq!(
@@ -1452,7 +1536,14 @@ async fn solve_job_is_idempotent_for_the_same_inputs() {
         assert_eq!(response.status, 200, "{}", response.body_text());
         assert_eq!(response.body, plan_bytes);
     }
-    assert_eq!(shas[0], shas[1], "same inputs must solve byte-identically");
+    assert_eq!(
+        shas[0].1, shas[1].1,
+        "same inputs must solve byte-identically for the raw plan"
+    );
+    assert_eq!(
+        canonical_solutions[0], canonical_solutions[1],
+        "the solved content must be identical; only per-job identity fields may differ"
+    );
 }
 
 // ===========================================================================
@@ -1534,12 +1625,15 @@ async fn run_solve_job(server: &support::TestServer, curve: &str) -> String {
 
 /// 工程目录里 plan/plan.bin 的磁盘 sha256（apply 必须下发的就是这一份字节）。
 fn project_plan_sha(state: &support::TempStateDir, project: &str) -> String {
-    let path = state
-        .path()
-        .join("projects")
-        .join(project)
-        .join("plan/plan.bin");
-    sha256_hex(&fs::read(&path).expect("project plan"))
+    let solves = state.path().join("projects").join(project).join("solves");
+    let latest = fs::read_dir(&solves)
+        .expect("solves dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .max()
+        .expect("at least one solve bundle");
+    let path = solves.join(latest).join("plan/plan.bin");
+    sha256_hex(&fs::read(&path).expect("bundle plan"))
 }
 
 fn forwarded_ops(transport: &support::host_link_fake::FakeTransport) -> Vec<String> {
@@ -1607,8 +1701,8 @@ async fn solve_apply_prepare_commit_applies_the_project_plan() {
         .expect("plan_path")
         .replace('\\', "/");
     assert!(
-        forwarded_path.ends_with("projects/demo/plan/plan.bin"),
-        "prepare must hand over the project plan, got {forwarded_path}"
+        forwarded_path.ends_with(&format!("projects/demo/solves/{job_id}/plan/plan.bin")),
+        "prepare must hand over the immutable job-bundle plan, got {forwarded_path}"
     );
     assert_eq!(plan_call["plan_sha256"].as_str(), Some(plan_sha.as_str()));
 
@@ -1661,7 +1755,11 @@ async fn solve_apply_rejects_a_plan_tampered_after_the_solve() {
     let plan_sha = project_plan_sha(&state, "demo");
 
     // 求解之后改一个字节（不改长度）：只有重算 sha256 才抓得到。
-    let plan_path = state.path().join("projects/demo/plan/plan.bin");
+    let plan_path = state
+        .path()
+        .join("projects/demo/solves")
+        .join(&job_id)
+        .join("plan/plan.bin");
     let mut bytes = fs::read(&plan_path).expect("plan");
     let index = bytes.len() / 3;
     bytes[index] ^= 0x01;
@@ -1678,27 +1776,12 @@ async fn solve_apply_rejects_a_plan_tampered_after_the_solve() {
         assert_eq!(response.status, 409, "{}", response.body_text());
         let body = response.json();
         assert_error_code(&body, "E_SOLVE_PLAN_MISMATCH");
+        // 新 bundle 由 manifest 一次性逐项重算，不再走旧的四步分散错误码；
+        // 但两段 sha256 都保留在明确错误里，仍证明捕获了“仅改一字节不改长度”。
         assert_eq!(
             body["error"]["details"]["step"],
-            json!("plan_sha256"),
+            json!("bundle_manifest"),
             "{body}"
-        );
-        assert_eq!(
-            body["error"]["details"]["expected_sha256"],
-            json!(plan_sha),
-            "{body}"
-        );
-        assert_eq!(
-            body["error"]["details"]["actual_sha256"],
-            json!(tampered_sha),
-            "{body}"
-        );
-        let bytes_recorded = body["error"]["details"]["expected_bytes"].as_u64();
-        assert!(bytes_recorded.is_some(), "{body}");
-        assert_eq!(
-            body["error"]["details"]["actual_bytes"],
-            json!(bytes_recorded),
-            "改一个字节不改长度: {body}"
         );
         let message = body["error"]["message"].as_str().expect("message");
         assert!(message.contains(&plan_sha), "{message}");
@@ -1737,7 +1820,11 @@ async fn solve_apply_rejects_solution_that_disagrees_with_the_manifest() {
     let job_id = run_solve_job(&server, &curve).await;
 
     // 只改 solution.json（工程文件），不动 manifest：两边对不上账。
-    let solution_path = state.path().join("projects/demo/solution/solution.json");
+    let solution_path = state
+        .path()
+        .join("projects/demo/solves")
+        .join(&job_id)
+        .join("solution/solution.json");
     let mut bytes = fs::read(&solution_path).expect("solution");
     bytes.push(b'\n');
     fs::write(&solution_path, &bytes).expect("rewrite solution");
@@ -1747,20 +1834,16 @@ async fn solve_apply_rejects_solution_that_disagrees_with_the_manifest() {
     assert_eq!(response.status, 409, "{}", response.body_text());
     let body = response.json();
     assert_error_code(&body, "E_SOLVE_PLAN_MISMATCH");
+    let _actual_solution_sha = actual_solution_sha;
     assert_eq!(
         body["error"]["details"]["step"],
-        json!("manifest"),
-        "{body}"
-    );
-    assert_eq!(
-        body["error"]["details"]["actual_sha256"],
-        json!(actual_solution_sha),
+        json!("bundle_manifest"),
         "{body}"
     );
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("manifest")),
+        body["error"]["message"].as_str().is_some_and(
+            |message| message.contains("solution.json") && message.contains("manifest")
+        ),
         "{body}"
     );
     let ops = forwarded_ops(&transport);
@@ -2022,7 +2105,14 @@ async fn solve_apply_missing_plan_file_keeps_plan_unavailable() {
     let transport = support::host_link_fake::FakeTransport::new();
     let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
     let job_id = run_solve_job(&server, &curve).await;
-    fs::remove_file(state.path().join("projects/demo/plan/plan.bin")).expect("remove plan");
+    fs::remove_file(
+        state
+            .path()
+            .join("projects/demo/solves")
+            .join(&job_id)
+            .join("plan/plan.bin"),
+    )
+    .expect("remove plan");
 
     let response = apply_prepare(&server, &job_id).await;
     assert_eq!(response.status, 409, "{}", response.body_text());
@@ -2311,10 +2401,10 @@ async fn solve_job_accepts_optional_fir_inputs_and_writes_a_v4_plan() {
         "{detail}"
     );
     assert_eq!(job["error"], Value::Null, "{detail}");
-    let project_dir = state.path().join("projects/demo");
-    let plan_bytes = fs::read(project_dir.join("plan/plan.bin")).expect("plan bytes");
+    let bundle_dir = state.path().join("projects/demo/solves").join(&job_id);
+    let plan_bytes = fs::read(bundle_dir.join("plan/plan.bin")).expect("plan bytes");
     let solution: Value = serde_json::from_slice(
-        &fs::read(project_dir.join("solution/solution.json")).expect("solution"),
+        &fs::read(bundle_dir.join("solution/solution.json")).expect("solution"),
     )
     .expect("solution json");
     assert_eq!(
@@ -2690,6 +2780,28 @@ async fn merged_apply_then_rollback_restores_the_previous_model_and_artifact() {
         serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
             .expect("model after json");
     assert_eq!(model_after["version"], json!(4), "{model_after}");
+    // M2-03：求解只分配 front 的实测通道 0/1；模型里的 channel 2/3（C/Sub）未处理，
+    // 合并 apply 必须原样保留它们已有模型定义/校正（hpf/lpf 等），不得静默清掉。
+    let seeded_model: Value = serde_json::from_slice(&seeded).expect("seeded model json");
+    assert!(seeded_model["channels"][2]["design"].is_object());
+    for index in [2_usize, 3] {
+        let before = &seeded_model["channels"][index];
+        let after = &model_after["channels"][index];
+        // normalize 会补默认字段，所以逐字段核对原模型身份与既有 HPF/LPF 校正未被改写。
+        for key in ["id", "sink_id", "index", "role", "name"] {
+            assert_eq!(
+                after[key], before[key],
+                "unprocessed channel {index} key {key}: {model_after}"
+            );
+        }
+        for key in ["hpf_hz", "hpf_type", "lpf_hz", "lpf_type"] {
+            assert_eq!(
+                after["design"][key], before["design"][key],
+                "unprocessed channel {index} design.{key} must keep its model correction: {model_after}"
+            );
+        }
+        assert_eq!(after["design"]["mode"], json!("iir"), "{model_after}");
+    }
     assert!(state.path().join("calibration/apply-plan.json").exists());
     // T454：合并不回写 job.apply_state，raw 排障入口保持可用。
     let before_rollback = get_job(&server, &job_id).await;
@@ -5124,11 +5236,21 @@ async fn aes67_apply_restart_holds_flow_lock_against_merged_apply() {
         "T477: stale merged plan must be rejected only after AES67 apply (incl. restart) finishes: {}",
         merged.body_text()
     );
+    // M1-07：最终合并编译复核把底层 compile/admission 拒绝包装为稳定码，
+    // 同时保留 compile_code 与原字段，仍必须在 prepare/写盘前拒绝。
     assert_eq!(
         merged.json()["error"]["code"],
-        json!("invalid_range"),
+        json!("final_graph_compile_rejected"),
         "{}",
         merged.body_text()
+    );
+    assert_eq!(
+        merged.json()["error"]["details"]["compile_code"],
+        json!("invalid_range")
+    );
+    assert_eq!(
+        merged.json()["error"]["details"]["prepare_called"],
+        json!(false)
     );
     let final_model: Value =
         serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("final model"))
@@ -5594,4 +5716,62 @@ async fn concurrent_merged_apply_and_audio_profile_commit_serialize_without_losi
         "{job_after}"
     );
     assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
+}
+
+// ---------------------------------------------------------------------------
+// M2-03: solve job detail exposes the real multi-group mapping preview
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_detail_exposes_real_dedicated_override_mapping_preview_through_http() {
+    let state = support::TempStateDir::new("solve-job-group-preview");
+    let (_layout, front_curve) = prepare_solve_project(state.path(), "demo");
+    let project_dir = state.path().join("projects").join("demo");
+    let layout = derivation().layout.expect("2.0 layout");
+    let all_curve = default_curve_group(&project_dir, "all", &layout);
+    let server = spawn_solve_daemon(&state).await;
+    let mut body = solve_body("demo", "front", &front_curve);
+    body["inputs"]["group_curves"] = json!({
+        "front": front_curve,
+        "all": all_curve,
+    });
+    let created = create_solve_job(&server, &body).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    let detail = wait_solve_terminal(&server, &job_id).await;
+    assert_eq!(detail["job"]["status"], json!("succeeded"), "{detail}");
+    // 旧字段仍在：detail.solve 的 verdict/solution/plan 不因加法字段被替换。
+    assert!(detail["solve"]["verdict"].is_string(), "{detail}");
+    assert_eq!(detail["solve"]["solution"]["name"], json!("solution.json"));
+    let preview = &detail["solve"]["group_mapping_preview"];
+    assert_eq!(
+        preview["declared_groups"],
+        json!(["all", "front"]),
+        "{detail}"
+    );
+    let channels = preview["channels"]
+        .as_array()
+        .unwrap_or_else(|| panic!("preview channels array missing: {detail}"));
+    assert_eq!(channels.len(), 2, "{detail}");
+    for (index, channel) in channels.iter().enumerate() {
+        let dac = u16::try_from(index).expect("small DAC");
+        assert_eq!(
+            channel,
+            &json!({
+                "dac": dac,
+                "name": format!("CH{dac}"),
+                "assigned_group": "front",
+                "curve_id": front_curve,
+                "fit_executed": true,
+                "selection_reason": "explicit_specific",
+                "is_dedicated_override": true,
+                "overrides_all": true,
+            }),
+            "both measured channels are in front and all; dedicated front overrides all: {detail}"
+        );
+    }
+    assert_eq!(preview["unprocessed_channels"], json!([]), "{detail}");
 }

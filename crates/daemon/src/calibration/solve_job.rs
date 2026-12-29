@@ -98,6 +98,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -118,6 +120,7 @@ use khaen_designer::modal_peq::{ChannelPeq, CurvePoint, PeqDesign};
 use khaen_designer::targets::TargetCurve;
 use khaen_host::admission::{admit, AdmissionLimits, DEFAULT_MAX_DAC_CHANNELS};
 
+use crate::audio_profile::model::SpeakerRole;
 use crate::calibration::analysis::{
     analyze_project, AnalysisRequest, IrArtifact, QualityThresholds, StimulusSpec,
 };
@@ -128,9 +131,13 @@ use crate::calibration::measure_tool::TOOL_RECEIPT_FILE;
 use crate::calibration::post_fir::{
     design_post_fir_lanes, post_fir_section_from_outcomes, PostFirLaneInput, PostFirLaneOutcome,
 };
+use crate::calibration::solution_bundle::{
+    self, BundleManifest, SnapshotDocument, SnapshotFileSet, SnapshotTargets, TargetBinding,
+};
 use crate::calibration::targets::{
-    is_curve_id, read_curve_file, CurveReadError, GroupsDerivation, GROUP_ALL, GROUP_CUSTOM,
-    GROUP_FRONT, GROUP_HEIGHT, GROUP_IDS, GROUP_SUB, GROUP_SURROUND, TARGETS_DIR,
+    groups_from_state_dir, is_curve_id, read_curve_file, CurveReadError, GroupsDerivation,
+    GROUP_ALL, GROUP_CUSTOM, GROUP_FRONT, GROUP_HEIGHT, GROUP_IDS, GROUP_SUB, GROUP_SURROUND,
+    TARGETS_DIR,
 };
 use crate::model::calibration::FIR_LANES_SCHEMA;
 
@@ -628,10 +635,31 @@ fn brief(value: &Value) -> String {
 }
 
 /// 读工程目录里的测量工具回执（只读一个小 JSON；坏掉不报错，交给调用方退回缺省）。
+///
+/// 新采集按 job 不可变保存在 `measurement/captures/<job>/tool-receipt.json`；优先从
+/// 有效工程索引的 `tool_receipt.artifact` 指向的当前批次读取，旧布局根回执保留兼容。
 fn read_tool_receipt(project_dir: &Path) -> (Option<Value>, ReceiptStatus, Option<String>) {
-    let path = project_dir
-        .join(PROJECT_MEASUREMENT_DIR)
-        .join(TOOL_RECEIPT_FILE);
+    let measurement_dir = project_dir.join(PROJECT_MEASUREMENT_DIR);
+    let mut path = measurement_dir.join(TOOL_RECEIPT_FILE);
+    if !path.is_file() {
+        if let Ok(bytes) = fs::read(measurement_dir.join(PROJECT_MEASUREMENT_INDEX)) {
+            if let Ok(index) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(relative) = index["tool_receipt"]["artifact"].as_str() {
+                    let rel = Path::new(relative);
+                    let safe = !relative.is_empty()
+                        && rel
+                            .components()
+                            .all(|component| matches!(component, std::path::Component::Normal(_)));
+                    if safe {
+                        let candidate = measurement_dir.join(rel);
+                        if candidate.is_file() {
+                            path = candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1830,7 +1858,16 @@ struct ChannelTarget {
     group: String,
     /// 曲线 id。
     curve: String,
+    /// 为什么选中这个组：`explicit_specific`（专用组）或 `fallback_all`（all）。
+    selection_reason: &'static str,
+    /// 是否由专用组（非 all）命中；单组 all 请求为 false。
+    is_dedicated_override: bool,
+    /// 专用组与 all 同时适用于该通道时，专用组是否优先于 all。
+    overrides_all: bool,
 }
+
+const SELECTION_EXPLICIT_SPECIFIC: &str = "explicit_specific";
+const SELECTION_FALLBACK_ALL: &str = "fallback_all";
 
 /// 按"最具体的组优先"把被处理通道分配到声明的曲线。
 ///
@@ -1893,15 +1930,77 @@ fn assign_group_curves(
             if !view.channels.contains(&dac) {
                 continue;
             }
+            let dedicated = group != GROUP_ALL;
+            let overrides_all = dedicated
+                && declared.contains_key(GROUP_ALL)
+                && derivation
+                    .group(GROUP_ALL)
+                    .is_some_and(|view| view.channels.contains(&dac));
             assignments.push(ChannelTarget {
                 dac,
                 group: group.to_string(),
                 curve: curve.clone(),
+                selection_reason: if dedicated {
+                    SELECTION_EXPLICIT_SPECIFIC
+                } else {
+                    SELECTION_FALLBACK_ALL
+                },
+                is_dedicated_override: dedicated,
+                overrides_all,
             });
             break;
         }
     }
     Ok(assignments)
+}
+
+/// 结构化的组映射预览（加法字段）：完全来自本次实际 assignment 与已成功的组拟合。
+///
+/// processed = 本次实际分配并拟合的通道；unprocessed = 有实测但没有任何声明组适用、
+/// 本步骤不为其生成校正的通道（保留模型已有校正，不静默移除）。
+fn group_mapping_preview(
+    declared: &BTreeMap<String, String>,
+    assignments: &[ChannelTarget],
+    fitted_groups: &BTreeSet<String>,
+    measured: &[u32],
+) -> Value {
+    let mut ordered: Vec<&ChannelTarget> = assignments.iter().collect();
+    ordered.sort_by_key(|assignment| assignment.dac);
+    let processed: BTreeSet<u16> = ordered.iter().map(|assignment| assignment.dac).collect();
+    let channels: Vec<Value> = ordered
+        .iter()
+        .map(|assignment| {
+            json!({
+                "dac": assignment.dac,
+                "name": channel_name(assignment.dac),
+                "assigned_group": assignment.group,
+                "curve_id": assignment.curve,
+                "fit_executed": fitted_groups.contains(&assignment.group),
+                "selection_reason": assignment.selection_reason,
+                "is_dedicated_override": assignment.is_dedicated_override,
+                "overrides_all": assignment.overrides_all,
+            })
+        })
+        .collect();
+    let unprocessed_channels: Vec<Value> = measured
+        .iter()
+        .filter_map(|channel| u16::try_from(*channel).ok())
+        .filter(|dac| !processed.contains(dac))
+        .collect::<BTreeSet<u16>>()
+        .into_iter()
+        .map(|dac| {
+            json!({
+                "dac": dac,
+                "name": channel_name(dac),
+                "preserved_model_correction": true,
+            })
+        })
+        .collect();
+    json!({
+        "declared_groups": declared.keys().cloned().collect::<Vec<String>>(),
+        "channels": channels,
+        "unprocessed_channels": unprocessed_channels,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2024,6 +2123,26 @@ fn fit_stat_json(report: &khaen_calibration::peq_fit::ChannelFitReport) -> Value
             "max_after_db": stats.max_after_db,
         })
     });
+    // M2-02：求解器按真实设计测点报告的 role/weight/残差原样进 solution；有效权重不只停在请求里。
+    // 只收 design：validation/holdout 是独立评估，它的曲线变化不应改变设计侧统计（既有不变量）。
+    let design_position_residuals: Vec<Value> = report
+        .modal_residual_per_position
+        .iter()
+        .filter(|position| position.role == "design")
+        .map(|position| {
+            json!({
+                "label": position.label,
+                "role": position.role,
+                "weight": position.weight,
+                "modal_rms_before_db": position.modal_rms_before_db,
+                "modal_rms_after_peq_db": position.modal_rms_after_peq_db,
+                "modal_rms_after_p_db": position.modal_rms_after_p_db,
+                "modal_max_after_p_db": position.modal_max_after_p_db,
+                "rule_2a_pass": position.rule_2a_pass,
+                "rule_2b_pass": position.rule_2b_pass,
+            })
+        })
+        .collect();
     json!({
         "band_count": report.band_count,
         "modal_band_count": report.modal_band_count,
@@ -2042,6 +2161,7 @@ fn fit_stat_json(report: &khaen_calibration::peq_fit::ChannelFitReport) -> Value
             "max_after_db": report.modal_residual_after_p.max_after_db,
         },
         "wide_residual_after_p": wide,
+        "design_position_residuals": design_position_residuals,
         "target_fir_taps": report.target_fir_taps,
         "target_fir_max_deviation_db": report.target_fir_max_deviation_db,
         "target_fir_max_positive_db": report.target_fir_max_positive_db,
@@ -2206,8 +2326,8 @@ fn build_multipoint_fit_inputs(
                 E_SOLVE_MEASUREMENT,
                 STAGE_SOLVE_G,
                 format!(
-                    "multipoint position {:?} cannot be declared: {error}",
-                    position.position_id
+                    "multipoint position {:?} (label {:?}, role {:?}, weight {}) cannot be declared: {error}",
+                    position.position_id, position.label, position.role, position.weight
                 ),
             )
         })?;
@@ -2227,10 +2347,24 @@ fn build_multipoint_fit_inputs(
         positions: plan_positions,
     };
     plan.validate().map_err(|error| {
+        let actual_positions = positions
+            .iter()
+            .map(|position| {
+                format!(
+                    "{:?} (label {:?}, role {:?}, weight {})",
+                    position.position_id, position.label, position.role, position.weight
+                )
+            })
+            .collect::<Vec<String>>()
+            .join("; ");
+        let design_count = positions.iter().filter(|position| !position.is_holdout()).count();
+        let validation_count = positions.len() - design_count;
         SolveError::new(
             E_SOLVE_MEASUREMENT,
             STAGE_SOLVE_G,
-            format!("the multipoint plan derived from the measurement is not valid: {error}"),
+            format!(
+                "the multipoint plan derived from the measurement is not valid ({error}); actual positions from the measurement: [{actual_positions}] ({design_count} design, {validation_count} validation/holdout); both a design position and a validation/holdout position are required"
+            ),
         )
     })?;
     let mut curves = Vec::with_capacity(positions.len() * channels.len());
@@ -2417,11 +2551,33 @@ fn fit_group(
         } else {
             E_SOLVE_FIT
         };
+        // fit_peq 的稳定码/原因保持原样；daemon 只补上本次请求里真实存在的分组、
+        // 通道与多点身份，用户才看得出是哪个组/通道/测点不合格，而不是只有一个码。
+        let channel_context = channels
+            .iter()
+            .map(|item| format!("{} (dac {})", channel_name(item.dac), item.dac))
+            .collect::<Vec<String>>()
+            .join(", ");
+        let position_context = match measured {
+            FitMeasurement::Legacy(_) => {
+                "single-point measurement (no multipoint position_id)".to_string()
+            }
+            FitMeasurement::Multipoint { positions, .. } => positions
+                .iter()
+                .map(|position| {
+                    format!(
+                        "position_id {:?}, label {:?}, role {:?}, weight {}",
+                        position.position_id, position.label, position.role, position.weight
+                    )
+                })
+                .collect::<Vec<String>>()
+                .join("; "),
+        };
         SolveError::new(
             code,
             STAGE_SOLVE_G,
             format!(
-                "PEQ fit failed for group {:?} ({}): {}",
+                "PEQ fit failed for group {:?}; channels [{channel_context}]; positions [{position_context}]; solver reason {}: {}",
                 first.group,
                 error.code(),
                 error.message
@@ -2777,13 +2933,36 @@ pub fn solve_project_with_stimulus(
                     .collect()
             })
             .unwrap_or_default();
+        // 失败检查已带 channel/check/detail；再补上本次分析产物里真实存在的通道与
+        // 测点身份（旧单点没有 position_id/label 时明确说明，不编造位置）。
+        let failing_channels: BTreeSet<u32> = analysis.irs.iter().map(|ir| ir.channel).collect();
+        let failing_positions: BTreeSet<String> = analysis
+            .irs
+            .iter()
+            .filter_map(|ir| match (&ir.position_id, &ir.position_label) {
+                (Some(id), Some(label)) => Some(format!("position_id {id:?}, label {label:?}")),
+                (Some(id), None) => Some(format!("position_id {id:?}, label unavailable")),
+                (None, Some(label)) => Some(format!("position_id unavailable, label {label:?}")),
+                (None, None) => None,
+            })
+            .collect();
+        let position_context = if failing_positions.is_empty() {
+            "no position_id/position_label on the measured IRs (legacy single-point)".to_string()
+        } else {
+            failing_positions
+                .into_iter()
+                .collect::<Vec<String>>()
+                .join("; ")
+        };
         return Err(SolveError::new(
             E_SOLVE_QUALITY,
             STAGE_QUALITY_CHECK,
             format!(
-                "the measurement does not pass the quality gate, so nothing is solved ({} failing check(s)): {}",
+                "the measurement does not pass the quality gate, so nothing is solved ({} failing check(s)): {}; measured channels {:?}; positions [{}]",
                 failures.len(),
-                failures.join("; ")
+                failures.join("; "),
+                failing_channels,
+                position_context
             ),
         ));
     }
@@ -2911,6 +3090,7 @@ pub fn solve_project_with_stimulus(
     let mut design: Option<PeqDesign> = None;
     let mut stats: BTreeMap<u16, Value> = BTreeMap::new();
     let mut fit_warnings: Vec<String> = Vec::new();
+    let mut fitted_groups: BTreeSet<String> = BTreeSet::new();
     let mut target_blocks: Vec<Value> = Vec::with_capacity(by_group.len());
     for (group, channels) in &by_group {
         let curve_id = channels[0].curve.clone();
@@ -2932,6 +3112,7 @@ pub fn solve_project_with_stimulus(
             channels,
             &fit_measurement,
         )?;
+        fitted_groups.insert(group.clone());
         match &mut design {
             None => design = Some(fit.design),
             Some(existing) => existing.channels.extend(fit.design.channels),
@@ -3221,6 +3402,15 @@ pub fn solve_project_with_stimulus(
             "applied": false,
             "reason": verdict_reason,
         },
+        // 加法字段：job detail 的 solve.group_mapping_preview 由 api.rs 从这里透传。
+        "solve": {
+            "group_mapping_preview": group_mapping_preview(
+                &request.group_curves,
+                &assignments,
+                &fitted_groups,
+                &measured_channels,
+            ),
+        },
         "inputs": {
             "project": request.project,
             "group_curves": request.group_curves,
@@ -3378,12 +3568,818 @@ fn relative_to(project_dir: &Path, path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 冻结输入快照 + 每次求解的不可变 bundle（M1-04 / M1-05）
+// ---------------------------------------------------------------------------
+
+/// 秒级时间戳（只用于观测字段；不进 solution/plan 的求解结果字节）。
+fn snapshot_now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn bundle_io_error(
+    stage: &'static str,
+    context: &str,
+    error: &solution_bundle::BundleError,
+) -> SolveError {
+    SolveError::new(
+        E_SOLVE_IO,
+        stage,
+        format!("{context}: {} ({})", error.message, error.code),
+    )
+}
+
+impl StimulusResolution {
+    /// 冻结到快照：有效 spec + 逐字段来源 + 回执状态 + 人读 notes（求解侧只读这份）。
+    pub(crate) fn to_snapshot_json(&self) -> Value {
+        json!({
+            "spec": stimulus_json(&self.spec),
+            "source": self.source_json(),
+            "notes": self.notes,
+        })
+    }
+
+    /// 从冻结快照恢复（不读 live 工程回执）。
+    pub(crate) fn from_snapshot_json(value: &Value) -> Result<Self, SolveError> {
+        let spec_json = value.get("spec").ok_or_else(|| {
+            SolveError::new(
+                E_SOLVE_INPUT,
+                STAGE_VALIDATE,
+                "frozen snapshot request.stimulus_resolution.spec is missing",
+            )
+        })?;
+        let number = |name: &str| -> Result<f64, SolveError> {
+            spec_json.get(name).and_then(Value::as_f64).ok_or_else(|| {
+                SolveError::new(
+                    E_SOLVE_INPUT,
+                    STAGE_VALIDATE,
+                    format!("frozen snapshot stimulus field {name} is missing or not a number"),
+                )
+            })
+        };
+        let integer = |name: &str| -> Result<u32, SolveError> {
+            spec_json
+                .get(name)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    SolveError::new(
+                        E_SOLVE_INPUT,
+                        STAGE_VALIDATE,
+                        format!("frozen snapshot stimulus field {name} is missing or not a u32"),
+                    )
+                })
+        };
+        let spec = StimulusSpec {
+            sample_rate_hz: integer("sample_rate_hz")?,
+            start_hz: number("start_hz")?,
+            end_hz: number("end_hz")?,
+            seconds: number("seconds")?,
+            level_dbfs: number("level_dbfs")?,
+            fade_ms: number("fade_ms")?,
+            repeats: integer("repeats")?,
+            repeat_gap_seconds: number("repeat_gap_seconds")?,
+            pre_seconds: number("pre_seconds")?,
+            post_seconds: number("post_seconds")?,
+            tail_s: number("tail_s")?,
+        };
+        let source = value.get("source").ok_or_else(|| {
+            SolveError::new(
+                E_SOLVE_INPUT,
+                STAGE_VALIDATE,
+                "frozen snapshot request.stimulus_resolution.source is missing",
+            )
+        })?;
+        let receipt = &source["receipt"];
+        let status_text = receipt["status"].as_str().unwrap_or(RECEIPT_STATUS_SKIPPED);
+        let receipt_status = match status_text {
+            RECEIPT_STATUS_READ => ReceiptStatus::Read,
+            RECEIPT_STATUS_MISSING => ReceiptStatus::Missing,
+            RECEIPT_STATUS_UNREADABLE => ReceiptStatus::Unreadable,
+            RECEIPT_STATUS_INVALID_JSON => ReceiptStatus::InvalidJson,
+            RECEIPT_STATUS_SKIPPED => ReceiptStatus::Skipped,
+            other => {
+                return Err(SolveError::new(
+                    E_SOLVE_INPUT,
+                    STAGE_VALIDATE,
+                    format!("frozen snapshot has unknown receipt status {other:?}"),
+                ))
+            }
+        };
+        let receipt_detail = receipt["detail"].as_str().map(str::to_string);
+        let receipt_relative = receipt["path"]
+            .as_str()
+            .unwrap_or("measurement/tool-receipt.json")
+            .to_string();
+        let mut fields: BTreeMap<&'static str, StimulusFieldSource> = BTreeMap::new();
+        if let Some(object) = source["fields"].as_object() {
+            for (name, entry) in object {
+                let Some(static_field) = STIMULUS_FIELDS
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate == name.as_str())
+                else {
+                    continue;
+                };
+                let origin = match entry["origin"].as_str().unwrap_or("request") {
+                    "request" => StimulusOrigin::Request,
+                    "receipt" => StimulusOrigin::Receipt,
+                    "default" => StimulusOrigin::Default,
+                    other => {
+                        return Err(SolveError::new(
+                            E_SOLVE_INPUT,
+                            STAGE_VALIDATE,
+                            format!(
+                                "frozen snapshot has unknown stimulus origin {other:?} for {static_field}"
+                            ),
+                        ))
+                    }
+                };
+                fields.insert(
+                    static_field,
+                    StimulusFieldSource {
+                        field: static_field,
+                        origin,
+                        reason: entry["reason"].as_str().unwrap_or("").to_string(),
+                    },
+                );
+            }
+        }
+        let notes: Vec<String> = value["notes"]
+            .as_array()
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            spec,
+            fields,
+            receipt_status,
+            receipt_detail,
+            receipt_relative,
+            notes,
+        })
+    }
+}
+
+fn derivation_role(text: &str) -> Result<&'static str, SolveError> {
+    SpeakerRole::ALL
+        .iter()
+        .map(|role| role.as_str())
+        .find(|role| *role == text)
+        .ok_or_else(|| {
+            SolveError::new(
+                E_SOLVE_INPUT,
+                STAGE_VALIDATE,
+                format!("frozen snapshot layout lists unknown speaker role {text:?}"),
+            )
+        })
+}
+
+fn derivation_group_id(text: &str) -> Result<&'static str, SolveError> {
+    GROUP_IDS
+        .iter()
+        .copied()
+        .find(|id| *id == text)
+        .ok_or_else(|| {
+            SolveError::new(
+                E_SOLVE_INPUT,
+                STAGE_VALIDATE,
+                format!("frozen snapshot layout lists unknown group id {text:?}"),
+            )
+        })
+}
+
+/// 冻结布局/组派生（求解侧只读它，不再读 live state_dir）。
+fn derivation_to_snapshot_json(derivation: &GroupsDerivation) -> Value {
+    json!({
+        "layout": derivation.layout,
+        "source": derivation.source,
+        "groups": derivation.groups.iter().map(|group| json!({
+            "id": group.id,
+            "roles": group.roles,
+            "channels": group.channels,
+            "inherits": group.inherits,
+        })).collect::<Vec<Value>>(),
+        "reasons": derivation.reasons,
+    })
+}
+
+fn derivation_from_snapshot_json(value: &Value) -> Result<GroupsDerivation, SolveError> {
+    use crate::calibration::targets::{GroupView, SOURCE_AUDIO_PROFILE, SOURCE_UNAVAILABLE};
+    let layout = match value.get("layout") {
+        Some(Value::Null) | None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(SolveError::new(
+                E_SOLVE_INPUT,
+                STAGE_VALIDATE,
+                "frozen snapshot layout.layout must be a string or null",
+            ))
+        }
+    };
+    let source_text = value["source"].as_str().unwrap_or(SOURCE_UNAVAILABLE);
+    let source = if source_text == SOURCE_AUDIO_PROFILE {
+        SOURCE_AUDIO_PROFILE
+    } else {
+        SOURCE_UNAVAILABLE
+    };
+    let mut groups = Vec::new();
+    for group in value["groups"].as_array().into_iter().flatten() {
+        let id = derivation_group_id(group["id"].as_str().unwrap_or(""))?;
+        let mut roles = Vec::new();
+        for role in group["roles"].as_array().into_iter().flatten() {
+            let text = role.as_str().ok_or_else(|| {
+                SolveError::new(
+                    E_SOLVE_INPUT,
+                    STAGE_VALIDATE,
+                    "frozen snapshot layout group role must be a string",
+                )
+            })?;
+            roles.push(derivation_role(text)?);
+        }
+        let mut channels = Vec::new();
+        for channel in group["channels"].as_array().into_iter().flatten() {
+            let dac = channel
+                .as_u64()
+                .and_then(|value| u16::try_from(value).ok())
+                .ok_or_else(|| {
+                    SolveError::new(
+                        E_SOLVE_INPUT,
+                        STAGE_VALIDATE,
+                        "frozen snapshot layout group channel must be a u16",
+                    )
+                })?;
+            channels.push(dac);
+        }
+        let inherits = match group.get("inherits") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(text)) => Some(derivation_group_id(text)?),
+            Some(_) => {
+                return Err(SolveError::new(
+                    E_SOLVE_INPUT,
+                    STAGE_VALIDATE,
+                    "frozen snapshot layout group inherits must be a string or null",
+                ))
+            }
+        };
+        groups.push(GroupView {
+            id,
+            roles,
+            channels,
+            inherits,
+        });
+    }
+    let mut reasons = BTreeMap::new();
+    if let Some(object) = value["reasons"].as_object() {
+        for (key, reason) in object {
+            if let Some(text) = reason.as_str() {
+                reasons.insert(key.clone(), text.to_string());
+            }
+        }
+    }
+    Ok(GroupsDerivation {
+        layout,
+        source,
+        groups,
+        reasons,
+    })
+}
+
+/// 受理期暂存并冻结的求解输入（尚未绑定到具体 job id）。
+#[derive(Clone, Debug)]
+pub struct StagedSolveInputs {
+    /// 工程目录 projects/<id>。
+    pub project_dir: PathBuf,
+    /// 暂存目录（绑定即 rename 为 solves/<job_id>/inputs）。
+    pub staging_dir: PathBuf,
+    /// 已冻结的输入文档（job_id 在绑定时写入）。
+    pub snapshot: SnapshotDocument,
+    /// 已解析并落定 channels 的请求（求解只读快照中的副本）。
+    pub request: SolveRequest,
+    /// 冻结的布局/组派生。
+    pub derivation: GroupsDerivation,
+}
+
+/// 受理时冻结全部求解输入：同一临界区读取工程测量、按组曲线、配置/布局与预算，
+/// 逐文件真实写入 staging 并回读 sha256；求解器之后只读这份冻结副本。
+///
+/// 本函数不启动 job（job_id 由 JobManager.start 分配）；成功后必须调用
+/// bind_staged_solve_inputs 绑定到 job id，失败/放弃时调用 discard_staged_solve_inputs。
+pub fn prepare_solve_inputs(
+    projects_root: &Path,
+    state_dir: &Path,
+    default_project: &str,
+    inputs: &SolveJobInputs,
+) -> Result<StagedSolveInputs, SolveError> {
+    let request = resolve_solve_request(inputs, default_project)?;
+    let request = settle_plan_channels(request, runtime_plan_channels(state_dir))?;
+    let derivation = groups_from_state_dir(state_dir);
+    let project_dir = projects_root.join(&request.project);
+    let project_present = project_dir.is_dir();
+    let staging_dir = solution_bundle::new_staging_inputs_dir(&project_dir).map_err(|error| {
+        bundle_io_error(
+            STAGE_VALIDATE,
+            "cannot create frozen solve input staging dir",
+            &error,
+        )
+    })?;
+    let outcome = (|| -> Result<StagedSolveInputs, SolveError> {
+        let measurement_files = if project_present {
+            solution_bundle::copy_input_tree(
+                &project_dir.join(PROJECT_MEASUREMENT_DIR),
+                &staging_dir,
+                "measurement",
+            )
+            .map_err(|error| {
+                bundle_io_error(
+                    STAGE_VALIDATE,
+                    "cannot freeze project measurement inputs",
+                    &error,
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+        let mut target_files = Vec::new();
+        let mut bindings = Vec::new();
+        for (group, curve_id) in &request.group_curves {
+            let source = if is_curve_id(curve_id) {
+                Some(
+                    project_dir
+                        .join(TARGETS_DIR)
+                        .join(format!("{curve_id}.json")),
+                )
+            } else {
+                None
+            };
+            let relative = format!("{TARGETS_DIR}/{curve_id}.json");
+            match source {
+                Some(source) if source.is_file() => {
+                    let copied = solution_bundle::copy_input_file(
+                        &source,
+                        &staging_dir.join(&relative),
+                        &relative,
+                        "target",
+                    )
+                    .map_err(|error| {
+                        bundle_io_error(STAGE_VALIDATE, "cannot freeze target curve input", &error)
+                    })?;
+                    let Some(file) = copied.first() else {
+                        return Err(SolveError::new(
+                            E_SOLVE_IO,
+                            STAGE_VALIDATE,
+                            format!(
+                                "target curve {relative} did not produce a frozen snapshot file"
+                            ),
+                        ));
+                    };
+                    let parsed = fs::read(&source)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                    bindings.push(TargetBinding {
+                        group: group.clone(),
+                        curve_id: curve_id.clone(),
+                        path: Some(relative),
+                        present: true,
+                        sha256: Some(file.sha256.clone()),
+                        content_sha256: parsed
+                            .as_ref()
+                            .and_then(|value| value.get("sha256").or_else(|| value.get("id")))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        bytes: Some(file.bytes),
+                        curve_group: parsed
+                            .as_ref()
+                            .and_then(|value| value.get("group"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        curve_layout: parsed
+                            .as_ref()
+                            .and_then(|value| value.get("layout"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        curve_version: parsed.as_ref().and_then(|value| {
+                            value
+                                .get("version")
+                                .or_else(|| value.get("curve_version"))
+                                .cloned()
+                        }),
+                    });
+                    target_files.extend(copied);
+                }
+                _ => {
+                    bindings.push(TargetBinding {
+                        group: group.clone(),
+                        curve_id: curve_id.clone(),
+                        path: None,
+                        present: false,
+                        sha256: None,
+                        content_sha256: None,
+                        bytes: None,
+                        curve_group: None,
+                        curve_layout: None,
+                        curve_version: None,
+                    });
+                }
+            }
+        }
+        let mut config_files = Vec::new();
+        for name in ["audio-profile.json", "model.json"] {
+            let source = state_dir.join(name);
+            if source.is_file() {
+                let relative = format!("config/{name}");
+                let copied = solution_bundle::copy_input_file(
+                    &source,
+                    &staging_dir.join(&relative),
+                    &relative,
+                    "config",
+                )
+                .map_err(|error| {
+                    bundle_io_error(
+                        STAGE_VALIDATE,
+                        "cannot freeze solve configuration input",
+                        &error,
+                    )
+                })?;
+                config_files.extend(copied);
+            }
+        }
+        // 缺省 stimulus 字段从受理时的回执推导并冻结；求解不再读 live 回执。
+        let stimulus = resolve_stimulus(inputs.stimulus.as_ref(), &project_dir);
+        let request_json = json!({
+            "project": request.project,
+            "group_curves": request.group_curves,
+            "stimulus": stimulus_json(&stimulus.spec),
+            "stimulus_resolution": stimulus.to_snapshot_json(),
+            "block_size": request.block_size,
+            "channels": request.channels,
+            "fir": request.fir.clone(),
+            "total_latency_budget_ms": request.total_latency_budget_ms,
+            "source": {
+                "default_project": default_project,
+                "project_present": project_present,
+            },
+        });
+        let snapshot = SnapshotDocument {
+            schema: solution_bundle::SNAPSHOT_SCHEMA.to_string(),
+            job_id: String::new(),
+            project: request.project.clone(),
+            captured_unix: snapshot_now_unix(),
+            request: request_json,
+            layout: derivation_to_snapshot_json(&derivation),
+            measurement: SnapshotFileSet {
+                files: measurement_files,
+            },
+            config: SnapshotFileSet {
+                files: config_files,
+            },
+            targets: SnapshotTargets {
+                files: target_files,
+                bindings,
+            },
+        };
+        Ok(StagedSolveInputs {
+            project_dir: project_dir.clone(),
+            staging_dir: staging_dir.clone(),
+            snapshot,
+            request: request.clone(),
+            derivation: derivation.clone(),
+        })
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    outcome
+}
+
+/// 放弃暂存（manager.start 失败等）：删除未绑定的 staging。
+pub fn discard_staged_solve_inputs(staged: &StagedSolveInputs) {
+    let _ = fs::remove_dir_all(&staged.staging_dir);
+}
+
+/// 把暂存输入绑定到 JobManager 分配到的 job id：solves/<job_id>/inputs/，
+/// 重写含 job_id 的快照并记录 snapshot.sha256。失败写 BINDING_ABORTED 让工作线程立即失败。
+pub fn bind_staged_solve_inputs(
+    staged: &StagedSolveInputs,
+    job_id: &str,
+) -> Result<solution_bundle::BoundSolveInputs, SolveError> {
+    let mut document = staged.snapshot.clone();
+    match solution_bundle::bind_staged_inputs(
+        &staged.project_dir,
+        job_id,
+        &staged.staging_dir,
+        &mut document,
+    ) {
+        Ok(bound) => Ok(bound),
+        Err(error) => {
+            solution_bundle::abort_job_binding(
+                &staged.project_dir,
+                job_id,
+                &format!("cannot bind frozen solve inputs: {}", error.message),
+            );
+            Err(bundle_io_error(
+                STAGE_VALIDATE,
+                "cannot bind frozen solve inputs to job",
+                &error,
+            ))
+        }
+    }
+}
+
+/// 从冻结快照恢复求解请求 + stimulus 来源（不读 live 工程/回执）。
+fn request_from_snapshot(
+    document: &SnapshotDocument,
+) -> Result<(SolveRequest, StimulusResolution), SolveError> {
+    let request = &document.request;
+    let invalid = |message: String| SolveError::new(E_SOLVE_INPUT, STAGE_VALIDATE, message);
+    let project = request["project"]
+        .as_str()
+        .ok_or_else(|| invalid("frozen snapshot request.project is missing".to_string()))?
+        .to_string();
+    let group_curves: BTreeMap<String, String> =
+        serde_json::from_value(request["group_curves"].clone()).map_err(|error| {
+            invalid(format!(
+                "frozen snapshot request.group_curves is invalid: {error}"
+            ))
+        })?;
+    let stimulus =
+        StimulusResolution::from_snapshot_json(request.get("stimulus_resolution").ok_or_else(
+            || invalid("frozen snapshot request.stimulus_resolution is missing".to_string()),
+        )?)?;
+    let block_size = request["block_size"]
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            invalid("frozen snapshot request.block_size is missing or invalid".to_string())
+        })?;
+    let channels = match request.get("channels") {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|value| u16::try_from(value).ok())
+                .ok_or_else(|| {
+                    invalid("frozen snapshot request.channels is invalid".to_string())
+                })?,
+        ),
+    };
+    let fir = match request.get("fir") {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(
+            serde_json::from_value::<SolveFirInputs>(value.clone()).map_err(|error| {
+                invalid(format!("frozen snapshot request.fir is invalid: {error}"))
+            })?,
+        ),
+    };
+    let total_latency_budget_ms = match request.get("total_latency_budget_ms") {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(value.as_f64().ok_or_else(|| {
+            invalid("frozen snapshot request.total_latency_budget_ms is invalid".to_string())
+        })?),
+    };
+    Ok((
+        SolveRequest {
+            project,
+            group_curves,
+            stimulus: stimulus.spec,
+            block_size,
+            channels,
+            fir,
+            total_latency_budget_ms,
+        },
+        stimulus,
+    ))
+}
+
+/// 冻结求解的完整结果：产物路径指向 solves/<job_id>/，并带 bundle manifest 事实。
+#[derive(Clone, Debug)]
+pub struct FrozenSolveOutcome {
+    pub job_id: String,
+    pub bundle_dir: PathBuf,
+    pub snapshot_sha256: String,
+    pub bundle_manifest_path: PathBuf,
+    pub bundle_manifest_sha256: String,
+    pub bundle_manifest: BundleManifest,
+    pub targets: Vec<TargetBinding>,
+    /// 原 SolveOutcome 字段（路径已重定向到 job bundle）。
+    pub outcome: SolveOutcome,
+}
+
+fn fresh_solve_work_dir(job_dir: &Path) -> Result<PathBuf, SolveError> {
+    static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let work = job_dir.join(format!(
+        ".work-{}-{}-{}",
+        std::process::id(),
+        snapshot_now_unix(),
+        seq
+    ));
+    fs::create_dir_all(&work).map_err(|error| {
+        SolveError::new(
+            E_SOLVE_IO,
+            STAGE_VALIDATE,
+            format!(
+                "cannot create private solve work dir {}: {error}",
+                work.display()
+            ),
+        )
+    })?;
+    Ok(work)
+}
+
+/// 求解一个已在受理时冻结输入的 job（M1-04/M1-05 唯一 job 求解入口）。
+///
+/// - 等待受理线程把冻结输入绑定到 solves/<job_id>/inputs/（绑定失败标记则立即失败）；
+/// - 逐文件对账冻结输入 sha256，复制到私有 work 目录（求解器只读冻结字节）；
+/// - 调既有真实求解流水线（分析/质量门/PEQ/编译/准入）在 work 内完成；
+/// - solution.json 增补 job_id / snapshot_sha256 并重新封存 manifest.sha256；
+/// - 原子发布 solves/<job_id>/{analysis,plan,solution,manifest.sha256,manifest.json}；
+/// - 工作目录清理；任何失败都不出现 manifest.json（无伪造产物）。
+pub fn solve_frozen_job(
+    project_dir: &Path,
+    job_id: &str,
+) -> Result<FrozenSolveOutcome, SolveError> {
+    if !solution_bundle::is_safe_name(job_id) {
+        return Err(SolveError::new(
+            E_SOLVE_INPUT,
+            STAGE_VALIDATE,
+            format!("job id {job_id:?} is not a safe solve bundle name"),
+        ));
+    }
+    let job_dir = solution_bundle::job_bundle_dir(project_dir, job_id);
+    let wait_started = Instant::now();
+    loop {
+        if let Some(reason) = solution_bundle::binding_abort_reason(project_dir, job_id) {
+            return Err(SolveError::new(
+                E_SOLVE_IO,
+                STAGE_VALIDATE,
+                format!(
+                    "frozen solve inputs for {job_id} failed to bind: {}",
+                    reason.trim()
+                ),
+            ));
+        }
+        if solution_bundle::binding_ready(project_dir, job_id) {
+            break;
+        }
+        if wait_started.elapsed() > Duration::from_secs(60) {
+            return Err(SolveError::new(
+                E_SOLVE_IO,
+                STAGE_VALIDATE,
+                format!(
+                    "solve job {job_id} has no frozen input snapshot at {}: inputs were not frozen at acceptance",
+                    job_dir
+                        .join(solution_bundle::INPUTS_DIR)
+                        .join(solution_bundle::SNAPSHOT_FILE)
+                        .display()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (document, snapshot_sha256) = solution_bundle::verify_bound_snapshot(project_dir, job_id)
+        .map_err(|error| {
+        bundle_io_error(
+            STAGE_VALIDATE,
+            "frozen solve input snapshot failed verification",
+            &error,
+        )
+    })?;
+    let (request, stimulus) = request_from_snapshot(&document)?;
+    let derivation = derivation_from_snapshot_json(&document.layout)?;
+    let project_present = document.request["source"]["project_present"]
+        .as_bool()
+        .unwrap_or(true);
+    if !project_present {
+        return Err(SolveError::new(
+            E_SOLVE_PROJECT,
+            STAGE_VALIDATE,
+            format!(
+                "the project directory {} did not exist when the solve was accepted (frozen snapshot records project_present=false)",
+                project_dir.display()
+            ),
+        ));
+    }
+    if document.project != request.project {
+        return Err(SolveError::new(
+            E_SOLVE_PROJECT,
+            STAGE_VALIDATE,
+            format!(
+                "frozen snapshot belongs to project {:?}, but its request solves {:?}",
+                document.project, request.project
+            ),
+        ));
+    }
+    let work = fresh_solve_work_dir(&job_dir)?;
+    let result = (|| -> Result<FrozenSolveOutcome, SolveError> {
+        solution_bundle::materialize_inputs(project_dir, job_id, &document, &work).map_err(
+            |error| {
+                bundle_io_error(
+                    STAGE_VALIDATE,
+                    "cannot materialize frozen inputs for solving",
+                    &error,
+                )
+            },
+        )?;
+        let mut outcome = solve_project_with_stimulus(&work, &request, &derivation, &stimulus)?;
+        // solution 自证身份：job_id + snapshot_sha256（manifest/bundle 之外再次对账）。
+        if let Some(object) = outcome.solution.as_object_mut() {
+            object.insert("job_id".to_string(), json!(job_id));
+            object.insert("snapshot_sha256".to_string(), json!(snapshot_sha256));
+        }
+        let solution_bytes = serde_json::to_vec_pretty(&outcome.solution).map_err(|error| {
+            SolveError::new(
+                E_SOLVE_IO,
+                STAGE_BUNDLE,
+                format!("cannot serialize solution.json with job binding: {error}"),
+            )
+        })?;
+        let solution_relative = format!("{SOLUTION_DIR}/{SOLUTION_FILE}");
+        fs::write(work.join(SOLUTION_DIR).join(SOLUTION_FILE), &solution_bytes).map_err(
+            |error| {
+                SolveError::new(
+                    E_SOLVE_IO,
+                    STAGE_BUNDLE,
+                    format!("cannot rewrite solution.json with job binding: {error}"),
+                )
+            },
+        )?;
+        let (_, _, manifest_sha256) =
+            seal_manifest(&work, &[solution_relative.as_str(), PLAN_ARTIFACT_PATH])?;
+        outcome.solution_sha256 = sha256_hex(&solution_bytes);
+        outcome.manifest_sha256 = manifest_sha256;
+        let published = solution_bundle::publish_bundle(
+            project_dir,
+            job_id,
+            &work,
+            &snapshot_sha256,
+            &request.group_curves,
+            &document.targets.bindings,
+        )
+        .map_err(|error| {
+            bundle_io_error(
+                STAGE_BUNDLE,
+                "cannot publish immutable solve bundle",
+                &error,
+            )
+        })?;
+        outcome.solution_path = published.job_dir.join(SOLUTION_DIR).join(SOLUTION_FILE);
+        outcome.plan_path = published.job_dir.join(PLAN_ARTIFACT_PATH);
+        outcome.manifest_path = published.job_dir.join(PROJECT_MANIFEST_FILE);
+        outcome.analysis_report_path = published.job_dir.join("analysis").join("report.json");
+        Ok(FrozenSolveOutcome {
+            job_id: job_id.to_string(),
+            bundle_dir: published.job_dir.clone(),
+            snapshot_sha256: snapshot_sha256.clone(),
+            bundle_manifest_path: published
+                .job_dir
+                .join(solution_bundle::BUNDLE_MANIFEST_FILE),
+            bundle_manifest_sha256: published.bundle_manifest_sha256,
+            bundle_manifest: published.manifest,
+            targets: document.targets.bindings.clone(),
+            outcome,
+        })
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+/// 读取并逐项对账某 job 的 bundle manifest（供 REST 摘要/apply/compare 使用）。
+pub fn read_solve_bundle_manifest(
+    projects_root: &Path,
+    project_id: &str,
+    job_id: &str,
+) -> Result<(BundleManifest, Vec<u8>), solution_bundle::BundleError> {
+    let project_dir = projects_root.join(project_id);
+    solution_bundle::read_bundle_manifest(&project_dir, job_id)
+}
+
+/// 只读指定 job bundle 的产物（永不回退工程当前文件）。
+pub fn read_solve_bundle_artifact(
+    projects_root: &Path,
+    project_id: &str,
+    job_id: &str,
+    name: &str,
+) -> Result<Vec<u8>, solution_bundle::BundleError> {
+    let project_dir = projects_root.join(project_id);
+    solution_bundle::read_bundle_artifact(&project_dir, job_id, name)
+}
+
+// ---------------------------------------------------------------------------
 // 单测：stimulus 缺省从测量回执推导。
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibration::targets::{derive_groups, GroupView, SpeakerRow};
 
     fn temp_project(tag: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3750,7 +4746,235 @@ mod tests {
             dac,
             group: "all".to_string(),
             curve: "curve".to_string(),
+            selection_reason: SELECTION_FALLBACK_ALL,
+            is_dedicated_override: false,
+            overrides_all: false,
         }
+    }
+
+    fn group_derivation(spec: &[(u16, &str)]) -> GroupsDerivation {
+        let rows: Vec<SpeakerRow> = spec
+            .iter()
+            .map(|(channel, role)| SpeakerRow {
+                channel: *channel,
+                role: SpeakerRole::parse(role).expect("canonical test role"),
+            })
+            .collect();
+        derive_groups(&rows)
+    }
+
+    fn declared(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(group, curve)| (group.to_string(), curve.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn assign_group_curves_prefers_each_dedicated_group_over_all() {
+        let derivation = group_derivation(&[(0, "L"), (1, "R"), (2, "Ls"), (3, "LFE")]);
+        let curves = declared(&[
+            (GROUP_ALL, "all-curve"),
+            (GROUP_FRONT, "front-curve"),
+            (GROUP_SURROUND, "surround-curve"),
+            (GROUP_SUB, "sub-curve"),
+        ]);
+        let assignments = assign_group_curves(&derivation, &curves, &[0, 1, 2, 3]).expect("assign");
+        let answer: Vec<(u16, &str, &str, &str, bool, bool)> = assignments
+            .iter()
+            .map(|item| {
+                (
+                    item.dac,
+                    item.group.as_str(),
+                    item.curve.as_str(),
+                    item.selection_reason,
+                    item.is_dedicated_override,
+                    item.overrides_all,
+                )
+            })
+            .collect();
+        assert_eq!(
+            answer,
+            vec![
+                (
+                    0,
+                    "front",
+                    "front-curve",
+                    SELECTION_EXPLICIT_SPECIFIC,
+                    true,
+                    true
+                ),
+                (
+                    1,
+                    "front",
+                    "front-curve",
+                    SELECTION_EXPLICIT_SPECIFIC,
+                    true,
+                    true
+                ),
+                (
+                    2,
+                    "surround",
+                    "surround-curve",
+                    SELECTION_EXPLICIT_SPECIFIC,
+                    true,
+                    true
+                ),
+                (
+                    3,
+                    "sub",
+                    "sub-curve",
+                    SELECTION_EXPLICIT_SPECIFIC,
+                    true,
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn assign_group_curves_falls_back_to_all_and_leaves_unmatched_channels_alone() {
+        let derivation = group_derivation(&[(0, "L"), (1, "R"), (2, "Ls"), (3, "LFE")]);
+        let curves = declared(&[(GROUP_ALL, "all-curve"), (GROUP_FRONT, "front-curve")]);
+        // 0 = 专用 front；2/3 无专用声明 -> all；9 不在布局任何组里 -> 不分配。
+        let assignments = assign_group_curves(&derivation, &curves, &[0, 2, 3, 9]).expect("assign");
+        assert_eq!(assignments.len(), 3);
+        assert_eq!(assignments[0].group, GROUP_FRONT);
+        assert_eq!(assignments[0].curve, "front-curve");
+        assert!(assignments[0].is_dedicated_override);
+        assert!(assignments[0].overrides_all);
+        for assignment in &assignments[1..] {
+            assert_eq!(assignment.group, GROUP_ALL);
+            assert_eq!(assignment.curve, "all-curve");
+            assert_eq!(assignment.selection_reason, SELECTION_FALLBACK_ALL);
+            assert!(!assignment.is_dedicated_override);
+            assert!(!assignment.overrides_all);
+        }
+        assert_eq!(assignments[1].dac, 2);
+        assert_eq!(assignments[2].dac, 3);
+        assert!(assignments.iter().all(|item| item.dac != 9));
+    }
+
+    #[test]
+    fn assign_group_curves_uses_fixed_priority_when_dedicated_groups_overlap() {
+        // 真实的角色家族互不重叠；这里故意让专用组重叠，固定优先级本身才可独立验证。
+        let ids = [
+            GROUP_FRONT,
+            GROUP_SURROUND,
+            GROUP_HEIGHT,
+            GROUP_SUB,
+            GROUP_CUSTOM,
+            GROUP_ALL,
+        ];
+        let derivation = GroupsDerivation {
+            layout: Some("synthetic-priority".to_string()),
+            source: "test",
+            groups: vec![
+                GroupView {
+                    id: GROUP_ALL,
+                    roles: vec![],
+                    channels: vec![0, 1, 2, 3, 4],
+                    inherits: None,
+                },
+                GroupView {
+                    id: GROUP_FRONT,
+                    roles: vec![],
+                    channels: vec![0],
+                    inherits: Some(GROUP_ALL),
+                },
+                GroupView {
+                    id: GROUP_SURROUND,
+                    roles: vec![],
+                    channels: vec![0, 1],
+                    inherits: Some(GROUP_ALL),
+                },
+                GroupView {
+                    id: GROUP_HEIGHT,
+                    roles: vec![],
+                    channels: vec![0, 1, 2],
+                    inherits: Some(GROUP_ALL),
+                },
+                GroupView {
+                    id: GROUP_SUB,
+                    roles: vec![],
+                    channels: vec![0, 1, 2, 3],
+                    inherits: Some(GROUP_ALL),
+                },
+                GroupView {
+                    id: GROUP_CUSTOM,
+                    roles: vec![],
+                    channels: vec![0, 1, 2, 3, 4],
+                    inherits: Some(GROUP_ALL),
+                },
+            ],
+            reasons: BTreeMap::new(),
+        };
+        let curves: BTreeMap<String, String> = ids
+            .iter()
+            .map(|group| (group.to_string(), format!("{group}-curve")))
+            .collect();
+        let assignments =
+            assign_group_curves(&derivation, &curves, &[0, 1, 2, 3, 4]).expect("assign");
+        let got: Vec<(u16, &str, &str)> = assignments
+            .iter()
+            .map(|item| (item.dac, item.group.as_str(), item.curve.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "front", "front-curve"),
+                (1, "surround", "surround-curve"),
+                (2, "height", "height-curve"),
+                (3, "sub", "sub-curve"),
+                (4, "custom", "custom-curve"),
+            ]
+        );
+        assert!(assignments
+            .iter()
+            .all(|item| item.is_dedicated_override && item.overrides_all));
+    }
+
+    #[test]
+    fn group_mapping_preview_reports_real_assignment_fit_and_preserved_channels() {
+        let derivation = group_derivation(&[(0, "L"), (1, "R"), (2, "Ls"), (3, "LFE")]);
+        let curves = declared(&[(GROUP_ALL, "all-curve"), (GROUP_FRONT, "front-curve")]);
+        let measured = [0u32, 2, 3, 9];
+        let assignments = assign_group_curves(&derivation, &curves, &measured).expect("assign");
+        // 只有 all 组成功拟合了：front 通道的 fit_executed 必须如实为 false，不能按 assignment 猜 true。
+        let fitted: BTreeSet<String> = [GROUP_ALL.to_string()].into_iter().collect();
+        let preview = group_mapping_preview(&curves, &assignments, &fitted, &measured);
+        assert_eq!(preview["declared_groups"], json!(["all", "front"]));
+        assert_eq!(
+            preview["channels"],
+            json!([
+                {
+                    "dac": 0, "name": "CH0", "assigned_group": "front", "curve_id": "front-curve",
+                    "fit_executed": false, "selection_reason": "explicit_specific",
+                    "is_dedicated_override": true, "overrides_all": true
+                },
+                {
+                    "dac": 2, "name": "CH2", "assigned_group": "all", "curve_id": "all-curve",
+                    "fit_executed": true, "selection_reason": "fallback_all",
+                    "is_dedicated_override": false, "overrides_all": false
+                },
+                {
+                    "dac": 3, "name": "CH3", "assigned_group": "all", "curve_id": "all-curve",
+                    "fit_executed": true, "selection_reason": "fallback_all",
+                    "is_dedicated_override": false, "overrides_all": false
+                }
+            ])
+        );
+        assert_eq!(
+            preview["unprocessed_channels"],
+            json!([
+                { "dac": 9, "name": "CH9", "preserved_model_correction": true }
+            ])
+        );
+        // 已处理通道绝不能被同时列为未处理。
+        let unprocessed = preview["unprocessed_channels"].as_array().expect("array");
+        assert!(unprocessed
+            .iter()
+            .all(|entry| entry["dac"] != 0 && entry["dac"] != 2 && entry["dac"] != 3));
     }
 
     #[test]
@@ -3875,6 +5099,53 @@ mod tests {
         .expect_err("missing validation must fail");
         assert_eq!(error.code, E_SOLVE_MEASUREMENT);
         assert!(error.message.contains("validation"), "{}", error.message);
+        // 错误不只说缺哪类：带本次真实已有的 position_id/label/角色与计数。
+        assert!(error.message.contains("\"front\""), "{}", error.message);
+        assert!(error.message.contains("Front"), "{}", error.message);
+        assert!(error.message.contains("design"), "{}", error.message);
+        assert!(
+            error.message.contains("1 design, 0 validation/holdout"),
+            "{}",
+            error.message
+        );
+
+        // 只有 validation 没有 design 点：同样把真实测点列出来，不伪造 design 点。
+        let validation_only = vec![ResolvedPosition {
+            position_id: "rear".to_string(),
+            label: "Rear".to_string(),
+            role: "validation",
+            weight: 2.5,
+        }];
+        let mut validation_measured: MeasuredByPosition = BTreeMap::new();
+        validation_measured.insert("rear".to_string(), {
+            let mut m = BTreeMap::new();
+            m.insert(0, measured_curve_at(3.0));
+            m
+        });
+        let error = build_multipoint_fit_inputs(
+            "demo",
+            "stereo",
+            48_000,
+            &channels,
+            &validation_only,
+            &validation_measured,
+        )
+        .expect_err("missing design position must fail");
+        assert_eq!(error.code, E_SOLVE_MEASUREMENT);
+        for needle in [
+            "\"rear\"",
+            "Rear",
+            "validation",
+            "weight 2.5",
+            "0 design, 1 validation/holdout",
+            "design position",
+        ] {
+            assert!(
+                error.message.contains(needle),
+                "missing {needle:?}: {}",
+                error.message
+            );
+        }
 
         // 两个不同 position_id 用了同一个 label：positions 校验必须拒绝，不能静默合并。
         let duplicate_labels = vec![
@@ -4092,6 +5363,9 @@ mod tests {
             dac: 0,
             group: "all".to_string(),
             curve: "multipoint-e2e-flat".to_string(),
+            selection_reason: SELECTION_FALLBACK_ALL,
+            is_dedicated_override: false,
+            overrides_all: false,
         }];
         let design = multipoint_e2e_position("pos-design", "Design", "design", 1.0);
         let holdout = multipoint_e2e_position("pos-holdout", "Holdout", "validation", 1.0);
@@ -4118,6 +5392,18 @@ mod tests {
             baseline_stats["band_count"].as_u64().unwrap_or(0) > 0,
             "fit report must carry a positive band count: {baseline_stats}"
         );
+        // 有效设计权重（不只请求）进入结果：solution 的每通道 fit 统计带出 solver 的
+        // design 测点 label/role/weight 与残差，且不含 validation。
+        let design_residuals = baseline_stats["design_position_residuals"]
+            .as_array()
+            .expect("design position residuals array");
+        assert_eq!(design_residuals.len(), 1);
+        assert_eq!(design_residuals[0]["label"], json!("Design"));
+        assert_eq!(design_residuals[0]["role"], json!("design"));
+        assert_eq!(design_residuals[0]["weight"], json!(1.0));
+        assert!(design_residuals[0]["modal_rms_after_peq_db"]
+            .as_f64()
+            .is_some_and(f64::is_finite));
         // fit_group maps the validation position into the PEQ fit plan (otherwise fit_peq's
         // pre-declared design/validation gate would reject the plan).
 
@@ -4178,6 +5464,9 @@ mod tests {
             dac: 0,
             group: "all".to_string(),
             curve: "multipoint-e2e-flat".to_string(),
+            selection_reason: SELECTION_FALLBACK_ALL,
+            is_dedicated_override: false,
+            overrides_all: false,
         }];
         let front = multipoint_e2e_position("pos-front", "Front", "design", 4.0);
         let rear = multipoint_e2e_position("pos-rear", "Rear", "design", 1.0);
@@ -4214,5 +5503,307 @@ mod tests {
             front_heavy.design.channels[0].bands, rear_heavy.design.channels[0].bands,
             "swapping 4:1 design-position weights must change the weighted fitted PEQ"
         );
+        // 两边的有效权重与设计身份都必须如实进入 solution 统计（不是只有拟合系数变化）。
+        // residuals 按 plan 的 design 声明顺序返回：rear_heavy 的声明顺序是 Rear 在前。
+        for (fit, expected) in [
+            (&front_heavy, [("Front", 4.0), ("Rear", 1.0)]),
+            (&rear_heavy, [("Rear", 4.0), ("Front", 1.0)]),
+        ] {
+            let residuals = fit.stats[&0]["design_position_residuals"]
+                .as_array()
+                .expect("design position residuals array");
+            let observed: Vec<(&str, f64)> = residuals
+                .iter()
+                .map(|item| {
+                    (
+                        item["label"].as_str().expect("label"),
+                        item["weight"].as_f64().expect("weight"),
+                    )
+                })
+                .collect();
+            assert_eq!(observed, expected);
+            assert!(residuals.iter().all(|item| item["role"] == json!("design")));
+        }
+    }
+
+    /// 权重测试的较小粗网格（约 1/1 octave，保留端点）：同一形状函数的值，仅减少拟合采样点；
+    /// 曲线数值来自真实形状函数，不是常值假数据。
+    fn multipoint_fast_curve(case_name: &str) -> MeasuredCurve {
+        let dense = multipoint_e2e_curve(case_name);
+        let mut grid: Vec<f64> = dense.grid.iter().step_by(12).copied().collect();
+        let mut values_db: Vec<f64> = dense.values_db.iter().step_by(12).copied().collect();
+        let dense_end_hz = *dense.grid.last().expect("dense grid end");
+        if grid.last().copied().expect("coarse grid non-empty") < dense_end_hz {
+            grid.push(dense_end_hz);
+            values_db.push(*dense.values_db.last().expect("dense values end"));
+        }
+        assert!(grid.len() >= 8);
+        assert!(grid.windows(2).all(|pair| pair[1] > pair[0]));
+        assert!(values_db.iter().all(|value| value.is_finite()));
+        MeasuredCurve {
+            grid,
+            values_db,
+            sha256: sha256_hex(format!("multipoint-fast:{case_name}").as_bytes()),
+        }
+    }
+
+    fn multipoint_fast_measured(positions: &[(ResolvedPosition, &str)]) -> MeasuredByPosition {
+        let mut measured = BTreeMap::new();
+        for (position, case_name) in positions {
+            let mut channels = BTreeMap::new();
+            channels.insert(0_u16, multipoint_fast_curve(case_name));
+            measured.insert(position.position_id.clone(), channels);
+        }
+        measured
+    }
+
+    /// 默认跑的较小权重已知答案：减少求解器阶段数/关闭目标 FIR，并用较小粗网格（不改拟合算法），
+    /// 仍走 build_multipoint_fit_inputs -> fit_peq 的真实设计权重路径。
+    fn multipoint_lightweight_weighted_fit(
+        target: &LoadedTarget,
+        positions: &[ResolvedPosition],
+        measured: &MeasuredByPosition,
+    ) -> khaen_calibration::peq_fit::PeqFitOutput {
+        let channels = [channel_target(0)];
+        let (plan, curves) = build_multipoint_fit_inputs(
+            "multipoint-weight-fast",
+            "synthetic",
+            48_000,
+            &channels,
+            positions,
+            measured,
+        )
+        .expect("valid lightweight multipoint inputs");
+        let declared: Vec<(String, f64)> = plan
+            .design_positions()
+            .map(|position| (position.label.clone(), position.weight))
+            .collect();
+        let expected: Vec<(String, f64)> = positions
+            .iter()
+            .filter(|position| !position.is_holdout())
+            .map(|position| (position.label.clone(), position.weight))
+            .collect();
+        assert_eq!(
+            declared, expected,
+            "effective design weights reach the solver plan"
+        );
+        let options = PeqFitOptions {
+            max_total_stages: 3,
+            wide_max_stages: 1,
+            target_fir: khaen_calibration::peq_fit::TargetFirOptions {
+                enabled: false,
+                ..Default::default()
+            },
+            require_design_quality: false,
+            require_t6_minimums: false,
+            ..PeqFitOptions::default()
+        };
+        let request = PeqFitRequest::new(&plan, &target.target, &curves)
+            .with_options(options)
+            .with_target_source(TargetSource::UserCurve);
+        fit_peq(&request).expect("lightweight weighted multipoint fit")
+    }
+
+    #[test]
+    fn multipoint_default_fast_weight_known_answer_changes_coefficients_and_stays_traceable() {
+        let target = multipoint_e2e_target(48_000);
+        let holdout = multipoint_e2e_position("pos-holdout", "Holdout", "validation", 1.0);
+        let front_heavy_positions = vec![
+            multipoint_e2e_position("pos-front", "Front", "design", 4.0),
+            multipoint_e2e_position("pos-rear", "Rear", "design", 1.0),
+            holdout.clone(),
+        ];
+        let rear_heavy_positions = vec![
+            multipoint_e2e_position("pos-front", "Front", "design", 1.0),
+            multipoint_e2e_position("pos-rear", "Rear", "design", 4.0),
+            holdout.clone(),
+        ];
+        // 标签绑定真实曲线：Front 始终是 design_a、Rear 始终是 design_b，只交换权重。
+        let front_heavy_measured = multipoint_fast_measured(&[
+            (front_heavy_positions[0].clone(), "design_a"),
+            (front_heavy_positions[1].clone(), "design_b"),
+            (front_heavy_positions[2].clone(), "holdout_a"),
+        ]);
+        let rear_heavy_measured = multipoint_fast_measured(&[
+            (rear_heavy_positions[0].clone(), "design_a"),
+            (rear_heavy_positions[1].clone(), "design_b"),
+            (rear_heavy_positions[2].clone(), "holdout_a"),
+        ]);
+        let front_heavy = multipoint_lightweight_weighted_fit(
+            &target,
+            &front_heavy_positions,
+            &front_heavy_measured,
+        );
+        let rear_heavy = multipoint_lightweight_weighted_fit(
+            &target,
+            &rear_heavy_positions,
+            &rear_heavy_measured,
+        );
+        let front_bands = &front_heavy.peq.channels[0].bands;
+        let rear_bands = &rear_heavy.peq.channels[0].bands;
+        assert!(
+            !front_bands.is_empty(),
+            "weighted fit must produce real PEQ bands"
+        );
+        assert!(
+            !rear_bands.is_empty(),
+            "weighted fit must produce real PEQ bands"
+        );
+        assert_ne!(
+            front_bands, rear_bands,
+            "swapping 4:1 design weights must change the fitted coefficients"
+        );
+        for (output, expected) in [
+            (&front_heavy, [("Front", 4.0), ("Rear", 1.0)]),
+            (&rear_heavy, [("Front", 1.0), ("Rear", 4.0)]),
+        ] {
+            let report = &output.report.channels[0];
+            let traceable = fit_stat_json(report);
+            let residuals = traceable["design_position_residuals"]
+                .as_array()
+                .expect("design position residuals array");
+            let observed: Vec<(&str, f64)> = residuals
+                .iter()
+                .map(|item| {
+                    (
+                        item["label"].as_str().expect("label"),
+                        item["weight"].as_f64().expect("weight"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                observed, expected,
+                "result-side weights must be the effective ones"
+            );
+            assert!(residuals.iter().all(|item| item["role"] == json!("design")));
+            assert!(
+                report
+                    .modal_residual_per_position
+                    .iter()
+                    .all(|item| item.weight > 0.0),
+                "solver residuals used positive real weights"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_group_bandwidth_failure_names_group_channels_positions_and_reason() {
+        let target = multipoint_e2e_target(48_000);
+        let positions = vec![
+            multipoint_e2e_position("pos-design", "Design", "design", 1.5),
+            multipoint_e2e_position("pos-holdout", "Holdout", "validation", 1.0),
+        ];
+        // 真实只有 100..180 Hz 的可信测量，覆盖跨度不足（hi 必须 > 2*lo）；不补造带外锚点。
+        let narrow = MeasuredCurve {
+            grid: vec![100.0, 140.0, 180.0],
+            values_db: vec![0.5, -0.5, 0.25],
+            sha256: sha256_hex(b"multipoint-narrow-band"),
+        };
+        let mut measured: MeasuredByPosition = BTreeMap::new();
+        for position in &positions {
+            measured.insert(
+                position.position_id.clone(),
+                [(0_u16, narrow.clone())].into_iter().collect(),
+            );
+        }
+        let result = fit_group(
+            "demo",
+            "stereo",
+            48_000,
+            &target,
+            &[channel_target(0)],
+            &FitMeasurement::Multipoint {
+                positions: &positions,
+                measured: &measured,
+            },
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!(
+                "a 100..180 Hz-only fit must be rejected, not extrapolated from unmeasured anchors"
+            ),
+        };
+        assert_eq!(error.code, E_SOLVE_FIT);
+        for needle in [
+            "group \"all\"",
+            "CH0 (dac 0)",
+            "position_id \"pos-design\", label \"Design\", role \"design\", weight 1.5",
+            "position_id \"pos-holdout\", label \"Holdout\", role \"validation\", weight 1",
+            "E_FIT_CURVE",
+            "覆盖范围过窄（lo=100, hi=180）",
+        ] {
+            assert!(
+                error.message.contains(needle),
+                "missing {needle:?}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn multipoint_fit_group_bandlimited_sub_stays_inside_measured_band_without_out_of_band_anchors()
+    {
+        let target = multipoint_e2e_target(48_000);
+        assert!(
+            target
+                .target
+                .raw_points()
+                .iter()
+                .any(|point| point.freq_hz > 1_000.0),
+            "the user target curve really has anchors outside the sub band"
+        );
+        let band = [25.0_f64, 120.0_f64];
+        let in_band = |case_name: &str| {
+            let dense = multipoint_e2e_curve(case_name);
+            let selected: Vec<(f64, f64)> = dense
+                .grid
+                .iter()
+                .zip(dense.values_db.iter())
+                .filter(|(freq, _)| **freq >= band[0] && **freq <= band[1])
+                .map(|(freq, value)| (*freq, *value))
+                .collect();
+            assert!(
+                selected.len() >= 2,
+                "bandlimited sub has real in-band samples only"
+            );
+            assert!(selected
+                .iter()
+                .all(|(freq, _)| *freq >= band[0] && *freq <= band[1]));
+            MeasuredCurve {
+                grid: selected.iter().map(|(freq, _)| *freq).collect(),
+                values_db: selected.iter().map(|(_, value)| *value).collect(),
+                sha256: sha256_hex(format!("bandlimited-sub:{case_name}").as_bytes()),
+            }
+        };
+        let design = multipoint_e2e_position("pos-front-seat", "Front seat", "design", 1.0);
+        let holdout = multipoint_e2e_position("pos-rear-seat", "Rear seat", "validation", 1.0);
+        let positions = vec![design.clone(), holdout.clone()];
+        let measured: MeasuredByPosition = [
+            (
+                design.position_id.clone(),
+                [(0_u16, in_band("design_a"))].into_iter().collect(),
+            ),
+            (
+                holdout.position_id.clone(),
+                [(0_u16, in_band("holdout_a"))].into_iter().collect(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let fit = multipoint_e2e_fit_group(&target, &[channel_target(0)], &positions, &measured);
+        assert!(!fit.design.channels[0].bands.is_empty());
+        let stats = fit.stats.get(&0).expect("sub fit stats");
+        let work_band = stats["work_band_hz"].as_array().expect("work band array");
+        let lo = work_band[0].as_f64().expect("work band low");
+        let hi = work_band[1].as_f64().expect("work band high");
+        assert!(
+            lo >= band[0] && hi <= band[1],
+            "fit work band {lo}..{hi} Hz must stay inside the measured sub band {band:?}; it must not borrow target anchors outside the measurements"
+        );
+        let residuals = stats["design_position_residuals"]
+            .as_array()
+            .expect("design residuals");
+        assert_eq!(residuals.len(), 1);
+        assert_eq!(residuals[0]["label"], json!("Front seat"));
     }
 }

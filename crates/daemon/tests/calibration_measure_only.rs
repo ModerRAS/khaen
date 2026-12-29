@@ -50,7 +50,47 @@ async fn spawn_with_measure_tool(
         .expect("measure-only calibration backend");
     let mut server = support::spawn_at_with_service(dir.path(), Arc::new(backend)).await;
     server.sign_in().await;
+    save_fixture_mic_profile(&server).await;
     (server, dir)
+}
+
+/// 每个测量集成测试先走真实 REST 保存有效 MicProfile，避免测试绕过来源闸门。
+async fn save_fixture_mic_profile(server: &support::TestServer) {
+    const CAL: &str = concat!(
+        "\"Sens Factor =-0.0109999dB, SERNO: 7187696\"\n",
+        "\"Auto-generated 90-degree calibration file\"\n",
+        "10.054\t-4.7795\n10.179\t-4.6166\n10.306\t-4.4569\n10.434\t-4.3004\n10.564\t-4.1471\n"
+    );
+    let session = server.session().expect("session").clone();
+    let headers = vec![
+        (
+            "Cookie".to_string(),
+            format!("khaen_session={}", session.token),
+        ),
+        ("X-KHAEN-CSRF".to_string(), session.csrf),
+        (
+            "Content-Type".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        ),
+        (
+            "x-khaen-filename".to_string(),
+            "umik1_718-7696_90deg.txt".to_string(),
+        ),
+    ];
+    let up = support::request_bytes_with(
+        server,
+        "POST",
+        "/api/calibration/mic/calibration",
+        &headers,
+        Some(CAL.as_bytes()),
+    )
+    .await;
+    assert_eq!(up.status, 200, "{}", up.body_text());
+    let sha = up.json()["sha256"].as_str().expect("sha").to_string();
+    let put = support::request_json(server, "PUT", "/api/calibration/mic", &json!({
+        "device": "hw:CARD=U18dB,DEV=0", "serial": "7187696", "orientation": "90deg", "cal_sha256": sha
+    }).to_string()).await;
+    assert_eq!(put.status, 200, "{}", put.body_text());
 }
 
 async fn create_job(server: &support::TestServer, body: &Value) -> support::HttpResponse {
@@ -171,12 +211,15 @@ async fn measure_only_job_records_project_wav_manifest_and_no_plan() {
     assert!(calls[0].audible);
     assert!(calls[0]
         .measurement_dir
-        .ends_with(std::path::Path::new("projects/demo/measurement")));
+        .ends_with(std::path::Path::new("projects/demo/measurement/captures").join(&job_id)));
 
     // ---- 工程目录：WAV + measurement.json + 根 manifest.sha256 ----
     let project_dir = dir.path().join("projects").join("demo");
     let measurement_dir = project_dir.join("measurement");
-    let capture_dir = measurement_dir.join("capture");
+    let capture_dir = measurement_dir
+        .join("captures")
+        .join(&job_id)
+        .join("capture");
     let wav0 = capture_dir.join("ch0.wav");
     let wav1 = capture_dir.join("ch1.wav");
     for wav in [&wav0, &wav1] {
@@ -213,7 +256,8 @@ async fn measure_only_job_records_project_wav_manifest_and_no_plan() {
         assert_eq!(
             entry["artifact"],
             json!(format!(
-                "capture/{}",
+                "captures/{}/capture/{}",
+                job_id,
                 wav.file_name().expect("file name").to_string_lossy()
             ))
         );
@@ -228,15 +272,15 @@ async fn measure_only_job_records_project_wav_manifest_and_no_plan() {
     let manifest = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|error| panic!("read {}: {error}", manifest_path.display()));
     let entries = verify_manifest(&project_dir, &manifest);
-    let mut relative: Vec<&str> = entries.iter().map(|(_, path)| path.as_str()).collect();
+    let mut relative: Vec<String> = entries.iter().map(|(_, path)| path.to_string()).collect();
     relative.sort();
     assert_eq!(
         relative,
         [
-            "measurement/capture/ch0.wav",
-            "measurement/capture/ch1.wav",
-            "measurement/measurement.json",
-            "measurement/tool-receipt.json",
+            format!("measurement/captures/{job_id}/capture/ch0.wav"),
+            format!("measurement/captures/{job_id}/capture/ch1.wav"),
+            format!("measurement/captures/{job_id}/tool-receipt.json"),
+            "measurement/measurement.json".to_string(),
         ]
     );
     assert_eq!(
@@ -456,6 +500,37 @@ async fn measure_job_creation_validates_inputs_without_queueing() {
     assert_eq!(response.json()["jobs"].as_array().map(Vec::len), Some(0));
 }
 
+/// M1-03：真实测量没有有效 MicProfile 时必须在排队前明确拒绝，不交给 worker 缺省设备。
+#[tokio::test(flavor = "current_thread")]
+async fn measure_without_saved_mic_profile_is_rejected_before_queueing() {
+    let fake = FakeMeasure::new();
+    let dir = support::TempStateDir::new("measure-no-mic");
+    let tool: Arc<dyn khaen_daemon::calibration::measure_tool::MeasureTool> = fake.clone();
+    let backend = JobManagerCalibration::new_with_measure_tool(dir.path(), tool)
+        .expect("measure-only calibration backend");
+    let mut server = support::spawn_at_with_service(dir.path(), Arc::new(backend)).await;
+    server.sign_in().await;
+    let response = create_job(&server, &create_body("no-profile")).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(
+        body["error"]["code"],
+        json!("mic_profile_missing"),
+        "{body}"
+    );
+    assert!(
+        fake.calls().is_empty(),
+        "worker must never be invoked without a profile"
+    );
+    let jobs = support::request(&server, "GET", JOBS).await;
+    assert_eq!(jobs.status, 200, "{}", jobs.body_text());
+    assert_eq!(
+        jobs.json()["total"],
+        json!(0),
+        "a refused request must not create a job"
+    );
+}
+
 /// T372b/D-050 的闭环字段（target_spl_db / levels / bands / probe）必须能穿过 REST 白名单。
 ///
 /// 为什么单独有这条：解析函数 `parse_measure_inputs` 早已支持这四个字段，但 handler 里的
@@ -495,5 +570,129 @@ async fn measure_job_accepts_the_closed_loop_inputs_past_the_rest_whitelist() {
     assert!(
         fake.calls().is_empty(),
         "invalid inputs must not reach the measure tool"
+    );
+}
+
+/// 复现 F2：同一工程同一通道的 A/B 两个位置各自保存，失败重测不覆盖已有录音。
+#[tokio::test(flavor = "current_thread")]
+async fn f2_positions_keep_distinct_immutable_captures_and_failed_remeasure_preserves_them() {
+    let fake = FakeMeasure::new();
+    let (server, dir) = spawn_with_measure_tool(Arc::clone(&fake)).await;
+    let project_dir = dir.path().join("projects").join("demo");
+    let measurement_dir = project_dir.join("measurement");
+
+    let position_body = |id: &str, role: &str, level: f64| {
+        json!({
+            "kind": "single_point_measure",
+            "inputs": {
+                "audible": true,
+                "project": "demo",
+                "channels": [0],
+                "level_dbfs": level,
+                "position_id": id,
+                "position_label": format!("位置 {id}"),
+                "position_role": role,
+                "position_weight": 1.0,
+            },
+        })
+    };
+    async fn submit(server: &support::TestServer, body: Value) -> (String, Value) {
+        let response = create_job(server, &body).await;
+        assert_eq!(response.status, 202, "{}", response.body_text());
+        let accepted = response.json();
+        let job_id = accepted["job_id"].as_str().expect("job_id").to_string();
+        let terminal = wait_terminal(server, &job_id).await;
+        (job_id, terminal)
+    }
+
+    let (job_a, done_a) = submit(&server, position_body("A", "design", -52.0)).await;
+    assert_eq!(done_a["job"]["status"], json!("succeeded"), "{done_a}");
+    let index_a = read_json(&measurement_dir.join("measurement.json"));
+    // M1-03：有效档案不仅要有设备字段，还必须记录可核验的档案身份与版本。
+    let profile_a = &index_a["mic_profile"];
+    assert_eq!(profile_a["source"], json!("saved-profile"), "{profile_a}");
+    let profile_id_a = profile_a["profile_id"]
+        .as_str()
+        .expect("mic_profile.profile_id");
+    let profile_version_a = profile_a["version"].as_str().expect("mic_profile.version");
+    assert_eq!(
+        profile_id_a.len(),
+        64,
+        "profile id must be a sha256: {profile_a}"
+    );
+    assert_eq!(
+        profile_version_a.len(),
+        64,
+        "profile version must be a sha256: {profile_a}"
+    );
+    assert_ne!(
+        profile_id_a, profile_version_a,
+        "id is intrinsic; version covers the saved binding"
+    );
+    let artifact_a = index_a["captures"][0]["artifact"]
+        .as_str()
+        .expect("artifact A")
+        .to_string();
+    let bytes_a = fs::read(measurement_dir.join(&artifact_a)).expect("A wav");
+    assert!(
+        artifact_a.starts_with(&format!("captures/{job_a}/")),
+        "{artifact_a}"
+    );
+
+    let (job_b, done_b) = submit(&server, position_body("B", "design", -54.0)).await;
+    assert_eq!(done_b["job"]["status"], json!("succeeded"), "{done_b}");
+    let index_b = read_json(&measurement_dir.join("measurement.json"));
+    let captures_b = index_b["captures"].as_array().expect("captures B");
+    assert_eq!(captures_b.len(), 2, "{index_b}");
+    let entry_a = captures_b
+        .iter()
+        .find(|e| e["position_id"] == json!("A"))
+        .expect("A entry");
+    let entry_b = captures_b
+        .iter()
+        .find(|e| e["position_id"] == json!("B"))
+        .expect("B entry");
+    let artifact_b = entry_b["artifact"]
+        .as_str()
+        .expect("artifact B")
+        .to_string();
+    assert_eq!(entry_a["artifact"], json!(artifact_a));
+    assert!(
+        artifact_b.starts_with(&format!("captures/{job_b}/")),
+        "{artifact_b}"
+    );
+    assert_ne!(artifact_a, artifact_b);
+    let bytes_b = fs::read(measurement_dir.join(&artifact_b)).expect("B wav");
+    assert_ne!(
+        sha256_hex(&bytes_a),
+        sha256_hex(&bytes_b),
+        "different inputs must produce distinct recordings"
+    );
+    assert_eq!(
+        fs::read(measurement_dir.join(&artifact_a)).expect("A wav reread"),
+        bytes_a
+    );
+
+    // 重测 B 中途校验失败：不能破坏 A/B 索引与原始录音。
+    fake.corrupt_receipt_sha256();
+    let (job_fail, failed) = submit(&server, position_body("B", "design", -56.0)).await;
+    assert_eq!(failed["job"]["status"], json!("failed"), "{failed}");
+    assert_eq!(
+        failed["job"]["error"]["code"],
+        json!("E_MEASURE_CAPTURE"),
+        "{failed}"
+    );
+    let index_after = read_json(&measurement_dir.join("measurement.json"));
+    assert_eq!(
+        index_after, index_b,
+        "failed job {job_fail} must not alter the committed index"
+    );
+    assert_eq!(
+        fs::read(measurement_dir.join(&artifact_a)).expect("A preserved"),
+        bytes_a
+    );
+    assert_eq!(
+        fs::read(measurement_dir.join(&artifact_b)).expect("B preserved"),
+        bytes_b
     );
 }

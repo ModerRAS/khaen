@@ -196,8 +196,10 @@ pub const DEFAULT_CAPTURE_DEVICE: &str = "hw:0,0";
 pub const DEFAULT_CAPTURE_CHANNELS: u16 = 2;
 /// 缺省播放通道数（rt-host 的 KHAEN_OUTPUT_CHANNELS / KHAEN_CHANNELS 默认 2）。
 pub const DEFAULT_PLAYBACK_CHANNELS: u16 = 2;
-/// 采集 WAV 的通道上限：daemon 的 RIFF 解析器只接受 1..=8（parse_wav_header）。
-pub const MAX_CAPTURE_CHANNELS: u16 = 8;
+/// 采集设备宽度上限：真实接口（如 MOTU UltraLite-mk5）固定 20 通道采集。
+/// 落盘给 daemon 的 WAV 仍须 ≤8 声道（parse_wav_header 只接受 1..=8），
+/// 因此宽度 >8 时必须在 `KHAEN_CAL_CAPTURE_CHANNEL` 选定单声道输入（见 write_capture）。
+pub const MAX_CAPTURE_CHANNELS: u16 = 20;
 /// 运行期允许的最大播放通道数（khaen_core::rt::MAX_OUTPUT_CHANNELS；本 crate 不直接依赖 core）。
 pub const MAX_PLAYBACK_CHANNELS: u16 = 22;
 /// 稳定错误码：argv 用法/配置错误。
@@ -1111,7 +1113,7 @@ pub fn resolve(args: &MeasureArgs, env: &MeasureEnv) -> Result<MeasureConfig, Me
         .unwrap_or(DEFAULT_CAPTURE_CHANNELS);
     if !(1..=MAX_CAPTURE_CHANNELS).contains(&capture_channels) {
         return Err(MeasureError::usage(format!(
-            "--capture-channels {capture_channels} is outside [1, {MAX_CAPTURE_CHANNELS}]: the daemon's RIFF parser accepts 1..=8 channels"
+            "--capture-channels {capture_channels} is outside [1, {MAX_CAPTURE_CHANNELS}]: capture width must be within the device's S24_3LE frame (the daemon's RIFF parser still accepts WAVs with 1..=8 channels; select one input with KHAEN_CAL_CAPTURE_CHANNEL when the device is wider)"
         )));
     }
     let needed = channels
@@ -1660,7 +1662,45 @@ fn write_capture(
             "channel {channel}: the device session returned zero captured frames; refusing to write an empty WAV"
         )));
     }
-    let wav = encode_wav_pcm24_interleaved(&capture.raw, capture_channels, config.sample_rate_hz);
+    // 真实音频接口（如 MOTU UltraLite-mk5）的采集 PCM 是硬件固定多通道，
+    // 校准麦克风只占其中一个输入（MA1 在 Mic In1 = 捕获 ch0）。默认保持原有整块采集；
+    // 隔离真实硬件验收可用 KHAEN_CAL_CAPTURE_CHANNEL 选择一个输入，写成单声道捕获。
+    let selected_raw;
+    let (raw, wav_channels) = match std::env::var("KHAEN_CAL_CAPTURE_CHANNEL") {
+        Ok(text) => {
+            let selected: usize = text.trim().parse().map_err(|_| {
+                MeasureError::usage(format!(
+                    "KHAEN_CAL_CAPTURE_CHANNEL={text:?} is not a non-negative channel index"
+                ))
+            })?;
+            if selected >= usize::from(capture_channels) {
+                return Err(MeasureError::usage(format!(
+                    "KHAEN_CAL_CAPTURE_CHANNEL={selected} is outside capture width {capture_channels}"
+                )));
+            }
+            selected_raw = capture
+                .raw
+                .chunks_exact(frame_bytes)
+                .flat_map(|frame| {
+                    let at = selected * 3;
+                    frame[at..at + 3].iter().copied()
+                })
+                .collect::<Vec<u8>>();
+            (selected_raw.as_slice(), 1u16)
+        }
+        Err(std::env::VarError::NotPresent) => (capture.raw.as_slice(), capture_channels),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(MeasureError::usage(
+                "KHAEN_CAL_CAPTURE_CHANNEL is not valid UTF-8".to_string(),
+            ))
+        }
+    };
+    if wav_channels > 8 {
+        return Err(MeasureError::usage(format!(
+            "channel {channel}: captured WAV would have {wav_channels} channels but the daemon's RIFF parser accepts 1..=8; set KHAEN_CAL_CAPTURE_CHANNEL to select the microphone input"
+        )));
+    }
+    let wav = encode_wav_pcm24_interleaved(raw, wav_channels, config.sample_rate_hz);
     let path = capture_dir.join(format!("ch{channel}.wav"));
     std::fs::write(&path, &wav).map_err(|error| {
         MeasureError::not_writable(format!("cannot write {}: {error}", path.display()))
@@ -1680,7 +1720,7 @@ fn write_capture(
         sha256: sha256_hex(&wav),
         bytes: wav.len() as u64,
         sample_rate_hz: config.sample_rate_hz,
-        channels: capture_channels,
+        channels: wav_channels,
         frames,
         xruns: capture.xruns,
         underruns: capture.underruns,
@@ -1979,7 +2019,7 @@ mod tests {
             (vec!["--repeats", "0"], "--repeats"),
             (vec!["--sweep-seconds", "0"], "--sweep-seconds"),
             (vec!["--pre-seconds", "0"], "--pre-seconds"),
-            (vec!["--capture-channels", "9"], "--capture-channels"),
+            (vec!["--capture-channels", "21"], "--capture-channels"),
             (vec!["--backend", "sandbox"], "--backend"),
             (vec!["--nonsense", "1"], "--nonsense"),
         ];

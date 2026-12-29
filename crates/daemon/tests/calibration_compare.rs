@@ -766,3 +766,451 @@ async fn a_measurement_without_analysis_reports_analysis_missing() {
         "{body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7) M2-04：同通道多测点（design / validation）不合并、可显式选择、不把 holdout
+//    混进 design 预测；所有事实来自 analysis/report.json 的真实条目。
+// ---------------------------------------------------------------------------
+
+/// 把已求解的单点工程改写成真多测点形状：
+/// - 每个 (position_id, channel) 一份真实 IR，落在 analysis/ir/positions/<id>/ch<N>.f32；
+/// - 后续位置使用不同的 f32 样本（真实幅度曲线不同），证据是 artifact/sha256/点数；
+/// - report.json 写每个通道的 position_id/label/role/weight 和顶层 positions 摘要。
+fn make_multipoint_project(
+    state_dir: &Path,
+    positions: &[(&str, &str, &str, f64)],
+) -> std::path::PathBuf {
+    let _ = prepare_solved_project(state_dir);
+    let project_dir = state_dir.join("projects").join(PROJECT);
+    let analysis_dir = project_dir.join("analysis");
+    let report_path = analysis_dir.join("report.json");
+    let mut report: Value =
+        serde_json::from_slice(&fs::read(&report_path).expect("analysis report")).expect("json");
+    let base_channels = report["channels"]
+        .as_array()
+        .expect("channels array")
+        .clone();
+    let mut rewritten_channels: Vec<Value> = Vec::new();
+    let mut summary: Vec<Value> = Vec::new();
+    for (position_index, (position_id, label, role, weight)) in positions.iter().enumerate() {
+        let mut position_channels: Vec<u64> = Vec::new();
+        for base in &base_channels {
+            let channel = base["channel"].as_u64().expect("channel number");
+            let source_artifact = base["ir"]["artifact"].as_str().expect("source artifact");
+            let source_path = analysis_dir.join(source_artifact);
+            let mut bytes = fs::read(&source_path).expect("source IR");
+            if position_index > 0 {
+                // 真实可解码的 f32le IR：在原始 IR 上叠加一拍邻项（改变幅度响应），
+                // 让同一 DAC 在不同位置的 measured 曲线确实不同，能抓到“按 dac 合并”。
+                let (chunks, _) = bytes.as_chunks::<4>();
+                let mut samples: Vec<f32> = chunks
+                    .iter()
+                    .map(|chunk| f32::from_le_bytes(*chunk))
+                    .collect();
+                let gain = 0.35 + 0.15 * position_index as f32;
+                for index in (1..samples.len()).rev() {
+                    samples[index] += gain * samples[index - 1];
+                }
+                bytes = samples
+                    .iter()
+                    .flat_map(|sample| sample.to_le_bytes())
+                    .collect();
+            }
+            let relative = format!("ir/positions/{position_id}/ch{channel}.f32");
+            let destination = analysis_dir.join(&relative);
+            fs::create_dir_all(destination.parent().expect("parent")).expect("ir dir");
+            fs::write(&destination, &bytes).expect("write position IR");
+            let mut entry = base.clone();
+            entry["ir"]["artifact"] = json!(relative);
+            entry["ir"]["sha256"] = json!(sha256_hex(&bytes));
+            entry["ir"]["bytes"] = json!(bytes.len());
+            entry["position_id"] = json!(position_id);
+            entry["position_label"] = json!(label);
+            entry["position_role"] = json!(role);
+            entry["position_weight"] = json!(weight);
+            rewritten_channels.push(entry);
+            position_channels.push(channel);
+        }
+        summary.push(json!({
+            "position_id": position_id,
+            "position_label": label,
+            "position_role": role,
+            "position_weight": weight,
+            "channels": position_channels,
+        }));
+    }
+    report["channels"] = json!(rewritten_channels);
+    report["positions"] = json!(summary);
+    fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&report).expect("serialize report"),
+    )
+    .expect("write multipoint report");
+    project_dir
+}
+
+fn position_entry<'a>(body: &'a Value, position_id: &str) -> &'a Value {
+    body["positions"]
+        .as_array()
+        .expect("positions array")
+        .iter()
+        .find(|position| position["position_id"] == json!(position_id))
+        .unwrap_or_else(|| panic!("position {position_id} missing: {body}"))
+}
+
+fn position_channel(position: &Value, dac: u64) -> &Value {
+    position["channels"]
+        .as_array()
+        .expect("position channels")
+        .iter()
+        .find(|channel| channel["dac"] == json!(dac))
+        .unwrap_or_else(|| panic!("channel {dac} missing: {position}"))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn multipoint_design_and_validation_same_channel_stay_separate() {
+    let state = support::TempStateDir::new("compare-multipoint-default");
+    let project_dir = make_multipoint_project(
+        state.path(),
+        &[
+            ("A", "Front seat listener", "design", 1.0),
+            ("B", "Rear validation seat", "validation", 0.25),
+        ],
+    );
+    let server = spawn(state.path()).await;
+
+    // 恰好一个 design（A）+ 一个 validation（B）：默认允许选 A，但绝不默认选 B 或混合。
+    let response = compare(&server, &format!("project={PROJECT}&group=front")).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["selection"]["defaulted"], json!(true), "{body}");
+    assert_eq!(body["selection"]["status"], json!("default_design"));
+    assert_eq!(body["selection"]["applied_position_id"], json!("A"));
+    assert_eq!(body["selection"]["reason"], Value::Null);
+    assert_eq!(body["available"], json!(true), "{body}");
+    assert_eq!(body["curves"]["measured"]["channel_count"], json!(2));
+    assert_eq!(body["reasons"], json!({}), "{body}");
+
+    let positions = body["positions"].as_array().expect("positions");
+    assert_eq!(
+        positions.len(),
+        2,
+        "both real positions must be listed: {body}"
+    );
+    let a = position_entry(&body, "A");
+    let b = position_entry(&body, "B");
+    assert_eq!(a["label"], json!("Front seat listener"));
+    assert_eq!(a["role"], json!("design"));
+    assert_eq!(a["weight"], json!(1.0));
+    assert_eq!(a["holdout"], json!(false));
+    assert_eq!(a["design_included"], json!(true));
+    assert_eq!(b["label"], json!("Rear validation seat"));
+    assert_eq!(b["role"], json!("validation"));
+    assert_eq!(b["weight"], json!(0.25));
+    assert_eq!(b["holdout"], json!(true));
+    assert_eq!(b["design_included"], json!(false));
+
+    let a0 = position_channel(a, 0);
+    let b0 = position_channel(b, 0);
+    assert!(
+        a0["measured"]["channels"][0]["ir"]["artifact"]
+            .as_str()
+            .expect("A artifact")
+            .contains("positions/A/"),
+        "A must bind its own IR: {a0}"
+    );
+    assert!(
+        b0["measured"]["channels"][0]["ir"]["artifact"]
+            .as_str()
+            .expect("B artifact")
+            .contains("positions/B/"),
+        "B must bind its own IR: {b0}"
+    );
+    assert_ne!(
+        a0["measured"]["channels"][0]["response_sha256"],
+        b0["measured"]["channels"][0]["response_sha256"],
+        "same DAC at two positions must not be merged by channel"
+    );
+    let a_points = a0["measured"]["channels"][0]["points"]
+        .as_array()
+        .expect("A points");
+    let b_points = b0["measured"]["channels"][0]["points"]
+        .as_array()
+        .expect("B points");
+    assert!(
+        a_points.len() == b_points.len()
+            && a_points
+                .iter()
+                .zip(b_points.iter())
+                .any(|(a, b)| a["db"] != b["db"]),
+        "fixture must give the two positions different responses"
+    );
+
+    // validation 的 per-channel 预测必须 null + 原因，不拿 design 的 PEQ 叠到 holdout 上。
+    assert_eq!(b0["predicted"], Value::Null, "{b0}");
+    assert_eq!(
+        b0["reasons"]["predicted"],
+        json!("predicted_unavailable_holdout")
+    );
+    assert_eq!(
+        b["reasons"]["predicted"],
+        json!("predicted_unavailable_holdout")
+    );
+    assert_eq!(b0["holdout"], json!(true));
+    assert_eq!(b0["design_included"], json!(false));
+    // design A 的真实预测存在、是单通道整块，且和顶层 default 视图同源。
+    assert_eq!(
+        a0["predicted"]["channel_count"],
+        json!(1),
+        "per-channel predicted must be the single-channel block: {a0}"
+    );
+    assert_eq!(a0["predicted"]["channels"][0]["dac"], json!(0));
+    assert_eq!(
+        a0["predicted"]["channels"][0]["points"],
+        body["curves"]["predicted"]["channels"][0]["points"],
+        "top-level default prediction must be A's design prediction"
+    );
+    let coverage = &a0["coverage"];
+    assert!(coverage["measured_points"].as_u64().unwrap() > 100);
+    assert_eq!(coverage["target_points"], a0["target"]["point_count"]);
+    assert!(coverage["predicted_points"].as_u64().unwrap() > 100);
+    assert_eq!(
+        a0["valid_band"]["source"],
+        json!("measured_intersect_target")
+    );
+    assert!(
+        a0["valid_band"]["low_hz"].as_f64().unwrap()
+            <= a0["valid_band"]["high_hz"].as_f64().unwrap()
+    );
+    assert_eq!(a0["valid_band_reason"], Value::Null);
+
+    // 显式选 validation B：顶层 measured 换成 B 的真实曲线，predicted 仍为 null + holdout。
+    let b_body = compare(
+        &server,
+        &format!("project={PROJECT}&group=front&position_id=B"),
+    )
+    .await
+    .json();
+    assert_eq!(b_body["selection"]["status"], json!("explicit"), "{b_body}");
+    assert_eq!(b_body["selection"]["defaulted"], json!(false));
+    assert_eq!(b_body["selection"]["applied_position_id"], json!("B"));
+    assert_eq!(b_body["available"], json!(false));
+    assert_eq!(b_body["curves"]["predicted"], Value::Null);
+    assert_eq!(
+        b_body["reasons"]["predicted"],
+        json!("predicted_unavailable_holdout")
+    );
+    assert_eq!(
+        b_body["curves"]["measured"]["channels"][0]["points"],
+        b0["measured"]["channels"][0]["points"]
+    );
+    assert_ne!(
+        b_body["curves"]["measured"]["channels"][0]["points"],
+        body["curves"]["measured"]["channels"][0]["points"]
+    );
+
+    // 通道过滤：只影响根旧视图，positions 清单仍完整保留两位置、各通道。
+    let filtered = compare(
+        &server,
+        &format!("project={PROJECT}&group=front&position_id=A&dac=1"),
+    )
+    .await
+    .json();
+    assert_eq!(filtered["channels"], json!([1]), "{filtered}");
+    assert_eq!(filtered["selection"]["applied_dac"], json!(1));
+    assert_eq!(
+        filtered["curves"]["measured"]["channels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        filtered["curves"]["measured"]["channels"][0]["dac"],
+        json!(1)
+    );
+    assert_eq!(
+        filtered["curves"]["predicted"]["channels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        filtered["curves"]["target"]["point_count"],
+        body["curves"]["target"]["point_count"]
+    );
+    assert_eq!(
+        position_entry(&filtered, "A")["channels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        position_entry(&filtered, "B")["channels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 非法/越界参数是请求错误，不静默回落。
+    assert_error(
+        &compare(&server, &format!("project={PROJECT}&group=front&dac=999")).await,
+        400,
+        "invalid_request",
+    );
+    assert_error(
+        &compare(&server, &format!("project={PROJECT}&group=front&dac=abc")).await,
+        400,
+        "invalid_request",
+    );
+    assert_error(
+        &compare(
+            &server,
+            &format!("project={PROJECT}&group=front&position_id="),
+        )
+        .await,
+        400,
+        "invalid_request",
+    );
+    let _ = project_dir;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn multiple_design_positions_are_never_silently_last_or_mixed() {
+    let state = support::TempStateDir::new("compare-multipoint-ambiguous");
+    make_multipoint_project(
+        state.path(),
+        &[
+            ("A", "Listener left", "design", 1.0),
+            ("C", "Listener right", "design", 0.5),
+        ],
+    );
+    let server = spawn(state.path()).await;
+
+    let response = compare(&server, &format!("project={PROJECT}&group=front")).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["selection"]["status"], json!("ambiguous"), "{body}");
+    assert_eq!(body["selection"]["reason"], json!("position_ambiguous"));
+    assert_eq!(body["selection"]["applied_position_id"], Value::Null);
+    assert_eq!(body["selection"]["defaulted"], json!(false));
+    assert_eq!(body["available"], json!(false));
+    assert_eq!(body["curves"]["measured"], Value::Null);
+    assert_eq!(body["curves"]["target"], Value::Null);
+    assert_eq!(body["curves"]["predicted"], Value::Null);
+    assert_eq!(body["summary"]["measured"], Value::Null);
+    assert_eq!(body["reasons"]["measured"], json!("position_ambiguous"));
+    assert_eq!(body["reasons"]["target"], json!("position_ambiguous"));
+    assert_eq!(body["reasons"]["predicted"], json!("position_ambiguous"));
+    let positions = body["positions"].as_array().expect("positions");
+    assert_eq!(
+        positions.len(),
+        2,
+        "ambiguous view still lists all positions"
+    );
+    for position in positions {
+        assert_eq!(position["role"], json!("design"));
+        assert_eq!(position["holdout"], json!(false));
+        assert_eq!(position["design_included"], json!(true));
+        assert!(position["channels"][0]["predicted"].is_object());
+    }
+    let a_points =
+        position_entry(&body, "A")["channels"][0]["measured"]["channels"][0]["points"].clone();
+    let c_points =
+        position_entry(&body, "C")["channels"][0]["measured"]["channels"][0]["points"].clone();
+    assert_ne!(a_points, c_points, "two design positions stay separate");
+
+    let chosen = compare(
+        &server,
+        &format!("project={PROJECT}&group=front&position_id=C"),
+    )
+    .await
+    .json();
+    assert_eq!(chosen["selection"]["status"], json!("explicit"));
+    assert_eq!(chosen["selection"]["applied_position_id"], json!("C"));
+    assert_eq!(chosen["selection"]["defaulted"], json!(false));
+    assert_eq!(chosen["available"], json!(true), "{chosen}");
+    assert_eq!(
+        chosen["curves"]["measured"]["channels"][0]["points"],
+        c_points
+    );
+    assert_ne!(
+        chosen["curves"]["measured"]["channels"][0]["points"],
+        a_points
+    );
+
+    let missing = compare(
+        &server,
+        &format!("project={PROJECT}&group=front&position_id=Z"),
+    )
+    .await
+    .json();
+    assert_eq!(
+        missing["selection"]["status"],
+        json!("not_found"),
+        "{missing}"
+    );
+    assert_eq!(missing["selection"]["reason"], json!("position_not_found"));
+    assert_eq!(missing["selection"]["applied_position_id"], Value::Null);
+    assert_eq!(missing["curves"]["target"], Value::Null);
+    for curve in ["measured", "target", "predicted"] {
+        assert_eq!(missing["reasons"][curve], json!("position_not_found"));
+        assert_eq!(missing["curves"][curve], Value::Null);
+    }
+    assert_eq!(missing["positions"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn missing_or_invalid_solve_bundle_reports_stable_reason_without_live_fallback() {
+    let state = support::TempStateDir::new("compare-multipoint-bundle-missing");
+    let project_dir = make_multipoint_project(state.path(), &[("A", "Design", "design", 1.0)]);
+    fs::create_dir_all(project_dir.join("solves")).expect("solves dir");
+    let server = spawn(state.path()).await;
+
+    for query in [
+        format!("project={PROJECT}&group=front"),
+        format!("project={PROJECT}&group=front&job=no-such-job"),
+    ] {
+        let body = compare(&server, &query).await.json();
+        assert_eq!(body["source_mode"], json!("solve_bundle"), "{body}");
+        assert_eq!(body["available"], json!(false));
+        assert_eq!(body["positions"], json!([]));
+        assert_eq!(body["curves"]["measured"], Value::Null);
+        assert_eq!(body["curves"]["target"], Value::Null);
+        assert_eq!(body["curves"]["predicted"], Value::Null);
+        for curve in ["measured", "target", "predicted"] {
+            assert_eq!(
+                body["reasons"][curve],
+                json!("solve_bundle_missing"),
+                "{body}"
+            );
+        }
+        assert_eq!(body["selection"]["reason"], json!("solve_bundle_missing"));
+        assert_eq!(body["selection"]["applied_position_id"], Value::Null);
+    }
+
+    // 存在但畸形/哈希不匹配的冻结包：同样稳定报 solve_bundle_invalid，不回落 live。
+    let bad_job = project_dir.join("solves").join("bad-job");
+    fs::create_dir_all(&bad_job).expect("bad job dir");
+    fs::write(bad_job.join("manifest.json"), b"not-json").expect("bad manifest");
+    let body = compare(
+        &server,
+        &format!("project={PROJECT}&group=front&job=bad-job"),
+    )
+    .await
+    .json();
+    assert_eq!(body["source_mode"], json!("solve_bundle"), "{body}");
+    assert_eq!(body["curves"]["measured"], Value::Null);
+    for curve in ["measured", "target", "predicted"] {
+        assert_eq!(
+            body["reasons"][curve],
+            json!("solve_bundle_invalid"),
+            "{body}"
+        );
+    }
+    assert_eq!(body["selection"]["reason"], json!("solve_bundle_invalid"));
+    assert_eq!(body["positions"], json!([]));
+}

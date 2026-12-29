@@ -172,17 +172,995 @@ fn ok_json(mut value: Value) -> Response {
     (StatusCode::OK, Json(value)).into_response()
 }
 
+struct PinnedCompareBundle {
+    job_id: String,
+    dir: PathBuf,
+    snapshot: crate::calibration::solution_bundle::SnapshotDocument,
+}
+
+/// (是否使用 bundle 语义, 选中的有效 bundle, 缺失/无效原因)。
+type BundleSelection = (bool, Option<PinnedCompareBundle>, Option<(String, String)>);
+
+/// M1-08：对比优先固定在一次求解的不可变 bundle。旧夹具没有 solves/ 目录时保留 legacy 读法；
+/// 只要工程出现过 solve 产物，就绝不因后续另存目标/新求解而偷偷切换来源。
+fn select_pinned_bundle(
+    project_dir: &Path,
+    requested: Option<&str>,
+) -> Result<BundleSelection, CalibrationError> {
+    let solves_dir = project_dir.join("solves");
+    let use_bundles = requested.is_some() || solves_dir.exists();
+    if !use_bundles {
+        return Ok((false, None, None));
+    }
+    if let Some(job) = requested {
+        if !crate::calibration::solution_bundle::is_safe_name(job) {
+            return Err(CalibrationError::invalid_request(
+                "job",
+                format!("job must be a safe solve job id, got {job:?}"),
+            ));
+        }
+    }
+    let mut names: Vec<String> = fs::read_dir(&solves_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    let chosen = if let Some(job) = requested {
+        Some(job.to_string())
+    } else {
+        let mut valid: Vec<(u64, String)> = Vec::new();
+        for job in &names {
+            if let Ok((manifest, _)) =
+                crate::calibration::solution_bundle::read_bundle_manifest(project_dir, job)
+            {
+                valid.push((manifest.created_unix, job.clone()));
+            }
+        }
+        valid
+            .into_iter()
+            .max_by_key(|(created, job)| (*created, job.clone()))
+            .map(|(_, job)| job)
+            .or_else(|| names.last().cloned())
+    };
+    let Some(job) = chosen else {
+        return Ok((
+            true,
+            None,
+            Some((
+                "solve_bundle_missing".to_string(),
+                format!("no solve bundle exists in {}", solves_dir.display()),
+            )),
+        ));
+    };
+    let dir = crate::calibration::solution_bundle::job_bundle_dir(project_dir, &job);
+    let manifest =
+        match crate::calibration::solution_bundle::read_bundle_manifest(project_dir, &job) {
+            Ok((manifest, _)) => manifest,
+            Err(error) => {
+                let code = if error.kind
+                    == crate::calibration::solution_bundle::BundleErrorKind::NotFound
+                {
+                    "solve_bundle_missing"
+                } else {
+                    "solve_bundle_invalid"
+                };
+                return Ok((true, None, Some((code.to_string(), error.message))));
+            }
+        };
+    if manifest.project_id
+        != project_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+    {
+        return Ok((
+            true,
+            None,
+            Some((
+                "solve_bundle_invalid".to_string(),
+                format!(
+                    "bundle job {} belongs to project {:?}, not this project",
+                    job, manifest.project_id
+                ),
+            )),
+        ));
+    }
+    match crate::calibration::solution_bundle::verify_bound_snapshot(project_dir, &job) {
+        Ok((snapshot, _)) => Ok((
+            true,
+            Some(PinnedCompareBundle {
+                job_id: job,
+                dir,
+                snapshot,
+            }),
+            None,
+        )),
+        Err(error) => Ok((
+            true,
+            None,
+            Some(("solve_bundle_invalid".to_string(), error.message)),
+        )),
+    }
+}
+
+fn target_block_pinned(
+    project_dir: &Path,
+    pinned: &PinnedCompareBundle,
+    group: &str,
+    reasons: &mut BTreeMap<String, String>,
+    details: &mut BTreeMap<String, String>,
+) -> Option<Value> {
+    let binding = pinned
+        .snapshot
+        .targets
+        .bindings
+        .iter()
+        .find(|binding| binding.group == group);
+    let Some(binding) = binding else {
+        reasons.insert("target".to_string(), REASON_TARGET_MISSING.to_string());
+        details.insert(
+            "target".to_string(),
+            format!(
+                "solve job {} did not bind a target curve for group {group:?}; a later curve cannot be substituted into an older solve",
+                pinned.job_id
+            ),
+        );
+        return None;
+    };
+    let Some(relative) = binding.path.as_deref().filter(|_| binding.present) else {
+        reasons.insert("target".to_string(), REASON_TARGET_MISSING.to_string());
+        details.insert(
+            "target".to_string(),
+            format!(
+                "solve job {} recorded target {:?} for group {group:?} as missing at freeze time",
+                pinned.job_id, binding.curve_id
+            ),
+        );
+        return None;
+    };
+    let artifact_name = format!("inputs/{relative}");
+    let bytes = match crate::calibration::solution_bundle::read_bundle_artifact(
+        project_dir,
+        &pinned.job_id,
+        &artifact_name,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            reasons.insert("target".to_string(), REASON_TARGET_UNREADABLE.to_string());
+            details.insert("target".to_string(), error.message);
+            return None;
+        }
+    };
+    let file = match crate::calibration::targets::parse_curve_file_bytes(
+        &bytes,
+        &format!("solves/{}/{artifact_name}", pinned.job_id),
+    ) {
+        Ok(file) => file,
+        Err(error) => {
+            reasons.insert("target".to_string(), REASON_TARGET_UNREADABLE.to_string());
+            details.insert("target".to_string(), error.reason());
+            return None;
+        }
+    };
+    if file.content.group != group
+        || file.id != binding.curve_id
+        || binding
+            .content_sha256
+            .as_deref()
+            .is_some_and(|expected| expected != file.id)
+    {
+        reasons.insert("target".to_string(), REASON_TARGET_UNREADABLE.to_string());
+        details.insert(
+            "target".to_string(),
+            format!(
+                "frozen target identity does not match snapshot binding: group {:?}, file id {}, bound curve {}",
+                file.content.group, file.id, binding.curve_id
+            ),
+        );
+        return None;
+    }
+    let content = &file.content;
+    let points: Vec<Value> = content
+        .points
+        .iter()
+        .map(|point| json!({"hz": point.hz, "db": point.db}))
+        .collect();
+    let freq_min = content.points.first().map(|point| point.hz);
+    let freq_max = content.points.last().map(|point| point.hz);
+    Some(json!({
+        "source": format!("solves/{}/inputs/{relative}", pinned.job_id),
+        "solve_job_id": pinned.job_id,
+        "pinned": true,
+        "curve_id": file.id,
+        "sha256": file.sha256,
+        "points_sha256": content.points_sha256,
+        "created_at": file.created_at,
+        "updated_at": file.updated_at,
+        "superseded_by": file.superseded_by,
+        "layout": content.layout,
+        "group": content.group,
+        "name": content.name,
+        "note": content.note,
+        "interpolation": content.interpolation,
+        "edge_policy": content.edge_policy,
+        "normalization": content.normalization,
+        "reference_gain_db": content.reference_gain_db,
+        "curtains": content.curtains,
+        "point_count": points.len(),
+        "freq_min_hz": freq_min,
+        "freq_max_hz": freq_max,
+        "family": content.family,
+        "curve_source": content.source,
+        "points": points,
+    }))
+}
+
+/// 一个已组装的多测点位置：保留旧视图组装根曲线所需的原块与原因，不二次推导数值。
+#[derive(Clone)]
+struct BuiltPositionView {
+    id: Option<String>,
+    role: Option<String>,
+    value: Value,
+    aggregate_measured: Option<Value>,
+    aggregate_predicted: Option<Value>,
+    local_reasons: BTreeMap<String, String>,
+    local_details: BTreeMap<String, String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_response_body(
+    project: &str,
+    group: &str,
+    layout: Option<String>,
+    channels: &[u16],
+    measured_value: Option<Value>,
+    target_value: Option<Value>,
+    predicted_value: Option<Value>,
+    reasons: BTreeMap<String, String>,
+    reason_details: BTreeMap<String, String>,
+    use_bundles: bool,
+    solve_job_id: Option<String>,
+    positions: Vec<Value>,
+    selection: Value,
+) -> Value {
+    let available = measured_value.is_some() && target_value.is_some() && predicted_value.is_some();
+    let summary = json!({
+        "measured": measured_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
+        "target": target_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
+        "predicted": predicted_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
+    });
+    json!({
+        "schema": COMPARE_SCHEMA,
+        "project": project,
+        "group": group,
+        "layout": layout,
+        "channels": channels,
+        "available": available,
+        "solve_job_id": solve_job_id,
+        "source_mode": if use_bundles { "solve_bundle" } else { "legacy_project" },
+        "summary": summary,
+        "curves": {
+            "measured": measured_value.unwrap_or(Value::Null),
+            "target": target_value.unwrap_or(Value::Null),
+            "predicted": predicted_value.unwrap_or(Value::Null),
+        },
+        "reasons": reasons,
+        "reason_details": reason_details,
+        "positions": positions,
+        "selection": selection,
+        "notes": [
+            "this endpoint is read-only: it never measures, solves, writes a file or touches a device",
+            "measured and predicted are relative to 1 kHz on the same logarithmic grid the solver fitted against; the target curve is returned exactly as stored (its own points, no resampling)",
+            "predicted is a PREDICTION (measured + solved PEQ cascade re-anchored at 1 kHz), not a measurement: there is no remeasure and no holdout here",
+            "positions are the real measurement positions in the report; validation/holdout positions are never folded into the design prediction, and each channel curve is the same block shape as the top-level curves narrowed to that channel"
+        ],
+    })
+}
+
+fn selection_json(
+    requested_position: Option<&str>,
+    requested_dac: Option<u16>,
+    applied_position_id: Option<String>,
+    applied_dac: Option<u16>,
+    defaulted: bool,
+    status: Option<&str>,
+    reason: Option<String>,
+) -> Value {
+    json!({
+        "requested_position_id": requested_position,
+        "requested_dac": requested_dac,
+        "applied_position_id": applied_position_id,
+        "applied_dac": applied_dac,
+        "defaulted": defaulted,
+        "status": status,
+        "reason": reason,
+    })
+}
+
+/// M2-04：多测点 / 带 position_id 或 dac 选择的只读组装。
+/// 所有位置来自 analysis/report.json 的真实 (position_id, channel) 条目；不同位置的同 DAC
+/// 绝不合并。design 位置的 predicted 仍由“同一位置的 measured + solution PEQ”推演；
+/// validation/holdout 与 role 缺失的位置永不进入 predicted。旧位置（无 position_* 字段）
+/// 只在用户未指定新参数时走旧 build_compare 路径，本函数处理带新参数或真多测点报告。
+#[allow(clippy::too_many_arguments)]
+fn build_positioned_compare(
+    project: &str,
+    group: &str,
+    layout: Option<String>,
+    channels: Vec<u16>,
+    project_dir: &Path,
+    use_bundles: bool,
+    pinned: Option<&PinnedCompareBundle>,
+    bundle_error: Option<&(String, String)>,
+    report: Result<AnalysisReportEntries, AnalysisReadFailure>,
+    requested_position: Option<&str>,
+    requested_dac: Option<u16>,
+    mut reasons: BTreeMap<String, String>,
+    mut reason_details: BTreeMap<String, String>,
+) -> Result<Value, CalibrationError> {
+    let solve_job_id = pinned.map(|item| item.job_id.clone());
+    let measured_root = pinned.map(|item| item.dir.as_path()).unwrap_or(project_dir);
+    let solution_root = measured_root;
+    if let Some((code, detail)) = bundle_error {
+        for curve in ["measured", "target", "predicted"] {
+            reasons.insert(curve.to_string(), code.clone());
+            reason_details.insert(curve.to_string(), detail.clone());
+        }
+        return Ok(compare_response_body(
+            project,
+            group,
+            layout,
+            &channels,
+            None,
+            None,
+            None,
+            reasons,
+            reason_details,
+            true,
+            solve_job_id,
+            Vec::new(),
+            selection_json(
+                requested_position,
+                requested_dac,
+                None,
+                None,
+                false,
+                None,
+                Some(code.clone()),
+            ),
+        ));
+    }
+
+    if layout.is_none() {
+        for curve in ["measured", "predicted"] {
+            reasons
+                .entry(curve.to_string())
+                .or_insert_with(|| REASON_LAYOUT_UNAVAILABLE.to_string());
+            reason_details
+                .entry(curve.to_string())
+                .or_insert_with(|| "the current speaker layout could not be derived".to_string());
+        }
+        let mut target_reasons = BTreeMap::new();
+        let mut target_details = BTreeMap::new();
+        let target_value = if let Some(pinned) = pinned {
+            target_block_pinned(
+                project_dir,
+                pinned,
+                group,
+                &mut target_reasons,
+                &mut target_details,
+            )
+        } else {
+            target_block(
+                project_dir,
+                project,
+                group,
+                &mut target_reasons,
+                &mut target_details,
+            )
+        };
+        if target_value.is_none() {
+            reasons.insert(
+                "target".to_string(),
+                target_reasons
+                    .get("target")
+                    .cloned()
+                    .unwrap_or_else(|| REASON_TARGET_MISSING.to_string()),
+            );
+            if let Some(detail) = target_details.get("target") {
+                reason_details.insert("target".to_string(), detail.clone());
+            }
+        }
+        return Ok(compare_response_body(
+            project,
+            group,
+            layout,
+            &channels,
+            None,
+            target_value,
+            None,
+            reasons,
+            reason_details,
+            use_bundles,
+            solve_job_id,
+            Vec::new(),
+            selection_json(
+                requested_position,
+                requested_dac,
+                None,
+                None,
+                false,
+                None,
+                Some(REASON_LAYOUT_UNAVAILABLE.to_string()),
+            ),
+        ));
+    }
+
+    // target 是组级真实曲线：所有位置共用同一个原样块；不按位置/通道重采样或重算。
+    let mut target_reasons: BTreeMap<String, String> = BTreeMap::new();
+    let mut target_details: BTreeMap<String, String> = BTreeMap::new();
+    let target_value = if let Some(pinned) = pinned {
+        target_block_pinned(
+            project_dir,
+            pinned,
+            group,
+            &mut target_reasons,
+            &mut target_details,
+        )
+    } else {
+        target_block(
+            project_dir,
+            project,
+            group,
+            &mut target_reasons,
+            &mut target_details,
+        )
+    };
+    let target_code = target_value.as_ref().map(|_| None).unwrap_or_else(|| {
+        Some(
+            target_reasons
+                .get("target")
+                .cloned()
+                .unwrap_or_else(|| REASON_TARGET_MISSING.to_string()),
+        )
+    });
+    let target_detail = target_details.get("target").cloned();
+
+    let mut built: Vec<BuiltPositionView> = Vec::new();
+    let mut report_failure: Option<(&'static str, String)> = None;
+    let mut all_entries: Vec<AnalysisChannelEntry> = Vec::new();
+    let mut legacy_synthetic = false;
+    match report {
+        Ok(data) => {
+            legacy_synthetic = !data.multipoint;
+            all_entries = data.entries;
+        }
+        Err(AnalysisReadFailure::Missing) => {
+            let measurement_index = measured_root
+                .join(PROJECT_MEASUREMENT_DIR)
+                .join(PROJECT_MEASUREMENT_INDEX);
+            let has_measurement = measurement_index.is_file();
+            let (code, detail) = if has_measurement {
+                (
+                    REASON_ANALYSIS_MISSING,
+                    format!(
+                        "the project has a measurement index but no analysis report ({}); the analysis runs inside the solve step (step 3)",
+                        measured_root.join(ANALYSIS_DIR).join(ANALYSIS_REPORT_FILE).display()
+                    ),
+                )
+            } else {
+                (
+                    REASON_MEASUREMENT_MISSING,
+                    format!(
+                        "the project has no measurement index at {}: run the measure-only job (step 1) first",
+                        measurement_index.display()
+                    ),
+                )
+            };
+            report_failure = Some((code, detail));
+        }
+        Err(AnalysisReadFailure::Unreadable(detail)) => {
+            report_failure = Some((REASON_ANALYSIS_UNREADABLE, detail));
+        }
+    }
+
+    // 以 (position_id) 分组；同一 DAC 在 B、A 两个位置分别保留，不落进同一个 map key。
+    let mut grouped: BTreeMap<Option<String>, Vec<AnalysisChannelEntry>> = BTreeMap::new();
+    for entry in &all_entries {
+        grouped
+            .entry(entry.position_id.clone())
+            .or_default()
+            .push(entry.clone());
+    }
+    for (id, entries) in grouped {
+        if !entries.iter().any(|entry| {
+            u16::try_from(entry.channel)
+                .map(|channel| channels.contains(&channel))
+                .unwrap_or(false)
+        }) {
+            continue;
+        }
+        let mut role: Option<String> = None;
+        let mut label: Option<String> = None;
+        let mut weight: Option<f64> = None;
+        let mut conflict = false;
+        for entry in &entries {
+            if let Some(value) = &entry.position_role {
+                match &role {
+                    Some(known) if known != value => conflict = true,
+                    None => role = Some(value.clone()),
+                    _ => {}
+                }
+            }
+            if label.is_none() {
+                label = entry.position_label.clone();
+            }
+            if weight.is_none() {
+                weight = entry.position_weight;
+            }
+        }
+        let role_reason: Option<&'static str> = if legacy_synthetic {
+            Some("position_metadata_unavailable")
+        } else if conflict {
+            role = None;
+            Some("position_metadata_conflict")
+        } else if role.is_none() {
+            Some("position_role_missing")
+        } else {
+            None
+        };
+        let (holdout, design_included) = if legacy_synthetic {
+            (Value::Null, Value::Null)
+        } else {
+            match role.as_deref() {
+                Some("design") => (json!(false), json!(true)),
+                Some("validation") => (json!(true), json!(false)),
+                _ => (Value::Null, Value::Null),
+            }
+        };
+        let role_value = role.clone().map(Value::String).unwrap_or(Value::Null);
+
+        let mut local_m_reasons: BTreeMap<String, String> = BTreeMap::new();
+        let mut local_m_details: BTreeMap<String, String> = BTreeMap::new();
+        let measured = measured_for_position(
+            measured_root,
+            &entries,
+            &channels,
+            &mut local_m_reasons,
+            &mut local_m_details,
+        );
+        let mut local_p_reasons: BTreeMap<String, String> = BTreeMap::new();
+        let mut local_p_details: BTreeMap<String, String> = BTreeMap::new();
+        let predicted_block = if legacy_synthetic || role.as_deref() == Some("design") {
+            predicted_block(
+                solution_root,
+                group,
+                &measured.curves,
+                &mut local_p_reasons,
+                &mut local_p_details,
+            )
+        } else {
+            let code = if role.as_deref() == Some("validation") {
+                "predicted_unavailable_holdout"
+            } else {
+                "position_role_missing"
+            };
+            local_p_reasons.insert("predicted".to_string(), code.to_string());
+            local_p_details.insert(
+                "predicted".to_string(),
+                if code == "predicted_unavailable_holdout" {
+                    "this position is a validation/holdout point: its measured data is never folded into a design prediction"
+                } else {
+                    "this position declares no design/validation role in the analysis report, so it is never assumed to be a design point"
+                }
+                .to_string(),
+            );
+            None
+        };
+
+        let mut per_channel_values: Vec<Value> = Vec::new();
+        for channel in &channels {
+            let dac = u32::from(*channel);
+            let measured_channel = measured
+                .block
+                .as_ref()
+                .and_then(|block| narrow_channel_block(block, dac));
+            let predicted_channel = predicted_block
+                .as_ref()
+                .and_then(|block| narrow_channel_block(block, dac));
+            let mut channel_reasons: BTreeMap<String, String> = BTreeMap::new();
+            let measured_reason = if measured_channel.is_none() {
+                let code = measured
+                    .channel_reasons
+                    .get(&dac)
+                    .map(|(code, _)| (*code).to_string())
+                    .or_else(|| local_m_reasons.get("measured").cloned())
+                    .unwrap_or_else(|| REASON_MEASURED_UNAVAILABLE.to_string());
+                channel_reasons.insert("measured".to_string(), code.clone());
+                Some(code)
+            } else {
+                None
+            };
+            let target_reason = if target_value.is_none() {
+                let code = target_code
+                    .clone()
+                    .unwrap_or_else(|| REASON_TARGET_MISSING.to_string());
+                channel_reasons.insert("target".to_string(), code.clone());
+                Some(code)
+            } else {
+                None
+            };
+            if predicted_channel.is_none() {
+                let code = local_p_reasons
+                    .get("predicted")
+                    .cloned()
+                    .or_else(|| {
+                        if !measured.curves.contains_key(&dac) {
+                            Some(REASON_PREDICTED_NEEDS_MEASURED.to_string())
+                        } else if predicted_block.is_none() {
+                            Some(REASON_PREDICTED_UNAVAILABLE.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| REASON_PREDICTED_UNAVAILABLE.to_string());
+                channel_reasons.insert("predicted".to_string(), code.clone());
+            }
+            let (valid_band_value, valid_band_reason) = valid_band(
+                measured_channel.as_ref(),
+                target_value.as_ref(),
+                measured_reason.as_deref(),
+                target_reason.as_deref(),
+            );
+            let coverage = json!({
+                "measured_points": block_point_count(measured_channel.as_ref()),
+                "target_points": block_point_count(target_value.as_ref()),
+                "predicted_points": block_point_count(predicted_channel.as_ref()),
+            });
+            per_channel_values.push(json!({
+                "channel": channel,
+                "dac": dac,
+                "name": format!("CH{channel}"),
+                "role": role_value.clone(),
+                "weight": weight,
+                "holdout": holdout.clone(),
+                "design_included": design_included.clone(),
+                "measured": measured_channel.unwrap_or(Value::Null),
+                "target": target_value.clone().unwrap_or(Value::Null),
+                "predicted": predicted_channel.unwrap_or(Value::Null),
+                "coverage": coverage,
+                "valid_band": valid_band_value,
+                "valid_band_reason": valid_band_reason,
+                "reasons": channel_reasons,
+            }));
+        }
+
+        let mut position_reasons = local_m_reasons.clone();
+        if let Some(reason) = &target_code {
+            position_reasons.insert("target".to_string(), reason.clone());
+        }
+        if predicted_block.is_none() {
+            if let Some(reason) = local_p_reasons.get("predicted") {
+                position_reasons.insert("predicted".to_string(), reason.clone());
+            }
+        }
+        if let Some(reason) = role_reason {
+            position_reasons.insert("role".to_string(), reason.to_string());
+        }
+        let mut local_details = local_m_details.clone();
+        for (key, value) in &local_p_details {
+            local_details
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        let value = json!({
+            "position_id": id.clone().map(Value::String).unwrap_or(Value::Null),
+            "label": label,
+            "role": role_value,
+            "weight": weight,
+            "holdout": holdout,
+            "design_included": design_included,
+            "reasons": position_reasons,
+            "channels": per_channel_values,
+        });
+        built.push(BuiltPositionView {
+            id,
+            role,
+            value,
+            aggregate_measured: measured.block,
+            aggregate_predicted: predicted_block,
+            local_reasons: position_reasons,
+            local_details,
+        });
+    }
+
+    if built.is_empty() {
+        // 没有可供选择的位置：不输出任意一条曲线；原因取真实的分析/报告缺失原因。
+        let (measured_code, measured_detail) = match report_failure {
+            Some((code, detail)) => (code.to_string(), detail),
+            None => (
+                REASON_MEASURED_UNAVAILABLE.to_string(),
+                "the analysis report lists no channel of this group at any position".to_string(),
+            ),
+        };
+        reasons.insert("measured".to_string(), measured_code.clone());
+        reason_details.insert("measured".to_string(), measured_detail);
+        let mut predicted_reasons: BTreeMap<String, String> = BTreeMap::new();
+        let mut predicted_details: BTreeMap<String, String> = BTreeMap::new();
+        predicted_block(
+            solution_root,
+            group,
+            &BTreeMap::new(),
+            &mut predicted_reasons,
+            &mut predicted_details,
+        );
+        let predicted_code = predicted_reasons
+            .get("predicted")
+            .cloned()
+            .unwrap_or_else(|| REASON_PREDICTED_UNAVAILABLE.to_string());
+        reasons.insert("predicted".to_string(), predicted_code.clone());
+        if let Some(detail) = predicted_details.get("predicted") {
+            reason_details.insert("predicted".to_string(), detail.clone());
+        }
+        reasons.insert(
+            "target".to_string(),
+            target_code
+                .clone()
+                .unwrap_or_else(|| "positions_unavailable".to_string()),
+        );
+        if let Some(detail) = target_detail {
+            reason_details.insert("target".to_string(), detail);
+        }
+        let (status, selection_reason) = if requested_position.is_some() {
+            (Some("not_found"), Some("position_not_found".to_string()))
+        } else {
+            (None, Some(measured_code))
+        };
+        return Ok(compare_response_body(
+            project,
+            group,
+            layout,
+            &channels,
+            None,
+            None,
+            None,
+            reasons,
+            reason_details,
+            use_bundles,
+            solve_job_id,
+            built.into_iter().map(|view| view.value).collect(),
+            selection_json(
+                requested_position,
+                requested_dac,
+                None,
+                None,
+                false,
+                status,
+                selection_reason,
+            ),
+        ));
+    }
+
+    let explicit_index = requested_position.and_then(|wanted| {
+        built
+            .iter()
+            .position(|view| view.id.as_deref() == Some(wanted))
+    });
+    let design_indices: Vec<usize> = if legacy_synthetic {
+        Vec::new()
+    } else {
+        built
+            .iter()
+            .enumerate()
+            .filter(|(_, view)| view.role.as_deref() == Some("design"))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let (selected_index, defaulted, status, selection_reason): (
+        Option<usize>,
+        bool,
+        Option<&'static str>,
+        Option<String>,
+    ) = if requested_position.is_some() {
+        if let Some(index) = explicit_index {
+            (Some(index), false, Some("explicit"), None)
+        } else {
+            (
+                None,
+                false,
+                Some("not_found"),
+                Some("position_not_found".to_string()),
+            )
+        }
+    } else if legacy_synthetic && built.len() == 1 {
+        (Some(0), true, Some("legacy_single_point"), None)
+    } else if design_indices.len() == 1 {
+        (Some(design_indices[0]), true, Some("default_design"), None)
+    } else {
+        (
+            None,
+            false,
+            Some("ambiguous"),
+            Some("position_ambiguous".to_string()),
+        )
+    };
+
+    let positions_json: Vec<Value> = built.iter().map(|view| view.value.clone()).collect();
+    let Some(selected_index) = selected_index else {
+        let code = if let Some(reason) = &selection_reason {
+            if reason.starts_with("position_not_found") {
+                "position_not_found".to_string()
+            } else {
+                reason.clone()
+            }
+        } else {
+            "position_ambiguous".to_string()
+        };
+        for curve in ["measured", "target", "predicted"] {
+            reasons.insert(curve.to_string(), code.clone());
+            reason_details.insert(
+                curve.to_string(),
+                if code == "position_ambiguous" {
+                    "multiple design positions exist (or no unique design position): pass position_id to choose one; no last/mixed position is selected silently"
+                        .to_string()
+                } else {
+                    "the requested position_id does not exist in the analysis report for this group"
+                        .to_string()
+                },
+            );
+        }
+        return Ok(compare_response_body(
+            project,
+            group,
+            layout,
+            &channels,
+            None,
+            None,
+            None,
+            reasons,
+            reason_details,
+            use_bundles,
+            solve_job_id,
+            positions_json,
+            selection_json(
+                requested_position,
+                requested_dac,
+                None,
+                None,
+                defaulted,
+                status,
+                selection_reason,
+            ),
+        ));
+    };
+
+    let selected = &built[selected_index];
+    let selected_channel = requested_dac.and_then(|dac| {
+        selected
+            .value
+            .get("channels")
+            .and_then(Value::as_array)
+            .and_then(|list| {
+                list.iter().find(|channel| {
+                    channel.get("dac").and_then(Value::as_u64) == Some(u64::from(dac))
+                })
+            })
+            .cloned()
+    });
+    let measured_top = if requested_dac.is_some() {
+        selected_channel
+            .as_ref()
+            .map(|channel| channel["measured"].clone())
+            .filter(|value| !value.is_null())
+    } else {
+        selected.aggregate_measured.clone()
+    };
+    let predicted_top = if requested_dac.is_some() {
+        selected_channel
+            .as_ref()
+            .map(|channel| channel["predicted"].clone())
+            .filter(|value| !value.is_null())
+    } else {
+        selected.aggregate_predicted.clone()
+    };
+    let target_top = target_value.clone();
+    if measured_top.is_none() {
+        let code = selected_channel
+            .as_ref()
+            .and_then(|channel| channel["reasons"].get("measured").and_then(Value::as_str))
+            .map(str::to_string)
+            .or_else(|| selected.local_reasons.get("measured").cloned())
+            .unwrap_or_else(|| REASON_MEASURED_UNAVAILABLE.to_string());
+        reasons.insert("measured".to_string(), code);
+        if let Some(detail) = selected.local_details.get("measured") {
+            reason_details.insert("measured".to_string(), detail.clone());
+        }
+    }
+    if target_top.is_none() {
+        let code = target_code
+            .clone()
+            .unwrap_or_else(|| REASON_TARGET_MISSING.to_string());
+        reasons.insert("target".to_string(), code.clone());
+        if let Some(detail) = target_detail.clone() {
+            reason_details.insert("target".to_string(), detail);
+        }
+    }
+    if predicted_top.is_none() {
+        let code = selected_channel
+            .as_ref()
+            .and_then(|channel| channel["reasons"].get("predicted").and_then(Value::as_str))
+            .map(str::to_string)
+            .or_else(|| selected.local_reasons.get("predicted").cloned())
+            .unwrap_or_else(|| REASON_PREDICTED_UNAVAILABLE.to_string());
+        reasons.insert("predicted".to_string(), code);
+        if let Some(detail) = selected.local_details.get("predicted") {
+            reason_details.insert("predicted".to_string(), detail.clone());
+        }
+    }
+    let applied_position = selected.id.clone();
+    let applied_dac = requested_dac;
+    let channels_top: Vec<u16> = match requested_dac {
+        Some(dac) => vec![dac],
+        None => channels.clone(),
+    };
+    Ok(compare_response_body(
+        project,
+        group,
+        layout,
+        &channels_top,
+        measured_top,
+        target_top,
+        predicted_top,
+        reasons,
+        reason_details,
+        use_bundles,
+        solve_job_id,
+        positions_json,
+        selection_json(
+            requested_position,
+            requested_dac,
+            applied_position,
+            applied_dac,
+            defaulted,
+            status,
+            selection_reason,
+        ),
+    ))
+}
+
 /// 组装响应（纯读；任何缺失都进 reasons，不 500）。
 fn build_compare(
     state: &DaemonState,
     query: Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Value, CalibrationError> {
     let params = query_params(query)?;
-    reject_unknown_query(&params, &["project", "group"])?;
+    reject_unknown_query(&params, &["project", "group", "job", "position_id", "dac"])?;
     let group = required_group(&params)?;
     let project = resolve_project(params.get("project").map(String::as_str))?;
+    let requested_position = params.get("position_id").map(String::as_str);
+    if matches!(requested_position, Some("")) {
+        return Err(CalibrationError::invalid_request(
+            "position_id",
+            "position_id must not be empty",
+        ));
+    }
+    let requested_dac: Option<u16> = match params.get("dac") {
+        Some(raw) => Some(raw.parse::<u16>().map_err(|_| {
+            CalibrationError::invalid_request(
+                "dac",
+                format!("dac must be a channel number in 0..=65535, got {raw:?}"),
+            )
+        })?),
+        None => None,
+    };
 
     let project_dir = crate::calibration::targets::project_root(state.state_dir(), &project);
+    let (use_bundles, pinned, bundle_error) =
+        select_pinned_bundle(&project_dir, params.get("job").map(String::as_str))?;
 
     let derivation = groups_from_state(state);
     let mut reasons: BTreeMap<String, String> = BTreeMap::new();
@@ -222,24 +1200,81 @@ fn build_compare(
         (None, Vec::new())
     };
 
+    if let Some(dac) = requested_dac {
+        if !channels.is_empty() && !channels.contains(&dac) {
+            return Err(CalibrationError::invalid_request(
+                "dac",
+                format!("channel {dac} is not in group {group:?} (group channels: {channels:?})"),
+            ));
+        }
+    }
+
+    // M2-04：真多测点报告，或请求了新参数（position_id/dac），走逐位置视图。
+    // 旧单点工程未带新参数时，下面完全沿用旧组装路径（随后只做位置字段的加法注入）。
+    let probe_root = pinned
+        .as_ref()
+        .map(|item| item.dir.as_path())
+        .unwrap_or(project_dir.as_path());
+    let probe = read_analysis_entries(probe_root);
+    let probe_multipoint = matches!(&probe, Ok(data) if data.multipoint);
+    if probe_multipoint || requested_position.is_some() || requested_dac.is_some() {
+        return build_positioned_compare(
+            &project,
+            &group,
+            layout,
+            channels,
+            &project_dir,
+            use_bundles,
+            pinned.as_ref(),
+            bundle_error.as_ref(),
+            probe,
+            requested_position,
+            requested_dac,
+            reasons,
+            reason_details,
+        );
+    }
+
     // measured / predicted 需要"组 -> DAC 通道"的映射；布局不可派生时两者都明确不可用。
+    if let Some((code, detail)) = &bundle_error {
+        for curve in ["measured", "target", "predicted"] {
+            reasons.insert(curve.to_string(), code.clone());
+            reason_details.insert(curve.to_string(), detail.clone());
+        }
+    }
     let (measured_value, measured_curves) = if layout.is_none() {
         reasons.insert(
             "measured".to_string(),
             REASON_LAYOUT_UNAVAILABLE.to_string(),
         );
         (None, BTreeMap::new())
+    } else if bundle_error.is_some() {
+        (None, BTreeMap::new())
+    } else if let Some(pinned) = &pinned {
+        measured_block(&pinned.dir, &channels, &mut reasons, &mut reason_details)
     } else {
         measured_block(&project_dir, &channels, &mut reasons, &mut reason_details)
     };
 
-    let target_value = target_block(
-        &project_dir,
-        &project,
-        &group,
-        &mut reasons,
-        &mut reason_details,
-    );
+    let target_value = if bundle_error.is_some() {
+        None
+    } else if let Some(pinned) = &pinned {
+        target_block_pinned(
+            &project_dir,
+            pinned,
+            &group,
+            &mut reasons,
+            &mut reason_details,
+        )
+    } else {
+        target_block(
+            &project_dir,
+            &project,
+            &group,
+            &mut reasons,
+            &mut reason_details,
+        )
+    };
 
     let predicted_value = if layout.is_none() {
         reasons.insert(
@@ -247,6 +1282,34 @@ fn build_compare(
             REASON_LAYOUT_UNAVAILABLE.to_string(),
         );
         None
+    } else if bundle_error.is_some()
+        || measured_curves.is_empty() && pinned.is_some() && reasons.contains_key("measured")
+    {
+        // 若 bundle 存在但 measured 不可用，下面既有函数会给出 pred_needs_measured 之外的精确原因；
+        // 只在 bundle 本身缺失/无效时直接保持同码。
+        if bundle_error.is_some() {
+            None
+        } else {
+            let root = pinned
+                .as_ref()
+                .map(|item| item.dir.as_path())
+                .unwrap_or(&project_dir);
+            predicted_block(
+                root,
+                &group,
+                &measured_curves,
+                &mut reasons,
+                &mut reason_details,
+            )
+        }
+    } else if let Some(pinned) = &pinned {
+        predicted_block(
+            &pinned.dir,
+            &group,
+            &measured_curves,
+            &mut reasons,
+            &mut reason_details,
+        )
     } else {
         predicted_block(
             &project_dir,
@@ -264,13 +1327,15 @@ fn build_compare(
         "target": target_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
         "predicted": predicted_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
     });
-    let body = json!({
+    let mut body = json!({
         "schema": COMPARE_SCHEMA,
         "project": project,
         "group": group,
         "layout": layout,
         "channels": channels,
         "available": available,
+        "solve_job_id": pinned.as_ref().map(|item| item.job_id.clone()),
+        "source_mode": if use_bundles { "solve_bundle" } else { "legacy_project" },
         "summary": summary,
         "curves": {
             "measured": measured_value.unwrap_or(Value::Null),
@@ -285,7 +1350,131 @@ fn build_compare(
             "predicted is a PREDICTION (measured + solved PEQ cascade re-anchored at 1 kHz), not a measurement: there is no remeasure and no holdout here",
         ],
     });
+    inject_legacy_positions(&mut body, &channels);
     Ok(body)
+}
+
+/// 旧单点响应只增不改：从已经算好的旧 measured/target/predicted 块收窄出单通道块，
+/// 形成一个没有测点元数据的合成位置（null 字段 + 原因，不伪造 position_id/role/weight）。
+fn inject_legacy_positions(body: &mut Value, channels: &[u16]) {
+    let curves = body["curves"].clone();
+    let measured_top = curves.get("measured").cloned().unwrap_or(Value::Null);
+    let target_top = curves.get("target").cloned().unwrap_or(Value::Null);
+    let predicted_top = curves.get("predicted").cloned().unwrap_or(Value::Null);
+    let top_reasons = body["reasons"].clone();
+    let mut position_channels: Vec<Value> = Vec::new();
+    for channel in channels {
+        let dac = u32::from(*channel);
+        let measured = if measured_top.is_null() {
+            None
+        } else {
+            narrow_channel_block(&measured_top, dac)
+        };
+        let target = if target_top.is_null() {
+            None
+        } else {
+            Some(target_top.clone())
+        };
+        let predicted = if predicted_top.is_null() {
+            None
+        } else {
+            narrow_channel_block(&predicted_top, dac)
+        };
+        let mut reasons = BTreeMap::new();
+        let measured_reason = if measured.is_none() {
+            let code = if measured_top.is_null() {
+                top_reasons
+                    .get("measured")
+                    .and_then(Value::as_str)
+                    .unwrap_or(REASON_MEASURED_UNAVAILABLE)
+                    .to_string()
+            } else {
+                REASON_MEASURED_UNAVAILABLE.to_string()
+            };
+            reasons.insert("measured".to_string(), code.clone());
+            Some(code)
+        } else {
+            None
+        };
+        let target_reason = if target.is_none() {
+            let code = if target_top.is_null() {
+                top_reasons
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or(REASON_TARGET_MISSING)
+                    .to_string()
+            } else {
+                REASON_TARGET_MISSING.to_string()
+            };
+            reasons.insert("target".to_string(), code.clone());
+            Some(code)
+        } else {
+            None
+        };
+        if predicted.is_none() {
+            let code = if predicted_top.is_null() {
+                top_reasons
+                    .get("predicted")
+                    .and_then(Value::as_str)
+                    .unwrap_or(REASON_PREDICTED_UNAVAILABLE)
+                    .to_string()
+            } else {
+                REASON_PREDICTED_UNAVAILABLE.to_string()
+            };
+            reasons.insert("predicted".to_string(), code.clone());
+        }
+        let (valid_band_value, valid_band_reason) = valid_band(
+            measured.as_ref(),
+            target.as_ref(),
+            measured_reason.as_deref(),
+            target_reason.as_deref(),
+        );
+        let coverage = json!({
+            "measured_points": block_point_count(measured.as_ref()),
+            "target_points": block_point_count(target.as_ref()),
+            "predicted_points": block_point_count(predicted.as_ref()),
+        });
+        position_channels.push(json!({
+            "channel": channel,
+            "dac": dac,
+            "name": format!("CH{channel}"),
+            "role": Value::Null,
+            "weight": Value::Null,
+            "holdout": Value::Null,
+            "design_included": Value::Null,
+            "measured": measured.unwrap_or(Value::Null),
+            "target": target.unwrap_or(Value::Null),
+            "predicted": predicted.unwrap_or(Value::Null),
+            "coverage": coverage,
+            "valid_band": valid_band_value,
+            "valid_band_reason": valid_band_reason,
+            "reasons": reasons,
+        }));
+    }
+    let positions = if position_channels.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "position_id": Value::Null,
+            "label": Value::Null,
+            "role": Value::Null,
+            "weight": Value::Null,
+            "holdout": Value::Null,
+            "design_included": Value::Null,
+            "reasons": { "role": "position_metadata_unavailable" },
+            "channels": position_channels,
+        })]
+    };
+    body["positions"] = json!(positions);
+    body["selection"] = json!({
+        "requested_position_id": Value::Null,
+        "requested_dac": Value::Null,
+        "applied_position_id": Value::Null,
+        "applied_dac": Value::Null,
+        "defaulted": !positions.is_empty(),
+        "status": "legacy_single_point",
+        "reason": Value::Null,
+    });
 }
 
 /// 一条曲线的顶层速览（点数 / 频率范围 / 通道数；缺失字段为 null，不补值）。
@@ -436,6 +1625,460 @@ fn read_analysis_channels(
         );
     }
     Ok(references)
+}
+
+// ---------------------------------------------------------------------------
+// M2-04：多测点（position_id）视图的只读解析与组装
+// ---------------------------------------------------------------------------
+
+/// analysis/report.json 的一个通道条目：IR 引用 + 该采集真实声明的测点元数据。
+/// 同一 DAC 可以在多个测点下各出现一次；身份是 (position_id, channel)，不能按通道合并。
+#[derive(Clone, Debug)]
+struct AnalysisChannelEntry {
+    channel: u32,
+    reference: IrReference,
+    position_id: Option<String>,
+    position_label: Option<String>,
+    position_role: Option<String>,
+    position_weight: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct AnalysisReportEntries {
+    entries: Vec<AnalysisChannelEntry>,
+    /// 报告是否是多测点形状（写有顶层 positions，或任一通道带 position_* 字段）。
+    multipoint: bool,
+}
+
+type ParsedPositionMetadata = (Option<String>, Option<String>, Option<String>, Option<f64>);
+type PositionSummaryMetadata = (Option<String>, Option<String>, Option<f64>);
+
+fn parse_position_metadata(
+    object: &serde_json::Map<String, Value>,
+    context: &str,
+) -> Result<ParsedPositionMetadata, String> {
+    let position_id = match object.get("position_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        _ => return Err(format!("{context}.position_id must be a non-empty string")),
+    };
+    let label = match object.get("position_label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        _ => return Err(format!("{context}.position_label must be a string")),
+    };
+    let role = match object.get("position_role") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value == "design" || value == "validation" => {
+            Some(value.clone())
+        }
+        _ => {
+            return Err(format!(
+                "{context}.position_role must be exactly \"design\" or \"validation\""
+            ))
+        }
+    };
+    let weight = match object.get("position_weight") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_f64() {
+            Some(number) if number.is_finite() && (0.05..=2.0).contains(&number) => Some(number),
+            _ => {
+                return Err(format!(
+                    "{context}.position_weight must be a finite number in [0.05, 2]"
+                ))
+            }
+        },
+    };
+    if position_id.is_none() && (label.is_some() || role.is_some() || weight.is_some()) {
+        return Err(format!(
+            "{context}: position_* metadata requires position_id"
+        ));
+    }
+    Ok((position_id, label, role, weight))
+}
+
+/// 解析多测点分析报告。与旧单点解析器的区别：重复的 channel 只有在同一 position_id 下
+/// 才判畸形；不同位置下同一个 DAC 是合法且必须分别保留的事实。
+fn read_analysis_entries(project_dir: &Path) -> Result<AnalysisReportEntries, AnalysisReadFailure> {
+    let analysis_dir = project_dir.join(ANALYSIS_DIR);
+    let report_path = analysis_dir.join(ANALYSIS_REPORT_FILE);
+    if !report_path.is_file() {
+        return Err(AnalysisReadFailure::Missing);
+    }
+    let bytes = match fs::read(&report_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(AnalysisReadFailure::Unreadable(format!(
+                "cannot read {}: {error}",
+                report_path.display()
+            )))
+        }
+    };
+    let report: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        AnalysisReadFailure::Unreadable(format!(
+            "{} is not valid JSON: {error}",
+            report_path.display()
+        ))
+    })?;
+    let object = report.as_object().ok_or_else(|| {
+        AnalysisReadFailure::Unreadable("analysis report is not a JSON object".to_string())
+    })?;
+    let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
+    if schema != ANALYSIS_REPORT_SCHEMA {
+        return Err(AnalysisReadFailure::Unreadable(format!(
+            "analysis report schema {schema:?} is not {ANALYSIS_REPORT_SCHEMA:?}"
+        )));
+    }
+    // 可选：顶层 positions 摘要作为通道条目缺元数据时的真实来源（analysis.rs 写同名事实）。
+    let mut summary_meta: BTreeMap<Option<String>, PositionSummaryMetadata> = BTreeMap::new();
+    if let Some(summary) = object.get("positions") {
+        let summary = summary.as_array().ok_or_else(|| {
+            AnalysisReadFailure::Unreadable("analysis report positions is not an array".to_string())
+        })?;
+        for (index, entry) in summary.iter().enumerate() {
+            let entry = entry.as_object().ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report positions[{index}] is not an object"
+                ))
+            })?;
+            let (id, label, role, weight) =
+                parse_position_metadata(entry, &format!("analysis report positions[{index}]"))
+                    .map_err(AnalysisReadFailure::Unreadable)?;
+            summary_meta.insert(id, (label, role, weight));
+        }
+    }
+    let channels = object
+        .get("channels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AnalysisReadFailure::Unreadable("analysis report has no channels array".to_string())
+        })?;
+    let mut entries = Vec::with_capacity(channels.len());
+    let mut identities: Vec<(Option<String>, u32)> = Vec::new();
+    for (index, entry) in channels.iter().enumerate() {
+        let entry = entry.as_object().ok_or_else(|| {
+            AnalysisReadFailure::Unreadable(format!(
+                "analysis report channels[{index}] is not an object"
+            ))
+        })?;
+        let channel = entry
+            .get("channel")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].channel is not a u32"
+                ))
+            })?;
+        let ir = entry.get("ir").and_then(Value::as_object).ok_or_else(|| {
+            AnalysisReadFailure::Unreadable(format!(
+                "analysis report channels[{index}] has no ir object"
+            ))
+        })?;
+        let artifact = ir
+            .get("artifact")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.artifact is missing"
+                ))
+            })?;
+        let sha256 = ir
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.sha256 is not 64 hex characters"
+                ))
+            })?;
+        let frames = ir
+            .get("frames")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.frames is not a positive integer"
+                ))
+            })?;
+        let sample_rate_hz = ir
+            .get("sample_rate_hz")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.sample_rate_hz is not a positive integer"
+                ))
+            })?;
+        let (id, mut label, mut role, mut weight) =
+            parse_position_metadata(entry, &format!("analysis report channels[{index}]"))
+                .map_err(AnalysisReadFailure::Unreadable)?;
+        if let Some((fallback_label, fallback_role, fallback_weight)) =
+            summary_meta.get(&id).cloned()
+        {
+            if label.is_none() {
+                label = fallback_label;
+            }
+            if role.is_none() {
+                role = fallback_role;
+            }
+            if weight.is_none() {
+                weight = fallback_weight;
+            }
+        }
+        let identity = (id.clone(), channel);
+        if identities.contains(&identity) {
+            return Err(AnalysisReadFailure::Unreadable(format!(
+                "analysis report lists channel {channel} twice at position {id:?}"
+            )));
+        }
+        identities.push(identity);
+        entries.push(AnalysisChannelEntry {
+            channel,
+            reference: IrReference {
+                artifact: artifact.to_string(),
+                sha256: sha256.to_ascii_lowercase(),
+                frames,
+                sample_rate_hz,
+            },
+            position_id: id,
+            position_label: label,
+            position_role: role,
+            position_weight: weight,
+        });
+    }
+    let multipoint = object.contains_key("positions")
+        || entries.iter().any(|entry| {
+            entry.position_id.is_some()
+                || entry.position_label.is_some()
+                || entry.position_role.is_some()
+                || entry.position_weight.is_some()
+        });
+    Ok(AnalysisReportEntries {
+        entries,
+        multipoint,
+    })
+}
+
+/// 某个测点下按组内通道重建 measured；与旧 measured_block 同口径，但输入是该位置的
+/// 通道条目（不按 dac 覆盖），并且保留逐通道失败原因供 positions[].channels[].reasons 使用。
+struct PositionMeasured {
+    block: Option<Value>,
+    curves: BTreeMap<u32, MeasuredCurve>,
+    channel_reasons: BTreeMap<u32, (&'static str, String)>,
+}
+
+fn measured_for_position(
+    root: &Path,
+    entries: &[AnalysisChannelEntry],
+    group_channels: &[u16],
+    reasons: &mut BTreeMap<String, String>,
+    details: &mut BTreeMap<String, String>,
+) -> PositionMeasured {
+    let analysis_dir = root.join(ANALYSIS_DIR);
+    let by_channel: BTreeMap<u32, &AnalysisChannelEntry> =
+        entries.iter().map(|entry| (entry.channel, entry)).collect();
+    let mut per_channel: Vec<Value> = Vec::new();
+    let mut raw: BTreeMap<u32, MeasuredCurve> = BTreeMap::new();
+    let mut failures: Vec<(u16, &'static str, String)> = Vec::new();
+    let mut channel_reasons: BTreeMap<u32, (&'static str, String)> = BTreeMap::new();
+    let mut missing_channels: Vec<u16> = Vec::new();
+    for channel in group_channels {
+        let dac = u32::from(*channel);
+        let Some(entry) = by_channel.get(&dac).copied() else {
+            missing_channels.push(*channel);
+            continue;
+        };
+        let reference = &entry.reference;
+        let path = match safe_join_inside(&analysis_dir, &reference.artifact) {
+            Ok(path) => path,
+            Err(reason) => {
+                channel_reasons.insert(dac, (REASON_IR_UNTRUSTWORTHY, reason.clone()));
+                failures.push((*channel, REASON_IR_UNTRUSTWORTHY, reason));
+                continue;
+            }
+        };
+        if !path.is_file() {
+            let detail = format!("the analysis IR {} does not exist", path.display());
+            channel_reasons.insert(dac, (REASON_IR_MISSING, detail.clone()));
+            failures.push((*channel, REASON_IR_MISSING, detail));
+            continue;
+        }
+        let samples = match read_ir_f32le(&path, &reference.sha256) {
+            Ok(samples) => samples,
+            Err(error) => {
+                let detail = format!("{}: {}", path.display(), error.message());
+                channel_reasons.insert(dac, (REASON_IR_UNTRUSTWORTHY, detail.clone()));
+                failures.push((*channel, REASON_IR_UNTRUSTWORTHY, detail));
+                continue;
+            }
+        };
+        let curve = match measured_curve(&samples, reference.sample_rate_hz) {
+            Ok(curve) => curve,
+            Err(error) => {
+                let detail = format!("channel {channel}: {}", error.message());
+                channel_reasons.insert(dac, (REASON_MEASURED_UNAVAILABLE, detail.clone()));
+                failures.push((*channel, REASON_MEASURED_UNAVAILABLE, detail));
+                continue;
+            }
+        };
+        let relative_artifact = relative_artifact(ANALYSIS_DIR, &reference.artifact);
+        let points: Vec<Value> = curve
+            .grid
+            .iter()
+            .zip(curve.values_db.iter())
+            .map(|(hz, db)| json!({ "hz": hz, "db": db }))
+            .collect();
+        per_channel.push(json!({
+            "dac": *channel,
+            "point_count": curve.grid.len(),
+            "freq_min_hz": curve.grid.first().copied(),
+            "freq_max_hz": curve.grid.last().copied(),
+            "sample_rate_hz": reference.sample_rate_hz,
+            "response_sha256": curve.sha256,
+            "ir": {
+                "artifact": relative_artifact,
+                "sha256": reference.sha256,
+                "frames": reference.frames,
+                "sample_rate_hz": reference.sample_rate_hz,
+            },
+            "points": points,
+        }));
+        raw.insert(dac, curve);
+    }
+    if per_channel.is_empty() {
+        let (code, detail) = dominant_failure(&failures, &missing_channels, group_channels.len());
+        reasons.insert("measured".to_string(), code.to_string());
+        details.insert("measured".to_string(), detail.clone());
+        return PositionMeasured {
+            block: None,
+            curves: raw,
+            channel_reasons,
+        };
+    }
+    let point_count = per_channel
+        .iter()
+        .filter_map(|value| value.get("point_count").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0);
+    let freq_min = raw
+        .values()
+        .filter_map(|curve| curve.grid.first().copied())
+        .fold(f64::INFINITY, f64::min);
+    let freq_max = raw
+        .values()
+        .filter_map(|curve| curve.grid.last().copied())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sample_rate_hz = per_channel
+        .first()
+        .and_then(|value| value.get("sample_rate_hz").and_then(Value::as_u64));
+    let block = json!({
+        "source": "analysis/ir",
+        "unit": "dB re 1 kHz",
+        "channel_count": per_channel.len(),
+        "point_count": point_count,
+        "freq_min_hz": finite_or_null(freq_min),
+        "freq_max_hz": finite_or_null(freq_max),
+        "sample_rate_hz": sample_rate_hz,
+        "missing_channels": missing_channels,
+        "channels": per_channel,
+    });
+    PositionMeasured {
+        block: Some(block),
+        curves: raw,
+        channel_reasons,
+    }
+}
+
+/// 从旧同形的 measured/predicted 块里收窄到一个通道；仅改聚合元数据，不重算/补点。
+fn narrow_channel_block(block: &Value, dac: u32) -> Option<Value> {
+    let channels = block.get("channels")?.as_array()?;
+    let channel = channels
+        .iter()
+        .find(|channel| channel.get("dac").and_then(Value::as_u64) == Some(u64::from(dac)))?;
+    let mut narrowed = block.clone();
+    let object = narrowed.as_object_mut()?;
+    object.insert("channel_count".to_string(), json!(1));
+    for key in [
+        "point_count",
+        "freq_min_hz",
+        "freq_max_hz",
+        "sample_rate_hz",
+    ] {
+        if let Some(value) = channel.get(key) {
+            object.insert(key.to_string(), value.clone());
+        }
+    }
+    object.insert("channels".to_string(), json!([channel]));
+    if object.contains_key("missing_channels") {
+        object.insert("missing_channels".to_string(), json!([]));
+    }
+    Some(narrowed)
+}
+
+fn block_point_count(block: Option<&Value>) -> Value {
+    block
+        .and_then(|block| block.get("point_count"))
+        .and_then(Value::as_u64)
+        .map(|value| json!(value))
+        .unwrap_or(Value::Null)
+}
+
+fn block_frequency_range(block: &Value) -> Option<(f64, f64)> {
+    let low = block.get("freq_min_hz")?.as_f64()?;
+    let high = block.get("freq_max_hz")?.as_f64()?;
+    if low.is_finite() && high.is_finite() && low <= high {
+        Some((low, high))
+    } else {
+        None
+    }
+}
+
+/// 有效频段 = 该通道真实 measured 曲线与真实 target 曲线频点的交集范围；
+/// 任一缺失/无交集都返回 null + 原因，不按 20 Hz–20 kHz 或 PEQ/采样率编造上限。
+fn valid_band(
+    measured: Option<&Value>,
+    target: Option<&Value>,
+    measured_reason: Option<&str>,
+    target_reason: Option<&str>,
+) -> (Value, Option<String>) {
+    let Some(measured) = measured else {
+        return (
+            Value::Null,
+            Some(
+                measured_reason
+                    .unwrap_or("measured_unavailable")
+                    .to_string(),
+            ),
+        );
+    };
+    let Some(target) = target else {
+        return (
+            Value::Null,
+            Some(target_reason.unwrap_or(REASON_TARGET_MISSING).to_string()),
+        );
+    };
+    let (Some(measured_range), Some(target_range)) = (
+        block_frequency_range(measured),
+        block_frequency_range(target),
+    ) else {
+        return (Value::Null, Some("frequency_range_unavailable".to_string()));
+    };
+    let low = measured_range.0.max(target_range.0);
+    let high = measured_range.1.min(target_range.1);
+    if low > high {
+        return (Value::Null, Some("no_overlap".to_string()));
+    }
+    (
+        json!({
+            "low_hz": low,
+            "high_hz": high,
+            "source": "measured_intersect_target",
+        }),
+        None,
+    )
 }
 
 /// measured 段：每通道一条曲线 + 元数据；一个都算不出来时整段 null + reason 码。
@@ -1075,6 +2718,10 @@ fn predicted_block(
     Some(json!({
         "source": format!("{SOLUTION_DIR}/{SOLUTION_FILE} + {ANALYSIS_DIR}/{ANALYSIS_IR_SUBDIR}"),
         "basis": "predicted(f) = measured(f) + peq(f) - peq(1 kHz): the measured response plus the solved PEQ cascade, both re-anchored at 1 kHz",
+        "analysis_kind": "peq_prediction_from_measured",
+        "post_apply_remeasurement": false,
+        "includes_unmodeled_processing": false,
+        "label": "基于测量的 PEQ 预测（未包含未建模处理）",
         "anchor_hz": PREDICTED_ANCHOR_HZ,
         "group": group,
         "channel_count": per_channel.len(),

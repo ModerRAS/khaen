@@ -32,7 +32,7 @@ pub const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// 上传接受的 Content-Type（去掉参数后的小写 essence）。
 pub const UPLOAD_CONTENT_TYPES: [&str; 2] = ["application/octet-stream", "audio/wav"];
 /// 产物白名单：REST 只暴露这些名字（其余 404）。
-pub const ARTIFACT_WHITELIST: [&str; 12] = [
+pub const ARTIFACT_WHITELIST: [&str; 15] = [
     "report.json",
     "artifacts.manifest.json",
     "plan.bin",
@@ -54,6 +54,10 @@ pub const ARTIFACT_WHITELIST: [&str; 12] = [
     // backend 以只读视图直接读它并重算 sha256；不复制第二份进 job 目录。
     // plan.bin 已在白名单内（上面的离线/rt-host 制品同名，语义同源）。
     "solution.json",
+    // M1-05：每次求解不可变 bundle 的自描述文件（只从 solves/<job_id>/ 校验后返回）。
+    "manifest.json",
+    "manifest.sha256",
+    "snapshot.json",
 ];
 
 /// 上传 id / 内容 sha256 是否是合法的 64 位小写十六进制。

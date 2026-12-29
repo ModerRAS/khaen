@@ -98,6 +98,7 @@ use serde_json::{json, Map, Value};
 use crate::calibration::measure_job::PROJECTS_DIR;
 use crate::calibration::service::{CalibrationError, JobState, JOB_KIND_CALIBRATION_SOLVE};
 use crate::calibration::solve_job::{SOLUTION_DIR, SOLUTION_FILE, SOLUTION_SCHEMA};
+use crate::model::calibration;
 use crate::model::calibration::{
     live_config_fingerprint, live_config_fingerprints, resolve_artifact, CalibrationArtifact,
     CalibrationEq, SCHEMA,
@@ -921,6 +922,258 @@ pub fn prepare_from_solution(
 }
 
 // ---------------------------------------------------------------------------
+// M1-07：最终合并编译前的预算 / 模型设置 / 引擎硬上限复核
+// ---------------------------------------------------------------------------
+
+/// 最终合并图的编译预检结果：只编译与准入，不写盘、不调用引擎 prepare。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalGraphCheck {
+    /// 实际编译出的最终图身份（ABI graph_id，不是求解夹具 plan 的 graph_id）。
+    pub graph_id: String,
+    /// 最终编译 plan 字节的 sha256。
+    pub plan_sha256: String,
+    /// 最终图实际编码的采样率（必须等于运行期实际采样率）。
+    pub sample_rate: u32,
+    /// 本次最终编译实际生效的总延迟预算（samples）。
+    pub budget_samples: u64,
+    /// 最终图编译估算的准入延迟（samples）。
+    pub latency_samples: u64,
+    /// 最终图实际采用的总延迟预算（毫秒）。None 表示仅受引擎硬上限约束。
+    pub budget_ms: Option<f64>,
+    /// 预算来源：model / solve_request / solve_and_model / hard_limit。
+    pub budget_source: &'static str,
+}
+
+impl FinalGraphCheck {
+    /// 回执 JSON。
+    pub fn to_json(&self) -> Value {
+        json!({
+            "graph_id": self.graph_id,
+            "plan_sha256": self.plan_sha256,
+            "sample_rate": self.sample_rate,
+            "budget_samples": self.budget_samples,
+            "latency_samples": self.latency_samples,
+            "budget_ms": self.budget_ms,
+            "budget_source": self.budget_source,
+        })
+    }
+}
+
+/// M1-07：在合并回执里同时记录求解原始 plan 身份与最终编译图身份，并把两者写进
+/// `source` 追溯块。`graph_id` 的语义仍是实际提交的最终图，不被原始 plan 身份替换。
+pub fn record_solve_plan_identity(
+    response: &mut Value,
+    raw_plan_sha256: &str,
+    solve_plan_graph_id: &str,
+) {
+    let final_graph_id = response.get("graph_id").cloned().unwrap_or(Value::Null);
+    let Some(object) = response.as_object_mut() else {
+        return;
+    };
+    object.insert("raw_plan_sha256".to_string(), json!(raw_plan_sha256));
+    object.insert(
+        "solve_plan_graph_id".to_string(),
+        json!(solve_plan_graph_id),
+    );
+    if let Some(source) = object.get_mut("source").and_then(Value::as_object_mut) {
+        source.insert("raw_plan_sha256".to_string(), json!(raw_plan_sha256));
+        source.insert(
+            "solve_plan_graph_id".to_string(),
+            json!(solve_plan_graph_id),
+        );
+        source.insert("final_graph_id".to_string(), final_graph_id);
+    }
+}
+
+/// 在真正写 model/产物、调用引擎 prepare 之前，把「当前已提交模型 + 校准产物」的最终图
+/// 完整编译一遍并过引擎准入（admission）硬上限。
+///
+/// 求解阶段校验的是 solve job 自己生成的纯 PEQ 夹具 plan：它不包含当前模型的路由、分频、
+/// 低音管理与用户总延迟预算，也没有每 lane protection biquad 的 admission 硬上限。
+/// 因此最终合并必须按实际运行期采样率、当前模型设置和用户预算重新编译并 admit；
+/// 任一不符都在写入 model/产物或调用 prepare 之前拒绝。
+pub fn check_final_merge(
+    model: &Model,
+    runtime: &Runtime,
+    artifact: &CalibrationArtifact,
+    artifact_path: Option<&Path>,
+    artifact_sha256: Option<String>,
+    solve_request_budget_ms: Option<f64>,
+) -> Result<FinalGraphCheck, ApiError> {
+    // 1) 实际运行期采样率：系数只在计算它的采样率下有效。延迟-only 产物同样不能跳过。
+    if artifact.sample_rate != runtime.sample_rate {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::SAMPLE_RATE_MISMATCH,
+            format!(
+                "the calibration artifact was computed at {} Hz but the runtime runs at {} Hz; the final merged graph is rejected before anything is written or prepared",
+                artifact.sample_rate, runtime.sample_rate
+            ),
+        )
+        .with_details(json!({
+            "artifact_sample_rate": artifact.sample_rate,
+            "runtime_sample_rate": runtime.sample_rate,
+            "written": false,
+            "prepare_called": false,
+        })));
+    }
+
+    // 2) 与 model::apply_calibration_artifact 相同顺序构造候选模型：保留当前模型的路由、
+    // 分频、低音管理和用户设置，只叠加这份产物的延迟与校正。
+    let mut candidate = model.clone();
+    model::ensure_structure_with(&mut candidate, runtime.dac_channels);
+    model::merge_content_from_runtime(&mut candidate, runtime);
+    let delay_plan = calibration::plan_delay_writes(&candidate, artifact).map_err(|problem| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::INVALID_ARTIFACT,
+            format!(
+                "the calibration artifact cannot be merged into the final graph ({}: {}); nothing was written",
+                problem.kind, problem.message
+            ),
+        )
+    })?;
+    calibration::apply_delay_plan(&mut candidate, &delay_plan);
+    candidate.normalize();
+    let calibration_eq = resolve_artifact(
+        artifact,
+        artifact_path,
+        artifact_sha256,
+        &candidate,
+        runtime.dac_channels,
+        Some(runtime.sample_rate),
+    );
+    if let CalibrationEq::Invalid { reason, .. } = &calibration_eq {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::INVALID_ARTIFACT,
+            format!("the final merged graph would contain an inconsistent calibration: {reason}; nothing was written"),
+        ));
+    }
+    if artifact.modal_eq.include && !calibration_eq.used() {
+        let reason = match &calibration_eq {
+            CalibrationEq::Off { reason, .. } => reason.clone(),
+            _ => "the calibration was not applied".to_string(),
+        };
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::NOT_MERGEABLE,
+            format!("the final merged graph would not contain this calibration: {reason}; nothing was written"),
+        ));
+    }
+
+    // 3) 编译配置取实际运行期格式与当前模型设置；总延迟预算同时服从当前模型设置与
+    // 绑定求解请求的显式预算：两者都有时取更紧的一个，不允许求解预算被最终图悄悄放宽。
+    let model_budget_ms = candidate.total_latency_budget_ms;
+    let (effective_budget_ms, budget_source) = match (model_budget_ms, solve_request_budget_ms) {
+        (None, None) => (None, "hard_limit"),
+        (Some(model_budget), None) => (Some(model_budget), "model"),
+        (None, Some(solve_budget)) => (Some(solve_budget), "solve_request"),
+        (Some(model_budget), Some(solve_budget)) => {
+            let tighter = if model_budget <= solve_budget {
+                model_budget
+            } else {
+                solve_budget
+            };
+            (Some(tighter), "solve_and_model")
+        }
+    };
+    let mut config = runtime.compile_config();
+    config.calibration = Some(calibration_eq);
+    config.post_fir = calibration::resolve_post_fir_artifact(
+        artifact,
+        &candidate,
+        runtime.dac_channels,
+        Some(runtime.sample_rate),
+    );
+    config.total_latency_budget_ms = effective_budget_ms;
+    let budget_samples = config.effective_latency_budget_samples().map_err(|error| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "final_graph_budget_rejected",
+            format!(
+                "the user latency budget cannot be applied to the final merged graph ({}): {}; nothing was written",
+                error.code, error.message
+            ),
+        )
+        .with_details(json!({
+            "field": error.field,
+            "written": false,
+            "prepare_called": false,
+        }))
+    })?;
+
+    // 4) 真实编译最终图：模型设置（路由/分频/保护）、采样率、用户预算都在这里校验。
+    let compiled = model::compile(&candidate, &config).map_err(|error| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "final_graph_compile_rejected",
+            format!(
+                "the final merged graph is rejected by the compiler ({}): {}; nothing was written",
+                error.code, error.message
+            ),
+        )
+        .with_details(json!({
+            "field": error.field,
+            "compile_code": error.code,
+            "written": false,
+            "prepare_called": false,
+        }))
+    })?;
+    if compiled.plan.sample_rate != runtime.sample_rate {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::SAMPLE_RATE_MISMATCH,
+            format!(
+                "the final merged graph encodes {} Hz but the runtime runs at {} Hz; nothing was written or prepared",
+                compiled.plan.sample_rate, runtime.sample_rate
+            ),
+        ));
+    }
+
+    // 5) 引擎准入硬上限：与 solve job 相同的 admit，但跑在包含当前模型设置的最终图上。
+    //    默认硬上限 max_latency_samples 被用户预算收紧；其余上限不放宽。
+    let limits = khaen_host::admission::AdmissionLimits {
+        max_latency_samples: budget_samples,
+        ..khaen_host::admission::AdmissionLimits::default()
+    };
+    let admission = khaen_host::admission::admit(&compiled.plan, &limits);
+    if !admission.accepted {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "final_graph_over_hard_limit",
+            format!(
+                "the final merged graph exceeds the engine admission limits: {}; nothing was written or prepared",
+                admission.summary()
+            ),
+        )
+        .with_details(json!({
+            "rejections": admission
+                .rejections
+                .iter()
+                .map(|rejection| json!({ "code": rejection.code, "detail": rejection.detail }))
+                .collect::<Vec<_>>(),
+            "plan_bytes": admission.budget.plan_bytes,
+            "coefficients": admission.budget.coefficients,
+            "latency_samples": admission.budget.latency_samples,
+            "budget_samples": budget_samples,
+            "written": false,
+            "prepare_called": false,
+        })));
+    }
+
+    Ok(FinalGraphCheck {
+        graph_id: compiled.graph_id,
+        plan_sha256: compiled.sha256,
+        sample_rate: compiled.plan.sample_rate,
+        budget_samples,
+        latency_samples: compiled.latency.admission_samples,
+        budget_ms: effective_budget_ms,
+        budget_source,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // T403b：给既有产物附加 fir_lanes（求解侧 FIR 设计 → daemon apply 的桥）
 // ---------------------------------------------------------------------------
 
@@ -1166,12 +1419,12 @@ pub fn merged_calibration_sync(
     match object.get("job") {
         Some(job) => {
             for key in object.keys() {
-                if key != "job" {
+                if !matches!(key.as_str(), "job" | "intent_id" | "expected_model_version") {
                     return Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
                         code::BAD_REQUEST,
                         format!(
-                            "unknown field {key:?}: a job request accepts exactly one field, \"job\" (send a calibration artifact as the body to apply one directly)"
+                            "unknown field {key:?}: a job request accepts \"job\" plus optional \"intent_id\" and \"expected_model_version\" (send a calibration artifact as the body to apply one directly)"
                         ),
                     ));
                 }
@@ -1183,7 +1436,53 @@ pub fn merged_calibration_sync(
                     "job must be a string (e.g. {\"job\": \"job-0001\"})",
                 )
             })?;
-            merged_from_job(state, job_id)
+            let intent_id = match object.get("intent_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(intent))
+                    if !intent.is_empty()
+                        && intent.len() <= 128
+                        && intent.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')
+                        }) =>
+                {
+                    Some(intent.clone())
+                }
+                Some(_) => {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        code::BAD_REQUEST,
+                        "intent_id must be 1..=128 ASCII letters, digits, '-', '_', ':' or '.'",
+                    ))
+                }
+            };
+            let expected_model_version = match object.get("expected_model_version") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(number)) => match number.as_u64() {
+                    Some(version) => Some(version),
+                    None => {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            code::BAD_REQUEST,
+                            "expected_model_version must be a non-negative integer",
+                        ))
+                    }
+                },
+                Some(_) => {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        code::BAD_REQUEST,
+                        "expected_model_version must be a non-negative integer",
+                    ))
+                }
+            };
+            if intent_id.is_none() && expected_model_version.is_some() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    code::BAD_REQUEST,
+                    "expected_model_version requires intent_id so a retry can be reconciled to the same operation",
+                ));
+            }
+            merged_from_job(state, job_id, intent_id.as_deref(), expected_model_version)
         }
         None => {
             if !object.contains_key("schema") {
@@ -1196,13 +1495,59 @@ pub fn merged_calibration_sync(
                 ));
             }
             // 逐字节原样交给 apply：产物字节就是回执里 artifact_install.sha256 的那一份。
-            merged_apply(state, body, None)
+            merged_apply(state, body, None, None)
         }
     }
 }
 
 /// {"job":...} 入口：job -> 工程 -> solution.json -> 产物 -> 合并。
-fn merged_from_job(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Result<Value, ApiError> {
+pub(super) fn runtime_control_identity(
+    state: &DaemonState,
+) -> Option<(Option<String>, Option<u64>)> {
+    match state.host_link().target() {
+        crate::host_link::Target::Process => {
+            // 仅 debug + 显式隔离验收开关：Process 目标在原进程引擎提交后要等下一个块边界才换图；
+            // 无声卡节拍的测试栈需要由替身驱动一个零块，读回的才是实际运行图而不是待生效草稿。
+            #[cfg(debug_assertions)]
+            let status = {
+                let mut control = state.control();
+                if std::env::var_os("KHAEN_CALIBRATION_E2E_PUMP_GRAPH").is_some() {
+                    let _ = control.run_one_block_for_isolated_calibration_test();
+                }
+                control.status_json()
+            };
+            #[cfg(not(debug_assertions))]
+            let status = state.control().status_json();
+            if !status.is_object() {
+                return None;
+            }
+            Some((
+                status
+                    .get("graph_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                status.get("actual_version").and_then(Value::as_u64),
+            ))
+        }
+        crate::host_link::Target::RtHost => match state.host_link().status_snapshot() {
+            crate::host_link::LinkSnapshot::Socket { status, .. } => Some((
+                status
+                    .get("graph_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                status.get("actual_version").and_then(Value::as_u64),
+            )),
+            _ => None,
+        },
+    }
+}
+
+fn merged_from_job(
+    state: &std::sync::Arc<DaemonState>,
+    job_id: &str,
+    intent_id: Option<&str>,
+    expected_model_version: Option<u64>,
+) -> Result<Value, ApiError> {
     let service = std::sync::Arc::clone(state.calibration().service());
     let record = service.job(job_id).map_err(calibration_to_api)?;
     if record.state != JobState::Succeeded {
@@ -1235,43 +1580,160 @@ fn merged_from_job(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Result<
         )
     })?;
     let project = summary.project.clone();
-    let path = solution_path(&project_dir(state, &project));
-    let metadata = std::fs::metadata(&path).map_err(|error| {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            code::SOLUTION_MISSING,
-            format!(
-                "solve project {project:?} of job {job_id} has no readable solution at {}: {error}; nothing was written",
-                path.display()
-            ),
-        )
-    })?;
-    if metadata.len() > MAX_SOLUTION_BYTES {
+    // 同 intent 的幂等重放必须先于任何 bundle 读取/产物编译：即使源文件后来变化或 J2 已写入，
+    // 已成功的原回执仍原样返回，未决操作仍指向同一个 op，绝不再次提交。
+    if let Some(intent) = intent_id {
+        if let Some(operation) = super::operations::find_intent(state.state_dir(), &project, intent)
+        {
+            if operation.status == "succeeded" {
+                if let Some(original) = operation.original_response {
+                    return Ok(original);
+                }
+                return Err(ApiError::internal(format!(
+                    "succeeded operation {} has no stored original response",
+                    operation.operation_id
+                )));
+            }
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "operation_not_terminal",
+                format!(
+                    "operation {} for this intent is {}; inspect/reconcile it instead of applying again",
+                    operation.operation_id, operation.status
+                ),
+            )
+            .with_details(json!({
+                "operation_id": operation.operation_id,
+                "status": operation.status,
+            })));
+        }
+    }
+    // F4：按 job 登记的产物字节读取并再次核对 solution_sha256，绝不读工程当前可能已是 J2 的文件。
+    let solution_bytes = service
+        .read_artifact(job_id, SOLUTION_FILE)
+        .map_err(calibration_to_api)?;
+    let actual_sha = khaen_host::sha256_hex(&solution_bytes);
+    if solution_bytes.len() as u64 > MAX_SOLUTION_BYTES
+        || !actual_sha.eq_ignore_ascii_case(summary.solution_sha256.trim())
+    {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             code::SOLUTION_UNREADABLE,
             format!(
-                "{} is {} bytes, above the {MAX_SOLUTION_BYTES}-byte limit; nothing was written",
-                path.display(),
-                metadata.len()
+                "solve job {job_id} solution artifact identity mismatch (summary sha256 {}, artifact sha256 {actual_sha}, {} bytes); nothing was written",
+                summary.solution_sha256,
+                solution_bytes.len()
             ),
         ));
     }
-    let solution_bytes = std::fs::read(&path).map_err(|error| {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            code::SOLUTION_MISSING,
-            format!(
-                "cannot read {}: {error}; nothing was written",
-                path.display()
-            ),
-        )
-    })?;
     let session_id = session_id_for(&project);
     let prepared = prepare_from_solution(state, &solution_bytes, Some(&project), &session_id)?;
+    // M1-09：请求携带 intent_id 时，先持久化 prepared，再做任何生效写入；同 intent 返回同一操作。
+    let mut tracked_operation: Option<super::operations::Operation> = None;
+    if let Some(intent) = intent_id {
+        let current_version = state.model().snapshot().version();
+        match super::operations::begin(
+            state.state_dir(),
+            &project,
+            "apply",
+            job_id,
+            intent,
+            expected_model_version,
+            current_version,
+        ) {
+            Ok(operation) if operation.status == "succeeded" => {
+                if let Some(original) = operation.original_response.clone() {
+                    return Ok(original);
+                }
+                return Err(ApiError::internal(format!(
+                    "succeeded operation {} has no stored original response",
+                    operation.operation_id
+                )));
+            }
+            Ok(operation) if operation.status != "prepared" => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "operation_not_terminal",
+                    format!(
+                        "operation {} for this intent is {}; inspect/reconcile it instead of applying again",
+                        operation.operation_id, operation.status
+                    ),
+                )
+                .with_details(json!({
+                    "operation_id": operation.operation_id,
+                    "status": operation.status,
+                    "operation": operation,
+                })));
+            }
+            Ok(operation) => tracked_operation = Some(operation),
+            Err((status, error_code, message, details)) => {
+                let mut error = ApiError::new(
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    error_code,
+                    message,
+                );
+                if let Some(details) = details {
+                    error = error.with_details(details);
+                }
+                return Err(error);
+            }
+        }
+    }
+    // M1-07：求解请求显式预算从本 job 冻结快照读取；缺失/旧 job 为 None 时仍由模型预算与硬上限约束。
+    let snapshot_path = state
+        .state_dir()
+        .join("projects")
+        .join(&project)
+        .join("solves")
+        .join(job_id)
+        .join("snapshot.json");
+    let solve_request_budget_ms = std::fs::read(&snapshot_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|snapshot| {
+            snapshot
+                .pointer("/request/total_latency_budget_ms")
+                .and_then(Value::as_f64)
+        });
     // T461：在写 model/产物前保存合并前快照；legacy rollback 在 service.rollback 拒绝后用它恢复。
-    let rollback_backup = super::merged_rollback::prepare(state, job_id)?;
-    let mut response = match merged_apply(state, &prepared.artifact.bytes, Some(&prepared)) {
+    let rollback_backup = match super::merged_rollback::prepare(state, job_id) {
+        Ok(backup) => backup,
+        Err(error) => {
+            if let Some(operation) = tracked_operation.as_mut() {
+                // prepare 失败发生在任何 model/产物写入/引擎 prepare 之前：模型版本未切换可证，
+                // 操作必须终止为 failed 而不是永远停在 prepared 伪“进行中”。
+                let _ = super::operations::transition(
+                    state.state_dir(),
+                    operation,
+                    "failed",
+                    Some(operation.base_model_version),
+                    None,
+                );
+                super::operations::record_failure(
+                    state.state_dir(),
+                    operation,
+                    error.code(),
+                    error.message(),
+                );
+            }
+            return Err(error);
+        }
+    };
+    if let Some(operation) = tracked_operation.as_mut() {
+        if let Err(error) =
+            super::operations::transition(state.state_dir(), operation, "committing", None, None)
+        {
+            return Err(ApiError::internal(format!(
+                "cannot persist committing operation before applying: {error}"
+            )));
+        }
+    }
+    let mut response = match merged_apply(
+        state,
+        &prepared.artifact.bytes,
+        Some(&prepared),
+        solve_request_budget_ms,
+    ) {
         Ok(response) => {
             super::merged_rollback::after_apply(
                 state,
@@ -1282,23 +1744,144 @@ fn merged_from_job(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Result<
         }
         Err(error) => {
             super::merged_rollback::after_failed_apply(state, rollback_backup.as_ref());
+            if let Some(operation) = tracked_operation.as_mut() {
+                let current = state.model().snapshot().version();
+                let status = if current == operation.base_model_version {
+                    "failed"
+                } else {
+                    "needs_reconcile"
+                };
+                let _ = super::operations::transition(
+                    state.state_dir(),
+                    operation,
+                    status,
+                    Some(current),
+                    None,
+                );
+                super::operations::record_failure(
+                    state.state_dir(),
+                    operation,
+                    error.code(),
+                    error.message(),
+                );
+            }
             return Err(error);
         }
     };
     if let Some(object) = response.as_object_mut() {
+        if let Some(operation) = tracked_operation.as_ref() {
+            object.insert("operation_id".to_string(), json!(operation.operation_id));
+            object.insert("operation_status".to_string(), json!("applied_unverified"));
+        }
         object.insert(
             "source".to_string(),
             json!({
                 "kind": "solve_job",
                 "job_id": job_id,
                 "project": project,
-                "solution_path": format!("projects/{project}/{SOLUTION_DIR}/{SOLUTION_FILE}"),
+                "solution_path": format!("projects/{project}/solves/{job_id}/{SOLUTION_DIR}/{SOLUTION_FILE}"),
                 "solution_sha256": prepared.artifact.solution_sha256,
+                "raw_plan_path": format!("projects/{project}/solves/{job_id}/plan/plan.bin"),
                 "runtime_source": prepared.runtime_source,
                 "runtime_sample_rate": prepared.sample_rate,
                 "runtime_lanes": prepared.lanes,
             }),
         );
+    }
+    record_solve_plan_identity(&mut response, &summary.plan_sha256, &summary.plan_graph_id);
+    if let Err(error) = super::operations::record(state.state_dir(), "apply", job_id, &response) {
+        if let Some(operation) = tracked_operation.as_mut() {
+            let _ = super::operations::transition(
+                state.state_dir(),
+                operation,
+                "applied_unverified",
+                response["applied"]["version"].as_u64(),
+                response["graph_id"].as_str().map(str::to_string),
+            );
+            super::operations::record_failure(
+                state.state_dir(),
+                operation,
+                "operation_log_write_failed",
+                &error.to_string(),
+            );
+        }
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "operation_log_write_failed",
+            format!("merged apply succeeded but its durable operation receipt could not be written: {error}"),
+        ));
+    }
+    if let Some(operation) = tracked_operation.as_mut() {
+        let expected_graph = response["graph_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let expected_version = response["applied"]["version"].as_u64().unwrap_or_default();
+        // 控制面 actual_version 是方案生效计数（draft/commit 的 version），不是 model.config_version。
+        // 两者不能直接比较；只接受本次 commit 回执给出的运行版本作为期望，缺失则无法确认。
+        let expected_runtime_version = response["runtime_version"].as_u64();
+        operation.runtime_version = expected_runtime_version;
+        // 即使读回尚未确认，也要把已提交的原始回执连同 applied_unverified 一起落盘，供显式对账/
+        // 丢响应重放还原，而不是让调用方猜测模型是否写成功。
+        operation.original_response = Some(response.clone());
+        if let Err(error) = super::operations::transition(
+            state.state_dir(),
+            operation,
+            "applied_unverified",
+            Some(expected_version),
+            Some(expected_graph.clone()),
+        ) {
+            return Err(ApiError::internal(format!(
+                "model was committed but applied_unverified state could not be persisted: {error}"
+            )));
+        }
+        let readback = runtime_control_identity(state);
+        let graph_ok = readback.as_ref().and_then(|(graph, _)| graph.as_deref())
+            == Some(expected_graph.as_str());
+        let version_ok = expected_runtime_version.is_some()
+            && readback.as_ref().and_then(|(_, version)| *version) == expected_runtime_version;
+        if !(graph_ok && version_ok) {
+            let (actual_graph, actual_version) = readback.unwrap_or((None, None));
+            let status = if actual_graph.is_some() || actual_version.is_some() {
+                "failed_verify"
+            } else {
+                "needs_reconcile"
+            };
+            let _ = super::operations::transition(state.state_dir(), operation, status, None, None);
+            let message = format!(
+                "model version {expected_version} was committed but runtime readback does not confirm it: expected graph {expected_graph}, expected runtime version {:?}, actual graph {:?}, actual runtime version {:?}; operation {} is {status}",
+                expected_runtime_version, actual_graph, actual_version, operation.operation_id
+            );
+            super::operations::record_failure(
+                state.state_dir(),
+                operation,
+                "applied_unverified",
+                &message,
+            );
+            return Err(
+                ApiError::new(StatusCode::CONFLICT, "applied_unverified", message).with_details(
+                    json!({
+                        "operation_id": operation.operation_id,
+                        "status": status,
+                        "expected_graph_id": expected_graph,
+                        "actual_graph_id": actual_graph,
+                        "expected_version": expected_version,
+                        "expected_runtime_version": expected_runtime_version,
+                        "actual_version": actual_version,
+                    }),
+                ),
+            );
+        }
+        if let Some(object) = response.as_object_mut() {
+            object.insert("operation_status".to_string(), json!("succeeded"));
+        }
+        if let Err(error) =
+            super::operations::record_success(state.state_dir(), operation, response.clone())
+        {
+            return Err(ApiError::internal(format!(
+                "runtime confirmed the graph, but succeeded operation receipt could not be persisted: {error}"
+            )));
+        }
     }
     Ok(response)
 }
@@ -1308,6 +1891,7 @@ fn merged_apply(
     state: &std::sync::Arc<DaemonState>,
     bytes: &[u8],
     prepared: Option<&PreparedArtifact>,
+    solve_request_budget_ms: Option<f64>,
 ) -> Result<Value, ApiError> {
     let (candidate, runtime) = candidate_for_state(state)?;
     let preview = match prepared {
@@ -1319,8 +1903,45 @@ fn merged_apply(
             Some(runtime.sample_rate),
         )?,
     };
+    // M1-07：写盘 / 引擎 prepare 之前，按实际运行期采样率、用户总延迟预算、当前模型设置
+    // 重新编译最终图并过 admission 硬上限。求解 job 校验的是它自己的纯 PEQ 夹具 plan，
+    // 不能替最终合并图作保。
+    let artifact = CalibrationArtifact::parse(bytes).map_err(|problem| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            code::INVALID_ARTIFACT,
+            format!(
+                "the calibration artifact is unusable ({}: {}); nothing was written",
+                problem.kind, problem.message
+            ),
+        )
+    })?;
+    let store = calibration::CalibrationStore::new(state.state_dir());
+    let final_graph = check_final_merge(
+        &candidate,
+        &runtime,
+        &artifact,
+        Some(store.path().as_path()),
+        Some(khaen_host::sha256_hex(bytes)),
+        solve_request_budget_ms,
+    )?;
     let before = state.model().snapshot().model;
     let applied = model::apply_calibration_artifact(state, bytes)?;
+    if applied.graph_id != final_graph.graph_id {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "final_graph_identity_mismatch",
+            format!(
+                "the apply committed graph {} but the validated final graph was {}: the committed graph is not the one that passed the final budget/admission check",
+                applied.graph_id, final_graph.graph_id
+            ),
+        )
+        .with_details(json!({
+            "validated_final_graph": final_graph.to_json(),
+            "committed_graph_id": applied.graph_id,
+            "model_written": true,
+        })));
+    }
     // 权威判据是 apply 自己的回执（它用的候选模型可能比预检时新了几毫秒）。
     let used = applied
         .calibration
@@ -1364,10 +1985,13 @@ fn merged_apply(
         "ok": true,
         "mode": "merged",
         "graph_id": applied.graph_id,
+        "runtime_version": applied.runtime_version,
+        "final_graph": final_graph.to_json(),
         "model_written": true,
         "applied": {
             "version": applied.model.version,
             "config_version": applied.model.version,
+            "runtime_version": applied.runtime_version,
             "dac_channels": applied.model.dac_channels,
             "apply_at": applied.apply_at,
             "latency": applied.latency,
@@ -1456,11 +2080,27 @@ mod tests {
     #[derive(Debug, Default)]
     struct FakeRtHost {
         calls: Mutex<Vec<Value>>,
+        runtime_status: Mutex<Option<Value>>,
     }
 
     impl FakeRtHost {
         fn new() -> Arc<Self> {
-            Arc::new(Self::default())
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                runtime_status: Mutex::new(Some(json!({
+                    "ok": true,
+                    "actual_version": 7,
+                    "graph_id": "graph-around",
+                }))),
+            })
+        }
+
+        fn set_runtime(&self, graph_id: Option<&str>, version: Option<u64>) {
+            *self.runtime_status.lock().expect("runtime status") = Some(json!({
+                "ok": true,
+                "actual_version": version,
+                "graph_id": graph_id,
+            }));
         }
 
         fn calls(&self) -> Vec<Value> {
@@ -1497,11 +2137,15 @@ mod tests {
                     },
                     "format": { "sample_rate": 48_000, "block_frames": 128 },
                 }))),
-                Some("status") => Ok(WireReply::Success(json!({
-                    "ok": true,
-                    "actual_version": 7,
-                    "graph_id": "graph-around",
-                }))),
+                Some("status") => match self.runtime_status.lock().expect("runtime status").clone()
+                {
+                    Some(status) => Ok(WireReply::Success(status)),
+                    None => Ok(WireReply::Failure {
+                        code: "device_offline".to_string(),
+                        message: "status unavailable in fake".to_string(),
+                        body: json!({ "ok": false, "error": "device_offline", "message": "status unavailable in fake" }),
+                    }),
+                },
                 Some("prepare") => Ok(WireReply::Success(json!({
                     "ok": true,
                     "engine_token": "tok-1",
@@ -1528,6 +2172,8 @@ mod tests {
         summary: Option<SolveJobSummary>,
         apply_plan: Option<ApplyPlan>,
         committed: Mutex<Option<AppliedVersion>>,
+        /// 登记给这个 fake job 的 solution.json 字节（供 read_artifact 按 job 身份读取）。
+        solution: Mutex<Option<Vec<u8>>>,
     }
 
     impl FakeSolveService {
@@ -1551,7 +2197,13 @@ mod tests {
                 }),
                 apply_plan: None,
                 committed: Mutex::new(None),
+                solution: Mutex::new(None),
             })
+        }
+
+        /// 登记这个 fake job 封存的 solution.json 字节；摘要随之由字节计算。
+        fn register_solution(&self, bytes: Vec<u8>) {
+            *self.solution.lock().expect("solution") = Some(bytes);
         }
 
         /// 一个可 apply 的 job（raw 回归测试用：apply 返回工程方案路径）。
@@ -1565,6 +2217,7 @@ mod tests {
                     plan_sha256: plan_sha256.to_string(),
                 }),
                 committed: Mutex::new(None),
+                solution: Mutex::new(None),
             };
             Arc::new(service)
         }
@@ -1640,7 +2293,19 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn read_artifact(&self, _job_id: &str, _name: &str) -> Result<Vec<u8>, CalibrationError> {
+        fn read_artifact(&self, job_id: &str, name: &str) -> Result<Vec<u8>, CalibrationError> {
+            if job_id == self.record.job_id && name == SOLUTION_FILE {
+                return self
+                    .solution
+                    .lock()
+                    .expect("solution")
+                    .clone()
+                    .ok_or_else(|| {
+                        CalibrationError::internal(
+                            "the test fake has no registered solution bytes for this job",
+                        )
+                    });
+            }
             Err(CalibrationError::internal(
                 "not supported by the test service",
             ))
@@ -1687,7 +2352,11 @@ mod tests {
 
         fn solve_summary(&self, job_id: &str) -> Option<SolveJobSummary> {
             if job_id == self.record.job_id {
-                self.summary.clone()
+                let mut summary = self.summary.clone()?;
+                if let Some(bytes) = self.solution.lock().expect("solution").as_ref() {
+                    summary.solution_sha256 = khaen_host::sha256_hex(bytes);
+                }
+                Some(summary)
             } else {
                 None
             }
@@ -2086,6 +2755,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn merged_apply_from_a_solve_job_merges_the_modal_eq_and_returns_a_graph_id() {
         let service = FakeSolveService::solve("job-0007", "default");
+        service.register_solution(standard_solution());
         let (dir, state, fake) = state_with("merged-ok", Some(Arc::clone(&service)));
         let solution_path = dir
             .path()
@@ -2111,6 +2781,28 @@ mod tests {
             graph_id.chars().all(|c| c.is_ascii_hexdigit()),
             "{graph_id}"
         );
+        // M1-07 双身份：原始求解 plan 摘要/图身份与最终编译图身份分别记录，互不冒充。
+        assert_eq!(body["raw_plan_sha256"], json!("1".repeat(64)), "{body}");
+        assert_eq!(body["solve_plan_graph_id"], json!("graph-solved"), "{body}");
+        assert_eq!(
+            body["source"]["raw_plan_sha256"],
+            json!("1".repeat(64)),
+            "{body}"
+        );
+        assert_eq!(
+            body["source"]["solve_plan_graph_id"],
+            json!("graph-solved"),
+            "{body}"
+        );
+        assert_eq!(body["source"]["final_graph_id"], json!(graph_id), "{body}");
+        assert_eq!(body["final_graph"]["graph_id"], json!(graph_id), "{body}");
+        assert_eq!(body["final_graph"]["sample_rate"], json!(48_000), "{body}");
+        assert_eq!(
+            body["final_graph"]["plan_sha256"].as_str().map(str::len),
+            Some(64),
+            "{body}"
+        );
+        assert_ne!(body["raw_plan_sha256"], body["graph_id"], "{body}");
         // commit 回执的 applied_block 原样进回执（apply_at）。
         assert_eq!(body["applied"]["apply_at"], json!(11), "{body}");
         assert_eq!(body["applied"]["version"], json!(4), "{body}");
@@ -2173,6 +2865,422 @@ mod tests {
         assert!(
             persisted["notes"].as_array().map(Vec::len).unwrap_or(0) >= 5,
             "the artifact carries its traceability notes: {persisted}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn intent_apply_without_runtime_readback_is_not_reported_success_and_never_applies_twice()
+    {
+        let service = FakeSolveService::solve("job-0007", "default");
+        service.register_solution(standard_solution());
+        let (dir, state, _fake) = state_with("merged-intent-readback", Some(Arc::clone(&service)));
+        let base_version = state.model().snapshot().version();
+        let body = format!(
+            r#"{{"job":"job-0007","intent_id":"intent-readback-001","expected_model_version":{base_version}}}"#
+        );
+        let (status, first) = call(&state, body.clone().into_bytes()).await;
+        assert_eq!(status, 409, "{first}");
+        assert_eq!(
+            first["error"]["code"],
+            json!("applied_unverified"),
+            "{first}"
+        );
+        assert_eq!(
+            first["error"]["details"]["status"],
+            json!("failed_verify"),
+            "{first}"
+        );
+        let operation_id = first["error"]["details"]["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_string();
+        let ops = super::super::operations::list_project(state.state_dir(), "default");
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert_eq!(ops[0].operation_id, operation_id);
+        assert_eq!(ops[0].status, "failed_verify");
+        assert_eq!(ops[0].base_model_version, base_version);
+        assert_eq!(ops[0].new_model_version, Some(base_version + 1));
+        assert_eq!(
+            ops[0].graph_id.as_deref(),
+            first["error"]["details"]["expected_graph_id"].as_str()
+        );
+        assert_eq!(
+            state.model().snapshot().version(),
+            base_version + 1,
+            "model was committed once; readback did not confirm it"
+        );
+        let (second_status, second) = call(&state, body.into_bytes()).await;
+        assert_eq!(second_status, 409, "{second}");
+        assert_eq!(
+            second["error"]["code"],
+            json!("operation_not_terminal"),
+            "{second}"
+        );
+        assert_eq!(
+            second["error"]["details"]["operation_id"],
+            json!(operation_id)
+        );
+        assert_eq!(state.model().snapshot().version(), base_version + 1);
+        assert_eq!(
+            super::super::operations::list_project(state.state_dir(), "default").len(),
+            1
+        );
+        let op_file =
+            super::super::operations::project_operations_dir(state.state_dir(), "default")
+                .join(format!("{operation_id}.json"));
+        let disk_before = std::fs::read(&op_file).expect("persisted operation");
+        let view = super::super::api::calibration_operation_view(&state, "default", &ops[0]);
+        assert_eq!(view["schema"], json!("khaen-calibration-operation-view/v1"));
+        assert_eq!(view["operation"]["status"], json!("failed_verify"));
+        assert_eq!(view["runtime"]["graph_id"], json!("graph-around"));
+        assert_eq!(view["runtime"]["version"], json!(7));
+        assert_eq!(view["runtime"]["model_version"], json!(base_version + 1));
+        assert_eq!(view["reconcile"]["verified"], json!(false));
+        assert_eq!(view["reconcile"]["observed_matches"], json!(false));
+        assert_eq!(view["reconcile"]["graph_matches"], json!(false));
+        assert_eq!(view["reconcile"]["version_matches"], json!(false));
+        assert_eq!(view["can_rollback"], json!(false));
+        assert_eq!(
+            std::fs::read(&op_file).expect("operation still persisted"),
+            disk_before
+        );
+        let _ = dir;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_reconcile_only_succeeds_after_matching_runtime_graph_and_version() {
+        let service = FakeSolveService::solve("job-0007", "default");
+        service.register_solution(standard_solution());
+        let (dir, state, fake) = state_with("merged-reconcile-success", Some(Arc::clone(&service)));
+        let base_version = state.model().snapshot().version();
+        let body = format!(
+            r#"{{"job":"job-0007","intent_id":"intent-reconcile-001","expected_model_version":{base_version}}}"#
+        );
+        let (status, first) = call(&state, body.into_bytes()).await;
+        assert_eq!(status, 409, "{first}");
+        assert_eq!(
+            first["error"]["code"],
+            json!("applied_unverified"),
+            "{first}"
+        );
+        let details = &first["error"]["details"];
+        let operation_id = details["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_string();
+        let expected_graph = details["expected_graph_id"]
+            .as_str()
+            .expect("expected graph")
+            .to_string();
+        let expected_version = details["expected_version"]
+            .as_u64()
+            .expect("expected version");
+        assert_eq!(expected_version, base_version + 1);
+        let expected_runtime_version = details["expected_runtime_version"]
+            .as_u64()
+            .expect("expected runtime version");
+        assert_eq!(
+            expected_runtime_version, 8,
+            "fake commit receipt reports control plan version 8, distinct from model version"
+        );
+
+        // 不一致时的显式对账必须拒绝，且不能改状态或再写模型。
+        let mismatch = super::super::api::operation_reconcile(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Path(("default".to_string(), operation_id.clone())),
+        )
+        .await;
+        assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(mismatch.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let mismatch_body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            mismatch_body["error"]["code"],
+            json!("operation_still_unverified"),
+            "{mismatch_body}"
+        );
+        let still = super::super::operations::load(state.state_dir(), "default", &operation_id)
+            .expect("operation");
+        assert_eq!(still.status, "failed_verify");
+        assert_eq!(state.model().snapshot().version(), base_version + 1);
+
+        // 运行图随后读回为提交目标：显式对账才把同一 op 推进 succeeded；不再 apply/递增版本。
+        fake.set_runtime(Some(&expected_graph), Some(expected_runtime_version));
+        let response = super::super::api::operation_reconcile(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Path(("default".to_string(), operation_id.clone())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let view: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(view["operation"]["status"], json!("succeeded"), "{view}");
+        assert_eq!(view["operation"]["error_code"], Value::Null);
+        assert_eq!(
+            view["operation"]["original_response"]["operation_status"],
+            json!("succeeded")
+        );
+        assert_eq!(
+            view["operation"]["original_response"]["reconciled_after_readback"],
+            json!(true)
+        );
+        assert_eq!(view["reconcile"]["verified"], json!(true));
+        assert_eq!(view["runtime"]["graph_id"], json!(expected_graph));
+        assert_eq!(view["runtime"]["version"], json!(expected_runtime_version));
+        assert_eq!(view["runtime"]["model_version"], json!(base_version + 1));
+        assert_eq!(state.model().snapshot().version(), base_version + 1);
+        let persisted = super::super::operations::load(state.state_dir(), "default", &operation_id)
+            .expect("operation");
+        assert_eq!(persisted.status, "succeeded");
+        assert_eq!(persisted.error_code, None);
+        assert_eq!(
+            super::super::operations::list_project(state.state_dir(), "default").len(),
+            1
+        );
+        let _ = dir;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unavailable_runtime_readback_is_needs_reconcile_and_only_later_matching_readback_recovers_it(
+    ) {
+        let service = FakeSolveService::solve("job-0007", "default");
+        service.register_solution(standard_solution());
+        let (dir, state, fake) = state_with("merged-needs-reconcile", Some(Arc::clone(&service)));
+        fake.set_runtime(None, None);
+        let base_version = state.model().snapshot().version();
+        let body = format!(
+            r#"{{"job":"job-0007","intent_id":"intent-needs-reconcile-001","expected_model_version":{base_version}}}"#
+        );
+        let (status, first) = call(&state, body.clone().into_bytes()).await;
+        assert_eq!(status, 409, "{first}");
+        assert_eq!(
+            first["error"]["code"],
+            json!("applied_unverified"),
+            "{first}"
+        );
+        let details = &first["error"]["details"];
+        assert_eq!(details["status"], json!("needs_reconcile"), "{first}");
+        assert_eq!(details["actual_graph_id"], Value::Null);
+        assert_eq!(details["actual_version"], Value::Null);
+        let operation_id = details["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_string();
+        let expected_graph = details["expected_graph_id"]
+            .as_str()
+            .expect("graph")
+            .to_string();
+        let expected_runtime_version = details["expected_runtime_version"]
+            .as_u64()
+            .expect("runtime version");
+        let persisted = super::super::operations::load(state.state_dir(), "default", &operation_id)
+            .expect("operation");
+        assert_eq!(persisted.status, "needs_reconcile");
+        assert_eq!(
+            state.model().snapshot().version(),
+            base_version + 1,
+            "model committed exactly once"
+        );
+        assert_eq!(
+            persisted
+                .original_response
+                .as_ref()
+                .expect("original receipt")["ok"],
+            json!(true)
+        );
+
+        // 同 intent 重试仍是同一 op，被阻止再次 apply；模型字节不能再次递增。
+        let model_after_apply = std::fs::read(state.model().path()).expect("model bytes");
+        let (retry_status, retry) = call(&state, body.into_bytes()).await;
+        assert_eq!(retry_status, 409, "{retry}");
+        assert_eq!(
+            retry["error"]["code"],
+            json!("operation_not_terminal"),
+            "{retry}"
+        );
+        assert_eq!(
+            retry["error"]["details"]["operation_id"],
+            json!(operation_id)
+        );
+        assert_eq!(state.model().snapshot().version(), base_version + 1);
+        assert_eq!(
+            std::fs::read(state.model().path()).expect("model bytes"),
+            model_after_apply
+        );
+
+        // 运行图还读不到：显式对账拒绝，保持 needs_reconcile（不把未知当成功）。
+        let unavailable = super::super::api::operation_reconcile(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Path(("default".to_string(), operation_id.clone())),
+        )
+        .await;
+        assert_eq!(unavailable.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(unavailable.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let unavailable_body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            unavailable_body["error"]["code"],
+            json!("operation_still_unverified"),
+            "{unavailable_body}"
+        );
+        assert_eq!(
+            unavailable_body["error"]["details"]["status"],
+            json!("needs_reconcile")
+        );
+        assert_eq!(
+            super::super::operations::load(state.state_dir(), "default", &operation_id)
+                .unwrap()
+                .status,
+            "needs_reconcile"
+        );
+
+        // 新 intent 仍被未决操作阻止（带当前事实），不会绕过对账覆盖模型。
+        let fresh_intent = format!(
+            r#"{{"job":"job-0007","intent_id":"intent-needs-reconcile-second","expected_model_version":{}}}"#,
+            base_version + 1
+        );
+        let (blocked_status, blocked) = call(&state, fresh_intent.into_bytes()).await;
+        assert_eq!(blocked_status, 409, "{blocked}");
+        assert_eq!(
+            blocked["error"]["code"],
+            json!("operation_in_progress"),
+            "{blocked}"
+        );
+        assert_eq!(
+            blocked["error"]["details"]["operation_id"],
+            json!(operation_id)
+        );
+        assert_eq!(
+            std::fs::read(state.model().path()).expect("model bytes"),
+            model_after_apply
+        );
+
+        // 只有重新读到实际运行图与运行版本都匹配后才推进；不再次写模型。
+        fake.set_runtime(Some(&expected_graph), Some(expected_runtime_version));
+        let response = super::super::api::operation_reconcile(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Path(("default".to_string(), operation_id.clone())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let view: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(view["operation"]["status"], json!("succeeded"), "{view}");
+        assert_eq!(
+            view["operation"]["original_response"]["operation_status"],
+            json!("succeeded")
+        );
+        assert_eq!(view["reconcile"]["verified"], json!(true));
+        assert_eq!(view["runtime"]["graph_id"], json!(expected_graph));
+        assert_eq!(view["runtime"]["version"], json!(expected_runtime_version));
+        assert_eq!(state.model().snapshot().version(), base_version + 1);
+        assert_eq!(
+            std::fs::read(state.model().path()).expect("model bytes"),
+            model_after_apply
+        );
+        assert_eq!(
+            super::super::operations::load(state.state_dir(), "default", &operation_id)
+                .unwrap()
+                .status,
+            "succeeded"
+        );
+        let _ = dir;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_preparation_failure_before_commit_is_failed_not_success_or_stuck_prepared() {
+        let service = FakeSolveService::solve("job-0007", "default");
+        service.register_solution(standard_solution());
+        let (dir, state, fake) =
+            state_with("merged-prepare-write-fail", Some(Arc::clone(&service)));
+        fake.set_runtime(Some("initial-graph"), Some(1));
+        // 在回滚快照目录位置放普通文件：prepare 在落盘阶段失败，但此时尚未调用 merged_apply。
+        let calibration_dir = dir.path().join("calibration");
+        std::fs::create_dir_all(&calibration_dir).expect("calibration dir");
+        std::fs::write(calibration_dir.join("merged-rollback"), b"not a directory")
+            .expect("blocking file");
+        let before_model = std::fs::read(state.model().path()).expect("model before");
+        let before_artifact = CalibrationStore::new(dir.path()).path();
+        assert!(!before_artifact.exists());
+        let base_version = state.model().snapshot().version();
+        let body = format!(
+            r#"{{"job":"job-0007","intent_id":"intent-prepare-fail-001","expected_model_version":{base_version}}}"#
+        );
+        let (status, first) = call(&state, body.clone().into_bytes()).await;
+        assert!(
+            status >= 400,
+            "prepare failure must be an error: {status} {first}"
+        );
+        let operations = super::super::operations::list_project(state.state_dir(), "default");
+        assert_eq!(operations.len(), 1, "{operations:?}");
+        let operation = &operations[0];
+        assert_eq!(operation.status, "failed", "{operation:?}");
+        assert_eq!(operation.base_model_version, base_version);
+        assert_eq!(operation.new_model_version, Some(base_version));
+        assert!(
+            operation.error_code.is_some(),
+            "failure code must be persisted"
+        );
+        assert!(
+            operation.error_message.is_some(),
+            "failure reason must be persisted"
+        );
+        assert_eq!(operation.graph_id, None);
+        assert_eq!(operation.original_response, None);
+        assert_eq!(
+            std::fs::read(state.model().path()).expect("model after"),
+            before_model
+        );
+        assert_eq!(state.model().snapshot().version(), base_version);
+        assert!(
+            !before_artifact.exists(),
+            "no calibration artifact may be installed"
+        );
+        assert!(
+            !fake
+                .ops()
+                .iter()
+                .any(|op| op == "prepare" || op == "commit"),
+            "no engine apply may be attempted after snapshot preparation failed: {:?}",
+            fake.ops()
+        );
+        // 确定未切换的 failed 是终态：同 intent 重放返回同一 op（不重写），新 intent 可受理。
+        let (retry_status, retry) = call(&state, body.into_bytes()).await;
+        assert_eq!(retry_status, 409, "{retry}");
+        assert_eq!(
+            retry["error"]["details"]["operation_id"],
+            json!(operation.operation_id)
+        );
+        assert_eq!(retry["error"]["details"]["status"], json!("failed"));
+        assert_eq!(
+            std::fs::read(state.model().path()).expect("model after retry"),
+            before_model
+        );
+        let next = format!(
+            r#"{{"job":"job-0007","intent_id":"intent-prepare-fail-second","expected_model_version":{base_version}}}"#
+        );
+        let (next_status, next_body) = call(&state, next.into_bytes()).await;
+        assert_ne!(next_status, 409, "{next_body}");
+        let after = super::super::operations::list_project(state.state_dir(), "default");
+        assert_eq!(
+            after.len(),
+            2,
+            "failed terminal operation releases a new intent"
+        );
+        let second = after
+            .iter()
+            .find(|op| op.intent_id == "intent-prepare-fail-second")
+            .expect("second op");
+        assert_ne!(second.operation_id, operation.operation_id);
+        assert_eq!(
+            std::fs::read(state.model().path()).expect("model unchanged"),
+            before_model
         );
     }
 
@@ -2244,6 +3352,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn merged_apply_keeps_the_model_routing_folds_instead_of_identity() {
         let service = FakeSolveService::solve("job-0009", "default");
+        service.register_solution(standard_solution());
         let (dir, state, _fake) = state_with("merged-routing", Some(Arc::clone(&service)));
         let solution_path = dir
             .path()
@@ -2552,5 +3661,72 @@ mod tests {
             error.message().contains("already carries fir_lanes"),
             "{error}"
         );
+    }
+
+    // ---- M1-07: final merged compile must re-check engine admission before write/prepare ----
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn final_merged_graph_above_engine_protection_limit_is_rejected_before_prepare_or_write()
+    {
+        let (dir, state, fake) = state_with("final-hard-limit", None);
+        let before = std::fs::read(dir.path().join("model.json")).expect("model before");
+        let fingerprint = model_fingerprint(&state);
+        // 65 peaking bands on one lane: below plan-encode/compile u16 limit, above the
+        // engine admission hard limit (64 protection biquads per lane, plus the DC blocker).
+        let bands = vec![band(); 65];
+        let solution = solution_bytes(48_000, vec![solved_channel(0, "FRONT-L", bands)]);
+        let artifact = artifact_from_solution(&solution, &context(&fingerprint), None)
+            .expect("conversion")
+            .bytes;
+
+        let (status, body) = call(&state, artifact).await;
+        assert_ne!(
+            status, 200,
+            "the final merged graph must be rejected before prepare: {body}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("model.json")).expect("model after"),
+            before,
+            "model.json must be untouched"
+        );
+        assert!(
+            !fake.ops().contains(&"prepare".to_string()),
+            "prepare must not be called: {:?}",
+            fake.ops()
+        );
+        assert!(!CalibrationStore::new(dir.path()).path().exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delay_only_artifact_with_a_different_sample_rate_is_rejected_before_prepare_or_write()
+    {
+        let (dir, state, fake) = state_with("final-sample-rate", None);
+        let before = std::fs::read(dir.path().join("model.json")).expect("model before");
+        let fingerprint = model_fingerprint(&state);
+        let solution = solution_bytes(48_000, vec![solved_channel(0, "FRONT-L", vec![band()])]);
+        let artifact =
+            artifact_from_solution(&solution, &context(&fingerprint), None).expect("conversion");
+        let mut value: Value = serde_json::from_slice(&artifact.bytes).expect("artifact json");
+        value["modal_eq"]["include"] = json!(false);
+        value["modal_eq"]["channels"] = json!([]);
+        value["sample_rate"] = json!(44_100);
+        let bytes = serde_json::to_vec(&value).expect("encode");
+
+        let (status, body) = call(&state, bytes).await;
+        assert_ne!(
+            status, 200,
+            "a 44.1 kHz artifact must not be merged at 48 kHz: {body}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("model.json")).expect("model after"),
+            before,
+            "model.json must be untouched"
+        );
+        assert!(
+            !fake.ops().contains(&"prepare".to_string()),
+            "prepare must not be called: {:?}",
+            fake.ops()
+        );
+        assert!(!CalibrationStore::new(dir.path()).path().exists());
     }
 }

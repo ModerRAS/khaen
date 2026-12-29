@@ -1488,23 +1488,27 @@ pub fn read_curve_file(path: &Path) -> Result<TargetCurveFile, CurveReadError> {
             )))
         }
     };
-    let file: TargetCurveFile = serde_json::from_slice(&bytes).map_err(|error| {
-        CurveReadError::Corrupt(format!(
-            "{} is not a valid curve file: {error}",
-            path.display()
-        ))
+    parse_curve_file_bytes(&bytes, &path.display().to_string())
+}
+
+/// M1-08：解析并校验一条曲线的原始字节（来源可以是不可变 job bundle，不只磁盘活工程）。
+/// `label` 只用于人读错误，不参与身份校验。
+pub fn parse_curve_file_bytes(
+    bytes: &[u8],
+    label: &str,
+) -> Result<TargetCurveFile, CurveReadError> {
+    let file: TargetCurveFile = serde_json::from_slice(bytes).map_err(|error| {
+        CurveReadError::Corrupt(format!("{label} is not a valid curve file: {error}"))
     })?;
     if file.schema != CURVE_SCHEMA {
         return Err(CurveReadError::Corrupt(format!(
-            "{} has schema {:?}, expected {CURVE_SCHEMA:?}",
-            path.display(),
+            "{label} has schema {:?}, expected {CURVE_SCHEMA:?}",
             file.schema
         )));
     }
     if !is_curve_id(&file.id) {
         return Err(CurveReadError::Corrupt(format!(
-            "{} has a malformed curve id {:?}",
-            path.display(),
+            "{label} has a malformed curve id {:?}",
             file.id
         )));
     }
@@ -1512,10 +1516,8 @@ pub fn read_curve_file(path: &Path) -> Result<TargetCurveFile, CurveReadError> {
         TargetCurveFile::content_sha256(&file.content).map_err(CurveReadError::Corrupt)?;
     if file.id != expected || file.sha256 != expected {
         return Err(CurveReadError::Corrupt(format!(
-            "{} records id {} / sha256 {} but its content hashes to {expected}",
-            path.display(),
-            file.id,
-            file.sha256
+            "{label} records id {} / sha256 {} but its content hashes to {expected}",
+            file.id, file.sha256
         )));
     }
     Ok(file)

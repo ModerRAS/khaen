@@ -1221,6 +1221,12 @@ impl MeasureTool for FakeMeasure {
             Some(channels) if !channels.is_empty() => channels.clone(),
             _ => vec![0],
         };
+        // 仅一次性浏览器验收栈启用：仍由 FakeMeasure 生成文件，但输出现实扫频形状，
+        // 让真实分析/质量/求解器走完整路径（不是跳过校验）。默认路径逐字节不变。
+        let synthetic_sweep = std::env::var("KHAEN_CAL_MEASURE_SYNTHETIC_SWEEP")
+            .ok()
+            .as_deref()
+            == Some("1");
         let mut captures = Vec::with_capacity(channels.len());
         for channel in channels {
             // 这一路**请求的**驱动电平：只有 `--channel-level-dbfs` 是逐通道声明；
@@ -1239,11 +1245,19 @@ impl MeasureTool for FakeMeasure {
                 .map(|_| fake_channel_offset_db(channel))
                 .unwrap_or(0.0);
             let peak_dbfs = simulated_level_dbfs + channel_offset_db + chain_gain_db;
-            let pcm = impulse_pcm24_at_peak(capture_channels, frames, peak_dbfs);
+            let (pcm, effective_frames, effective_rate) = if synthetic_sweep {
+                synthetic_sweep_pcm24(capture_channels, peak_dbfs)?
+            } else {
+                (
+                    impulse_pcm24_at_peak(capture_channels, frames, peak_dbfs),
+                    frames,
+                    sample_rate_hz,
+                )
+            };
             let bytes = khaen_calibration::stage_backend::encode_wav_pcm24_interleaved(
                 &pcm,
                 capture_channels,
-                sample_rate_hz,
+                effective_rate,
             );
             let path = capture_dir.join(format!("ch{channel}.wav"));
             std::fs::write(&path, &bytes).map_err(|error| {
@@ -1262,9 +1276,9 @@ impl MeasureTool for FakeMeasure {
                 "path": path.display().to_string(),
                 "sha256": sha256,
                 "bytes": bytes.len(),
-                "sample_rate_hz": sample_rate_hz,
+                "sample_rate_hz": effective_rate,
                 "channels": capture_channels,
-                "frames": frames,
+                "frames": effective_frames,
                 "recorded_unix": unix_now(),
             });
             // T371 的逐采集声明：只写请求真的给了的值（worker 的缺省不在 fake 这边编）。
@@ -1274,18 +1288,24 @@ impl MeasureTool for FakeMeasure {
             if let Some(sweep) = fake_sweep_declaration(request, channel) {
                 capture["sweep"] = sweep;
             }
+            if synthetic_sweep {
+                capture["sweep"] = synthetic_sweep_declaration();
+            }
             captures.push(capture);
         }
-        let receipt = json!({
+        let mut receipt = json!({
             "schema": TOOL_RECEIPT_SCHEMA,
             "tool": self.name(),
             "tool_version": env!("CARGO_PKG_VERSION"),
             "recorded_unix": unix_now(),
             "audible": request.audible,
             "project": request.project,
-            "sample_rate_hz": sample_rate_hz,
+            "sample_rate_hz": if synthetic_sweep { 96_000 } else { sample_rate_hz },
             "captures": captures,
         });
+        if synthetic_sweep {
+            receipt["sweep"] = synthetic_sweep_declaration();
+        }
         let receipt_bytes = serde_json::to_vec_pretty(&receipt).map_err(|error| {
             MeasureError::tool(format!(
                 "fake measure cannot serialize its receipt: {error}"
@@ -2200,6 +2220,82 @@ fn impulse_pcm24_at_peak(channels: u16, frames: u64, peak_dbfs: f64) -> Vec<u8> 
         }
     }
     pcm
+}
+
+/// 用默认声明的对数扫频与一个固定轻度多径响应合成 24-bit 采集，按请求峰值缩放。
+///
+/// 只供 `KHAEN_CAL_MEASURE_SYNTHETIC_SWEEP=1` 的隔离浏览器验收使用：文件随后经过
+/// 真实 sweep 分析、质量门、求解与编译。返回 (原始 PCM 字节, 帧数, 采样率)。
+fn synthetic_sweep_pcm24(
+    channels: u16,
+    peak_dbfs: f64,
+) -> Result<(Vec<u8>, u64, u32), MeasureError> {
+    use khaen_calibration::microfft::{irfft, next_pow2_at_least, rfft, C64};
+    let spec = synthetic_stimulus();
+    let frames = spec
+        .validate()
+        .map_err(|error| MeasureError::tool(format!("synthetic sweep declaration: {error}")))?;
+    let window = frames.window_frames();
+    let reference = crate::calibration::analysis::render_reference(&spec, &frames, window)
+        .map_err(|error| MeasureError::tool(format!("synthetic sweep reference: {error}")))?;
+    // 固定响应：直达声 + 一个短早期反射，形成温和的宽带梳状起伏（让校准产生真实 PEQ 变化，
+    // 同时所有频段仍在质量门的 30 dB 有效范围内）。
+    let mut ir = vec![0.0f64; 1024];
+    ir[240] = 1.0;
+    ir[264] = 0.55;
+    ir[300] = 0.35;
+    let nfft = next_pow2_at_least(reference.len() + ir.len());
+    let fa = rfft(&reference, nfft);
+    let fb = rfft(&ir, nfft);
+    let product: Vec<C64> = fa
+        .iter()
+        .zip(fb.iter())
+        .map(|(x, y)| C64::new(x.re * y.re - x.im * y.im, x.re * y.im + x.im * y.re))
+        .collect();
+    let mut capture = irfft(&product, nfft);
+    capture.truncate((window + ir.len() - 1) as usize);
+    let peak = capture
+        .iter()
+        .fold(0.0f64, |acc, value| acc.max(value.abs()));
+    let amplitude = if peak_dbfs.is_finite() && peak > 0.0 {
+        (10.0f64.powf(peak_dbfs / 20.0) / peak).clamp(0.0, 1.5)
+    } else {
+        0.0
+    };
+    let channel_count = u64::from(channels.max(1));
+    let mut pcm = Vec::with_capacity(capture.len() * channel_count as usize * 3);
+    for sample in &capture {
+        let value = (sample * amplitude).clamp(-1.0, 1.0);
+        let int = (value * 8_388_607.0).round() as i32;
+        let bytes = int.to_le_bytes();
+        for _ in 0..channel_count {
+            pcm.extend_from_slice(&bytes[0..3]);
+        }
+    }
+    Ok((pcm, capture.len() as u64, spec.sample_rate_hz))
+}
+
+/// 一次性校准栈的测试引擎固定 96 kHz；合成扫频声明与运行图同采样率。
+fn synthetic_stimulus() -> crate::calibration::analysis::StimulusSpec {
+    crate::calibration::analysis::StimulusSpec {
+        sample_rate_hz: 96_000,
+        ..Default::default()
+    }
+}
+
+/// 合成扫频实际采用的声明（与合成波形同源，daemon 索引与求解器都据此分析）。
+fn synthetic_sweep_declaration() -> Value {
+    let spec = synthetic_stimulus();
+    json!({
+        "start_hz": spec.start_hz,
+        "end_hz": spec.end_hz,
+        "seconds": spec.seconds,
+        "fade_ms": spec.fade_ms,
+        "repeats": spec.repeats,
+        "repeat_gap_seconds": spec.repeat_gap_seconds,
+        "pre_seconds": spec.pre_seconds,
+        "post_seconds": spec.post_seconds,
+    })
 }
 
 /// 通道的假偏差（dB；表里没有的通道按 0.0，见 [`FAKE_CHANNEL_OFFSETS_DB`]）。

@@ -180,6 +180,8 @@ pub const PROJECT_MANIFEST_FILE: &str = "manifest.sha256";
 pub const PROJECT_MEASUREMENT_INDEX: &str = "measurement.json";
 /// job 目录内的采集索引 artifact（相对路径；登记进 job ledger / manifest）。
 pub const CAPTURE_INDEX_ARTIFACT: &str = "capture/capture-index.json";
+/// 不可变采集根目录（相对工程 measurement 目录）：每次测量的原始文件独立存放于 <root>/<job_id>/。
+pub const CAPTURE_TAKES_DIR: &str = "captures";
 /// 采集索引在 job.artifacts / REST 下载里的展示名（bare filename，store 白名单同名）。
 pub const CAPTURE_INDEX_ARTIFACT_NAME: &str = "capture-index.json";
 /// job 目录内的汇总报告 artifact。
@@ -1583,6 +1585,20 @@ impl MeasureJobBackend {
 
     fn run_measurement(&mut self, ctx: &mut StageCtx<'_>) -> Result<(), StageFailure> {
         ctx.cancel_token().check()?;
+        // 采集设备必须来自有效的已保存 MicProfile；不得静默退回测量工具的缺省设备。
+        let mic_load = self.config.mic_profile.load();
+        let mic_profile = match mic_load.profile {
+            Some(profile) => profile,
+            None => {
+                return Err(StageFailure::failed(
+                    E_MEASURE_INPUT,
+                    format!(
+                        "no valid saved microphone profile: {}; refusing to let the measurement worker fall back to its default capture device",
+                        mic_load.reasons.join("; ")
+                    ),
+                ))
+            }
+        };
         let project = self.project()?;
         let project_dir = self.project_dir(&project);
         let measurement_dir = self.measurement_dir(&project);
@@ -1600,9 +1616,31 @@ impl MeasureJobBackend {
         let plan = self.level_plan(ctx, &project)?;
         ctx.cancel_token().check()?;
         ctx.report_progress(0.5);
+        // 每次采集写入按 job 隔离的不可变目录，成功校验后才更新有效索引；
+        // 后续采集失败不会覆盖任何已提交的 A/B 录音。
+        let job_id = ctx.job_id().to_string();
+        let capture_dir = measurement_dir.join(CAPTURE_TAKES_DIR).join(&job_id);
+        if capture_dir.exists() {
+            return Err(StageFailure::failed(
+                E_MEASURE_CAPTURE,
+                format!(
+                    "capture directory {} already exists; refusing to overwrite an immutable capture",
+                    capture_dir.display()
+                ),
+            ));
+        }
+        fs::create_dir_all(&capture_dir).map_err(|error| {
+            StageFailure::failed(
+                E_MEASURE_CAPTURE,
+                format!(
+                    "cannot create immutable capture directory {}: {error}",
+                    capture_dir.display()
+                ),
+            )
+        })?;
         // T366：设备显式传给 worker（采集以 MicProfile 为准、播放取 daemon 自己的
         // KHAEN_ALSA_DEVICE），不依赖 daemon 环境里恰好有 worker 需要的那两个缺省变量。
-        let request = self.measure_request(&project, &measurement_dir, &plan);
+        let request = self.measure_request(&project, &capture_dir, &plan);
         // 工具执行在非实时线程（本 stage）；任何失败都如实进 job error（不伪造测量数据）。
         // T382：worker 可取消（取消时 kill + wait 回收，不留占设备的进程）；失败时把 worker
         // 退出码/pid/是否回收/输出尾部写进 job `error.details` 与失败版 `report.json`。
@@ -1619,19 +1657,19 @@ impl MeasureJobBackend {
         ctx.report_progress(0.6);
         ctx.cancel_token().check()?;
         // 只认文件：读工具回执，逐份校验 WAV（路径在工程目录内、sha256/bytes/头字段一致）。
-        let receipt = read_tool_receipt(&measurement_dir)
+        let receipt = read_tool_receipt(&capture_dir)
             .map_err(|error| StageFailure::failed(error.code, error.message))?;
-        let verified = verify_captures(&measurement_dir, &receipt)?;
+        let verified = verify_captures(&capture_dir, &receipt)?;
         // T371：每份采集自己的电平/扫频声明（回执畸形就失败，不把猜出来的声明写进工程索引）。
         let declarations = receipt_stimulus_declarations(&receipt)
             .map_err(|reason| StageFailure::failed(E_MEASURE_CAPTURE, reason))?;
         ctx.report_progress(0.8);
-        let receipt_bytes = fs::read(measurement_dir.join(TOOL_RECEIPT_FILE)).map_err(|error| {
+        let receipt_bytes = fs::read(capture_dir.join(TOOL_RECEIPT_FILE)).map_err(|error| {
             StageFailure::failed(
                 E_MEASURE_CAPTURE,
                 format!(
                     "cannot re-read the measurement tool receipt {} to record its sha256: {error}",
-                    measurement_dir.join(TOOL_RECEIPT_FILE).display()
+                    capture_dir.join(TOOL_RECEIPT_FILE).display()
                 ),
             )
         })?;
@@ -1639,8 +1677,8 @@ impl MeasureJobBackend {
         // （同声道以本次为准）。上一份读不出来就整份不合并（不猜），原因写进索引供排查。
         let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
         let previous_index = read_previous_index(&index_path, &project);
-        let job_id = ctx.job_id().to_string();
-        let index = capture_index_json(
+        let artifact_prefix = format!("{CAPTURE_TAKES_DIR}/{job_id}");
+        let mut index = capture_index_json(
             &job_id,
             &project,
             &receipt,
@@ -1649,14 +1687,43 @@ impl MeasureJobBackend {
             &declarations,
             &self.inputs,
             previous_index,
+            &artifact_prefix,
         );
+        if let Some(object) = index.as_object_mut() {
+            // M1-03：不只记录展示字段，还固化可复核的档案身份与版本。
+            // id 标识“哪份麦克风校准/朝向/序列号”；version 还覆盖本次保存绑定到的采集设备与保存时刻。
+            // 两段都不含秘密；保存新的有效档案（哪怕改 device）都会改变 version。
+            let identity_material = format!(
+                "khaen-mic-profile-id/v1\0{}\0{}\0{}",
+                mic_profile.serial, mic_profile.orientation, mic_profile.cal_sha256
+            );
+            let profile_id = khaen_host::sha256_hex(identity_material.as_bytes());
+            let version_material = format!(
+                "khaen-mic-profile-version/v1\0{profile_id}\0{}\0{}",
+                mic_profile.device, mic_profile.updated_at
+            );
+            let version = khaen_host::sha256_hex(version_material.as_bytes());
+            object.insert(
+                "mic_profile".to_string(),
+                json!({
+                    "profile_id": profile_id,
+                    "version": version,
+                    "device": mic_profile.device,
+                    "serial": mic_profile.serial,
+                    "orientation": mic_profile.orientation,
+                    "cal_sha256": mic_profile.cal_sha256,
+                    "updated_at": mic_profile.updated_at,
+                    "source": "saved-profile",
+                }),
+            );
+        }
         let index_bytes = serde_json::to_vec_pretty(&index).map_err(|error| {
             StageFailure::failed(
                 E_MEASURE_CAPTURE,
                 format!("cannot serialize the measurement index: {error}"),
             )
         })?;
-        fs::write(&index_path, &index_bytes).map_err(|error| {
+        super::store::write_atomic(&index_path, &index_bytes, 0o644).map_err(|error| {
             StageFailure::failed(
                 E_MEASURE_PROJECT,
                 format!(
@@ -2721,13 +2788,14 @@ fn captured_entries(
     verified: &[VerifiedCapture],
     declarations: &[CaptureStimulus],
     position: &MeasureJobInputs,
+    artifact_prefix: &str,
 ) -> Vec<Value> {
     verified
         .iter()
         .map(|capture| {
             let mut entry = json!({
                 "channel": capture.channel,
-                "artifact": capture.artifact,
+                "artifact": format!("{artifact_prefix}/{}", capture.artifact),
                 "bytes": capture.bytes,
                 "sha256": capture.sha256,
                 "sample_rate_hz": capture.sample_rate_hz,
@@ -3246,10 +3314,11 @@ fn merge_previous_index(
     current: Vec<Value>,
     job_id: &str,
     receipt_bytes: &[u8],
+    artifact_prefix: &str,
 ) -> IndexMerge {
     let receipt_entry = receipt_history_entry(
         job_id,
-        TOOL_RECEIPT_FILE,
+        &format!("{artifact_prefix}/{TOOL_RECEIPT_FILE}"),
         &sha256_hex(receipt_bytes),
         receipt_bytes.len() as u64,
     );
@@ -3302,12 +3371,14 @@ fn capture_index_json(
     declarations: &[CaptureStimulus],
     position: &MeasureJobInputs,
     previous: PreviousIndex,
+    artifact_prefix: &str,
 ) -> Value {
     let merged = merge_previous_index(
         previous,
-        captured_entries(verified, declarations, position),
+        captured_entries(verified, declarations, position, artifact_prefix),
         job_id,
         receipt_bytes,
+        artifact_prefix,
     );
     let (sample_rates_hz, frames, total_bytes) = capture_totals(&merged.captures);
     let mut index = json!({
@@ -3325,14 +3396,14 @@ fn capture_index_json(
         "total_bytes": total_bytes,
         "captures": merged.captures,
         "tool_receipt": {
-            "artifact": TOOL_RECEIPT_FILE,
+            "artifact": format!("{artifact_prefix}/{TOOL_RECEIPT_FILE}"),
             "sha256": sha256_hex(receipt_bytes),
             "bytes": receipt_bytes.len(),
         },
         "tool_receipts": merged.receipts,
         "merged": merged.merged,
         "merged_from_jobs": merged.jobs,
-        "source": "captured WAV bytes written by the measurement tool into <project>/measurement/capture/; the daemon recomputed every sha256 and checked every RIFF/WAVE header against the tool receipt before writing this index (the receipt is not trusted on its own)",
+        "source": "captured WAV bytes written by the measurement tool into the immutable per-job directory <project>/measurement/captures/<job_id>/capture/; the daemon recomputed every sha256 and checked every RIFF/WAVE header against the tool receipt before writing this index (the receipt is not trusted on its own)",
         "consumer": "daemon-offline calibration stages (IR extraction / quality gates / FIR solve / plan compile) read these WAV files + this index; no target/solution/plan exists yet",
     });
     if let Some(reason) = merged.skipped_reason {
@@ -3376,7 +3447,7 @@ fn write_project_manifest(project_dir: &Path) -> Result<(String, String), StageF
         manifest.push_str(&format!("{}  {}\n", sha256_hex(&bytes), relative));
     }
     let manifest_path = project_dir.join(PROJECT_MANIFEST_FILE);
-    fs::write(&manifest_path, manifest.as_bytes()).map_err(|error| {
+    super::store::write_atomic(&manifest_path, manifest.as_bytes(), 0o644).map_err(|error| {
         StageFailure::failed(
             E_MEASURE_PROJECT,
             format!(
@@ -4075,6 +4146,7 @@ mod tests {
             &declarations,
             &MeasureJobInputs::default(),
             read_previous_index(&measurement_dir.join(PROJECT_MEASUREMENT_INDEX), "demo"),
+            &format!("{CAPTURE_TAKES_DIR}/{job_id}"),
         )
     }
 
@@ -4098,6 +4170,7 @@ mod tests {
             &declarations,
             position,
             read_previous_index(&measurement_dir.join(PROJECT_MEASUREMENT_INDEX), "demo"),
+            &format!("{CAPTURE_TAKES_DIR}/{job_id}"),
         )
     }
 
@@ -4198,7 +4271,7 @@ mod tests {
                 },
                 {
                     "job_id": "job-0036",
-                    "artifact": TOOL_RECEIPT_FILE,
+                    "artifact": format!("{CAPTURE_TAKES_DIR}/job-0036/{TOOL_RECEIPT_FILE}"),
                     "sha256": sha256_hex(receipt_bytes),
                     "bytes": receipt_bytes.len(),
                 },
@@ -4420,7 +4493,7 @@ mod tests {
                 },
                 {
                     "job_id": "job-0036",
-                    "artifact": TOOL_RECEIPT_FILE,
+                    "artifact": format!("{CAPTURE_TAKES_DIR}/job-0036/{TOOL_RECEIPT_FILE}"),
                     "sha256": sha256_hex(receipt_bytes),
                     "bytes": receipt_bytes.len(),
                 },
@@ -5869,12 +5942,17 @@ mod tests {
             verified_capture(1, 0xb0, 2_345),
         ];
         // 旧输入：没有 position 字段 -> 条目与旧版逐键逐值一致（不出现任何 position_* 键）。
-        let legacy = captured_entries(&verified, &[], &MeasureJobInputs::default());
+        let legacy = captured_entries(
+            &verified,
+            &[],
+            &MeasureJobInputs::default(),
+            "captures/job-legacy",
+        );
         assert_eq!(
             legacy[0],
             json!({
                 "channel": 0,
-                "artifact": "capture/ch0.wav",
+                "artifact": "captures/job-legacy/capture/ch0.wav",
                 "bytes": 1_234,
                 "sha256": hex(0xa0),
                 "sample_rate_hz": 48_000,
@@ -5894,7 +5972,7 @@ mod tests {
             position_id: Some("H03".to_string()),
             ..MeasureJobInputs::default()
         };
-        let entries = captured_entries(&verified, &[], &id_only);
+        let entries = captured_entries(&verified, &[], &id_only, "captures/job-a");
         assert_eq!(entries[0]["position_id"], json!("H03"));
         assert_eq!(entries[1]["position_id"], json!("H03"));
         for entry in &entries {
@@ -5912,7 +5990,7 @@ mod tests {
             position_weight: Some(1.25),
             ..MeasureJobInputs::default()
         };
-        let entries = captured_entries(&verified, &[], &full);
+        let entries = captured_entries(&verified, &[], &full, "captures/job-b");
         for entry in &entries {
             assert_eq!(entry["position_id"], json!("H03"));
             assert_eq!(entry["position_label"], json!("Main"));
@@ -5927,7 +6005,7 @@ mod tests {
             position_weight: Some(1.0),
             ..MeasureJobInputs::default()
         };
-        let entries = captured_entries(&verified, &[], &orphan);
+        let entries = captured_entries(&verified, &[], &orphan, "captures/job-c");
         for entry in &entries {
             assert!(entry
                 .as_object()

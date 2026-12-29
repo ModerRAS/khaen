@@ -69,12 +69,13 @@ use super::service::{
     JOB_KIND_CALIBRATION_SOLVE, JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_RT_HOST,
     OFFLINE_JOB_STEPS, RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
+use super::solution_bundle;
 use super::solve_apply::{verify_solve_plan, SolvePlanExpectation};
 use super::solve_backend::{
-    SolveJobBackend, SolveJobConfig, SOLVE_PLAN_ARTIFACT_NAME, SOLVE_PLAN_RELATIVE,
-    SOLVE_REPORT_ARTIFACT, SOLVE_SOLUTION_ARTIFACT_NAME, SOLVE_SOLUTION_RELATIVE,
+    SolveJobBackend, SolveJobConfig, SOLVE_REPORT_ARTIFACT, SOLVE_SOLUTION_ARTIFACT_NAME,
 };
 use super::solve_job::{
+    bind_staged_solve_inputs, discard_staged_solve_inputs, prepare_solve_inputs,
     resolve_solve_request, runtime_plan_channels, settle_plan_channels, SolveJobInputs,
     SolveRequest,
 };
@@ -1389,54 +1390,40 @@ impl JobManagerCalibration {
         Ok(bytes)
     }
 
-    /// 求解 job 的产物下载（T28）：`solution.json`/`plan.bin` 的**唯一副本在工程目录**，
-    /// 这里做只读视图——按登记 sha256 重算校验后返回，不复制、不在 job 目录里留第二份。
+    /// 求解 job 的产物下载（M1-05）：只读该 job 的不可变 bundle（solves/<job_id>/），
+    /// 逐项对账 bundle manifest（job_id / solution_sha256 / raw_plan_sha256 / snapshot_sha256 /
+    /// manifest_sha256 / 每个 artifact sha256）后返回字节；**永不回退工程当前文件**。
     ///
-    /// 失败语义与其它 kind 一致：没有登记 -> 404 `artifact_not_found`；文件不见了 -> 404 +
-    /// 真实原因；字节变了 -> 409 `artifact_sha_mismatch`（绝不把改过的字节当产物发出去）。
+    /// 失败语义：bundle/产物不存在 -> 404 artifact_not_found；摘要/身份不符 -> 409
+    /// artifact_sha_mismatch（带 reason，绝不把改过的字节当产物发出去）。
     fn read_solve_artifact(
         &self,
         job: &PersistedJob,
         name: &str,
     ) -> Result<Vec<u8>, CalibrationError> {
-        let artifact = job
-            .artifacts
-            .iter()
-            .find(|artifact| artifact.name == name)
-            .ok_or_else(|| CalibrationError::artifact_not_found(&job.job_id, name))?;
         let Some(project) = job.solve.as_ref().and_then(|meta| meta.project.clone()) else {
             return Err(CalibrationError::artifact_not_found(&job.job_id, name).with_detail(
                 "reason",
                 serde_json::json!(
-                    "the job index has no solve project id for this job (recovered from a checkpoint or a corrupt index), so the project artifact cannot be located"
+                    "the job index has no solve project id for this job (recovered from a checkpoint or a corrupt index), so the solve bundle cannot be located"
                 ),
             ));
         };
-        let relative = match name {
-            SOLVE_SOLUTION_ARTIFACT_NAME => SOLVE_SOLUTION_RELATIVE,
-            SOLVE_PLAN_ARTIFACT_NAME => SOLVE_PLAN_RELATIVE,
-            other => return Err(CalibrationError::artifact_not_found(&job.job_id, other)),
-        };
-        let path = self.measure.projects_root.join(&project).join(relative);
-        let bytes = fs::read(&path).map_err(|error| {
-            CalibrationError::artifact_not_found(&job.job_id, name).with_detail(
-                "reason",
-                serde_json::json!(format!(
-                    "the project artifact {} cannot be read: {error}",
-                    path.display()
-                )),
-            )
-        })?;
-        let actual = sha256_hex(&bytes);
-        if !actual.eq_ignore_ascii_case(artifact.sha256.trim()) {
-            return Err(CalibrationError::artifact_sha_mismatch(
+        let project_dir = self.measure.projects_root.join(&project);
+        match solution_bundle::read_bundle_artifact(&project_dir, &job.job_id, name) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind == solution_bundle::BundleErrorKind::NotFound => {
+                Err(CalibrationError::artifact_not_found(&job.job_id, name)
+                    .with_detail("reason", serde_json::json!(error.message)))
+            }
+            Err(error) => Err(CalibrationError::artifact_sha_mismatch(
                 &job.job_id,
                 name,
-                artifact.sha256.trim(),
-                &actual,
-            ));
+                "bundle manifest",
+                &error.message,
+            )
+            .with_detail("reason", serde_json::json!(error.message))),
         }
-        Ok(bytes)
     }
 
     /// 求解 job 的 apply 第一阶段（T38）：把工程目录里的方案接进既有两阶段控制面。
@@ -1481,6 +1468,88 @@ impl JobManagerCalibration {
             solution_sha256: meta.solution_sha256.clone(),
             manifest_sha256: meta.manifest_sha256.clone(),
         };
+        // M1-05/M1-09 接线：新求解的产物只在 solves/<job_id>/ 的已封存 bundle。
+        // 有该目录即严格走 bundle（缺失/篡改绝不回退读工程当前文件）；仅旧夹具没有 solves 记录时
+        // 保留历史 verify_solve_plan 以覆盖旧 raw/rt-host 流程。
+        let bundle_dir = solution_bundle::job_bundle_dir(&project_dir, job_id);
+        if bundle_dir.exists() {
+            let bundle_failure = |step: &str, message: String| {
+                CalibrationError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    "E_SOLVE_PLAN_MISMATCH",
+                    format!(
+                        "the solved plan of calibration job {job_id} was not applied: {message}"
+                    ),
+                )
+                .with_detail("job_id", serde_json::json!(job_id))
+                .with_detail("step", serde_json::json!(step))
+            };
+            let (manifest, _) = match solution_bundle::read_bundle_manifest(&project_dir, job_id) {
+                Ok(found) => found,
+                Err(error) if error.kind == solution_bundle::BundleErrorKind::NotFound => {
+                    let failure = CalibrationError::plan_unavailable(job_id, error.message);
+                    return Err(self.record_apply_failure(job_id, failure));
+                }
+                Err(error) => {
+                    let failure = bundle_failure("bundle_manifest", error.message);
+                    return Err(self.record_apply_failure(job_id, failure));
+                }
+            };
+            let identities = [
+                (
+                    "solution_sha256",
+                    &expected.solution_sha256,
+                    &manifest.solution_sha256,
+                ),
+                (
+                    "raw_plan_sha256",
+                    &expected.plan_sha256,
+                    &manifest.raw_plan_sha256,
+                ),
+                (
+                    "raw_plan_graph_id",
+                    &expected.plan_graph_id,
+                    &manifest.raw_plan_graph_id,
+                ),
+                (
+                    "sealed_manifest_sha256",
+                    &expected.manifest_sha256,
+                    &manifest.manifest_sha256,
+                ),
+            ];
+            for (step, wanted, actual) in identities {
+                if let Some(wanted) = wanted.as_deref() {
+                    if wanted != actual {
+                        let failure = bundle_failure(step, format!("job report/frozen identity {wanted} differs from the immutable bundle ({actual})"));
+                        return Err(self.record_apply_failure(job_id, failure));
+                    }
+                }
+            }
+            // read_bundle_artifact 会对整份 manifest 的摘要/长度逐项复核；三件套必须全可读。
+            for artifact_name in [
+                "solution.json",
+                "plan.bin",
+                "manifest.sha256",
+                "snapshot.json",
+            ] {
+                if let Err(error) =
+                    solution_bundle::read_bundle_artifact(&project_dir, job_id, artifact_name)
+                {
+                    let failure = if error.kind == solution_bundle::BundleErrorKind::NotFound {
+                        CalibrationError::plan_unavailable(job_id, error.message)
+                    } else {
+                        bundle_failure(artifact_name, error.message)
+                    };
+                    return Err(self.record_apply_failure(job_id, failure));
+                }
+            }
+            self.clear_apply_failure(job_id);
+            return Ok(ApplyPlan {
+                job_id: job_id.to_string(),
+                plan_path: bundle_dir.join("plan").join("plan.bin"),
+                plan_sha256: manifest.raw_plan_sha256,
+            });
+        }
         let verified = match verify_solve_plan(&project_dir, job_id, &expected) {
             Ok(verified) => verified,
             Err(error) => return Err(self.record_apply_failure(job_id, error)),
@@ -1658,6 +1727,13 @@ impl CalibrationService for JobManagerCalibration {
             .measure
             .config(&self.mic)
             .map_err(|reason| CalibrationError::not_wired(&reason))?;
+        // 1b) 采集设备必须来自有效 MicProfile；缺失/损坏时拒绝排队，绝不回落 worker 缺省设备。
+        let mic_load = self.mic.load();
+        if mic_load.profile.is_none() {
+            return Err(CalibrationError::mic_profile_missing(
+                mic_load.reasons.join("; "),
+            ));
+        }
         // 2) 输入校验（API 层已校验；服务层不信任调用方）。
         validate_measure_inputs(inputs)
             .map_err(|(field, reason)| CalibrationError::invalid_request(&field, reason))?;
@@ -1729,8 +1805,9 @@ impl CalibrationService for JobManagerCalibration {
                 return Err(CalibrationError::switch_busy(&snapshot.job_id.to_string()));
             }
         }
-        // 3) 布局 -> 组只用于 job label/layout 与审计输入 hash；逐组校验在 validate stage 里
-        //    以 E_SOLVE_GROUP_UNKNOWN 结构化失败（创建期不替用户猜，也不假装能算）。
+        // 3) 受理临界区（同一 jobs 锁）：冻结输入 -> 启动 job -> 把冻结输入绑定到 job_id ->
+        //    登记 job 记录。冻结必须在返回 202 之前真实落盘；worker 在 validate/solve 等待
+        //    绑定完成（solve_frozen_job），求解阶段只读 solves/<job_id>/inputs/ 的冻结字节。
         let derivation = groups_from_state_dir(&self.state_dir);
         let job_request = build_solve_request(&request, &derivation)?;
         let config = SolveJobConfig {
@@ -1738,24 +1815,51 @@ impl CalibrationService for JobManagerCalibration {
             default_project: self.measure.default_project.clone(),
             state_dir: self.state_dir.clone(),
         };
-        let backend = SolveJobBackend::new(config, inputs.clone());
-        let job_id = self
-            .manager
-            .start(job_request, Box::new(backend))
-            .map_err(start_error)?;
-        let created_unix = now_unix();
-        {
-            let mut jobs = self.lock();
-            jobs.insert(
-                job_id.0,
-                PersistedJob::solve_queued(
-                    job_id.to_string(),
-                    request.project.clone(),
-                    inputs.clone(),
-                    created_unix,
+        let mut jobs = self.lock();
+        let staged = prepare_solve_inputs(
+            &self.measure.projects_root,
+            &self.state_dir,
+            &self.measure.default_project,
+            inputs,
+        )
+        .map_err(|error| {
+            CalibrationError::invalid_request(
+                "inputs",
+                format!(
+                    "cannot freeze solve inputs ({} at {}): {}",
+                    error.code(),
+                    error.stage(),
+                    error.message()
                 ),
-            );
+            )
+        })?;
+        let backend = SolveJobBackend::new(config, inputs.clone());
+        let job_id = match self.manager.start(job_request, Box::new(backend)) {
+            Ok(job_id) => job_id,
+            Err(error) => {
+                discard_staged_solve_inputs(&staged);
+                return Err(start_error(error));
+            }
+        };
+        if let Err(error) = bind_staged_solve_inputs(&staged, &job_id.to_string()) {
+            discard_staged_solve_inputs(&staged);
+            return Err(CalibrationError::internal(format!(
+                "cannot bind frozen solve inputs to {job_id}: {} ({})",
+                error.message(),
+                error.code()
+            )));
         }
+        let created_unix = now_unix();
+        jobs.insert(
+            job_id.0,
+            PersistedJob::solve_queued(
+                job_id.to_string(),
+                request.project.clone(),
+                inputs.clone(),
+                created_unix,
+            ),
+        );
+        drop(jobs);
         if let Err(error) = self.persist() {
             eprintln!("khaen-daemon: calibration job index: {error}");
         }
@@ -1927,11 +2031,11 @@ impl CalibrationService for JobManagerCalibration {
     fn read_artifact(&self, job_id: &str, name: &str) -> Result<Vec<u8>, CalibrationError> {
         self.sync();
         let job = self.require_job(job_id)?;
+        // 求解 job：除 job 侧证据 report/artifacts.manifest 外，所有可下载产物都只从该 job
+        // 的不可变 bundle（solves/<job_id>/manifest.json 列出的 artifact）校验返回。
         if job.kind == JOB_KIND_CALIBRATION_SOLVE
-            && matches!(
-                name,
-                SOLVE_SOLUTION_ARTIFACT_NAME | SOLVE_PLAN_ARTIFACT_NAME
-            )
+            && name != SOLVE_REPORT_ARTIFACT
+            && name != "artifacts.manifest.json"
         {
             return self.read_solve_artifact(&job, name);
         }
@@ -2580,12 +2684,10 @@ fn collect_solve_completion(
         .pointer("/solution/sha256")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let solution_bytes = report.pointer("/solution/bytes").and_then(Value::as_u64);
     let plan_sha256 = report
         .pointer("/plan/sha256")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let plan_bytes = report.pointer("/plan/bytes").and_then(Value::as_u64);
     let plan_graph_id = report
         .pointer("/plan/graph_id")
         .and_then(Value::as_str)
@@ -2645,54 +2747,62 @@ fn collect_solve_completion(
         meta.warnings = warnings;
         changed = true;
     }
-    // 登记工程目录里的两份产物（名字 -> 工程相对路径）；磁盘 sha256 必须与 report 一致。
-    if let Some(project) = project {
-        for (name, relative, recorded, bytes) in [
-            (
-                SOLVE_SOLUTION_ARTIFACT_NAME,
-                SOLVE_SOLUTION_RELATIVE,
-                solution_sha256,
-                solution_bytes,
-            ),
-            (
-                SOLVE_PLAN_ARTIFACT_NAME,
-                SOLVE_PLAN_RELATIVE,
-                plan_sha256,
-                plan_bytes,
-            ),
-        ] {
-            if job.artifacts.iter().any(|artifact| artifact.name == name) {
-                continue;
+    // M1-05：求解产物只登记该 job 的不可变 bundle（solves/<job_id>/manifest.json 已逐项对账），
+    // 不再读/登记工程当前 solution|plan 文件。job 侧 report.json 由 JobManager 自行登记。
+    // 仅在 bundle 尚未成功登记时做全面哈希对账。manifest.json 只会在 read_bundle_manifest
+    // 完整校验并登记该 manifest 引用的全部产物之后加入；它已存在说明已验过。否则每次 GET
+    // 状态/job 详情（job_detail 本身会调用多次 sync）都会重读并哈希所有冻结 WAV/IR，多点
+    // 多组求解的 bundle 可达几十 MB，持续轮询会让单核饱和、正常读回超时，看起来像任务卡死。
+    let bundle_already_registered = job
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.name == "manifest.json");
+    if project.is_some() && !bundle_already_registered {
+        let job_id_text = snapshot.job_id.to_string();
+        let project_dir = projects_root.join(project.as_deref().unwrap_or_default());
+        match solution_bundle::read_bundle_manifest(&project_dir, &job_id_text) {
+            Ok((manifest, manifest_bytes)) => {
+                for artifact in &manifest.artifacts {
+                    if !matches!(
+                        artifact.kind.as_str(),
+                        "solution" | "raw_plan" | "sealed_manifest" | "snapshot"
+                    ) {
+                        continue;
+                    }
+                    if job
+                        .artifacts
+                        .iter()
+                        .any(|existing| existing.name == artifact.name)
+                    {
+                        continue;
+                    }
+                    job.artifacts.push(PersistedArtifact {
+                        name: artifact.name.clone(),
+                        relative_path: format!("solves/{job_id_text}/{}", artifact.path),
+                        sha256: artifact.sha256.clone(),
+                        bytes: artifact.bytes,
+                    });
+                    changed = true;
+                }
+                // bundle manifest 自身也可下载（其摘要由下载响应重算；不在自身 artifacts 列表里）。
+                if !job
+                    .artifacts
+                    .iter()
+                    .any(|existing| existing.name == "manifest.json")
+                {
+                    job.artifacts.push(PersistedArtifact {
+                        name: "manifest.json".to_string(),
+                        relative_path: format!("solves/{job_id_text}/manifest.json"),
+                        sha256: sha256_hex(&manifest_bytes),
+                        bytes: manifest_bytes.len() as u64,
+                    });
+                    changed = true;
+                }
             }
-            let Some(recorded) = recorded else { continue };
-            let path = projects_root.join(&project).join(relative);
-            let Ok(bytes_on_disk) = fs::read(&path) else {
-                eprintln!(
-                    "khaen-daemon: calibration job {}: solve artifact {} is gone ({}): it is not registered for download",
-                    snapshot.job_id,
-                    name,
-                    path.display()
-                );
-                continue;
-            };
-            let actual = sha256_hex(&bytes_on_disk);
-            if !actual.eq_ignore_ascii_case(recorded.trim()) {
-                eprintln!(
-                    "khaen-daemon: calibration job {}: solve artifact {} hashes to {} but the job report records {}: it is not registered for download",
-                    snapshot.job_id,
-                    name,
-                    actual,
-                    recorded.trim()
-                );
-                continue;
-            }
-            job.artifacts.push(PersistedArtifact {
-                name: name.to_string(),
-                relative_path: relative.to_string(),
-                sha256: actual,
-                bytes: bytes.unwrap_or(bytes_on_disk.len() as u64),
-            });
-            changed = true;
+            Err(error) => eprintln!(
+                "khaen-daemon: calibration job {}: solve bundle is not verifiable for download: {}",
+                snapshot.job_id, error.message
+            ),
         }
     }
     changed

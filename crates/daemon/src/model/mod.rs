@@ -1167,6 +1167,9 @@ pub struct Applied {
     pub model: Model,
     /// 方案 graph_id。
     pub graph_id: String,
+    /// 控制面回执的**运行图版本**（控制面自己的递增计数，不等于 model.json 的 config_version）。
+    /// 只有块边界实际换图后，status.actual_version 才应等于它；回执缺失则 None，不编造。
+    pub runtime_version: Option<u64>,
     /// 块边界说明（取 commit 回执的 applied_block，拿不到给稳定字符串）。
     pub apply_at: Value,
     /// 延迟派生对象（与 GET 同口径，采样率取同一份运行期快照）。
@@ -1448,6 +1451,7 @@ fn apply_candidate(
     Ok(Applied {
         model: applied,
         graph_id: record.graph_id,
+        runtime_version: receipt.get("version").and_then(Value::as_u64),
         apply_at,
         latency,
         calibration: config

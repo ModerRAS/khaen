@@ -114,9 +114,9 @@ pub(crate) fn prepare(
     let Some(dir) = job_dir(state, job_id) else {
         return Ok(None);
     };
-    let Some(previous_control_version) = current_control_version(state) else {
-        return Ok(None);
-    };
+    // 0 = 合并应用前没有可用的控制面版本（例如一次性离线测试栈尚未下发过方案）：
+    // 仍保存旧 model/产物，使回滚可以重新编译并下发这份旧模型，而不是无从恢复。
+    let previous_control_version = current_control_version(state).unwrap_or(0);
     let snapshot = state.model().snapshot();
     if !snapshot.exists || snapshot.error.is_some() {
         return Ok(None);
