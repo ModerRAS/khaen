@@ -32,7 +32,25 @@ fn main() -> Result<()> {
         sim.seed = raw.trim().parse()?;
     }
     let (plants, _) = synthetic_plants(&cfg, &sim)?;
-    let plants = plants_with_position_weights(&plants, None)?;
+    // 研究性座位权重：逗号分隔 f64，未设置/留空保持库默认；校验（含参考位索引0权重最大）
+    // 由 plants_with_position_weights 完成。权重只改加权折中与守卫口径，不改 acoustic 审计窗。
+    let position_weights: Option<Vec<f64>> = match std::env::var("ADAPTIVE_POSITION_WEIGHTS") {
+        Ok(raw) if !raw.trim().is_empty() => Some(
+            raw.split(',')
+                .map(|part| {
+                    let trimmed = part.trim();
+                    Ok(trimmed.parse::<f64>()?)
+                })
+                .collect::<Result<Vec<f64>>>()?,
+        ),
+        _ => None,
+    };
+    let plants = plants_with_position_weights(&plants, position_weights.as_deref())?;
+    let effective_position_weights = plants
+        .positions
+        .iter()
+        .map(|position| position.weight)
+        .collect::<Vec<_>>();
     let target = synthetic_target(&cfg);
     let weights = Weights::default_for(&cfg);
     let mut joint = JointOptions::from_config(&cfg);
@@ -466,6 +484,7 @@ fn main() -> Result<()> {
             "elapsed_seconds": started.elapsed().as_secs_f64(),
             "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；robustness 启用时另对全部 nominal eligible 候选按确定性合成 plant 扰动评估并按最差内部线余量排序；ADAPTIVE_ROBUST_SELECTION=1（需同时启用非零扰动）时由库稳健解析在这些扰动审计上选真实 FIR，仅当存在跨全部扰动 within 的候选才升级为 RobustCandidate，否则保留 nominal 选中候选或参考基线回退并在 robustness.robust_selection 如实标记 outcome；仅研究压力测试，非实测/生产默认/Dirac/声学合格认证",
             "allow_unqualified_reference": allow_unqualified_reference,
+            "position_weights": effective_position_weights,
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
             "training_perturbation": training_perturbation,
@@ -490,6 +509,7 @@ fn main() -> Result<()> {
             "admission_policy allow_unqualified_reference={} reference_profile_index={} schema=khaen.adaptive-pre-response.v9",
             allow_unqualified_reference, reference_profile_index
         );
+        println!("position_weights {:?}", effective_position_weights);
         if let Some(training) = &training_perturbation {
             println!("training_perturbation {}", training);
         }
