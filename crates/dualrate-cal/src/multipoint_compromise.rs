@@ -2605,6 +2605,14 @@ impl AdaptivePreResponseResult {
     }
 }
 
+/// 显式参考选择策略：只使用调用方给定参考（不扫描），或扫描全部参考后按
+/// `select_best_robust_resolution_index` 的规则择优。它只决定选哪一项参考解析，不改变解析结果/FIR。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RobustReferenceChoice {
+    SelectedReference,
+    BestInScan,
+}
+
 /// 从扫描得到的多参考稳健解析结果中按显式“最优最差余量”准则选出使用哪一项（只返回索引，
 /// 不修改任何结果/FIR）：优先 `outcome=RobustCandidate`（跨全部扰动 within）；否则取
 /// `resolved_robustness.worst_internal_acoustic_margin_db` 最大者；余量相等取
@@ -2650,6 +2658,22 @@ pub fn select_best_robust_resolution_index(
         }
     }
     best
+}
+
+/// 按显式参考选择策略返回 `resolutions` 中的索引：`SelectedReference` 原样返回合法给定索引
+/// （不因其他参考更优而改变）；`BestInScan` 委托 `select_best_robust_resolution_index`。
+/// 空切片或索引越界返回 None。只做索引选择，不改解析结果/FIR，非生产默认。
+pub fn select_robust_resolution_index(
+    resolutions: &[AdaptiveRobustCommonReferenceResolution],
+    reference_choice: RobustReferenceChoice,
+    selected_reference_index: usize,
+) -> Option<usize> {
+    match reference_choice {
+        RobustReferenceChoice::SelectedReference => resolutions
+            .get(selected_reference_index)
+            .map(|_| selected_reference_index),
+        RobustReferenceChoice::BestInScan => select_best_robust_resolution_index(resolutions),
+    }
 }
 
 /// 稳健选择的纯决策结果：决定选中扰动最优候选、保留 nominal 选中候选，还是回退参考基线。
@@ -6724,6 +6748,74 @@ mod automatic_pre_response_tests {
             ),
         ];
         assert_eq!(select_best_robust_resolution_index(&tied), Some(2));
+    }
+
+    #[test]
+    fn robust_reference_choice_respects_selected_reference_or_best_scan() {
+        let make =
+            |outcome: RobustSelectionOutcome, all_within: bool, margin_db: f64, cost: f64| {
+                let mut robustness = robust_summary(all_within, -40.0 - margin_db);
+                robustness.worst_internal_acoustic_margin_db = margin_db;
+                AdaptiveRobustCommonReferenceResolution {
+                    nominal_selection: nominal_robust_selection(None, false),
+                    reference_baseline_robustness: robust_summary(false, -39.0),
+                    outcome,
+                    selected_profile_index: None,
+                    selected_label: None,
+                    selected_stage: None,
+                    selected_strength_index: None,
+                    selected_target_index: None,
+                    selected_nominal_weighted_cost_db: Some(cost),
+                    fallback_to_reference_baseline: false,
+                    nominal_within_internal_acoustic_limits: true,
+                    all_perturbed_trials_within_internal_acoustic_limits: all_within,
+                    resolved_robustness: robustness,
+                    robust_candidates: Vec::new(),
+                    resolved_artifact: artifact_from_trial(&trial(
+                        PreResponseTrialStage::Baseline,
+                        4.0,
+                        audit(&[-50.0, -50.0], &[-42.0, -42.0]),
+                    )),
+                }
+            };
+        let resolutions = vec![
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                false,
+                -0.4429,
+                4.05,
+            ),
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                true,
+                -0.0309,
+                5.07,
+            ),
+        ];
+        assert_eq!(
+            select_robust_resolution_index(
+                &resolutions,
+                RobustReferenceChoice::SelectedReference,
+                0
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            select_robust_resolution_index(&resolutions, RobustReferenceChoice::BestInScan, 0),
+            Some(1)
+        );
+        assert_eq!(
+            select_robust_resolution_index(
+                &resolutions,
+                RobustReferenceChoice::SelectedReference,
+                2
+            ),
+            None
+        );
+        assert_eq!(
+            select_robust_resolution_index(&[], RobustReferenceChoice::BestInScan, 0),
+            None
+        );
     }
 
     #[test]

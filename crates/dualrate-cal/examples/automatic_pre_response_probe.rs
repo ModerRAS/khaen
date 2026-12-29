@@ -6,14 +6,15 @@ use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     audit_compromise_hf_fir_acoustically, plants_with_position_weights,
     research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
-    select_best_robust_resolution_index,
+    select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
     CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
     PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
-    RobustFallbackPolicy, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    RobustFallbackPolicy, RobustReferenceChoice, BALANCED_PHASE_LOG_ABS_WEIGHT,
+    COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -951,8 +952,12 @@ fn compute_plant_perturbation_robustness(
             let resolutions = scanned_resolutions
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("best_in_scan 需要参考扫描结果"))?;
-            let chosen = select_best_robust_resolution_index(resolutions)
-                .ok_or_else(|| anyhow::anyhow!("参考扫描没有可用的稳健解析结果"))?;
+            let chosen = select_robust_resolution_index(
+                resolutions,
+                RobustReferenceChoice::BestInScan,
+                reference_profile_index,
+            )
+            .ok_or_else(|| anyhow::anyhow!("参考扫描没有可用的稳健解析结果"))?;
             (resolutions[chosen].clone(), chosen)
         } else {
             (
