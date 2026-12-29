@@ -8,6 +8,7 @@ use khaen_dualrate_cal::multipoint_compromise::{
     research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
     seat_pre_response_risk_rows, select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
+    solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
@@ -353,6 +354,18 @@ fn main() -> Result<()> {
             .as_ref()
             .and_then(|value| value["enabled"].as_bool())
             .unwrap_or(false);
+        let reference_refinement_requested = match std::env::var("ADAPTIVE_REFERENCE_REFINEMENT") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" | "" => false,
+                _ => anyhow::bail!("ADAPTIVE_REFERENCE_REFINEMENT 必须是 0/1/true/false 或留空"),
+            },
+            Err(_) => false,
+        };
+        ensure!(
+            !(reference_refinement_requested && guided_requested),
+            "ADAPTIVE_REFERENCE_REFINEMENT 与 ADAPTIVE_GUIDED_REFINEMENT_SEEDS 不能同时启用"
+        );
         let (guided_plant_sets, guided_refinement, guided_mask_mode) = if guided_requested {
             ensure!(
                 !training_perturbation_requested,
@@ -451,6 +464,27 @@ fn main() -> Result<()> {
                 admission_policy,
             )?;
             (result, resolution)
+        } else if reference_refinement_requested {
+            let result =
+                solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir(
+                    &cfg,
+                    &xover,
+                    &target,
+                    &training_plants,
+                    &weights,
+                    &joint,
+                    &profiles,
+                    &budget,
+                    None,
+                    COMPROMISE_FULL_BAND_HZ,
+                    &emphasis,
+                    &acoustic,
+                )?;
+            let resolution = result.resolve_all_trials_against_common_reference_with_policy(
+                reference_profile_index,
+                admission_policy,
+            )?;
+            (result, resolution)
         } else {
             let solved = solve_adaptive_pre_response_common_reference_with_policy_hf_fir(
                 &cfg,
@@ -518,6 +552,7 @@ fn main() -> Result<()> {
             "robust_selection_requested": robust_selection_requested,
             "training_perturbation": training_perturbation,
             "guided_refinement": guided_refinement,
+            "reference_refinement": reference_refinement_requested,
             "final_resolved_artifact_source": if robust_selection_requested {
                 "robustness.resolved_artifact"
             } else {
@@ -544,6 +579,7 @@ fn main() -> Result<()> {
             println!("training_perturbation {}", training);
         }
         println!("guided_refinement {}", guided_refinement);
+        println!("reference_refinement {}", reference_refinement_requested);
         if !robustness.is_null() {
             println!("robustness {}", robustness);
             if robust_selection_requested {

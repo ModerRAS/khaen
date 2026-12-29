@@ -3001,6 +3001,17 @@ fn pre_response_peak_regressed_positions(
     )
 }
 
+/// 候选相对给定公共参考基线的逐座峰前能量/峰值回退并集（升序）；用于显式 opt-in 的公共
+/// 参考细化，把“相对自身 profile 基线无回退、相对公共参考基线有回退”的座位也纳入定向 mask。
+fn reference_regressed_positions(
+    reference_baseline: &AcousticCompromiseAudit,
+    candidate: &AcousticCompromiseAudit,
+) -> Result<Vec<usize>> {
+    let energy = pre_response_energy_regressed_positions(reference_baseline, candidate)?;
+    let peak = pre_response_peak_regressed_positions(reference_baseline, candidate)?;
+    Ok(union_regressed_positions(&energy, &peak))
+}
+
 /// 合并能量与峰值回退座位并去重升序，用作同一次定向二次重算的掩码。
 fn union_regressed_positions(energy: &[usize], peak: &[usize]) -> Vec<usize> {
     let mut positions = energy.to_vec();
@@ -3416,6 +3427,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         false,
         &[],
         PerturbationGuidedMaskMode::UnionWithRegressed,
+        None,
     )
 }
 
@@ -3440,6 +3452,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     retain_trial_artifacts: bool,
     perturbation_guided_plants: &[PlantSet],
     guided_mask_mode: PerturbationGuidedMaskMode,
+    reference_baseline_audit: Option<&AcousticCompromiseAudit>,
 ) -> Result<AutomaticPreResponseSearchResult> {
     ensure!(
         !exploration_quartic_weights.is_empty()
@@ -3531,7 +3544,17 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
             &baseline_trial.acoustic_audit,
             &exploration_trial.acoustic_audit,
         )?;
-        let regressed = union_regressed_positions(&regressed_energy, &regressed_peak);
+        let own_regressed = union_regressed_positions(&regressed_energy, &regressed_peak);
+        // 可选公共参考细化：候选相对自身 profile 基线可能无回退，但相对公共参考基线（首个 profile
+        // 的真实基线）在个别座位峰值/能量回退而在公共参考守卫被拒；这类座位并入 UnionWithRegressed
+        // 的定向 mask 后再真实重算。RiskOnly/WorstRiskSeatOnly 的既有语义保持不变（仍只取风险座位）。
+        let reference_regressed = match reference_baseline_audit {
+            Some(reference) => {
+                reference_regressed_positions(reference, &exploration_trial.acoustic_audit)?
+            }
+            None => Vec::new(),
+        };
+        let regressed = union_regressed_positions(&own_regressed, &reference_regressed);
         // 可选扰动引导：在训练扰动 plant 上实算该探索候选的峰前审计，得到越过内部线的风险座位；
         // 按显式 mask 模式并入或替换名义回退座位，驱动真实重算（不改守卫/名义选择/参考基线）。
         let (risk, worst_risk) = if perturbation_guided_plants.is_empty() {
@@ -4196,6 +4219,83 @@ pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinemen
     perturbation_guided_plants: &[PlantSet],
     guided_mask_mode: PerturbationGuidedMaskMode,
 ) -> Result<AdaptivePreResponseResult> {
+    solve_adaptive_pre_response_compromise_guided_impl(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+        perturbation_guided_plants,
+        guided_mask_mode,
+        false,
+    )
+}
+
+/// 与 `solve_adaptive_pre_response_compromise_hf_fir` 相同的自适应多 profile 搜索，但显式启用
+/// 公共参考细化：profile 0 的真实基线作为公共参考，之后每个 profile 的探索候选除相对自身
+/// 基线的回退座位外，还计算相对该公共参考基线的逐座峰前能量/峰值回退座位并并入
+/// UnionWithRegressed 定向二次 mask，再按各 profile 给定权重真实重算。仅扩展候选生成，不改变
+/// 名义守卫、加权代价、公共参考基线/解析或最终稳健判定；profile 0 自身与旧入口逐值一致。
+/// 该入口不传训练扰动 plant，仍是研究接口，不是实测/生产默认/Dirac。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+) -> Result<AdaptivePreResponseResult> {
+    solve_adaptive_pre_response_compromise_guided_impl(
+        cfg,
+        xover,
+        target,
+        plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+        &[],
+        PerturbationGuidedMaskMode::UnionWithRegressed,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_adaptive_pre_response_compromise_guided_impl(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+    perturbation_guided_plants: &[PlantSet],
+    guided_mask_mode: PerturbationGuidedMaskMode,
+    reference_refinement: bool,
+) -> Result<AdaptivePreResponseResult> {
     ensure!(!profiles.is_empty(), "自适应搜索至少需要一个训练配置");
     ensure!(
         perturbation_guided_plants
@@ -4204,8 +4304,14 @@ pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinemen
         "扰动引导 plant 与名义 plant 的座位数必须一致"
     );
     let mut results = Vec::with_capacity(profiles.len());
+    let mut reference_baseline_audit: Option<AcousticCompromiseAudit> = None;
     for profile in profiles {
         ensure!(!profile.label.trim().is_empty(), "训练配置标签不能为空");
+        let reference_audit = if reference_refinement {
+            reference_baseline_audit.as_ref()
+        } else {
+            None
+        };
         let search = solve_automatic_pre_response_portfolio_hf_fir_impl(
             cfg,
             xover,
@@ -4224,7 +4330,11 @@ pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinemen
             true,
             perturbation_guided_plants,
             guided_mask_mode,
+            reference_audit,
         )?;
+        if reference_refinement && reference_baseline_audit.is_none() {
+            reference_baseline_audit = Some(search.baseline.acoustic_audit.clone());
+        }
         results.push(AdaptivePreResponseProfileResult {
             label: profile.label.clone(),
             hf: profile.hf.clone(),
@@ -7288,6 +7398,65 @@ mod automatic_pre_response_tests {
         let mut non_finite_position = within.clone();
         non_finite_position.positions[0].max_pre_energy_db = f64::NAN;
         assert!(PerturbedPlantAcousticSummary::from_audits(&[non_finite_position]).is_err());
+    }
+
+    #[test]
+    fn reference_regressed_positions_are_relative_to_public_reference_not_own_baseline() {
+        let own_baseline = audit(&[-48.0, -46.0, -44.0], &[-42.0, -40.0, -38.0]);
+        let public_reference = audit(&[-52.0, -50.0, -48.0], &[-46.0, -44.0, -42.0]);
+        let candidate = audit(&[-50.0, -48.0, -46.0], &[-44.0, -42.0, -40.0]);
+        assert!(
+            pre_response_energy_regressed_positions(&own_baseline, &candidate)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            pre_response_peak_regressed_positions(&own_baseline, &candidate)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reference_regressed_positions(&public_reference, &candidate).unwrap(),
+            vec![0, 1, 2]
+        );
+        let mixed = audit(&[-53.0, -51.0, -47.0], &[-47.0, -43.5, -42.5]);
+        assert_eq!(
+            reference_regressed_positions(&public_reference, &mixed).unwrap(),
+            vec![1, 2]
+        );
+        let own_regressed = vec![1];
+        let union = union_regressed_positions(
+            &own_regressed,
+            &reference_regressed_positions(&public_reference, &candidate).unwrap(),
+        );
+        assert_eq!(union, vec![0, 1, 2]);
+        assert_eq!(
+            merge_guided_target_positions(
+                &union,
+                &[3],
+                Some(3),
+                PerturbationGuidedMaskMode::UnionWithRegressed
+            ),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            merge_guided_target_positions(
+                &union,
+                &[3],
+                Some(3),
+                PerturbationGuidedMaskMode::RiskOnly
+            ),
+            vec![3]
+        );
+        assert_eq!(
+            merge_guided_target_positions(
+                &union,
+                &[3],
+                Some(3),
+                PerturbationGuidedMaskMode::WorstRiskSeatOnly
+            ),
+            vec![3]
+        );
     }
 
     #[test]
