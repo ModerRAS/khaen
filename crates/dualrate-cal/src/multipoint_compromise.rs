@@ -2676,6 +2676,83 @@ pub fn select_robust_resolution_index(
     }
 }
 
+/// 稳健解析的显式策略配置：把公共参考准入、无全过时的回退、参考选择（给定参考或扫描择优）
+/// 与名义守卫容差集中为一个显式值，供探针/后续产品接入复用。默认值保持历史严格口径：
+/// RequireQualifiedReference + NominalSelection + SelectedReference + 零容差；只读取已算结果，
+/// 不重新优化、不改 FIR，也不把未全过候选称为 RobustCandidate。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RobustResolutionPolicy {
+    pub admission_policy: CommonReferenceAdmissionPolicy,
+    pub fallback_policy: RobustFallbackPolicy,
+    pub reference_choice: RobustReferenceChoice,
+    pub guard_tolerance: CommonReferenceGuardTolerance,
+}
+
+impl Default for RobustResolutionPolicy {
+    fn default() -> Self {
+        Self {
+            admission_policy: CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+            fallback_policy: RobustFallbackPolicy::NominalSelection,
+            reference_choice: RobustReferenceChoice::SelectedReference,
+            guard_tolerance: CommonReferenceGuardTolerance::default(),
+        }
+    }
+}
+
+impl AdaptivePreResponseResult {
+    /// 用一个显式策略配置解析稳健候选，返回 (实际采用的参考 profile 索引, 该参考的稳健解析)。
+    /// SelectedReference 只解析给定参考、不扫描；BestInScan 扫描全部参考后按
+    /// select_best_robust_resolution_index 规则选择（先 RobustCandidate、再最差余量、
+    /// selected nominal cost、较早参考）。默认策略与旧严格入口逐值等价；容差先经统一校验。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_robust_candidate_with_policy_config(
+        &self,
+        cfg: &DualRateConfig,
+        xover: &Crossover,
+        reference_profile_index: usize,
+        policy: RobustResolutionPolicy,
+        perturbed_plants: &[PlantSet],
+        acoustic: &AcousticReferenceCheckOptions,
+    ) -> Result<(usize, AdaptiveRobustCommonReferenceResolution)> {
+        policy.guard_tolerance.validate()?;
+        match policy.reference_choice {
+            RobustReferenceChoice::SelectedReference => {
+                let resolution = self
+                    .resolve_robust_candidate_against_common_reference_with_fallback_policy_and_guard_tolerance(
+                        cfg,
+                        xover,
+                        reference_profile_index,
+                        policy.admission_policy,
+                        policy.fallback_policy,
+                        policy.guard_tolerance,
+                        perturbed_plants,
+                        acoustic,
+                    )?;
+                Ok((reference_profile_index, resolution))
+            }
+            RobustReferenceChoice::BestInScan => {
+                let mut resolutions = self
+                    .resolve_robust_candidate_scanning_reference_profiles_with_policy_and_guard_tolerance(
+                        cfg,
+                        xover,
+                        policy.admission_policy,
+                        policy.fallback_policy,
+                        policy.guard_tolerance,
+                        perturbed_plants,
+                        acoustic,
+                    )?;
+                let chosen = select_robust_resolution_index(
+                    &resolutions,
+                    RobustReferenceChoice::BestInScan,
+                    reference_profile_index,
+                )
+                .ok_or_else(|| anyhow::anyhow!("参考扫描没有可用的稳健解析结果"))?;
+                Ok((chosen, resolutions.swap_remove(chosen)))
+            }
+        }
+    }
+}
+
 /// 稳健选择的纯决策结果：决定选中扰动最优候选、保留 nominal 选中候选，还是回退参考基线。
 struct RobustSelectionDecision {
     outcome: RobustSelectionOutcome,
@@ -6816,6 +6893,34 @@ mod automatic_pre_response_tests {
             select_robust_resolution_index(&[], RobustReferenceChoice::BestInScan, 0),
             None
         );
+    }
+
+    #[test]
+    fn robust_resolution_policy_default_is_strict_selected_nominal_zero_tolerance() {
+        let policy = RobustResolutionPolicy::default();
+        assert_eq!(
+            policy.admission_policy,
+            CommonReferenceAdmissionPolicy::RequireQualifiedReference
+        );
+        assert_eq!(
+            policy.fallback_policy,
+            RobustFallbackPolicy::NominalSelection
+        );
+        assert_eq!(
+            policy.reference_choice,
+            RobustReferenceChoice::SelectedReference
+        );
+        assert_eq!(
+            policy.guard_tolerance,
+            CommonReferenceGuardTolerance::default()
+        );
+        assert!(policy.guard_tolerance.validate().is_ok());
+        let value = serde_json::to_value(&policy).unwrap();
+        assert_eq!(value["admission_policy"], "RequireQualifiedReference");
+        assert_eq!(value["fallback_policy"], "nominal_selection");
+        assert_eq!(value["reference_choice"], "SelectedReference");
+        assert_eq!(value["guard_tolerance"]["weighted_cost_db"], 0.0);
+        assert_eq!(value["guard_tolerance"]["pre_response_db"], 0.0);
     }
 
     #[test]
