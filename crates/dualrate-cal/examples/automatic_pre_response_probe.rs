@@ -11,9 +11,9 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
-    CommonReferenceAdmissionPolicy, CompromiseEmphasis, PerturbationGuidedMaskMode,
-    PerturbedPlantAcousticSummary, PreResponseTrialStage, RobustFallbackPolicy,
-    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
+    CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
+    PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
+    RobustFallbackPolicy, BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -254,6 +254,26 @@ fn main() -> Result<()> {
                 },
                 Err(_) => false,
             };
+        let nominal_guard_slack_db = match std::env::var("ADAPTIVE_NOMINAL_GUARD_SLACK_DB") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    0.0
+                } else {
+                    let value = trimmed.parse::<f64>()?;
+                    ensure!(
+                        value.is_finite() && value >= 0.0,
+                        "ADAPTIVE_NOMINAL_GUARD_SLACK_DB 必须为有限非负数"
+                    );
+                    value
+                }
+            }
+            Err(_) => 0.0,
+        };
+        let guard_tolerance = CommonReferenceGuardTolerance {
+            weighted_cost_db: 0.0,
+            pre_response_db: nominal_guard_slack_db,
+        };
         let robust_selection_requested = match std::env::var("ADAPTIVE_ROBUST_SELECTION") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" => true,
@@ -454,13 +474,17 @@ fn main() -> Result<()> {
         let common_reference = result.select_against_common_reference(reference_profile_index)?;
         // 同样以 profile 0 真实基线为公共参考，但候选扩大为每个 profile 的全部已实算试验
         // （含被自身内部选择拒绝的探索/定向候选）；只有真实 artifact 与解析出的 trial 一致才可入选。
-        let common_reference_all_trials = if allow_unqualified_reference {
-            result.select_all_trials_against_common_reference_requiring_qualified_candidate(
-                reference_profile_index,
-            )?
+        let admission_policy = if allow_unqualified_reference {
+            CommonReferenceAdmissionPolicy::RequireQualifiedCandidate
         } else {
-            result.select_all_trials_against_common_reference(reference_profile_index)?
+            CommonReferenceAdmissionPolicy::RequireQualifiedReference
         };
+        let common_reference_all_trials = result
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                reference_profile_index,
+                admission_policy,
+                guard_tolerance,
+            )?;
         // 同一只读评估对“每个 profile 的真实基线分别作为公共参考”各做一次，仅用于显示参考选择
         // 对合格集/最终候选的影响；推荐入口与 wrapper 仍固定 profile 0 为公共参考。
         let reference_sensitivity = result.select_all_trials_against_all_reference_baselines()?;
@@ -475,6 +499,7 @@ fn main() -> Result<()> {
             &acoustic,
             allow_unqualified_reference,
             robust_selection_requested,
+            nominal_guard_slack_db,
         )?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
@@ -485,6 +510,7 @@ fn main() -> Result<()> {
             "elapsed_seconds": started.elapsed().as_secs_f64(),
             "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；robustness 启用时另对全部 nominal eligible 候选按确定性合成 plant 扰动评估并按最差内部线余量排序；ADAPTIVE_ROBUST_SELECTION=1（需同时启用非零扰动）时由库稳健解析在这些扰动审计上选真实 FIR，仅当存在跨全部扰动 within 的候选才升级为 RobustCandidate，否则保留 nominal 选中候选或参考基线回退并在 robustness.robust_selection 如实标记 outcome；仅研究压力测试，非实测/生产默认/Dirac/声学合格认证",
             "allow_unqualified_reference": allow_unqualified_reference,
+            "nominal_guard_slack_db": nominal_guard_slack_db,
             "position_weights": effective_position_weights,
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
@@ -511,6 +537,7 @@ fn main() -> Result<()> {
             allow_unqualified_reference, reference_profile_index
         );
         println!("position_weights {:?}", effective_position_weights);
+        println!("nominal_guard_slack_db {}", nominal_guard_slack_db);
         if let Some(training) = &training_perturbation {
             println!("training_perturbation {}", training);
         }
@@ -794,6 +821,7 @@ fn compute_plant_perturbation_robustness(
     acoustic: &AcousticReferenceCheckOptions,
     allow_unqualified_reference: bool,
     robust_selection_requested: bool,
+    nominal_guard_slack_db: f64,
 ) -> Result<Value> {
     let parse_f64 = |name: &str| -> Result<f64> {
         Ok(match std::env::var(name) {
@@ -869,6 +897,10 @@ fn compute_plant_perturbation_robustness(
         } else {
             CommonReferenceAdmissionPolicy::RequireQualifiedReference
         };
+        let guard_tolerance = CommonReferenceGuardTolerance {
+            weighted_cost_db: 0.0,
+            pre_response_db: nominal_guard_slack_db,
+        };
         let fallback_policy = match std::env::var("ADAPTIVE_ROBUST_FALLBACK") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "" | "nominal" | "nominal_selection" => RobustFallbackPolicy::NominalSelection,
@@ -901,14 +933,16 @@ fn compute_plant_perturbation_robustness(
             robust_reference_scan_flag || robust_reference_choice_best;
         let scanned_resolutions = if robust_reference_scan_requested {
             Some(
-                result.resolve_robust_candidate_scanning_reference_profiles_with_policy(
-                    cfg,
-                    xover,
-                    policy,
-                    fallback_policy,
-                    &perturbed_plant_sets,
-                    acoustic,
-                )?,
+                result
+                    .resolve_robust_candidate_scanning_reference_profiles_with_policy_and_guard_tolerance(
+                        cfg,
+                        xover,
+                        policy,
+                        fallback_policy,
+                        guard_tolerance,
+                        &perturbed_plant_sets,
+                        acoustic,
+                    )?,
             )
         } else {
             None
@@ -922,15 +956,17 @@ fn compute_plant_perturbation_robustness(
             (resolutions[chosen].clone(), chosen)
         } else {
             (
-                result.resolve_robust_candidate_against_common_reference_with_fallback_policy(
-                    cfg,
-                    xover,
-                    reference_profile_index,
-                    policy,
-                    fallback_policy,
-                    &perturbed_plant_sets,
-                    acoustic,
-                )?,
+                result
+                    .resolve_robust_candidate_against_common_reference_with_fallback_policy_and_guard_tolerance(
+                        cfg,
+                        xover,
+                        reference_profile_index,
+                        policy,
+                        fallback_policy,
+                        guard_tolerance,
+                        &perturbed_plant_sets,
+                        acoustic,
+                    )?,
                 reference_profile_index,
             )
         };
@@ -954,6 +990,7 @@ fn compute_plant_perturbation_robustness(
         let selection = json!({
             "outcome": robust.outcome,
             "fallback_policy": fallback_policy,
+            "nominal_guard_slack_db": nominal_guard_slack_db,
             "reference_choice": if robust_reference_choice_best {
                 "best_in_scan"
             } else {
@@ -1005,6 +1042,7 @@ fn compute_plant_perturbation_robustness(
         return Ok(json!({
             "amplitude_db": amplitude_db,
             "phase_deg": phase_deg,
+            "nominal_guard_slack_db": nominal_guard_slack_db,
             "trials": total_trials,
             "trials_per_seed": trials,
             "seeds": seeds,
@@ -1108,6 +1146,7 @@ fn compute_plant_perturbation_robustness(
         "note": "合成plant每位置/扬声器/频点独立乘性扰动，确定性随机；仅研究性压力测试，不是实测房间/麦克风误差，不是Dirac/生产认证",
         "amplitude_db": amplitude_db,
         "phase_deg": phase_deg,
+        "nominal_guard_slack_db": nominal_guard_slack_db,
         "trials": total_trials,
         "trials_per_seed": trials,
         "seeds": seeds,

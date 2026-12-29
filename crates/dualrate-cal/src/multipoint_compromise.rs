@@ -1619,6 +1619,14 @@ struct PreResponseGuardChecks {
 
 impl PreResponseGuardChecks {
     fn against(base: &PreResponseTrial, candidate: &PreResponseTrial) -> Self {
+        Self::against_with_tolerance(base, candidate, CommonReferenceGuardTolerance::default())
+    }
+
+    fn against_with_tolerance(
+        base: &PreResponseTrial,
+        candidate: &PreResponseTrial,
+        tolerance: CommonReferenceGuardTolerance,
+    ) -> Self {
         let finite = base.compromise.weighted_cost_db.is_finite()
             && base.acoustic_audit.worst_pre_peak_db.is_finite()
             && base.acoustic_audit.worst_pre_energy_db.is_finite()
@@ -1626,20 +1634,22 @@ impl PreResponseGuardChecks {
             && candidate.acoustic_audit.worst_pre_peak_db.is_finite()
             && candidate.acoustic_audit.worst_pre_energy_db.is_finite();
         let cost_nonregression = finite
-            && candidate.compromise.weighted_cost_db <= base.compromise.weighted_cost_db + 1e-12;
+            && candidate.compromise.weighted_cost_db
+                <= base.compromise.weighted_cost_db + tolerance.weighted_cost_db + 1e-12;
         let global_pre_response_nonregression = finite
             && candidate.acoustic_audit.worst_pre_peak_db
-                <= base.acoustic_audit.worst_pre_peak_db + 1e-12
+                <= base.acoustic_audit.worst_pre_peak_db + tolerance.pre_response_db + 1e-12
             && candidate.acoustic_audit.worst_pre_energy_db
-                <= base.acoustic_audit.worst_pre_energy_db + 1e-12;
+                <= base.acoustic_audit.worst_pre_energy_db + tolerance.pre_response_db + 1e-12;
         Self {
             finite,
             cost_nonregression,
             global_pre_response_nonregression,
             per_position_pre_response_nonregression: finite
-                && acoustic_audit_per_position_nonregression(
+                && acoustic_audit_per_position_nonregression_with_tolerance(
                     &base.acoustic_audit,
                     &candidate.acoustic_audit,
+                    tolerance.pre_response_db,
                 ),
             reference_frequency_nonregression: finite
                 && reference_frequency_nonregression(base, candidate),
@@ -1874,6 +1884,31 @@ pub enum CommonReferenceAdmissionPolicy {
     RequireQualifiedCandidate,
 }
 
+/// 显式名义守卫容差（dB）：默认全 0 保持旧严格非回归契约；显式正值时只放宽候选相对公共参考
+/// 的加权 cost 与峰前峰值/能量（全局及逐座）非回归容差，参考位频域与逐座相位守卫仍严格，
+/// 候选自身绝对内部声学线（within_internal_acoustic_limits）也仍必须满足。用于研究“小幅
+/// 名义退让换取扰动稳健性”的显式权衡；调用方必须如实报告所用容差，不能把带容差入选称为
+/// 严格合格。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct CommonReferenceGuardTolerance {
+    pub weighted_cost_db: f64,
+    pub pre_response_db: f64,
+}
+
+impl CommonReferenceGuardTolerance {
+    /// 校验容差为有限非负数；零值是默认严格口径。
+    pub fn validate(self) -> Result<Self> {
+        ensure!(
+            self.weighted_cost_db.is_finite()
+                && self.weighted_cost_db >= 0.0
+                && self.pre_response_db.is_finite()
+                && self.pre_response_db >= 0.0,
+            "名义守卫容差必须为有限非负数"
+        );
+        Ok(self)
+    }
+}
+
 impl AdaptivePreResponseResult {
     /// 以 `reference_profile_index` 对应 profile 的真实基线为唯一公共参考，对所有 profile 的
     /// 最终已实算产物（可能是选中候选，也可能是其合格回退基线）统一做逐项守卫评估和选择。
@@ -1969,7 +2004,11 @@ impl AdaptivePreResponseResult {
         &self,
         reference_profile_index: usize,
     ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
-        self.select_all_trials_against_common_reference_inner(reference_profile_index, true)
+        self.select_all_trials_against_common_reference_inner(
+            reference_profile_index,
+            true,
+            CommonReferenceGuardTolerance::default(),
+        )
     }
 
     /// 显式恢复准入：允许参考 profile 的真实基线自身未过内部线，但仍要求候选自身过内部线、
@@ -1982,13 +2021,18 @@ impl AdaptivePreResponseResult {
         &self,
         reference_profile_index: usize,
     ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
-        self.select_all_trials_against_common_reference_inner(reference_profile_index, false)
+        self.select_all_trials_against_common_reference_inner(
+            reference_profile_index,
+            false,
+            CommonReferenceGuardTolerance::default(),
+        )
     }
 
     fn select_all_trials_against_common_reference_inner(
         &self,
         reference_profile_index: usize,
         require_reference_within_internal_limits: bool,
+        guard_tolerance: CommonReferenceGuardTolerance,
     ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
         let reference = self
             .profiles
@@ -2032,7 +2076,11 @@ impl AdaptivePreResponseResult {
                     let artifact_matches_trial = trial.stage == candidate.stage
                         && trial_cost.is_finite()
                         && trial_cost == artifact_cost;
-                    let checks = PreResponseGuardChecks::against(reference_baseline, trial);
+                    let checks = PreResponseGuardChecks::against_with_tolerance(
+                        reference_baseline,
+                        trial,
+                        guard_tolerance,
+                    );
                     let candidate_within =
                         trial.acoustic_audit.all_positions_within_internal_limits;
                     evaluation.weighted_cost_db = artifact_matches_trial.then_some(artifact_cost);
@@ -2137,15 +2185,33 @@ impl AdaptivePreResponseResult {
         reference_profile_index: usize,
         policy: CommonReferenceAdmissionPolicy,
     ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
-        match policy {
-            CommonReferenceAdmissionPolicy::RequireQualifiedReference => {
-                self.select_all_trials_against_common_reference(reference_profile_index)
-            }
-            CommonReferenceAdmissionPolicy::RequireQualifiedCandidate => self
-                .select_all_trials_against_common_reference_requiring_qualified_candidate(
-                    reference_profile_index,
-                ),
-        }
+        self.select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+            reference_profile_index,
+            policy,
+            CommonReferenceGuardTolerance::default(),
+        )
+    }
+
+    /// 与 `select_all_trials_against_common_reference_with_policy` 相同，但使用显式名义守卫容差；
+    /// 容差只放宽候选相对公共参考的加权 cost 与峰前非回归比较，不放宽候选自身绝对内部声学线
+    /// （仍要求 within_internal_acoustic_limits），参考位频域与逐座相位守卫仍严格。零容差与旧
+    /// 严格策略逐值一致；非零时报告必须注明所用容差。
+    pub fn select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+        &self,
+        reference_profile_index: usize,
+        policy: CommonReferenceAdmissionPolicy,
+        guard_tolerance: CommonReferenceGuardTolerance,
+    ) -> Result<AdaptiveAllTrialsCommonReferenceSelection> {
+        let guard_tolerance = guard_tolerance.validate()?;
+        let require_reference_within_internal_limits = matches!(
+            policy,
+            CommonReferenceAdmissionPolicy::RequireQualifiedReference
+        );
+        self.select_all_trials_against_common_reference_inner(
+            reference_profile_index,
+            require_reference_within_internal_limits,
+            guard_tolerance,
+        )
     }
 
     /// 按显式准入策略解析最终 FIR：语义见 `resolve_all_trials_against_common_reference` 与
@@ -2283,14 +2349,45 @@ impl AdaptivePreResponseResult {
         perturbed_plants: &[PlantSet],
         acoustic: &AcousticReferenceCheckOptions,
     ) -> Result<AdaptiveRobustCommonReferenceResolution> {
+        self.resolve_robust_candidate_against_common_reference_with_fallback_policy_and_guard_tolerance(
+            cfg,
+            xover,
+            reference_profile_index,
+            policy,
+            fallback_policy,
+            CommonReferenceGuardTolerance::default(),
+            perturbed_plants,
+            acoustic,
+        )
+    }
+
+    /// 与 `resolve_robust_candidate_against_common_reference_with_fallback_policy` 相同，但在
+    /// nominal 公共参考准入（及随后稳健候选资格）上使用显式名义守卫容差；零容差逐值等价旧
+    /// 严格路径。扰动测试后的 within/余量仍按绝对内部声学线判定，不会把带容差 nominal 入选
+    /// 声称为 RobustCandidate（仍需跨全部扰动 within）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_robust_candidate_against_common_reference_with_fallback_policy_and_guard_tolerance(
+        &self,
+        cfg: &DualRateConfig,
+        xover: &Crossover,
+        reference_profile_index: usize,
+        policy: CommonReferenceAdmissionPolicy,
+        fallback_policy: RobustFallbackPolicy,
+        guard_tolerance: CommonReferenceGuardTolerance,
+        perturbed_plants: &[PlantSet],
+        acoustic: &AcousticReferenceCheckOptions,
+    ) -> Result<AdaptiveRobustCommonReferenceResolution> {
+        let guard_tolerance = guard_tolerance.validate()?;
         ensure!(
             !perturbed_plants.is_empty(),
             "稳健解析至少需要一个扰动 plant"
         );
-        let nominal_selection = self.select_all_trials_against_common_reference_with_policy(
-            reference_profile_index,
-            policy,
-        )?;
+        let nominal_selection = self
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                reference_profile_index,
+                policy,
+                guard_tolerance,
+            )?;
         let baseline_artifact = self
             .artifact_at_trial_coordinates(
                 reference_profile_index,
@@ -2456,6 +2553,30 @@ impl AdaptivePreResponseResult {
         perturbed_plants: &[PlantSet],
         acoustic: &AcousticReferenceCheckOptions,
     ) -> Result<Vec<AdaptiveRobustCommonReferenceResolution>> {
+        self.resolve_robust_candidate_scanning_reference_profiles_with_policy_and_guard_tolerance(
+            cfg,
+            xover,
+            policy,
+            fallback_policy,
+            CommonReferenceGuardTolerance::default(),
+            perturbed_plants,
+            acoustic,
+        )
+    }
+
+    /// 与 `resolve_robust_candidate_scanning_reference_profiles_with_policy` 相同，但每个参考
+    /// 都使用同一显式名义守卫容差；零容差逐值等价旧严格路径。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_robust_candidate_scanning_reference_profiles_with_policy_and_guard_tolerance(
+        &self,
+        cfg: &DualRateConfig,
+        xover: &Crossover,
+        policy: CommonReferenceAdmissionPolicy,
+        fallback_policy: RobustFallbackPolicy,
+        guard_tolerance: CommonReferenceGuardTolerance,
+        perturbed_plants: &[PlantSet],
+        acoustic: &AcousticReferenceCheckOptions,
+    ) -> Result<Vec<AdaptiveRobustCommonReferenceResolution>> {
         ensure!(
             !self.profiles.is_empty(),
             "稳健参考扫描至少需要一个 profile"
@@ -2464,15 +2585,17 @@ impl AdaptivePreResponseResult {
             !perturbed_plants.is_empty(),
             "稳健参考扫描至少需要一个扰动 plant"
         );
+        guard_tolerance.validate()?;
         let mut resolutions = Vec::with_capacity(self.profiles.len());
         for reference_profile_index in 0..self.profiles.len() {
             resolutions.push(
-                self.resolve_robust_candidate_against_common_reference_with_fallback_policy(
+                self.resolve_robust_candidate_against_common_reference_with_fallback_policy_and_guard_tolerance(
                     cfg,
                     xover,
                     reference_profile_index,
                     policy,
                     fallback_policy,
+                    guard_tolerance,
                     perturbed_plants,
                     acoustic,
                 )?,
@@ -2857,10 +2980,11 @@ fn perturbation_worst_risk_position(
 }
 
 /// 逐参考位核对两轮审计；任一座位缺失、重复、非有限，或任一座位的峰前瞬时/能量比真实基线
-/// 可辨退化（超过固定1e-12数值容差）即不合格。不能用其他座位的改善掩盖某一座位的退化。
-fn acoustic_audit_per_position_nonregression(
+/// 可辨退化（超过固定1e-12数值容差加显式容差）即不合格。不能用其他座位的改善掩盖某一座位的退化。
+fn acoustic_audit_per_position_nonregression_with_tolerance(
     base: &AcousticCompromiseAudit,
     candidate: &AcousticCompromiseAudit,
+    pre_response_tolerance_db: f64,
 ) -> bool {
     if base.positions.is_empty() || base.positions.len() != candidate.positions.len() {
         return false;
@@ -2889,8 +3013,10 @@ fn acoustic_audit_per_position_nonregression(
         };
         if !candidate_pos.max_pre_peak_db.is_finite()
             || !candidate_pos.max_pre_energy_db.is_finite()
-            || candidate_pos.max_pre_peak_db > base_pos.max_pre_peak_db + 1e-12
-            || candidate_pos.max_pre_energy_db > base_pos.max_pre_energy_db + 1e-12
+            || candidate_pos.max_pre_peak_db
+                > base_pos.max_pre_peak_db + pre_response_tolerance_db + 1e-12
+            || candidate_pos.max_pre_energy_db
+                > base_pos.max_pre_energy_db + pre_response_tolerance_db + 1e-12
         {
             return false;
         }
@@ -5666,6 +5792,112 @@ mod automatic_pre_response_tests {
         assert!(evaluation.reference_frequency_nonregression);
         assert!(!evaluation.per_position_phase_nonregression);
         assert!(!evaluation.eligible);
+    }
+
+    #[test]
+    fn guard_tolerance_allows_explicit_small_nominal_concession_only_within_slack() {
+        let reference = two_position_trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            &[-45.0, -52.0],
+            &[-45.0, -45.0],
+            &[1.0, 1.2],
+        );
+        let other_baseline = two_position_trial(
+            PreResponseTrialStage::Baseline,
+            4.5,
+            &[-45.0, -52.0],
+            &[-45.0, -45.0],
+            &[1.0, 1.2],
+        );
+        let candidate = two_position_trial(
+            PreResponseTrialStage::Exploration,
+            3.0,
+            &[-46.0, -51.4],
+            &[-45.5, -45.5],
+            &[1.0, 1.2],
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("公共参考", reference, true),
+            retained_exploration_profile("候选", &other_baseline, &candidate),
+        ])
+        .unwrap();
+        let strict = adaptive
+            .select_all_trials_against_common_reference_with_policy(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+            )
+            .unwrap();
+        assert_eq!(strict.evaluated_candidates, 3);
+        assert!(!strict.evaluations[1].cost_nonregression);
+        let strict_candidate = &strict.evaluations[2];
+        assert!(strict_candidate.cost_nonregression);
+        assert!(strict_candidate.global_pre_response_nonregression);
+        assert!(!strict_candidate.per_position_pre_response_nonregression);
+        assert!(!strict_candidate.eligible);
+        let half_slack = adaptive
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+                CommonReferenceGuardTolerance {
+                    weighted_cost_db: 0.0,
+                    pre_response_db: 0.5,
+                },
+            )
+            .unwrap();
+        assert!(!half_slack.evaluations[2].per_position_pre_response_nonregression);
+        assert!(!half_slack.evaluations[2].eligible);
+        let enough_slack = adaptive
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+                CommonReferenceGuardTolerance {
+                    weighted_cost_db: 0.0,
+                    pre_response_db: 0.7,
+                },
+            )
+            .unwrap();
+        assert!(enough_slack.evaluations[2].per_position_pre_response_nonregression);
+        assert!(enough_slack.evaluations[2].eligible);
+        assert_eq!(enough_slack.selected_profile_index, Some(1));
+        assert_eq!(
+            enough_slack.selected_stage,
+            Some(PreResponseTrialStage::Exploration)
+        );
+        assert_eq!(enough_slack.selected_weighted_cost_db, Some(3.0));
+        let cost_slack = adaptive
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+                CommonReferenceGuardTolerance {
+                    weighted_cost_db: 0.5,
+                    pre_response_db: 0.0,
+                },
+            )
+            .unwrap();
+        assert!(cost_slack.evaluations[1].cost_nonregression);
+        assert!(cost_slack.evaluations[1].eligible);
+        assert!(adaptive
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+                CommonReferenceGuardTolerance {
+                    weighted_cost_db: f64::NAN,
+                    pre_response_db: 0.0,
+                },
+            )
+            .is_err());
+        assert!(adaptive
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+                CommonReferenceGuardTolerance {
+                    weighted_cost_db: 0.0,
+                    pre_response_db: -0.1,
+                },
+            )
+            .is_err());
+        assert!(CommonReferenceGuardTolerance::default().validate().is_ok());
     }
 
     #[test]
