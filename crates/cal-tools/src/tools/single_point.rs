@@ -1,6 +1,6 @@
 //! khaen-single-point：离线单点校准命令行（场景 JSON → 可复现 artifact + 三态摘要）。
 //!
-//! 这是 T66v5 场景作业桥的**可交付入口**：把 `khaen-mimo-design` 的合成场景单点求解
+//! 这是场景作业桥的**可交付入口**：把 `khaen-mimo-design` 的合成场景单点求解
 //! （4.1 质量门 / 4.4 权威加权 / 4.4 安全钳位 FULL/PARTIAL/NONE）跑成一组可校验的文件。
 //!
 //! # 用法

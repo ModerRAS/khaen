@@ -519,7 +519,7 @@ impl Controller {
     ///
     /// 返回 [`DrainDecision`]：`Probe(frames)` 已把 `target_frames` 记为候选值
     /// （应用方负责用 slew 把指针慢慢挪过去）；`SkipUnsafe` = 该档位已证不安全，
-    /// **跳过且不算一次探测**（失败记忆，T20）。
+    /// **跳过且不算一次探测**（失败记忆）。
     pub fn consider_drain(
         &mut self,
         window: ProbeWindow,
@@ -721,7 +721,7 @@ pub enum DrainDecision {
     Probe(u64),
     /// 证据不足 / 未过冷却 / 已经在地板上：什么都不做。
     NoEvidence,
-    /// 候选档位 <= `unsafe_floor`：已证不安全，**跳过且不算一次探测**（失败记忆，T20）。
+    /// 候选档位 <= `unsafe_floor`：已证不安全，**跳过且不算一次探测**（失败记忆）。
     SkipUnsafe,
 }
 
@@ -1574,7 +1574,7 @@ mod tests {
         assert_eq!(c.target_frames(), 640, "证据不满足时目标必须纹丝不动");
     }
 
-    /// 下调：候选档位命中 `unsafe_floor` ⇒ **跳过且不算一次探测**（失败记忆，T20）。
+    /// 下调：候选档位命中 `unsafe_floor` ⇒ **跳过且不算一次探测**（失败记忆）。
     #[test]
     fn drain_skips_a_proven_unsafe_level() {
         let mut c = Controller::new(

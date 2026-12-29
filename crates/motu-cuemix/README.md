@@ -1,4 +1,4 @@
-# khaen-motu-cuemix —— MOTU UltraLite-mk5 CueMix 5 控制库 + CLI（T40）
+# khaen-motu-cuemix —— MOTU UltraLite-mk5 CueMix 5 控制库 + CLI
 
 目的：给 khaen daemon 一个**可被简单调用**的 MOTU 控制通道，并提供一个诊断 CLI：
 检测设备 → 读状态（静音 / 采样率 / Main 推子 / Main trim / 总线静音）→ 做**单键写 + 立即回读**。
