@@ -54,7 +54,7 @@
 //! fake 报出 80 dB SPL 只证明闭环逻辑能收敛，**不证明房间有多响**；别把这里的数值写进
 //! 标定产物或对外报告。
 //!
-//! # 设备参数（T366）
+//! # 设备参数
 //!
 //! worker 自己会从环境变量取设备缺省（`--playback-device` 读 `KHAEN_ALSA_DEVICE` 再缺省
 //! `default`；`--capture-device` 读 `KHAEN_UMIK_DEVICE` 再缺省 **`hw:0,0`**），但那两个变量
@@ -72,7 +72,7 @@
 //! 没有）。因此本模块的默认调用目前会拿到 worker 的"未知子命令"失败（退出码 2）——这是
 //! 真实测量实现与 worker 参数契约尚未裁决的缺口，不是配置问题；daemon 不会伪造测量数据。
 //!
-//! # 起 worker 前的设备独占守卫（T382）
+//! # 起 worker 前的设备独占守卫
 //!
 //! 2026-12-14 下午 N150 真机实测三次失败：job-0065 的 worker 已经在测通道 0（-60 dBFS）后
 //! 退 4，同一时刻 daemon journal 有 `rt-host control socket ... Connection refused`，而
@@ -147,7 +147,7 @@ pub const MAX_TOOL_RECEIPT_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 // ---------------------------------------------------------------------------
-// T382：设备独占守卫 / worker 诊断的稳定形状
+// 设备独占守卫 / worker 诊断的稳定形状
 // ---------------------------------------------------------------------------
 
 /// 稳定错误码：停掉 rt-host 之后目标播放设备仍被占用（另一个会话/服务还握着它）。
@@ -185,12 +185,12 @@ pub struct MeasureRequest {
     pub sample_rate_hz: Option<u32>,
     /// 是否已授权可闻扫频（P08：生产上就是用户在界面点了开始校准）。
     pub audible: bool,
-    /// 播放设备（ALSA 名，如 `hw:CARD=UltraLitemk5,DEV=0`；T366）。
+    /// 播放设备（ALSA 名，如 `hw:CARD=UltraLitemk5,DEV=0`）。
     ///
     /// Some = daemon 显式把 `--playback-device <dev>` 传给 worker；None = 不传，
     /// 保留 worker 自己的缺省（`KHAEN_ALSA_DEVICE`，再缺省 `default`）。
     pub playback_device: Option<String>,
-    /// 采集设备（ALSA 名，如 `hw:CARD=U18dB,DEV=0`；T366）。
+    /// 采集设备（ALSA 名，如 `hw:CARD=U18dB,DEV=0`）。
     ///
     /// Some = daemon 显式把 `--capture-device <dev>` 传给 worker；None = 不传，
     /// 保留 worker 自己的缺省（`KHAEN_UMIK_DEVICE`，再缺省 `hw:0,0`——新装机器上通常是错的）。
@@ -199,21 +199,21 @@ pub struct MeasureRequest {
     pub capture_channels: Option<u16>,
     /// 单一输入端物理通道索引（`KHAEN_CAL_CAPTURE_CHANNEL`；None = worker 缺省 ch0）。
     pub capture_channel: Option<u16>,
-    /// 逐通道驱动电平（dBFS；T372b：闭环搜索给出的每通道电平）。
+    /// 逐通道驱动电平（dBFS；闭环搜索给出的每通道电平）。
     ///
     /// 空 = 不传 `--channel-level-dbfs`，该通道走 `level_dbfs` / worker 缺省（旧行为逐字不变）。
     /// 每个 `(channel, level_dbfs)` 拼成一条 `--channel-level-dbfs <ch>:<db>`。
     pub channel_levels: Vec<(u32, f64)>,
-    /// 逐通道扫频带限（Hz；T369 的 `--channel-band`，T372b 起由 job 直接给出）。
+    /// 逐通道扫频带限（Hz；`--channel-band`，由 job 直接给出）。
     ///
     /// 空 = 不传 `--channel-band`（全带宽 20 Hz–20 kHz）。每个
     /// `(channel, start_hz, end_hz)` 拼成一条 `--channel-band <ch>:<low>-<high>`。
     pub channel_bands: Vec<(u32, f64, f64)>,
-    /// 单遍扫频时长（秒；T372b：探针用短扫频）。
+    /// 单遍扫频时长（秒；探针用短扫频）。
     ///
     /// None = 不传 `--sweep-seconds`，worker 用缺省 5 s（**正式测量就是这个口径**）。
     pub sweep_seconds: Option<f64>,
-    /// 每通道重复遍数（T372b：探针 1 遍）。
+    /// 每通道重复遍数（探针 1 遍）。
     ///
     /// None = 不传 `--repeats`，worker 用缺省 3 遍（**正式测量就是这个口径**）。
     pub repeats: Option<u32>,
@@ -266,7 +266,7 @@ pub struct MeasureError {
     pub message: String,
     /// 机器可读细节（进 job `error.details` 与失败版 `report.json`）。
     ///
-    /// 约定键（T382）：`exit_code` / `worker_output`(≤4 KB 尾部) / `worker_pid` /
+    /// 约定键：`exit_code` / `worker_output`(≤4 KB 尾部) / `worker_pid` /
     /// `worker_reaped` / `worker_started` / `timed_out` / `device` / `holder_pid` /
     /// `pcm_node` / `state` / `probes` / `waited_ms` / `rt_host_restart_failed`。
     /// 没有细节 = 空表（不编）。
@@ -324,7 +324,7 @@ impl std::fmt::Display for MeasureError {
 
 impl std::error::Error for MeasureError {}
 
-/// rt-host 停掉之后的状态（[`RtHostLifecycle::stopped`] 的结果，T382）。
+/// rt-host 停掉之后的状态（[`RtHostLifecycle::stopped`] 的结果）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RtHostStopped {
     /// 已停：进程不在、控制 socket 也不再可达。
@@ -364,7 +364,7 @@ pub trait RtHostLifecycle: Send + Sync {
     fn suspend(&self) -> Result<(), MeasureError>;
     /// 启回 rt-host（它会重新编排并继续播放；plan_watch 约 1 s 内重推方案）。
     fn resume(&self) -> Result<(), MeasureError>;
-    /// 停掉之后 rt-host 是否真的已经让出设备/退出（T382 守卫的第一道判据）。
+    /// 停掉之后 rt-host 是否真的已经让出设备/退出（守卫的第一道判据）。
     ///
     /// 默认实现 = [`RtHostStopped::Unknown`]（不因"这个实现不报存活"而阻塞测量）；
     /// 真实实现见 [`SystemdRtHostLifecycle`]。
@@ -549,7 +549,7 @@ impl RtHostLifecycle for SystemdRtHostLifecycle {
 }
 
 // ---------------------------------------------------------------------------
-// T382：起 worker 前的设备独占守卫（停 rt-host 之后、spawn worker 之前）
+// 起 worker 前的设备独占守卫（停 rt-host 之后、spawn worker 之前）
 // ---------------------------------------------------------------------------
 
 /// 一次设备占用探测的结果。
@@ -1049,7 +1049,7 @@ pub trait MeasureTool: Send + Sync {
     /// 跑一次测量；成功时 `request.measurement_dir` 里已有 WAV 与 `tool-receipt.json`。
     fn measure(&self, request: &MeasureRequest) -> Result<(), MeasureError>;
 
-    /// 可取消版本（T382）：默认 = 忽略取消、直接 [`MeasureTool::measure`]。
+    /// 可取消版本：默认 = 忽略取消、直接 [`MeasureTool::measure`]。
     ///
     /// 真实 worker 的实现在轮询循环里检查 `cancelled`，取消时 **kill + wait 回收**子进程
     /// （不能让一个进程继续占着设备），并返回 [`MeasureError::cancelled`] 让 job 以
@@ -1084,7 +1084,7 @@ pub const FAKE_CHAIN_GAIN_DB: f64 = 140.0 - SPL_OFFSET_DB - UMIK_SENS_FACTOR_DB;
 /// 请求没给任何电平（worker 用自己的缺省）时，fake 模拟的驱动电平（dBFS）。
 ///
 /// 默认路径（`inputs.level_dbfs` 也不给）就是这种请求；回执**不**声明 `level_dbfs`
-/// （不编请求没给的数值，读侧按 T371 回落到请求/分析缺省）。
+/// （不编请求没给的数值，读侧回落到请求/分析缺省）。
 pub const FAKE_DEFAULT_LEVEL_DBFS: f64 = -30.0;
 
 /// fake 各通道的固定偏差（dB；`(channel, offset)`，表里没有的通道按 0.0）。
@@ -1285,7 +1285,7 @@ impl MeasureTool for FakeMeasure {
                 "frames": effective_frames,
                 "recorded_unix": unix_now(),
             });
-            // T371 的逐采集声明：只写请求真的给了的值（worker 的缺省不在 fake 这边编）。
+            // 逐采集声明：只写请求真的给了的值（worker 的缺省不在 fake 这边编）。
             if let Some(level_dbfs) = declared_level_dbfs {
                 capture["level_dbfs"] = json!(level_dbfs);
             }
@@ -1388,7 +1388,7 @@ pub struct ExternalTool {
     subcommand: Option<&'static str>,
     timeout: Duration,
     rt_host: Arc<dyn RtHostLifecycle>,
-    /// T382：停 rt-host 之后、spawn worker 之前的独占守卫（设备真的空出来才起 worker）。
+    /// 停 rt-host 之后、spawn worker 之前的独占守卫（设备真的空出来才起 worker）。
     guard: ExclusivityGuard,
     /// 上一次守卫回执（诊断/测试；REST 读的是 job 的 `error.details`）。
     last_guard: Mutex<Option<ExclusivityReceipt>>,
@@ -1519,7 +1519,7 @@ impl ExternalTool {
         if request.audible {
             command.arg("--audible");
         }
-        // T366：设备显式传给 worker，紧跟在 --audible 之后、--channels 之前。
+        // 设备显式传给 worker，紧跟在 --audible 之后、--channels 之前。
         // worker 的缺省采集设备是 hw:0,0（MOTU 自己的输入），靠 env 缺省只在新装机器上出错；
         // Some 才传，None 保持旧行为（不传这个开关）。
         if let Some(device) = &request.playback_device {
@@ -1545,8 +1545,8 @@ impl ExternalTool {
         if let Some(level) = request.level_dbfs {
             command.arg("--level-dbfs").arg(level.to_string());
         }
-        // T372b：逐通道电平/带限 + 探针扫频形状。空/None 一律**不传**，worker 走它自己的
-        // 缺省（旧行为逐字不变：没有 target_spl_db 的请求拼出来的 argv 与 T371 完全一致）。
+        // 逐通道电平/带限 + 探针扫频形状。空/None 一律**不传**，worker 走它自己的
+        // 缺省（旧行为逐字不变：没有 target_spl_db 的请求拼出来的 argv 与旧实现完全一致）。
         for (channel, level_dbfs) in &request.channel_levels {
             command
                 .arg("--channel-level-dbfs")
@@ -1678,7 +1678,7 @@ impl ExternalTool {
 }
 
 // ---------------------------------------------------------------------------
-// T382：worker 子进程的观察与失败诊断（纯逻辑 + 可单测；不依赖 job 运行时）
+// worker 子进程的观察与失败诊断（纯逻辑 + 可单测；不依赖 job 运行时）
 // ---------------------------------------------------------------------------
 
 /// worker 轮询间隔（取消/超时要在一个可控的延迟内被发现）。
@@ -1970,7 +1970,7 @@ impl MeasureTool for ExternalTool {
             ));
         }
         self.rt_host.suspend()?;
-        // T382：停 rt-host 之后先过独占守卫，再跑（可取消的）worker；无论走哪条路都必须
+        // 停 rt-host 之后先过独占守卫，再跑（可取消的）worker；无论走哪条路都必须
         // 尝试把 rt-host 启回来（失败要显式进 error.code / details，不吞）。
         let outcome = self.guarded_measure(request, cancelled);
         let resumed = self.rt_host.resume();
@@ -2319,7 +2319,7 @@ fn fake_channel_offset_db(channel: u32) -> f64 {
 
 /// fake 回执的逐采集 `sweep` 声明：**只写请求真的给了的字段**（worker 的缺省不在这边编）。
 ///
-/// daemon 的 T371 读侧就是从这里知道"这一遍扫频是什么形状"的：探针请求
+/// daemon 的读侧就是从这里知道"这一遍扫频是什么形状"的：探针请求
 /// （`--sweep-seconds` / `--repeats`）与带限请求（`--channel-band`）因此能被如实记录；
 /// 默认请求（三个都不给）不写 `sweep`，回执形状与改动前一致。
 fn fake_sweep_declaration(request: &MeasureRequest, channel: u32) -> Option<Value> {
@@ -2355,7 +2355,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // T386：闭环在 fake 后端的 E2E 走生产的那几个接缝（电平搜索编排 + 探针读数口径）。
+    // 闭环在 fake 后端的 E2E 走生产的那几个接缝（电平搜索编排 + 探针读数口径）。
     use crate::calibration::level_search::{
         LevelProbe, LevelSearchConfig, RoundStatus, DEFAULT_MAX_LEVEL_DBFS, DEFAULT_MIN_LEVEL_DBFS,
         DEFAULT_TARGET_SPL_DB, DEFAULT_TOLERANCE_DB, E_LEVEL_SEARCH_IMPOSSIBLE,
@@ -2375,12 +2375,12 @@ mod tests {
             level_dbfs: Some(-30.0),
             sample_rate_hz: Some(48_000),
             audible: true,
-            // T366：默认请求不传设备（保留 worker 自己的缺省，与旧行为一致）。
+            // 默认请求不传设备（保留 worker 自己的缺省，与旧行为一致）。
             playback_device: None,
             capture_device: None,
             capture_channels: None,
             capture_channel: None,
-            // T372b：默认请求不带逐通道电平/带限，也不覆盖扫频形状（= T371 的 argv）。
+            // 默认请求不带逐通道电平/带限，也不覆盖扫频形状（= 默认请求的 argv）。
             channel_levels: Vec::new(),
             channel_bands: Vec::new(),
             sweep_seconds: None,
@@ -2467,7 +2467,7 @@ mod tests {
         );
     }
 
-    /// T366：Some/Some -> worker 的 argv 里同时有 `--playback-device` 与 `--capture-device`，
+    /// Some/Some -> worker 的 argv 里同时有 `--playback-device` 与 `--capture-device`，
     /// 且**紧跟在 `--audible` 之后、`--channels` 之前**（与 daemon 的调用约定一致）。
     #[test]
     fn request_with_devices_passes_them_to_the_worker() {
@@ -2495,7 +2495,7 @@ mod tests {
         assert!(capture < channels, "{args:?}");
     }
 
-    /// T366：None/None -> 参数里没有这两个开关，worker 的缺省与旧行为不变。
+    /// None/None -> 参数里没有这两个开关，worker 的缺省与旧行为不变。
     #[test]
     fn request_without_devices_keeps_worker_defaults() {
         let tool = ExternalTool::from_env(None, Some("off"));
@@ -2518,7 +2518,7 @@ mod tests {
         assert!(args.contains(&"--audible".to_string()));
     }
 
-    /// T366：只给采集设备（播放设备未知）-> 只有 `--capture-device`，不编播放设备。
+    /// 只给采集设备（播放设备未知）-> 只有 `--capture-device`，不编播放设备。
     #[test]
     fn request_with_only_a_capture_device_passes_only_that_switch() {
         let tool = ExternalTool::from_env(None, Some("off"));
@@ -2537,7 +2537,7 @@ mod tests {
         assert!(flag_index(&args, "--capture-device") < flag_index(&args, "--channels"));
     }
 
-    /// T372b：闭环搜索的逐通道电平/带限 + 探针短扫频真的进了 argv（worker 的**真名**：
+    /// 闭环搜索的逐通道电平/带限 + 探针短扫频真的进了 argv（worker 的**真名**：
     /// `--channel-level-dbfs`/`--channel-band`/`--sweep-seconds`/`--repeats`）。
     #[test]
     fn probe_plan_passes_channel_levels_bands_and_the_short_sweep() {
@@ -2564,7 +2564,7 @@ mod tests {
         assert!(flag_index(&args, "--repeats") < flag_index(&args, "--sample-rate-hz"));
     }
 
-    /// T372b 的回归：没有逐通道计划时 argv 与 T371 **逐字一致**（一个新开关都不许出现）。
+    /// 回归：没有逐通道计划时 argv 与旧实现**逐字一致**（一个新开关都不许出现）。
     #[test]
     fn request_without_a_level_plan_adds_no_new_switches() {
         let tool = ExternalTool::from_env(None, Some("off"));
@@ -2708,7 +2708,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // T382：设备独占守卫 / worker 诊断 / rt-host 恢复
+    // 设备独占守卫 / worker 诊断 / rt-host 恢复
     // -----------------------------------------------------------------
 
     /// 临时目录（测试之间互不共享；结束自己删）。
@@ -3238,7 +3238,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // T386：fake 后端按请求电平线性响应（离线验证闭环收敛）
+    // fake 后端按请求电平线性响应（离线验证闭环收敛）
     // -----------------------------------------------------------------
 
     /// 闭环探针的假执行器：走**生产那条接缝**（MeasureRequest -> FakeMeasure -> 回执 ->
@@ -3350,7 +3350,7 @@ mod tests {
         }
     }
 
-    /// T386 常数是**假的**，但口径必须锁住：FAKE_CHAIN_GAIN_DB 让默认起点 -60 dBFS
+    ///  常数是**假的**，但口径必须锁住：FAKE_CHAIN_GAIN_DB 让默认起点 -60 dBFS
     /// 正好落在默认目标 80 dB SPL 上（闭环能收敛的唯一来源），且峰值仍在 PCM 可表示范围内。
     #[test]
     fn the_fake_chain_gain_puts_the_default_target_at_the_default_start_level() {
@@ -3377,7 +3377,7 @@ mod tests {
         }
     }
 
-    /// T386 ①：闭环真的在 fake 下收敛——2 通道、目标 80 dB SPL、起点 -60 dBFS、容差 1 dB、
+    ///  ①：闭环真的在 fake 下收敛——2 通道、目标 80 dB SPL、起点 -60 dBFS、容差 1 dB、
     /// 6 轮上限；两通道的假偏差不同，所以必须落在**不同**的 final 电平上（逐通道配平）。
     #[test]
     fn the_closed_loop_converges_against_the_linear_fake_backend() {
@@ -3440,7 +3440,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// T386 ②：目标不可达仍然 fail-closed——假链路调成 SPL = 电平 + 70 dB，电平顶到上限
+    ///  ②：目标不可达仍然 fail-closed——假链路调成 SPL = 电平 + 70 dB，电平顶到上限
     /// -1 dBFS 还差 11 dB，闭环必须报 E_LEVEL_SEARCH_IMPOSSIBLE，不许把最后一轮当收敛。
     #[test]
     fn an_unreachable_target_still_fails_closed_against_the_fake_backend() {
@@ -3486,7 +3486,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// T386 ③：回执的逐采集 level_dbfs / sweep 如实反映**收到的**请求（逐通道电平 + 探针形状），
+    ///  ③：回执的逐采集 level_dbfs / sweep 如实反映**收到的**请求（逐通道电平 + 探针形状），
     /// 且 WAV 峰值 = 请求电平 + 假链路增益 + 该通道偏差，读回声压 = 电平 + 140 + 偏差。
     #[test]
     fn the_fake_receipt_reports_the_requested_per_channel_levels_and_probe_shape() {
@@ -3554,7 +3554,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// T386 ④：默认请求（没给 target/levels、也没给扫频形状）的回执形状与改动前**逐键一致**：
+    ///  ④：默认请求（没给 target/levels、也没给扫频形状）的回执形状与改动前**逐键一致**：
     /// 顶层 8 个键、每条采集 8 个键，没有凭空多出来的 level_dbfs / sweep。
     #[test]
     fn the_default_request_keeps_the_receipt_shape_unchanged() {

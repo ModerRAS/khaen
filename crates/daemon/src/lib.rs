@@ -1,10 +1,10 @@
-//! daemon 骨架（T30/T31）：把主机控制面暴露成 REST。
+//! daemon 骨架：把主机控制面暴露成 REST。
 //!
 //! 两个控制后端（`KHAEN_RT_TARGET`，见 `host_link` 模块）：
 //! - `rt-host`（默认）：控制 op 经 UNIX socket 转发给真正出声的 rt-host（契约 B 行 JSON），
 //!   响应原样返回；socket 不可用时如实回 503 + `host_link_unavailable`，**绝不**偷偷作用于
 //!   daemon 进程内引擎冒充成功。
-//! - `process`（仅测试/离线演示）：op 作用于进程内 `ControlState`（T30 的旧行为），响应与
+//! - `process`（仅测试/离线演示）：op 作用于进程内 `ControlState`（旧行为），响应与
 //!   `/api/status` 显式标 `target: "daemon-process"`。
 //!
 //! 没有 MemoryEngine，也没有"假装成功"的接口：还没实现的 op 返回 501 并带原因，`/api/status`
@@ -40,18 +40,18 @@
 //!   `mode=none`；daemon 自身字段（版本/uptime/bind）照常返回，**绝不 500**。
 //! - `/api/meta`：`{api_version,web_version,ops,surfaces,not_wired}`，值与能力来自
 //!   `khaen_host::control` 的既有常量（见 `meta` 模块）。
-//! - `/api/calibration/*`：T36 校准 REST（uploads/jobs/artifacts/wizard，见 `calibration` 模块）。
-//!   T70h-b 起 `main` 注入生产后端 `calibration::backend::JobManagerCalibration`
+//! - `/api/calibration/*`：校准 REST（uploads/jobs/artifacts/wizard，见 `calibration` 模块）。
+//!   `main` 注入生产后端 `calibration::backend::JobManagerCalibration`
 //!   （khaen-calibration 的 JobManager + 离线 OfflineJobBackend；全程离线、不打开设备、不出声）：
 //!   job 状态机 queued/running/succeeded/failed/cancelled + created/updated unix + progress +
 //!   白名单 artifacts（manifest sha 下载时重算校验）+ apply/rollback 两阶段（按
 //!   `host_link.target` 路由 process/rt-host）。初始化失败时如实降级 not_wired + 真实原因
 //!   （`calibration::not_wired`）；上传与向导配置不依赖 job 后端，照常可用。
-//! - `/api/system/*`：T46 系统页后端（info/logs/diagnostics/password/restart，见 `system` 模块）。
+//! - `/api/system/*`：系统页后端（info/logs/diagnostics/password/restart，见 `system` 模块）。
 //!   缺失字段 null + reasons；journalctl 不可用 503 `logs_unavailable`；重启需
 //!   `KHAEN_ALLOW_RESTART=1`（否则 403 `restart_disabled`）；daemon 自身重启 501。
-//! - `/api/channels` 与 `/api/plan/upload|history`：T55 M4 后端（见 `channels` / `plan_api` /
-//!   `plan_store` 模块）。T61 起 rt-host 目标真正接通 M3b 热重配：GET 优先用
+//! - `/api/channels` 与 `/api/plan/upload|history`：M4 后端（见 `channels` / `plan_api` /
+//!   `plan_store` 模块）。rt-host 目标真正接通 M3b 热重配：GET 优先用
 //!   `channels_status` 的 current/device/probe/generation（拿不到 null + reasons，方案 routing
 //!   作为 mapping 的补充来源）；PUT 两阶段 prepare -> `channels_prepare`、commit ->
 //!   `channels_commit`（成功回执原样透传 applied/changed/generation/gap_ms/format/graph_dropped，
@@ -59,12 +59,12 @@
 //!   本地镜像记在 `channels_mirror`（最近一次成功 commit + 方案路由失效标记）。
 //!   process 目标（`KHAEN_RT_TARGET=process`）没有数据面热重配，PUT 任何阶段都 501
 //!   `host_link_unsupported` + reason（不假成功）。
-//! - `/api/routing`：T92 只读路由矩阵（见 `routing` 模块）。`rows`=内容声道、
+//! - `/api/routing`：只读路由矩阵（见 `routing` 模块）。`rows`=内容声道、
 //!   `columns`=DAC 输出，来源是 rt-host channels status（`current.content_channels` /
 //!   `current.channels`），整体不可用时回退方案库的解码方案结构（`source="plan-inspect"`）；
 //!   `crosspoints` 恒为空数组 + `reasons.crosspoints`（现有来源没有 per-crosspoint 的
 //!   gain/polarity/delay，**绝不 0.0 假填**）。认证与其它 /api 端点同一中间件。
-//! - `/api/motu`：T57 MOTU 控制面（见 `motu` 模块）。GET 恒 200：检测对象
+//! - `/api/motu`：MOTU 控制面（见 `motu` 模块）。GET 恒 200：检测对象
 //!   （detected/model/control_reachable/reason）+ mute/vol 现状，设备读不到就 null + reasons，
 //!   Windows/无设备 detected=false 不报错。POST/PUT `/api/motu/volume` 两阶段：prepare 只校验
 //!   并签发 token（不写设备），commit 才逐通道单键写 + 回读；批量 400、设备写失败 502 + 设备码。
@@ -83,21 +83,21 @@
 pub mod aes67;
 /// 新增端点共用的 M1 错误体（docs/API.md §11-A）。
 mod api_error;
-/// 音频通道 profile 后端（T71，docs/API.md §12）：模型/校验/存储/方案生成/只读能力探测。
+/// 音频通道 profile 后端（docs/API.md §12）：模型/校验/存储/方案生成/只读能力探测。
 pub mod audio_profile;
 pub mod auth;
 /// GET/PUT /api/bass（新契约）：低音分配关系与按角色的分频，走与路由相同的落地管线。
 pub mod bass;
 pub mod bind;
-/// 校准 REST 层（T36）：jobs / uploads / artifacts / wizard。
+/// 校准 REST 层：jobs / uploads / artifacts / wizard。
 pub mod calibration;
-/// M4 方案与声道后端（T55）：/api/channels 两阶段改声道映射 + /api/plan/upload|history。
+/// M4 方案与声道后端：/api/channels 两阶段改声道映射 + /api/plan/upload|history。
 pub mod channels;
-/// /api/channels 的 daemon 本地镜像（T61）：草稿路由意图 + 最近一次成功 commit + 方案路由失效标记。
+/// /api/channels 的 daemon 本地镜像：草稿路由意图 + 最近一次成功 commit + 方案路由失效标记。
 pub mod channels_mirror;
 pub mod device;
 mod events;
-/// daemon → rt-host 控制通道代理（T70f-b）：契约 B 行 JSON 客户端 + 诚实降级。
+/// daemon → rt-host 控制通道代理：契约 B 行 JSON 客户端 + 诚实降级。
 pub mod host_link;
 /// GET /api/limits（新契约 §3.16）：范围与预算的唯一事实源（admission / designer / 运行期格式）。
 pub mod limits;
@@ -108,40 +108,40 @@ mod meta;
 pub mod model;
 /// MOTU UltraLite-mk5 控制面（独立可选模块）：/api/motu 检测 + 两阶段音量；**不参与输出/mute/校准**。
 pub mod motu;
-/// 静音状态审计（T47）：每次**真的**改了静音都留一条带稳定 `source` 的记录
+/// 静音状态审计：每次**真的**改了静音都留一条带稳定 `source` 的记录
 /// （stdout/journal 一行 + `/api/status.mute_audit` 最近事件），用来回答“谁把静音改回去了”。
 pub mod mute_audit;
-/// 用户静音意图持久化 + rt-host 重启后的恢复（T42）：`model.json` 的 `desired_mute` 加法字段，
+/// 用户静音意图持久化 + rt-host 重启后的恢复：`model.json` 的 `desired_mute` 加法字段，
 /// 看门狗在**方案重推完成**（`plan_watch.in_sync`）且安全门放行之后才解除静音，
 /// 设备缺失/安全故障时保持 fail-closed 并如实写 `/api/status.mute_restore`。
 pub mod mute_restore;
-/// T403b / ABI v4 版本门：prepare 前检查 rt-host 的 `plan_abi_max`（旧 rt-host fail-closed 不接 v4）。
+/// ABI v4 版本门：prepare 前检查 rt-host 的 `plan_abi_max`（旧 rt-host fail-closed 不接 v4）。
 pub mod plan_abi;
-/// M4 方案 REST（T55）：POST /api/plan/upload、GET /api/plan/history。
+/// M4 方案 REST：POST /api/plan/upload、GET /api/plan/history。
 pub mod plan_api;
-/// 方案库（T55）：上传内容寻址存储 + 已 prepare/commit 方案元数据与生效历史。
+/// 方案库：上传内容寻址存储 + 已 prepare/commit 方案元数据与生效历史。
 pub mod plan_store;
-/// 引擎方案看门狗（T318x）：引擎重启后把 daemon 最后一次成功下发的方案推回去。
+/// 引擎方案看门狗：引擎重启后把 daemon 最后一次成功下发的方案推回去。
 ///
 /// 只在不一致时下发（每秒一次 status 比较）；重下发用同一份已编译方案字节，不重编译、不写
 /// model.json；失败/离线按退避重试并如实写 `/api/status.plan_watch`。
 pub mod plan_watch;
-/// GET /api/routing（T92）：只读路由矩阵（行=内容声道、列=DAC 输出）；数据只取自
+/// GET /api/routing：只读路由矩阵（行=内容声道、列=DAC 输出）；数据只取自
 /// rt-host channels status 与方案库解码结构，缺什么就给空数组 + reasons，绝不编交点值。
 pub mod routing;
 /// GET /api/sinks（新契约）：输出端点（DAC 设备）清单，来源是模型通道 + 设备监督器快照。
 pub mod sinks;
-/// 通道识别测试音代理（T71，docs/API.md §12.2/§12.6）：daemon 侧安全门 + rt-host test_tone 转发。
+/// 通道识别测试音代理（docs/API.md §12.2/§12.6）：daemon 侧安全门 + rt-host test_tone 转发。
 pub mod speaker_test;
-/// 启动下发（T303）：daemon 起来、host link 就绪后把当前 model.json 编译并下发给引擎。
+/// 启动下发：daemon 起来、host link 就绪后把当前 model.json 编译并下发给引擎。
 ///
 /// 复用写路径的编译 -> prepare -> 落盘 -> commit（不新写一套编译逻辑）；失败/超时只记日志与
 /// `/api/status.startup_apply`，**绝不阻止 daemon 启动**；有未提交草稿时跳过（不覆盖用户编辑）。
 pub mod startup_apply;
 pub mod status;
-/// 系统信息 / 日志 / 诊断 / 改密 / 重启 API（T46，M6 系统页后端提前）。
+/// 系统信息 / 日志 / 诊断 / 改密 / 重启 API（M6 系统页后端提前）。
 pub mod system;
-/// 一键自动更新（T48）：检查 / 下载 / 校验 / 交棒安装 / 重启后对账。
+/// 一键自动更新：检查 / 下载 / 校验 / 交棒安装 / 重启后对账。
 pub mod update;
 /// D-030 软件总音量：`GET/PUT /api/volume` + model.json 持久化 + 引擎重启后的恢复看门狗。
 pub mod volume;
@@ -167,7 +167,7 @@ pub use device::DeviceMonitor;
 /// daemon 的 crate 版本（workspace `version`，即 `CARGO_PKG_VERSION`）。
 ///
 /// 注意：这是编译进二进制的 crate 版本，**不是**部署 release 版本。`/healthz` 与
-/// `/api/system/info` 的 `release_version` 来自构建期 `KHAEN_BUILD_VERSION`（T46，
+/// `/api/system/info` 的 `release_version` 来自构建期 `KHAEN_BUILD_VERSION`（
 /// 见 `system::build_info`）；两者不一致时系统页会醒目提示。`/api/status` 的
 /// `daemon.version` 保持 crate 版本口径不变。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -243,41 +243,41 @@ pub struct DaemonState {
     state_dir: std::path::PathBuf,
     /// 校准 REST 层（服务 + 事件缓存 + 上传/向导存储）。
     calibration: calibration::CalibrationHub,
-    /// 系统采集实现（T46）：/proc、systemctl、journalctl；生产为 NativeProbe，测试注入假实现。
+    /// 系统采集实现：/proc、systemctl、journalctl；生产为 NativeProbe，测试注入假实现。
     system: Arc<dyn system::SystemProbe>,
-    /// 构建信息（T46）：crate / release / commit 三口径（默认来自 build.rs 构建期常量）。
+    /// 构建信息：crate / release / commit 三口径（默认来自 build.rs 构建期常量）。
     build: system::BuildInfo,
-    /// rt-host 重启开关（T46：KHAEN_ALLOW_RESTART，启动时解析；handler 不读环境）。
+    /// rt-host 重启开关（KHAEN_ALLOW_RESTART，启动时解析；handler 不读环境）。
     restart: system::RestartPolicy,
     engine: system::RestartPolicy,
     /// 最近一次成功重启 rt-host 的时刻（RFC3339；进程内，不持久化）。
     last_restart: Mutex<Option<String>>,
-    /// 方案库（T55）：上传内容寻址存储 + 已 prepare/commit 方案元数据 + 生效历史。
+    /// 方案库：上传内容寻址存储 + 已 prepare/commit 方案元数据 + 生效历史。
     plans: plan_store::PlanStore,
-    /// /api/channels 的本地镜像（T61）：prepare 记下的 lane -> DAC 路由意图、
+    /// /api/channels 的本地镜像：prepare 记下的 lane -> DAC 路由意图、
     /// 最近一次成功 channels_commit 的回执快照、方案图被重配丢弃后的 routing 失效标记。
     channels_mirror: channels_mirror::ChannelsMirror,
-    /// MOTU 控制面（T57）：检测 + 两阶段音量草稿 + 设备实现（生产 NativeMotu，测试注入假控制面）。
+    /// MOTU 控制面：检测 + 两阶段音量草稿 + 设备实现（生产 NativeMotu，测试注入假控制面）。
     motu: motu::MotuHub,
-    /// 音频通道 profile（T71）：已保存 profile（audio-profile.json）+ prepare 草稿。
+    /// 音频通道 profile：已保存 profile（audio-profile.json）+ prepare 草稿。
     audio_profile: audio_profile::AudioProfileStore,
     /// 通道模型（model.json）：路由表 / 通道属性 / 低音 / config_version / 24h 幂等表。
     model: model::ModelStore,
-    /// 启动下发结果（T303）：`None` = 还没有结论（还在等 host link / 还没被触发）。
+    /// 启动下发结果：`None` = 还没有结论（还在等 host link / 还没被触发）。
     startup_apply: Mutex<Option<startup_apply::StartupApplyOutcome>>,
-    /// 引擎方案看门狗（T318x）：最后一次成功下发的 graph_id（比较基准）+ 监控状态。
+    /// 引擎方案看门狗：最后一次成功下发的 graph_id（比较基准）+ 监控状态。
     plan_watch: Mutex<plan_watch::WatchStatus>,
-    /// 静音恢复看门狗（T42）：用户期望的静音状态恢复到了哪一步（`/api/status.mute_restore`）。
+    /// 静音恢复看门狗：用户期望的静音状态恢复到了哪一步（`/api/status.mute_restore`）。
     mute_restore: Mutex<mute_restore::RestoreStatus>,
-    /// 静音状态审计（T47）：每次真的改了静音都留一条带 `source` 的记录。
+    /// 静音状态审计：每次真的改了静音都留一条带 `source` 的记录。
     mute_audit: mute_audit::MuteAudit,
     /// `poll_device` 上一次强制静音的结论分类（防止每 500 ms 轮询刷同一条审计）。
     poll_mute: Mutex<Option<&'static str>>,
-    /// 通道识别测试音（T71）：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
+    /// 通道识别测试音：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
     speaker_test: speaker_test::SpeakerTestRuntime,
     /// 出声门禁（生产 = 调 khaen-sound gate；测试可注入允许版）。
     sound_gate: Arc<dyn speaker_test::SoundGate>,
-    /// 一键自动更新（T48）：更新源 + 落盘状态 + 可注入的传输/执行器/磁盘探针。
+    /// 一键自动更新：更新源 + 落盘状态 + 可注入的传输/执行器/磁盘探针。
     update: Arc<update::UpdateHub>,
 }
 
@@ -469,7 +469,7 @@ impl DaemonState {
             .to_json()
     }
 
-    /// 静音状态审计（T47；handler/看门狗写，`/api/status.mute_audit` 读）。
+    /// 静音状态审计（handler/看门狗写，`/api/status.mute_audit` 读）。
     pub fn mute_audit(&self) -> &mute_audit::MuteAudit {
         &self.mute_audit
     }
@@ -562,19 +562,19 @@ impl DaemonState {
         &self.calibration
     }
 
-    /// 注入系统采集实现（T46；生产默认 NativeProbe，测试注入假实现）。
+    /// 注入系统采集实现（生产默认 NativeProbe，测试注入假实现）。
     pub fn with_system_probe(mut self, probe: Arc<dyn system::SystemProbe>) -> Self {
         self.system = probe;
         self
     }
 
-    /// 注入构建信息（T46；测试注入 release 版本，验证 crate / release / commit 三口径）。
+    /// 注入构建信息（测试注入 release 版本，验证 crate / release / commit 三口径）。
     pub fn with_build_info(mut self, build: system::BuildInfo) -> Self {
         self.build = build;
         self
     }
 
-    /// 注入重启能力（T46；生产由 main 从 KHAEN_ALLOW_RESTART 解析，fail-closed）。
+    /// 注入重启能力（生产由 main 从 KHAEN_ALLOW_RESTART 解析，fail-closed）。
     pub fn with_restart_policy(mut self, policy: system::RestartPolicy) -> Self {
         self.restart = policy;
         self
@@ -622,12 +622,12 @@ impl DaemonState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(at);
     }
 
-    /// 方案库（T55：/api/channels 的 routing 段与 /api/plan/history 的来源）。
+    /// 方案库（/api/channels 的 routing 段与 /api/plan/history 的来源）。
     pub fn plans(&self) -> &plan_store::PlanStore {
         &self.plans
     }
 
-    /// /api/channels 的本地镜像（T61；见 `channels_mirror` 模块）。
+    /// /api/channels 的本地镜像（见 `channels_mirror` 模块）。
     pub fn channels_mirror(&self) -> &channels_mirror::ChannelsMirror {
         &self.channels_mirror
     }
@@ -672,14 +672,14 @@ impl DaemonState {
     ///
     /// 恢复只能是用户显式 `/api/mute false` / `PUT /api/volume {muted:false}`（这里**从不**
     /// 主动解除静音）。但“用户已经明确要出声、设备此刻健康”时，这里也不许把那次解除压回去
-    /// ——见下面的“用户意图优先”判据（T47，2026-12-13 现场根因）。
+    /// ——见下面的“用户意图优先”判据（2026-12-13 现场根因）。
     pub fn poll_device(&self) -> Value {
         let mut snapshot = self.device().poll();
         if !self.device().requires_mute() {
             self.note_poll_mute(None);
             return snapshot;
         }
-        // “用户意图优先”判据（T47）：`requires_mute()` 是**锁存**语义——
+        // “用户意图优先”判据：`requires_mute` 是**锁存**语义——
         // `SafetySupervisor::clear_fault()` 只从 `Faulted` 成功，而监督器一旦 `latched`
         // 就停止推进（`DeviceSupervisor::poll` 提前返回），设备早就恢复了锁存也不会自己清。
         // 这条件锁存若无限期盖住用户明确持久化的 `desired_mute=false`，就会出现实测故障：
@@ -817,12 +817,12 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/format", post(format_prepare))
         .route("/api/device", get(device_status))
         .route("/api/device/retry", post(device_retry))
-        // T36 校准 REST（uploads/jobs/artifacts/wizard）：登录会话与写操作 CSRF 由下面的
+        //  校准 REST（uploads/jobs/artifacts/wizard）：登录会话与写操作 CSRF 由下面的
         // 全局 auth 中间件统一守，这里只注册路由。
         .merge(calibration::api::routes())
-        // T46 系统页后端（info/logs/diagnostics/password/restart）。
+        //  系统页后端（info/logs/diagnostics/password/restart）。
         .merge(system::routes())
-        // T55 M4 后端（channels 两阶段、plan upload/history）。
+        //  M4 后端（channels 两阶段、plan upload/history）。
         .merge(channels::routes())
         // 新契约 §3.16：取值范围与预算（只读）。
         .merge(limits::routes())
@@ -830,19 +830,19 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .merge(sinks::routes())
         .merge(bass::routes())
         .merge(plan_api::routes())
-        // T92 只读路由矩阵（GET /api/routing）。
+        //  只读路由矩阵（GET /api/routing）。
         .merge(routing::routes())
-        // T57 MOTU 控制面（/api/motu 检测 + /api/motu/volume 两阶段）。
+        //  MOTU 控制面（/api/motu 检测 + /api/motu/volume 两阶段）。
         .merge(motu::routes())
-        // T71 音频通道 profile（§12：profile 两阶段 + 方案生成 + 声卡输入能力只读探测）。
+        //  音频通道 profile（§12：profile 两阶段 + 方案生成 + 声卡输入能力只读探测）。
         .merge(audio_profile::routes())
         // AES67 输入设置（持久化 + 重启应用）与 SAP 发现。
         .merge(aes67::routes())
-        // T71 通道识别测试音代理（§12.2/§12.6：daemon 安全门 + rt-host test_tone 转发）。
+        //  通道识别测试音代理（§12.2/§12.6：daemon 安全门 + rt-host test_tone 转发）。
         .merge(speaker_test::routes())
         // D-030 软件总音量（一个滑块 + 静音开关）：GET/PUT /api/volume。
         .merge(volume::routes())
-        // T48 一键自动更新：status / check / apply / rollback。
+        //  一键自动更新：status / check / apply / rollback。
         .merge(update::routes())
         // 非 /api 的 GET/HEAD 走内嵌静态资源 + SPA 回退；未知 /api/* 返回结构化 JSON 404。
         .fallback(webui::fallback)
@@ -865,7 +865,7 @@ pub async fn serve(
     axum::serve(listener, app).await
 }
 
-/// 把用户静音意图写进 `model.json`（T42）：**只**在用户入口（`/api/mute`、
+/// 把用户静音意图写进 `model.json`：**只**在用户入口（`/api/mute`、
 /// `PUT /api/volume {muted}`）成功后调用。
 ///
 /// 设备/保护引起的自动静音（`poll_device`）**不**走这里：那是引擎的“结果”，不是“用户意图”，
@@ -886,12 +886,12 @@ pub(crate) fn persist_desired_mute(state: &DaemonState, mute: bool) -> (bool, Va
     }
 }
 
-/// 设备健康结论（T47）：`/api/mute`、`PUT /api/volume {muted:false}`、`poll_device` 共用一份判据。
+/// 设备健康结论：`/api/mute`、`PUT /api/volume {muted:false}`、`poll_device` 共用一份判据。
 ///
 /// 两个来源都要看，缺一个就把“健康”说大了：
 /// - **daemon 设备监督器**：只取它此刻的生命周期状态（`absent` = 设备不在总线上）。
 ///   刻意**不**把 `requires_mute`/`last_error` 当“此刻坏着”——它们是锁存语义，设备恢复后
-///   不会自己清（见 `crate::device` 模块文档），拿锁存当判据会变成死结（T47 现场根因）。
+///   不会自己清（见 `crate::device` 模块文档），拿锁存当判据会变成死结（现场根因）。
 /// - **rt-host 自报的 status**（真正打开设备的数据面）：只取**可自清**的字段
 ///   （`device_state`/`absent_since`/`fault`/`runtime_state`/`silent`，以及**真的读到**的
 ///   `device_rate` 与 `plan_rate`；见 [`rate_fault`] —— 速率未知/未配置不是硬件判据）。
@@ -940,7 +940,7 @@ impl DeviceHealth {
     }
 }
 
-/// 判定设备此刻是否健康（T47；**唯一**判据，三个调用点共用）。
+/// 判定设备此刻是否健康（**唯一**判据，三个调用点共用）。
 ///
 /// 阻塞性：rt-host 目标是 socket 往返，调用方必须在 blocking 线程池里调（handler 已如此），
 /// `poll_device`/`mute_restore` 本身就在后台线程里。
@@ -980,7 +980,7 @@ pub(crate) fn device_health(state: &DaemonState) -> DeviceHealth {
             "mute": status.get("mute").cloned().unwrap_or(Value::Null),
             "fault": status.get("fault").cloned().unwrap_or(Value::Null),
             "device": status.get("device").cloned().unwrap_or(Value::Null),
-            // T72：速率判据的**输入**（null = 没有数据来源，不编数值）。现场排障时先看这三个
+            // 速率判据的**输入**（null = 没有数据来源，不编数值）。现场排障时先看这三个
             // 字段就能分清“设备真的跑错速率”和“这台机根本没配速率断言”。
             "plan_rate": rate_hz(status, "plan_rate"),
             "device_rate": rate_hz(status, "device_rate"),
@@ -1042,7 +1042,7 @@ pub(crate) fn device_health(state: &DaemonState) -> DeviceHealth {
 }
 
 // ---------------------------------------------------------------------------
-// 速率判据（T72，2026-12-13 现场缺陷）
+// 速率判据（2026-12-13 现场缺陷）
 //
 // 现场（N150，0.2.24）：rt-host 控制面报 device_state=present、output_started=true、
 // plan_rate=48000、**device_rate=null、rate_asserted=false** —— 这台机器的速率监督器
@@ -1095,7 +1095,7 @@ fn rate_asserted(status: &Value, rate_supervisor_wired: bool) -> Option<bool> {
         .or_else(|| status.get("rate_asserted").and_then(Value::as_bool))
 }
 
-/// 速率故障判据（T72）：`Some(文案)` = **真的**速率不匹配；`None` = 没有可判定的速率故障。
+/// 速率故障判据：`Some(文案)` = **真的**速率不匹配；`None` = 没有可判定的速率故障。
 ///
 /// 三条规则见上面的分隔注释。要点：**未知 ≠ 不匹配** —— 没有 device_rate 时一律 `None`，
 /// 不拿 `rate_asserted=false` 顶替“速率不匹配”的结论。
@@ -1146,7 +1146,7 @@ pub(crate) struct UserMuteOutcome {
     pub latch_note: Option<String>,
 }
 
-/// 用户显式解除静音前的设备健康门 + 陈旧锁存清理（T47；`/api/mute` 与 `PUT /api/volume` 共用）。
+/// 用户显式解除静音前的设备健康门 + 陈旧锁存清理（`/api/mute` 与 `PUT /api/volume` 共用）。
 ///
 /// - `Ok(Some(line))`：清掉了一个陈旧的安全锁存（设备健康，继续下发 unmute）；
 /// - `Ok(None)`：没有锁存要清；
@@ -1246,7 +1246,7 @@ fn unmute_blocked(
 
 /// 用户入口下发一次 `mute` op（`/api/mute`、`PUT /api/volume {muted}` 共用）。
 ///
-/// 顺序固定：解除静音先过设备健康门（T47）→ 下发 → 成功后落盘用户意图 → 记审计（成功/幂等/失败
+/// 顺序固定：解除静音先过设备健康门→ 下发 → 成功后落盘用户意图 → 记审计（成功/幂等/失败
 /// 都要记，source 是真实调用点）。阻塞：控制通道往返，调用方必须在 blocking 线程池里调。
 pub(crate) fn send_user_mute(
     state: &DaemonState,
@@ -1413,7 +1413,7 @@ async fn format_prepare(
         Some(object) => object,
         None => return bad_request("request body must be a json object"),
     };
-    // T476：format 只是控制面执行器格式草稿；与合并 apply/rollback 共用 FLOW_LOCK，
+    // format 只是控制面执行器格式草稿；与合并 apply/rollback 共用 FLOW_LOCK，
     // 避免在合并 prepare→commit 窗口里被别的草稿覆盖/消费（Process 与 rt-host 分支都一样）。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
@@ -1490,11 +1490,11 @@ async fn mute(
         }
         (None, None) => return bad_request("missing field: mute"),
     };
-    // T473：静音意图写入 model.json（不涨 version）；与校准 apply/rollback 共用流程锁，
+    // 静音意图写入 model.json（不涨 version）；与校准 apply/rollback 共用流程锁，
     // 避免与合并的 model 读-改-写互相覆盖。加锁在参数校验之后、任何下发/落盘之前。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
-        // T47：解除静音前先过设备健康门（进程内引擎也有设备监督器；不健康就不下发，
+        // 解除静音前先过设备健康门（进程内引擎也有设备监督器；不健康就不下发，
         // 也不写用户意图）。加静音永远安全，不需要这道门。
         let mut latch_note = Value::Null;
         if !mute {
@@ -1505,9 +1505,9 @@ async fn mute(
         }
         // 输出 mute 只是应用软件静音：不在这里碰 MOTU/CueMix（那是独立控制模块的事）。
         let mut control_body = process_marker(state.control().mute_json(mute));
-        // T42：用户入口的成功下发才记“期望静音状态”（设备保护静音不写这里）。
+        // 用户入口的成功下发才记“期望静音状态”（设备保护静音不写这里）。
         let (persisted, persist_reason) = persist_desired_mute(&state, mute);
-        // T47：审计（引擎没变也要记：回执里的 idempotent 说明是幂等，不是没执行）。
+        // 审计（引擎没变也要记：回执里的 idempotent 说明是幂等，不是没执行）。
         let observed = control_body.get("mute").and_then(Value::as_bool);
         let outcome = mute_outcome_category(&control_body);
         state.mute_audit().record(mute_audit::MuteAuditEvent::new(
@@ -1562,7 +1562,7 @@ fn rt_host_mute(state: &DaemonState, mute: bool) -> (StatusCode, Json<Value>) {
         object.insert("muted".to_string(), echo);
         object.insert("persisted".to_string(), Value::Bool(persisted));
         object.insert("persist_reason".to_string(), persist_reason);
-        // T47（加法字段）：这次解除静音顺带清掉的陈旧安全锁存（null = 没清）。
+        // （加法字段）：这次解除静音顺带清掉的陈旧安全锁存（null = 没清）。
         object.insert(
             "latch_cleared".to_string(),
             latch_note.map(Value::String).unwrap_or(Value::Null),
@@ -1579,7 +1579,7 @@ async fn prepare(
         (Some(Value::String(path)), Some(Value::String(sha))) => (path.clone(), sha.clone()),
         _ => return bad_request("fields plan_path and plan_sha256 must be strings"),
     };
-    // T476：/api/prepare、/api/commit、/api/abort、/api/surface、/api/format、/api/rollback
+    // /api/prepare、/api/commit、/api/abort、/api/surface、/api/format、/api/rollback
     // 都是直接读写控制面草稿的两阶段入口；与合并 apply/rollback 共用 FLOW_LOCK，
     // 否则它们能在合并持有草稿的窗口内完成（或消费掉合并的 engine_token）。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
@@ -1588,7 +1588,7 @@ async fn prepare(
         let result = state.control().prepare_json(&plan_path, &plan_sha256);
         return match result {
             Ok(body) => {
-                // T55：旁路记录方案 routing 段（best-effort，失败不影响 prepare 响应）。
+                // 旁路记录方案 routing 段（best-effort，失败不影响 prepare 响应）。
                 record_prepared_plan(&state, plan_path.clone()).await;
                 (StatusCode::OK, Json(process_marker(body)))
             }
@@ -1628,7 +1628,7 @@ async fn commit(
         Some(Value::String(token)) => token.clone(),
         _ => return bad_request("field engine_token must be a string"),
     };
-    // T476：commit 直接提交控制面草稿；等 FLOW_LOCK，不抢合并流程的草稿/token。
+    // commit 直接提交控制面草稿；等 FLOW_LOCK，不抢合并流程的草稿/token。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         let result = state.control().commit_json(&engine_token);
@@ -1660,7 +1660,7 @@ async fn abort(
         Some(Value::String(token)) => token.clone(),
         _ => return bad_request("field engine_token must be a string"),
     };
-    // T476：abort 会消费控制面草稿；等 FLOW_LOCK，避免在合并窗口里中止合并的草稿。
+    // abort 会消费控制面草稿；等 FLOW_LOCK，避免在合并窗口里中止合并的草稿。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         return match state.control().abort_json(&engine_token) {
@@ -1689,7 +1689,7 @@ async fn surface(
         .get("data")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    // T476：surface 也是控制面草稿（volume/mode/format 等）；等 FLOW_LOCK 再写。
+    // surface 也是控制面草稿（volume/mode/format 等）；等 FLOW_LOCK 再写。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         return match state.control().prepare_surface_json(&surface, &data) {
@@ -1717,7 +1717,7 @@ async fn rollback(
         Some(Value::Null) | None => None,
         Some(_) => return bad_request("field target must be a non-negative integer version"),
     };
-    // T476：旧版回滚只准备草稿（commit 另走 /api/commit）；与合并流程共用 FLOW_LOCK。
+    // 旧版回滚只准备草稿（commit 另走 /api/commit）；与合并流程共用 FLOW_LOCK。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         return match state.control().rollback_json(target) {
@@ -1806,7 +1806,7 @@ fn inspect_contract_aliases(mut body: Value) -> Value {
     body
 }
 
-/// prepare 成功后旁路记录方案元数据（T55：/api/channels 需要当前已生效方案的 routing 段）。
+/// prepare 成功后旁路记录方案元数据（/api/channels 需要当前已生效方案的 routing 段）。
 ///
 /// best-effort：读文件/解码失败不影响 prepare 的响应（prepare 已由控制面完成真实校验）；
 /// 记录不到时 /api/channels 如实给 null + 原因。读盘与解码放 blocking 线程池，不堵 reactor。
@@ -1817,16 +1817,16 @@ async fn record_prepared_plan(state: &Arc<DaemonState>, plan_path: String) {
     let _ = tokio::task::spawn_blocking(move || plans.remember_local_plan(&path, &now)).await;
 }
 
-/// commit 成功后记录已生效历史（T55：/api/plan/history 的真实来源）。
+/// commit 成功后记录已生效历史（/api/plan/history 的真实来源）。
 ///
 /// 只记录真正的方案提交（响应带 graph_id）；format / mode 草稿的 commit 不是方案版本，跳过。
-/// T61：方案重新生效也意味着运行中的图又有已知 routing —— 清除 channels 镜像里的
+/// 方案重新生效也意味着运行中的图又有已知 routing —— 清除 channels 镜像里的
 /// routing 失效标记（此前 channels_commit 丢图后 /api/channels 如实报 mapping=null）。
 fn record_commit(state: &DaemonState, response: &Value) {
     let now = crate::status::rfc3339_utc(std::time::SystemTime::now());
     state.plans().record_commit(response, "commit", &now);
     state.channels_mirror().note_plan_commit(response);
-    // T318x：任何一次**成功的方案 commit**都是“最后一次成功下发的方案”，不管它是哪条路径来的
+    // 任何一次**成功的方案 commit**都是“最后一次成功下发的方案”，不管它是哪条路径来的
     // （模型写路径走 apply_candidate，原始方案上传走 /api/prepare + /api/commit 这两个转发口）。
     // 看门狗用它当比较基准：引擎重启后推回这份方案，而不是把用户刚上传的方案改回 model 的旧图。
     if let Some(graph_id) = response.get("graph_id").and_then(Value::as_str) {
@@ -1859,7 +1859,7 @@ fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Value>) {
 
 #[cfg(test)]
 mod rate_criteria_tests {
-    //! T72 速率判据的纯函数单测：把“**未知/未配置 ≠ 不匹配**”钉死。
+    //!  速率判据的纯函数单测：把“**未知/未配置 ≠ 不匹配**”钉死。
     //!
     //! 不碰设备、不碰 socket，也不构造 `DaemonState`：判据本身是 `&Value` 上的纯函数，
     //! 这样现场那条假故障（device_rate=null + rate_asserted=false → 一条“速率不匹配”）在这里
