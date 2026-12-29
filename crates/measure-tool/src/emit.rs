@@ -215,7 +215,7 @@ impl Emitter for SoundMeasureEmitter {
             } else {
                 format!("{} {}", stdout.trim(), stderr.trim())
             };
-            // 6 = 声压上限拒绝（T379b）：与 3（时段/时长/配额）分开，两者都归 Denied，
+            // 6 = 声压上限拒绝：与 3（时段/时长/配额）分开，两者都归 Denied，
             // 但文案必须能区分——上层据此知道是「等窗口」还是「降增益」。
             return Err(match code {
                 khaen_sound::cli::EXIT_SPL_CEILING => {

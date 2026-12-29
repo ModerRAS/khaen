@@ -24,7 +24,7 @@
 //!   扫频相位、fade、电平、播放宽度与采集字节的口径全都在 khaen-calibration。
 //! - (D) 自己写 ALSA FFI（libasound 绑定）：否决。会新增 C 依赖、破坏「零外部依赖、可交叉编译
 //!   到 N150」的前提；而本仓库既定的板端工具链（arecord/aplay + S24_3LE raw，见
-//!   calibrate/BOARD-T1-T5-RUNBOOK.md）已经在 khaen_calibration::stage_backend::ToolsEngine 里实现。
+//!   板端校准 runbook）已经在 khaen_calibration::stage_backend::ToolsEngine 里实现。
 //!
 //! # 选择
 //!
@@ -41,7 +41,7 @@
 //! StageAudioEngine：本机（Windows 开发机）没有 ALSA，测试走 --backend fake，真设备走
 //! --backend alsa（默认）。fake 的产物在回执/JSON 里标 simulated:true，**不会**冒充真设备测量。
 //!
-//! # 逐通道驱动电平（T370b：2026-12-14 真机实测的链路增益差）
+//! # 逐通道驱动电平（2026-12-14 真机实测的链路增益差）
 //!
 //! 背景：一个 job 里所有通道原先共用一个驱动电平（--level-dbfs）。2026-12-14 在真机上用**同一个**
 //! -24 dBFS 扫频逐通道回采，峰值差得离谱——前置 93 dB SPL、顶置 98–101 dB SPL、低音炮
@@ -59,7 +59,7 @@
 //! 代价 / 边界：daemon 侧负责算出每个通道该用多少（本 worker 只照参数执行，不做电平校准，见下面的
 //! 质量门；D-038）；逐通道电平仍受 [MIN_LEVEL_DBFS, MAX_LEVEL_DBFS] 与峰值门约束，越界一律拒绝。
 //!
-//! # 逐通道带限扫频（T369：给低音炮跑全带宽扫频是方法错误）
+//! # 逐通道带限扫频（给低音炮跑全带宽扫频是方法错误）
 //!
 //! 背景：2026-12-14 在 N150 上给 ch7 低音炮跑「20 Hz–20 kHz / 5 s 全带宽扫频」，采集 WAV 的
 //! 扫频段 RMS 只有 **-64.8 dBFS**（几乎全静音），整段只剩一个瞬态（峰值 -4.3 dBFS =
@@ -67,7 +67,7 @@
 //! crates/sound-tool/src/cli.rs:1612），分析侧因此报 E_ANALYSIS_ONSET（找不到扫频起点）。
 //! 不是设备坏：低音炮只重放低频段，20 Hz–20 kHz 扫频在它那里其余频段时间等于在放静音，
 //! 于是扫频被切成一个「咔哒」。同一个 -24 dBFS 扫频下各声道峰值还差 13 dB（前置 93 dB SPL、
-//! 顶置 98–101、低音炮 107.9），所以低音炮既需要更低的电平（--channel-level-dbfs，T370b）
+//! 顶置 98–101、低音炮 107.9），所以低音炮既需要更低的电平（--channel-level-dbfs）
 //! 又需要只扫它真正重放的频段（本项）。
 //!
 //! 选择：新增可重复的 --channel-band <ch>:<low_hz>-<high_hz>（例：--channel-band 7:20-200）。
@@ -155,7 +155,7 @@ pub const TOOL_NAME: &str = "khaen-measure";
 pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 48_000;
 /// 本子命令支持的采样率（SweepConfig / stage 设备口径；192 kHz 一律拒绝）。
 pub const SUPPORTED_SAMPLE_RATES_HZ: [u32; 2] = [48_000, 96_000];
-/// 缺省驱动电平（dBFS；T2/T4 声学扫频口径 ACOUSTIC_LEVEL_DBFS）。
+/// 缺省驱动电平（dBFS；声学扫频口径 ACOUSTIC_LEVEL_DBFS）。
 pub const DEFAULT_LEVEL_DBFS: f64 = -30.0;
 /// 允许的驱动电平下限（dBFS；与 daemon 服务层的 RT_HOST_MIN_LEVEL_DBFS 一致）。
 pub const MIN_LEVEL_DBFS: f64 = -60.0;
@@ -163,7 +163,7 @@ pub const MIN_LEVEL_DBFS: f64 = -60.0;
 pub const MAX_LEVEL_DBFS: f64 = -1.0;
 /// 缺省单遍扫频时长（秒；rt-host 校准口径 SWEEP_SECONDS=5.0）。
 pub const DEFAULT_SWEEP_SECONDS: f64 = 5.0;
-/// 缺省重复遍数（T61/T62 声学口径 3 遍：时钟 ppm 需要多遍）。
+/// 缺省重复遍数（声学口径 3 遍：时钟 ppm 需要多遍）。
 pub const DEFAULT_REPEATS: u32 = 3;
 /// 缺省扫频前静音（秒；旧 cal_control 预延迟 1.5 s）。
 pub const DEFAULT_PRE_SECONDS: f64 = 1.5;
@@ -381,7 +381,7 @@ impl fmt::Display for MeasureError {
 impl std::error::Error for MeasureError {}
 
 // ---------------------------------------------------------------------------
-// 逐通道驱动电平（T370b）：参数、来源与回执元素
+// 逐通道驱动电平：参数、来源与回执元素
 // ---------------------------------------------------------------------------
 
 /// 一条 --channel-level-dbfs：某个播放通道的驱动电平覆盖。
@@ -424,7 +424,7 @@ pub struct ChannelLevelEntry {
 }
 
 // ---------------------------------------------------------------------------
-// 逐通道带限扫频（T369）：参数、来源与「该通道实际用的 stimulus」
+// 逐通道带限扫频：参数、来源与「该通道实际用的 stimulus」
 // ---------------------------------------------------------------------------
 
 /// 一条 --channel-band：某个播放通道的扫频频率范围覆盖。
@@ -457,7 +457,7 @@ impl BandOrigin {
     }
 }
 
-/// 该通道**实际**播放的扫频参数（回执 captures[i].sweep；T369）。
+/// 该通道**实际**播放的扫频参数（回执 captures[i].sweep）。
 ///
 /// 字段名与根键 sweep 逐字一致；根键是全局/缺省口径，这里是被 --channel-band
 /// （以及由频段决定的 fade）改写之后的实际值，播放与回执共用同一个入口
@@ -865,7 +865,7 @@ fn parse_channels(text: &str) -> Result<Vec<u32>, MeasureError> {
     Ok(channels)
 }
 
-/// 解析一条 `--channel-level-dbfs <ch>:<db>`（T370b）。
+/// 解析一条 `--channel-level-dbfs <ch>:<db>`。
 ///
 /// 错误码按「这一半是谁的口径」分：通道那半沿用 --channels 的稳定码 E_MEASURE_CHANNEL
 /// （非整数 / 越界都算通道错），电平那半沿用 --level-dbfs 的稳定码 E_MEASURE_USAGE
@@ -906,7 +906,7 @@ fn parse_channel_level(text: &str) -> Result<ChannelLevel, MeasureError> {
     })
 }
 
-/// 解析一条 `--channel-band <ch>:<low_hz>-<high_hz>`（T369）。
+/// 解析一条 `--channel-band <ch>:<low_hz>-<high_hz>`。
 ///
 /// 错误码按「这一半是谁的口径」分：通道那半沿用 --channels 的稳定码 E_MEASURE_CHANNEL
 /// （非整数 / 越界都算通道错），频率那半沿用扫频范围（SWEEP_START_HZ/SWEEP_END_HZ 的缺省
@@ -1032,7 +1032,7 @@ pub fn resolve(args: &MeasureArgs, env: &MeasureEnv) -> Result<MeasureConfig, Me
             "--level-dbfs {level_dbfs} is outside [{MIN_LEVEL_DBFS}, {MAX_LEVEL_DBFS}] dBFS"
         )));
     }
-    // 逐通道电平（T370b）：参数的形状在 parse 期已校验，这里只做「和本次要测的通道对不对得上」。
+    // 逐通道电平：参数的形状在 parse 期已校验，这里只做「和本次要测的通道对不对得上」。
     // 给了不测的通道不是错误（daemon 可能按整条输出布局给电平、只测其中几路），但也不许静默。
     let mut channel_level_notes = args.channel_level_notes.clone();
     for entry in &args.channel_levels {
@@ -1049,7 +1049,7 @@ pub fn resolve(args: &MeasureArgs, env: &MeasureEnv) -> Result<MeasureConfig, Me
             "--sweep-seconds {sweep_seconds} is outside [0.05, 120]"
         )));
     }
-    // 逐通道频段（T369）：参数形状在 parse 期已校验，这里只做「和本次要测的通道对不对得上」，
+    // 逐通道频段：参数形状在 parse 期已校验，这里只做「和本次要测的通道对不对得上」，
     // 以及 fade 被上限截短时如实留痕（截短 = 带外抑制做不到 40 dB，不许假装没这回事）。
     let mut channel_band_notes = args.channel_band_notes.clone();
     for entry in &args.channel_bands {
@@ -1185,9 +1185,9 @@ fn pick_device(explicit: Option<&str>, env: Option<&str>, default: &str) -> Stri
 pub struct CaptureRecord {
     /// 播放通道。
     pub channel: u32,
-    /// 该通道实际驱动电平（dBFS；T369：每个 capture 自己的 stimulus 描述之一）。
+    /// 该通道实际驱动电平（dBFS；每个 capture 自己的 stimulus 描述之一）。
     pub level_dbfs: f64,
-    /// 该通道实际播放的扫频参数（T369；可能与根键 sweep 的全局/缺省口径不同）。
+    /// 该通道实际播放的扫频参数（可能与根键 sweep 的全局/缺省口径不同）。
     pub sweep: CaptureSweep,
     /// WAV 的绝对路径。
     pub path: PathBuf,
@@ -1224,9 +1224,9 @@ pub struct MeasureOutcome {
     pub backend: MeasureBackend,
     /// 采样率（Hz）。
     pub sample_rate_hz: u32,
-    /// 全局驱动电平（dBFS；回执根键 level_dbfs 同值，语义与 T370b 之前一致）。
+    /// 全局驱动电平（dBFS；回执根键 level_dbfs 同值，保持原有全局语义）。
     pub level_dbfs: f64,
-    /// 本次实际测量的每个通道的有效电平与来源（回执 levels；T370b）。
+    /// 本次实际测量的每个通道的有效电平与来源（回执 levels）。
     pub levels: Vec<ChannelLevelEntry>,
     /// 采集。
     pub captures: Vec<CaptureRecord>,
@@ -1281,7 +1281,7 @@ impl MeasureOutcome {
     }
 }
 
-/// 回执 levels 的一个元素（T370b）：本次实际测的通道 + 有效电平 + 来源。
+/// 回执 levels 的一个元素：本次实际测的通道 + 有效电平 + 来源。
 ///
 /// channel 写成 JSON 整数（daemon 风格：as_u64 读不到 "0.0"）；level_dbfs 是数字（f64），
 /// origin 只有 "channel-arg" / "default" 两个值。
@@ -1296,7 +1296,7 @@ fn channel_level_json(entry: &ChannelLevelEntry) -> Json {
 fn capture_json(record: &CaptureRecord) -> Json {
     obj(vec![
         ("channel", uint(u64::from(record.channel))),
-        // T369：这个 capture 自己的 stimulus（daemon 按通道读它，不再只看根键 sweep）。
+        // 这个 capture 自己的 stimulus（daemon 按通道读它，不再只看根键 sweep）。
         ("level_dbfs", Json::Num(record.level_dbfs)),
         ("sweep", capture_sweep_json(&record.sweep)),
         ("path", Json::s(display(&record.path))),
@@ -1311,7 +1311,7 @@ fn capture_json(record: &CaptureRecord) -> Json {
     ])
 }
 
-/// 回执 captures[i].sweep（T369）：该通道实际用的扫频参数，字段名与根键 sweep 逐字一致。
+/// 回执 captures[i].sweep：该通道实际用的扫频参数，字段名与根键 sweep 逐字一致。
 ///
 /// repeats 写成 JSON 整数（daemon 风格：as_u64 读不到 "3.0"），其余是数字（f64）。
 fn capture_sweep_json(stimulus: &CaptureSweep) -> Json {
@@ -1488,7 +1488,7 @@ fn prepare_output_dir(output_dir: &Path) -> Result<PathBuf, MeasureError> {
     Ok(capture_dir)
 }
 
-/// 组装 T67 stage 设备配置（几何口径与 rt-host 校准一致：128 帧 / 512 buffer / 1200 ms settle）。
+/// 组装 stage 设备配置（几何口径与 rt-host 校准一致：128 帧 / 512 buffer / 1200 ms settle）。
 fn build_devices(config: &MeasureConfig) -> Result<StageDeviceConfig, MeasureError> {
     let devices = StageDeviceConfig {
         playback_device: config.playback_device.clone(),
@@ -1592,13 +1592,13 @@ fn session_error(channel: u32, error: &StageError) -> MeasureError {
     ))
 }
 
-/// 组装该通道的 T61 扫频会话（单输出；频率/电平/fade/gap 走同一个 effective_sweep 入口）。
+/// 组装该通道的扫频会话（单输出；频率/电平/fade/gap 走同一个 effective_sweep 入口）。
 fn build_sweep(
     config: &MeasureConfig,
     devices: &StageDeviceConfig,
     channel: u32,
 ) -> Result<SweepConfig, MeasureError> {
-    // 该通道实际用的 stimulus（T369：频段 + 由频段决定的 fade + T370b 的逐通道电平）。
+    // 该通道实际用的 stimulus（频段 + 由频段决定的 fade + 逐通道电平）。
     let stimulus = config.effective_sweep(channel);
     let mut sweep = SweepConfig::acoustic(
         format!("measure-ch{channel}"),
@@ -1610,11 +1610,11 @@ fn build_sweep(
     // n_in 是 block 描述里的输入通道数；这里如实写采集宽度。
     sweep.n_in = devices.capture_channels;
     sweep.stimulus = SweepStimulus::log_sweep(
-        // 逐通道有效频段（T369）：--channel-band 优先，否则仍是 20 Hz–20 kHz 的老口径。
+        // 逐通道有效频段：--channel-band 优先，否则仍是 20 Hz–20 kHz 的老口径。
         stimulus.start_hz,
         stimulus.end_hz,
         stimulus.seconds,
-        // 逐通道有效电平（T370b）：列了就用 --channel-level-dbfs，没列仍是全局 --level-dbfs。
+        // 逐通道有效电平：列了就用 --channel-level-dbfs，没列仍是全局 --level-dbfs。
         config.effective_level_dbfs(channel),
         // 带限通道的 fade 按频段加长（见 effective_fade_ms），未列出的通道仍是 DEFAULT_FADE_MS。
         stimulus.fade_ms,
@@ -1713,7 +1713,7 @@ fn write_capture(
     }
     Ok(CaptureRecord {
         channel,
-        // T369：这个 capture 自己的 stimulus 描述（与 build_sweep 同源，都是 effective_*）。
+        // 这个 capture 自己的 stimulus 描述（与 build_sweep 同源，都是 effective_*）。
         level_dbfs: config.effective_level_dbfs(channel),
         sweep: config.effective_sweep(channel),
         path,
@@ -1746,7 +1746,7 @@ fn receipt_json(
         ("backend", Json::s(config.backend.as_str())),
         ("simulated", Json::Bool(config.backend.is_simulated())),
         ("sample_rate_hz", uint(u64::from(config.sample_rate_hz))),
-        // 根键 level_dbfs 保持 T370b 之前的语义（全局/缺省值），既有消费者（daemon 的
+        // 根键 level_dbfs 保持原有全局/缺省语义，既有消费者（daemon 的
         // solve_job 从回执根键推导 stimulus）不受影响；逐通道的值只在新增的 levels 里。
         ("level_dbfs", Json::Num(config.level_dbfs)),
         (
@@ -2397,7 +2397,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // -- 逐通道驱动电平（T370b） -------------------------------------------
+    // -- 逐通道驱动电平 -------------------------------------------
 
     /// ① `<ch>:<db>` 解析正确：通道与电平各落到对应字段，不影响全局 --level-dbfs。
     #[test]
@@ -2626,7 +2626,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // -- 逐通道带限扫频（T369） ---------------------------------------------
+    // -- 逐通道带限扫频 ---------------------------------------------
 
     /// 把 daemon 形状的参数里的某个选项换成别的值（测试里把 0.1 s 换成真实口径）。
     fn set_option(args: &mut [String], name: &str, value: &str) {
@@ -2990,7 +2990,7 @@ mod tests {
     }
     /// ⑥ 带限渲染真的带限：写出来的 WAV 带外能量比带内平均功率低 >= 40 dB。
     ///
-    /// 判据来自 T369 任务口径：high*1.5 与 low/2 两处的单点功率都比带内平均功率低 40 dB 以上。
+    /// 判据：high*1.5 与 low/2 两处的单点功率都比带内平均功率低 40 dB 以上。
     /// 这条同时盯着「fade 必须按频段加长」——10 ms fade 时 10 Hz 只有 -14 dB，会在这里判红。
     #[test]
     fn banded_sweep_render_is_really_band_limited() {
