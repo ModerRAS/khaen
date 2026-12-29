@@ -1,4 +1,4 @@
-// T38 私有测试：NOS（直通/旁路）= delta + 显式旁路 + 后置输出保护不被绕过 + 无 DAC 复刻承诺。
+// NOS（直通/旁路）测试：delta + 显式旁路 + 后置输出保护不被绕过 + 无 DAC 复刻承诺。
 //
 // 本文件由 crates/designer/src/nos.rs 的 #[cfg(test)] 子模块通过 include! 编译执行
 // （cargo 不自动发现 tests/<Txx>/ 子目录；public_registration.rs 属 integrator，不改）。
@@ -690,7 +690,7 @@ fn canonical_output_chain_contract() {
 }
 
 // ---------------------------------------------------------------------------
-// manifest / 报告 / 无 DAC 复刻记录（§3.7、WBS T38）
+// manifest / 报告 / 无 DAC 复刻记录（§3.7）
 // ---------------------------------------------------------------------------
 
 #[test]

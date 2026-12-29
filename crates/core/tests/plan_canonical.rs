@@ -1,4 +1,4 @@
-//! `Plan::decode` 的规范形式（canonical form）测试（T10d）。
+//! `Plan::decode` 的规范形式（canonical form）测试。
 //!
 //! 规范形式 = `Plan::encode_checked()` 的输出，也是 decode 唯一接受的字节串：
 //! 区段表按 kind 严格升序、每个 kind 至多一次；payload 从 header 之后连续排布

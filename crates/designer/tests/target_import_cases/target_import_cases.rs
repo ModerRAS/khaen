@@ -957,7 +957,7 @@ fn targets_phase_real_ownership() {
     // 实系数 FIR 精确插值——未知数 L 个实 h[n]、方程 2N 个（每点实/虚各一），频点互异时线性系统
     // 满秩；因此非 Nyquist 的任意有限相位点都不构成静态可判的实系数反例，静态层猜测会误拒。
     // 可表示性只在给定 taps / D / 预算后才有意义，属设计期（corrected：E_FIR_NONCAUSAL /
-    // 相位误差判据 INCOMPLETE；T55：corrected_phase_target/corrected_complex_error + E_TGT_BUDGET）。
+    // 相位误差判据 INCOMPLETE；报告层：corrected_phase_target/corrected_complex_error + E_TGT_BUDGET）。
     let csv = csv_phase(&[(20.0, 0.0, 90.0), (1_000.0, 0.0, 0.0), (20_000.0, 0.0, 60.0)]);
     let curve = import_csv_ok(
         &csv,

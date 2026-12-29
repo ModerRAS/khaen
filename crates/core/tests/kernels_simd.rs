@@ -1,4 +1,4 @@
-//! 内核 SIMD 路径验收测试（T39a）：对拍 / partial/flush / 错误码 / 零分配。
+//! 内核 SIMD 路径验收测试：对拍 / partial/flush / 错误码 / 零分配。
 //!
 //! 被测入口：
 //! - [`khaen_core::kernels::dispatch::direct_block_f32_optimized`]（AVX2+FMA / NEON / 标量回退）

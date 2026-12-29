@@ -836,7 +836,7 @@ fn summary_lines_contain_required_facts() {
 #[test]
 fn explicit_complex_target_design_path_accepted_finite_deterministic() {
     // 调用方（双速率校准高频设计）的路径：构造 phase_ref=absolute 的显式复目标
-    // （幅度 shelf + 期望总相位 = −360·f·D/fs + wave10），T11 导入后直接调用
+    // （幅度 shelf + 期望总相位 = −360·f·D/fs + wave10），导入后直接调用
     // corrected::design / design_strict / verify。
     let phase: &dyn Fn(f64) -> f64 = &|f: f64| -360.0 * f * 64.0 / FS + wave10(f);
     let json = build_target_json(FS, &shelf, Some("absolute"), None, Some(phase));

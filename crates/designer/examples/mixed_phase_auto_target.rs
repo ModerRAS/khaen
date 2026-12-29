@@ -1,10 +1,10 @@
-//! 由实测 IR 生成 T403 的「测量保持 / 带限 trim」目标 CSV（T403a-5 sub 分析用）。
+//! 由实测 IR 生成「测量保持 / 带限 trim」目标 CSV（sub 分析用）。
 //!
 //! 用法：
 //!   cargo run -p khaen-designer --release --example mixed_phase_auto_target -- \
 //!     --ir ch7.f32 --band 45,200 --trim-db 0 --out target_measured_45_200.csv
 //!
-//! 语义：目标幅度 = 20log10(|H_m(f)|) + trim_db（仅带内，带外不加 trim）；H_m 与 T403 设计器同源
+//! 语义：目标幅度 = 20log10(|H_m(f)|) + trim_db（仅带内，带外不加 trim）；H_m 与设计器同源
 //! （480 点 log 网格、`smooth_oct` 复数平滑、去峰值延迟、1 kHz 归零）。产物交给 `mixed_phase_design --target`：
 //! 带内目标 ≈ 现有测量幅度（零 trim 时即「只修相位/不动幅度」），带外目标 = 测量幅度 → 设计器
 //! wb taper 把它平滑过渡到 1；适合评估 sub（ch7）/'带限目标' 与 trim 的效果。

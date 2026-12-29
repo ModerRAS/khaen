@@ -1,4 +1,4 @@
-//! mixed_phase_design —— T403a 离线设计核 CLI：测量 IR + 幅度目标 → 因果混合相位校正 FIR。
+//! mixed_phase_design —— 离线设计核 CLI：测量 IR + 幅度目标 → 因果混合相位校正 FIR。
 //!
 //! 核心算法在 `khaen_designer::mixed_phase`（库 API，便于后续 ABI v4/求解器复用）；本文件只做参数解析、
 //! 文件读写与 JSON/CSV/系数输出。不接生产计划、不碰设备。

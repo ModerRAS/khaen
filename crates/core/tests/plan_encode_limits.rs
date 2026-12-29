@@ -1,4 +1,4 @@
-//! Plan::encode 的 fail-closed 边界测试（T10c）。
+//! Plan::encode 的 fail-closed 边界测试。
 //!
 //! 覆盖两件事：
 //! 1. 合法方案 `encode_checked()` 成功，与 `encode()` 字节一致，且 decode 回原方案；
