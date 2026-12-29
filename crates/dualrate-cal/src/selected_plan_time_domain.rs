@@ -88,6 +88,10 @@ pub struct TimeDomainChannelReport {
     pub pre_peak_db: f64,
     /// 主峰窗外能量相对全输出能量（dB）。
     pub pre_energy_db: f64,
+    /// 峰前窗外绝对能量（dB，相对单位脉冲输出能量；仅供分解诊断，不是 SPL 或 Dirac 认证）。
+    pub pre_energy_abs_db: f64,
+    /// 全输出绝对能量（dB，相对单位脉冲输出能量；用于判断峰前比变化来自分子还是分母）。
+    pub total_energy_abs_db: f64,
 }
 
 /// 参考位时域核对汇总。
@@ -224,7 +228,7 @@ fn waveform_metrics(
     y: &[f64],
     expected_peak: usize,
     pre_window: usize,
-) -> Result<(usize, f64, f64)> {
+) -> Result<(usize, f64, f64, f64, f64)> {
     ensure!(!y.is_empty(), "时域输出为空");
     ensure!(y.iter().all(|v| v.is_finite()), "时域输出含非有限值");
     let peak = peak_index(y);
@@ -244,8 +248,16 @@ fn waveform_metrics(
     } else {
         -300.0
     };
+    let pre_energy_abs_db = 10.0 * pre_energy.max(1e-300).log10();
+    let total_energy_abs_db = 10.0 * total_energy.max(1e-300).log10();
     let _ = expected_peak;
-    Ok((peak, pre_peak_db, pre_energy_db))
+    Ok((
+        peak,
+        pre_peak_db,
+        pre_energy_db,
+        pre_energy_abs_db,
+        total_energy_abs_db,
+    ))
 }
 
 /// 对参考位实际多速率时域链做内部导出核对。
@@ -294,7 +306,7 @@ pub fn verify_selected_plan_acoustic_reference(
             options.impulse_samples,
         )
         .with_context(|| format!("模拟参考位输入 {input} 失败"))?;
-        let (peak, pre_peak_db, pre_energy_db) =
+        let (peak, pre_peak_db, pre_energy_db, pre_energy_abs_db, total_energy_abs_db) =
             waveform_metrics(&total, expected, options.pre_window_samples)?;
         ensure!(
             peak == expected,
@@ -322,6 +334,8 @@ pub fn verify_selected_plan_acoustic_reference(
             expected_peak_sample: expected,
             pre_peak_db,
             pre_energy_db,
+            pre_energy_abs_db,
+            total_energy_abs_db,
         });
     }
     Ok(AcousticReferenceReport {
@@ -373,12 +387,14 @@ mod tests {
         let mut y = vec![0.0f64; 256];
         y[80] = 1.0;
         y[10] = 0.001;
-        let (peak, amp, en) = waveform_metrics(&y, 80, 24).unwrap();
+        let (peak, amp, en, pre_abs, total_abs) = waveform_metrics(&y, 80, 24).unwrap();
         assert_eq!(peak, 80);
         assert!(amp <= INTERNAL_PRE_PEAK_LIMIT_DB);
         assert!(en <= INTERNAL_PRE_ENERGY_LIMIT_DB);
+        assert!(pre_abs <= total_abs);
+        assert!(total_abs.is_finite());
         y[30] = 0.05; // 在 2ms 窗外（80-24=56 → 仅 0..56 属窗外）
-        let (_, amp, en) = waveform_metrics(&y, 80, 24).unwrap();
+        let (_, amp, en, _, _) = waveform_metrics(&y, 80, 24).unwrap();
         assert!(amp > INTERNAL_PRE_PEAK_LIMIT_DB);
         assert!(en > INTERNAL_PRE_ENERGY_LIMIT_DB);
     }
