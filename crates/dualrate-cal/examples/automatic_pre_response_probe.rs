@@ -6,7 +6,7 @@ use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     audit_compromise_hf_fir_acoustically, plants_with_position_weights,
     research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
-    select_robust_resolution_index,
+    seat_pre_response_risk_rows, select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
@@ -1050,6 +1050,15 @@ fn compute_plant_perturbation_robustness(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let nominal_resolved_audit = audit_compromise_hf_fir_acoustically(
+            cfg,
+            xover,
+            plants,
+            &robust.resolved_artifact,
+            acoustic,
+        )?;
+        let resolved_risk_rows =
+            seat_pre_response_risk_rows(&nominal_resolved_audit, &robust.resolved_robustness)?;
         return Ok(json!({
             "amplitude_db": amplitude_db,
             "phase_deg": phase_deg,
@@ -1062,6 +1071,7 @@ fn compute_plant_perturbation_robustness(
             "reference_baseline_artifact": robust.reference_baseline_robustness,
             "eligible_candidate_robustness": rows,
             "robust_best_candidate": robust_best_candidate,
+            "resolved_risk_rows": resolved_risk_rows,
             "robust_selection": selection,
             "robust_reference_choice": if robust_reference_choice_best {
                 "best_in_scan"
