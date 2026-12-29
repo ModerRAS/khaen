@@ -65,6 +65,8 @@ fn main() -> Result<()> {
         pre_response_weight: 0.0,
         pre_response_quartic_weight: 0.0,
         pre_response_quadratic_seat_weights: Vec::new(),
+        pre_response_ratio_weight: 0.0,
+        pre_response_ratio_target_db: Vec::new(),
     };
     let out = optimize_hf_system_response(
         &plants, &cfg, &xover, &target, &weights, &joint.lf, &joint.hf, &opts,

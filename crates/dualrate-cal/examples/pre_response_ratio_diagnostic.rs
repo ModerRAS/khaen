@@ -3,7 +3,10 @@
 //! 只读诊断，不修改 FIR、不改变守卫/优化目标，也不代表实测或 Dirac 认证。
 use anyhow::{bail, Context, Result};
 use khaen_dualrate_cal::crossover::Crossover;
-use khaen_dualrate_cal::model::{DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode};
+use khaen_dualrate_cal::linalg::Fft;
+use khaen_dualrate_cal::model::{
+    total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode,
+};
 use khaen_dualrate_cal::selected_plan_time_domain::{
     verify_selected_plan_acoustic_positions, AcousticReferenceCheckOptions,
 };
@@ -90,8 +93,8 @@ fn main() -> Result<()> {
             let strength = artifact_entry["strength_index"].as_u64();
             let target = artifact_entry["target_index"].as_u64();
             let keep_baseline = profile_index == 0 && stage == "Baseline";
-            let keep_report = profile_filter.map_or(true, |filter| filter == profile_index)
-                && strength_filter.map_or(true, |filter| strength == Some(filter as u64));
+            let keep_report = profile_filter.is_none_or(|filter| filter == profile_index)
+                && strength_filter.is_none_or(|filter| strength == Some(filter as u64));
             if !keep_baseline && !keep_report {
                 continue;
             }
@@ -116,6 +119,27 @@ fn main() -> Result<()> {
                 fir: number_array2(&artifact["hf_fir"], "hf_fir")?,
                 peq: Vec::new(),
             };
+            if std::env::var("DIAG_LANE_RATIOS").is_ok() {
+                let total = total_response(&plants, &lf, &hf, &xover, &cfg)?;
+                let fft = Fft::new(cfg.nfft);
+                let cut = cfg
+                    .target_delay
+                    .saturating_sub(acoustic_options.pre_window_samples)
+                    .min(cfg.nfft);
+                for (position, inputs) in total.total.iter().enumerate() {
+                    for (input, spectrum) in inputs.iter().enumerate() {
+                        let y_time = fft.irfft(spectrum);
+                        let pre = y_time[..cut].iter().map(|v| v * v).sum::<f64>();
+                        let all = y_time.iter().map(|v| v * v).sum::<f64>();
+                        let ratio_db = 10.0 * (pre.max(1e-300) / all.max(1e-300)).log10();
+                        println!(
+                            "LANERATIO {profile_index} {stage} {} {} {position} {input} {ratio_db:.6}",
+                            strength.map_or("-".to_string(), |v| v.to_string()),
+                            target.map_or("-".to_string(), |v| v.to_string()),
+                        );
+                    }
+                }
+            }
             let reports = verify_selected_plan_acoustic_positions(
                 &plants,
                 &cfg,

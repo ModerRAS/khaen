@@ -1464,6 +1464,8 @@ pub struct PreResponsePenaltySetting {
     pub pre_response_weight: f64,
     pub pre_response_quartic_weight: f64,
     pub pre_response_quadratic_seat_weights: Vec<f64>,
+    pub pre_response_ratio_weight: f64,
+    pub pre_response_ratio_target_db: Vec<f64>,
 }
 
 impl PreResponsePenaltySetting {
@@ -1472,6 +1474,8 @@ impl PreResponsePenaltySetting {
             pre_response_weight: hf.pre_response_weight,
             pre_response_quartic_weight: hf.pre_response_quartic_weight,
             pre_response_quadratic_seat_weights: hf.pre_response_quadratic_seat_weights.clone(),
+            pre_response_ratio_weight: hf.pre_response_ratio_weight,
+            pre_response_ratio_target_db: hf.pre_response_ratio_target_db.clone(),
         }
     }
 }
@@ -3016,6 +3020,35 @@ fn reference_regressed_positions(
 
 /// 候选相对公共参考基线在给定回退座位上的最大峰前能量/峰值回退幅度（dB，正数或 0）。
 /// 仅用于残余参考细化挑选初始候选与记录，不改变守卫、容差或门槛。
+/// 从参考基线审计提取逐座峰前能量比目标（`max_pre_energy_db`，升序座位）；供归一化比值罚项
+/// 仅对高于参考的座位施加 hinge。要求完整覆盖且全部有限，不引入用户门槛。
+fn pre_response_energy_ratio_targets_db(
+    reference_baseline: &AcousticCompromiseAudit,
+    n_positions: usize,
+) -> Result<Vec<f64>> {
+    ensure!(
+        n_positions > 0 && reference_baseline.positions.len() == n_positions,
+        "峰前能量比参考目标要求完整同座位数审计"
+    );
+    let mut targets = vec![f64::NAN; n_positions];
+    for report in &reference_baseline.positions {
+        ensure!(
+            report.reference_position < n_positions && targets[report.reference_position].is_nan(),
+            "峰前能量比参考目标座位索引越界或重复"
+        );
+        ensure!(
+            report.max_pre_energy_db.is_finite(),
+            "峰前能量比参考目标非有限"
+        );
+        targets[report.reference_position] = report.max_pre_energy_db;
+    }
+    ensure!(
+        targets.iter().all(|value| value.is_finite()),
+        "峰前能量比参考目标未覆盖全部座位"
+    );
+    Ok(targets)
+}
+
 fn reference_regression_max_excess_db(
     reference_baseline: &AcousticCompromiseAudit,
     candidate: &AcousticCompromiseAudit,
@@ -3365,6 +3398,8 @@ pub fn solve_automatic_pre_response_compromise_hf_fir(
     baseline_hf.pre_response_weight = 0.0;
     baseline_hf.pre_response_quartic_weight = 0.0;
     baseline_hf.pre_response_quadratic_seat_weights.clear();
+    baseline_hf.pre_response_ratio_weight = 0.0;
+    baseline_hf.pre_response_ratio_target_db.clear();
 
     let mut artifacts = Vec::new();
     let mut trials = Vec::new();
@@ -3558,6 +3593,8 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     baseline_hf.pre_response_weight = 0.0;
     baseline_hf.pre_response_quartic_weight = 0.0;
     baseline_hf.pre_response_quadratic_seat_weights.clear();
+    baseline_hf.pre_response_ratio_weight = 0.0;
+    baseline_hf.pre_response_ratio_target_db.clear();
 
     let run = |stage: PreResponseTrialStage,
                run_hf: &SystemHfOptions|
@@ -3592,6 +3629,14 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     };
 
     let (baseline_artifact, baseline_trial) = run(PreResponseTrialStage::Baseline, &baseline_hf)?;
+    let ratio_targets_db = if hf.pre_response_ratio_weight > 0.0 {
+        Some(pre_response_energy_ratio_targets_db(
+            reference_baseline_audit.unwrap_or(&baseline_trial.acoustic_audit),
+            effective_plants.n_positions(),
+        )?)
+    } else {
+        None
+    };
     let mut artifacts = vec![baseline_artifact];
     let mut trials = vec![baseline_trial.clone()];
     let mut trial_strengths: Vec<Option<usize>> = vec![None];
@@ -3600,6 +3645,9 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     for (strength_index, &quartic_weight) in exploration_quartic_weights.iter().enumerate() {
         let mut exploration_hf = hf.clone();
         exploration_hf.pre_response_quartic_weight = quartic_weight;
+        // 归一化比值罚项只用于定向细化（相对参考基线回退时），不改变无罚项基线/全局探索行为。
+        exploration_hf.pre_response_ratio_weight = 0.0;
+        exploration_hf.pre_response_ratio_target_db.clear();
         let (artifact, exploration_trial) =
             run(PreResponseTrialStage::Exploration, &exploration_hf)?;
         let regressed_energy = pre_response_energy_regressed_positions(
@@ -3669,6 +3717,10 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                 let mut refined_hf = exploration_hf.clone();
                 refined_hf.pre_response_weight = target_weight;
                 refined_hf.pre_response_quadratic_seat_weights = mask.clone();
+                refined_hf.pre_response_ratio_weight = hf.pre_response_ratio_weight;
+                if let Some(targets) = &ratio_targets_db {
+                    refined_hf.pre_response_ratio_target_db = targets.clone();
+                }
                 let (artifact, trial) =
                     run(PreResponseTrialStage::TargetedRefinement, &refined_hf)?;
                 artifacts.push(artifact);
@@ -3735,6 +3787,10 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                         let mut residual_hf = exploration_hf.clone();
                         residual_hf.pre_response_weight = residual_weight;
                         residual_hf.pre_response_quadratic_seat_weights = mask;
+                        residual_hf.pre_response_ratio_weight = hf.pre_response_ratio_weight;
+                        if let Some(targets) = &ratio_targets_db {
+                            residual_hf.pre_response_ratio_target_db = targets.clone();
+                        }
                         let (artifact, trial) =
                             run(PreResponseTrialStage::TargetedRefinement, &residual_hf)?;
                         let target_index = refinements.len();
@@ -5037,6 +5093,8 @@ mod automatic_pre_response_tests {
                 pre_response_weight: 0.0,
                 pre_response_quartic_weight: 0.0,
                 pre_response_quadratic_seat_weights: Vec::new(),
+                pre_response_ratio_weight: 0.0,
+                pre_response_ratio_target_db: Vec::new(),
             },
             candidate_index: 0,
             system_delay_samples: 960,

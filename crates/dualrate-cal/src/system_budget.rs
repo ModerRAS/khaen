@@ -12,6 +12,7 @@
 //! 也不把内部质量门当成 Dirac 合格。
 
 use anyhow::{bail, Result};
+use serde::Serialize;
 
 use crate::crossover::Crossover;
 use crate::joint::{objective_from_total, JointOptions, Objective};
@@ -85,7 +86,7 @@ pub fn system_log_magnitude_penalty(
 }
 
 /// 系统级 HF 优化参数。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SystemHfOptions {
     /// 最大非线性共轭梯度迭代数（逐 lane）。
     pub max_iterations: usize,
@@ -122,6 +123,14 @@ pub struct SystemHfOptions {
     /// 空 vec 等价全1。用于针对回退座位施加定向能量约束，不改变频率权重或四次项的位置权重。
     /// 乘数0表示该座不参与二次项（仍受全局四次项约束），并非关闭其频率/声学评价。
     pub pre_response_quadratic_seat_weights: Vec<f64>,
+    /// 可选：逐座峰前能量比（`max_pre_energy_db = 10log10(E_pre/E_tot)`，与审计同口径）相对
+    /// `pre_response_ratio_target_db` 的正超出量平方罚项权重；直接惩罚归一化比值而非绝对峰前能量。
+    /// 与二次时域项共用 `pre_response_quadratic_seat_weights` 座位掩码与 `pre_response_cut`；
+    /// 0.0 保持旧行为，正值只改研究优化目标（非用户门槛/Dirac 认证）。
+    pub pre_response_ratio_weight: f64,
+    /// 启用 `pre_response_ratio_weight > 0` 时的逐座比值目标（dB，长度须等于位置数且全部有限）；
+    /// 通常取参考基线审计的逐座 `max_pre_energy_db`，使仅高于参考的座位受罚，低于目标不再拉低。
+    pub pre_response_ratio_target_db: Vec<f64>,
 }
 
 impl Default for SystemHfOptions {
@@ -139,6 +148,8 @@ impl Default for SystemHfOptions {
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
+            pre_response_ratio_weight: 0.0,
+            pre_response_ratio_target_db: Vec::new(),
         }
     }
 }
@@ -201,6 +212,8 @@ struct LaneProblem<'a> {
     pre_response_weight: f64,
     pre_response_quartic_weight: f64,
     quadratic_position_weights: Vec<f64>,
+    pre_response_ratio_weight: f64,
+    pre_response_ratio_target_db: Vec<f64>,
     pre_response_cut: usize,
 }
 
@@ -216,8 +229,9 @@ impl LaneProblem<'_> {
             Vec::new()
         };
         let mut y = vec![Cx::new(0.0, 0.0); np];
-        let needs_pre_response =
-            self.pre_response_weight > 0.0 || self.pre_response_quartic_weight > 0.0;
+        let needs_pre_response = self.pre_response_weight > 0.0
+            || self.pre_response_quartic_weight > 0.0
+            || self.pre_response_ratio_weight > 0.0;
         // 时域罚项必须使用整个频谱重建的波形；这里保留每个 bin 的 y_p[k]，
         // 不能沿用仅服务频域循环、最后只剩 Nyquist 值的临时 y[p]。
         let mut y_by_bin = if needs_pre_response {
@@ -391,12 +405,17 @@ impl LaneProblem<'_> {
                 }
             }
         }
-        if self.pre_response_weight > 0.0 || self.pre_response_quartic_weight > 0.0 {
+        if self.pre_response_weight > 0.0
+            || self.pre_response_quartic_weight > 0.0
+            || self.pre_response_ratio_weight > 0.0
+        {
             let cut = self.pre_response_cut.min(self.nfft);
             let mut pre_energy = 0.0f64;
             let mut pre_quartic = 0.0f64;
+            let mut pre_ratio = 0.0f64;
             let quadratic_grad = need_grad && self.pre_response_weight > 0.0;
             let quartic_grad = need_grad && self.pre_response_quartic_weight > 0.0;
+            let ratio_grad = need_grad && self.pre_response_ratio_weight > 0.0;
             let mut pre_grad = if quadratic_grad {
                 vec![Cx::new(0.0, 0.0); bins]
             } else {
@@ -407,11 +426,23 @@ impl LaneProblem<'_> {
             } else {
                 Vec::new()
             };
+            let mut ratio_db_grad = if ratio_grad {
+                vec![Cx::new(0.0, 0.0); bins]
+            } else {
+                Vec::new()
+            };
             for p in 0..np {
                 let y_time = self.fft.irfft(&y_by_bin[p]);
+                let seat_weight = self.quadratic_position_weights[p];
+                let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
+                let ratio_active = self.pre_response_ratio_weight > 0.0;
+                let total_energy: f64 = if ratio_active {
+                    y_time.iter().map(|v| v * v).sum()
+                } else {
+                    0.0
+                };
                 if self.pre_response_weight > 0.0 {
-                    let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
-                    pre_energy += self.pw[p] * self.quadratic_position_weights[p] * energy;
+                    pre_energy += self.pw[p] * seat_weight * energy;
                 }
                 if self.pre_response_quartic_weight > 0.0 {
                     let fourth: f64 = y_time[..cut]
@@ -423,24 +454,65 @@ impl LaneProblem<'_> {
                         .sum();
                     pre_quartic += self.pw[p] * fourth;
                 }
-                if quadratic_grad && self.quadratic_position_weights[p] > 0.0 {
+                let ratio_excess = if ratio_active {
+                    let ratio_db = 10.0 * (energy.max(1e-300) / total_energy.max(1e-300)).log10();
+                    (ratio_db - self.pre_response_ratio_target_db[p]).max(0.0)
+                } else {
+                    0.0
+                };
+                if ratio_active && seat_weight > 0.0 {
+                    pre_ratio += self.pw[p] * seat_weight * ratio_excess * ratio_excess;
+                }
+                let build_pre_mask =
+                    seat_weight > 0.0 && (quadratic_grad || (ratio_grad && ratio_excess > 0.0));
+                if build_pre_mask {
                     let mut masked = vec![Cx::new(0.0, 0.0); self.nfft];
                     for (slot, value) in masked.iter_mut().zip(&y_time[..cut]) {
                         slot.re = *value;
                     }
                     self.fft.forward(&mut masked);
-                    // P=Σ pw·Σ_{n<cut} y[n]²；对实系数 x 的梯度取自掩码时域
-                    // 相关 R=FFT(mask·y)，正半谱累加 2/N·pow·a·conj(R)。
-                    for k in 0..bins {
-                        // 0与Nyquist自共轭；后续 g=2Re(FFT(d_half)) 还会乘2，端点系数须减半。
-                        let edge_factor = if k == 0 || k == self.nfft / 2 {
-                            1.0
-                        } else {
-                            2.0
-                        };
-                        let scale = edge_factor * self.pw[p] * self.quadratic_position_weights[p]
-                            / self.nfft as f64;
-                        pre_grad[k] += self.a[p][k] * masked[k].conj() * scale;
+                    if quadratic_grad {
+                        // P=Σ pw·Σ_{n<cut} y[n]²；对实系数 x 的梯度取自掩码时域
+                        // 相关 R=FFT(mask·y)，正半谱累加 2/N·pow·a·conj(R)。
+                        for k in 0..bins {
+                            // 0与Nyquist自共轭；后续 g=2Re(FFT(d_half)) 还会乘2，端点系数须减半。
+                            let edge_factor = if k == 0 || k == self.nfft / 2 {
+                                1.0
+                            } else {
+                                2.0
+                            };
+                            let scale = edge_factor * self.pw[p] * seat_weight / self.nfft as f64;
+                            pre_grad[k] += self.a[p][k] * masked[k].conj() * scale;
+                        }
+                    }
+                    if ratio_grad && ratio_excess > 0.0 {
+                        // 比值 R=10log10(E_pre/E_tot) 的 dB 超出量平方罚项：
+                        // d(excess²)/dx = 2·excess·(10/ln10)·(dE_pre/E_pre − dE_tot/E_tot)；
+                        // 总能量项使用完整时域 y 的掩码 FFT，符号为负，直接抵消分母下降。
+                        let mut full_time = vec![Cx::new(0.0, 0.0); self.nfft];
+                        for (slot, value) in full_time.iter_mut().zip(&y_time) {
+                            slot.re = *value;
+                        }
+                        self.fft.forward(&mut full_time);
+                        let outer = self.pw[p]
+                            * seat_weight
+                            * 2.0
+                            * ratio_excess
+                            * (10.0 / std::f64::consts::LN_10);
+                        let energy_safe = energy.max(1e-300);
+                        let total_safe = total_energy.max(1e-300);
+                        for k in 0..bins {
+                            let edge_factor = if k == 0 || k == self.nfft / 2 {
+                                1.0
+                            } else {
+                                2.0
+                            };
+                            let base_scale = edge_factor / self.nfft as f64;
+                            let d_pre = self.a[p][k] * masked[k].conj() * base_scale / energy_safe;
+                            let d_tot =
+                                self.a[p][k] * full_time[k].conj() * base_scale / total_safe;
+                            ratio_db_grad[k] += (d_pre - d_tot) * outer;
+                        }
                     }
                 }
                 if quartic_grad {
@@ -464,6 +536,7 @@ impl LaneProblem<'_> {
             }
             cost += self.pre_response_weight * self.inv_norm * pre_energy;
             cost += self.pre_response_quartic_weight * self.inv_norm * pre_quartic;
+            cost += self.pre_response_ratio_weight * self.inv_norm * pre_ratio;
             if quadratic_grad {
                 let weight = self.pre_response_weight * self.inv_norm;
                 for k in 0..bins {
@@ -474,6 +547,12 @@ impl LaneProblem<'_> {
                 let weight = self.pre_response_quartic_weight * self.inv_norm;
                 for k in 0..bins {
                     d[k] += 2.0 * quartic_pre_grad[k] * weight;
+                }
+            }
+            if ratio_grad {
+                let weight = self.pre_response_ratio_weight * self.inv_norm;
+                for k in 0..bins {
+                    d[k] += 2.0 * ratio_db_grad[k] * weight;
                 }
             }
         }
@@ -599,6 +678,18 @@ pub fn optimize_hf_system_response(
         {
             bail!("pre_response_quadratic_seat_weights 长度须等于位置数、有限非负且至少一项>0");
         }
+    }
+    if !options.pre_response_ratio_weight.is_finite() || options.pre_response_ratio_weight < 0.0 {
+        bail!("pre_response_ratio_weight 必须为有限非负数");
+    }
+    if options.pre_response_ratio_weight > 0.0
+        && (options.pre_response_ratio_target_db.len() != plants.n_positions()
+            || options
+                .pre_response_ratio_target_db
+                .iter()
+                .any(|value| !value.is_finite()))
+    {
+        bail!("启用 pre_response_ratio_weight 时 pre_response_ratio_target_db 长度须等于位置数且全部有限");
     }
     let taps = cfg.hf_taps;
     let d = cfg.target_delay;
@@ -726,6 +817,8 @@ pub fn optimize_hf_system_response(
             pre_response_weight: options.pre_response_weight,
             pre_response_quartic_weight: options.pre_response_quartic_weight,
             quadratic_position_weights: quadratic_position_weights.clone(),
+            pre_response_ratio_weight: options.pre_response_ratio_weight,
+            pre_response_ratio_target_db: options.pre_response_ratio_target_db.clone(),
             pre_response_cut: cfg
                 .target_delay
                 .saturating_sub(options.pre_window_samples)
@@ -1184,6 +1277,8 @@ mod tests {
             pre_response_quartic_weight: 100_000.0,
             pre_response_cut: 5,
             quadratic_position_weights: vec![0.3, 0.9],
+            pre_response_ratio_weight: 0.0,
+            pre_response_ratio_target_db: Vec::new(),
         };
         let x: Vec<f64> = (0..cfg.hf_taps)
             .map(|t| 0.07 * ((t as f64) * 0.9).sin())
@@ -1249,6 +1344,68 @@ mod tests {
         }
         assert!(significant > 1.0e6, "四次矩梯度应实际非零: {significant}");
 
+        // 单独隔离归一化峰前能量比罚项：以 xq 的逐座比值下移 0.5 dB 为目标，使两座均处于
+        // 正超出平方 hinge 激活区；核对代价数值与逐 tap 中心差分梯度（含总能量分母项）。
+        problem.pre_response_weight = 0.0;
+        problem.pre_response_quartic_weight = 0.0;
+        let f_ratio = problem.fft.rfft(&xq);
+        let cut_ratio = problem.pre_response_cut.min(problem.nfft);
+        let mut ratio_targets = Vec::new();
+        let mut expected_ratio_penalty = 0.0f64;
+        for p in 0..pw.len() {
+            let half: Vec<Cx> = (0..bins)
+                .map(|k| problem.lf[p][k] + problem.a[p][k] * f_ratio[k])
+                .collect();
+            let y_time = problem.fft.irfft(&half);
+            let pre = y_time[..cut_ratio].iter().map(|v| v * v).sum::<f64>();
+            let total = y_time.iter().map(|v| v * v).sum::<f64>();
+            let ratio_db = 10.0 * (pre.max(1e-300) / total.max(1e-300)).log10();
+            ratio_targets.push(ratio_db - 0.5);
+            expected_ratio_penalty += pw[p] * problem.quadratic_position_weights[p] * 0.5 * 0.5;
+        }
+        problem.pre_response_ratio_target_db = ratio_targets;
+        problem.pre_response_ratio_weight = 0.0;
+        let (plain_ratio_cost, plain_ratio_grad) = problem.evaluate(&xq, true);
+        problem.pre_response_ratio_weight = 1.0e3;
+        let (taxed_ratio_cost, taxed_ratio_grad) = problem.evaluate(&xq, true);
+        let observed_ratio_tax = taxed_ratio_cost - plain_ratio_cost;
+        let expected_ratio_tax = 1.0e3 * expected_ratio_penalty;
+        assert!(expected_ratio_tax > 0.0);
+        assert!(
+            (observed_ratio_tax - expected_ratio_tax).abs()
+                <= 1e-9 * expected_ratio_tax.abs().max(1.0),
+            "峰前能量比 hinge 实际代价不一致: observed={observed_ratio_tax} expected={expected_ratio_tax}"
+        );
+        let mut ratio_signal = 0.0f64;
+        for t in 0..cfg.hf_taps {
+            let mut xp = xq.clone();
+            let mut xm = xq.clone();
+            xp[t] += eps;
+            xm[t] -= eps;
+            problem.pre_response_ratio_weight = 1.0e3;
+            let cp = problem.evaluate(&xp, false).0;
+            let cm = problem.evaluate(&xm, false).0;
+            problem.pre_response_ratio_weight = 0.0;
+            let c0p = problem.evaluate(&xp, false).0;
+            let c0m = problem.evaluate(&xm, false).0;
+            problem.pre_response_ratio_weight = 1.0e3;
+            let fd = ((cp - c0p) - (cm - c0m)) / (2.0 * eps);
+            let analytic = 0.5 * (taxed_ratio_grad[t] - plain_ratio_grad[t]);
+            ratio_signal = ratio_signal.max(analytic.abs());
+            assert!(
+                (fd - analytic).abs() <= 2e-3 * (analytic.abs() + 1e-9),
+                "ratio tap {t}: analytic={analytic} finite_diff={fd}"
+            );
+        }
+        assert!(
+            ratio_signal > 1e-4,
+            "峰前能量比梯度应实际非零: {ratio_signal}"
+        );
+        problem.pre_response_ratio_weight = 0.0;
+        problem.pre_response_ratio_target_db = Vec::new();
+        problem.pre_response_weight = 8.0;
+        problem.pre_response_quartic_weight = 100_000.0;
+
         // 直接按完整频谱重建 y_p 再算时域平方/四次矩，核对优化器真正加进 cost 的量；
         // 此回归可抓住只取最后一个频点或端点错误等“梯度自洽但不是物理波形”的缺陷。
         problem.pre_response_weight = 0.0;
@@ -1307,6 +1464,45 @@ mod tests {
                 "pre={pre}, quartic={quartic} 应被拒绝"
             );
         }
+    }
+
+    #[test]
+    fn ratio_penalty_weight_and_targets_validate() {
+        for (weight, targets) in [
+            (-1.0, vec![-40.0, -40.0]),
+            (f64::NAN, vec![-40.0, -40.0]),
+            (f64::INFINITY, vec![-40.0, -40.0]),
+            (1.0, vec![-40.0]),
+            (1.0, vec![-40.0, f64::NAN]),
+        ] {
+            let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+            let lf = zero_lf(&cfg, 2);
+            let initial = delayed_hf(&cfg, 2, 0.5);
+            let options = SystemHfOptions {
+                pre_response_ratio_weight: weight,
+                pre_response_ratio_target_db: targets,
+                ..SystemHfOptions::default()
+            };
+            assert!(
+                optimize_hf_system_response(
+                    &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options
+                )
+                .is_err(),
+                "ratio weight={weight} 非法时应被拒绝"
+            );
+        }
+        let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+        let lf = zero_lf(&cfg, 2);
+        let initial = delayed_hf(&cfg, 2, 0.5);
+        let options = SystemHfOptions {
+            pre_response_ratio_weight: 0.0,
+            pre_response_ratio_target_db: Vec::new(),
+            ..SystemHfOptions::default()
+        };
+        assert!(optimize_hf_system_response(
+            &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1370,6 +1566,8 @@ mod tests {
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
+            pre_response_ratio_weight: 0.0,
+            pre_response_ratio_target_db: Vec::new(),
         };
         let plain = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &base_opts,
@@ -1435,6 +1633,8 @@ mod tests {
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
+            pre_response_ratio_weight: 0.0,
+            pre_response_ratio_target_db: Vec::new(),
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1483,6 +1683,8 @@ mod tests {
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
+            pre_response_ratio_weight: 0.0,
+            pre_response_ratio_target_db: Vec::new(),
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1552,6 +1754,8 @@ mod tests {
             pre_response_weight: 0.0,
             pre_response_quartic_weight: 0.0,
             pre_response_quadratic_seat_weights: Vec::new(),
+            pre_response_ratio_weight: 0.0,
+            pre_response_ratio_target_db: Vec::new(),
         };
         let joint_opts = JointOptions {
             lf_taps: cfg.lf_taps,

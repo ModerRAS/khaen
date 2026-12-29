@@ -195,10 +195,43 @@ fn main() -> Result<()> {
             phase_light_pre_response_weight.is_finite() && phase_light_pre_response_weight >= 0.0,
             "ADAPTIVE_PHASE_LIGHT_PRE_RESPONSE_WEIGHT 必须为有限非负数"
         );
+        let (original_ratio_weight, original_ratio_overridden) = parse_scalar_override(
+            "ADAPTIVE_ORIGINAL_PRE_RESPONSE_RATIO_WEIGHT",
+            default_profiles[0].hf.pre_response_ratio_weight,
+        )?;
+        let (balanced_ratio_weight, balanced_ratio_overridden) = parse_scalar_override(
+            "ADAPTIVE_BALANCED_PRE_RESPONSE_RATIO_WEIGHT",
+            default_profiles[1].hf.pre_response_ratio_weight,
+        )?;
+        let (phase_light_ratio_weight, phase_light_ratio_overridden) = parse_scalar_override(
+            "ADAPTIVE_PHASE_LIGHT_PRE_RESPONSE_RATIO_WEIGHT",
+            default_profiles[2].hf.pre_response_ratio_weight,
+        )?;
+        for (name, value) in [
+            (
+                "ADAPTIVE_ORIGINAL_PRE_RESPONSE_RATIO_WEIGHT",
+                original_ratio_weight,
+            ),
+            (
+                "ADAPTIVE_BALANCED_PRE_RESPONSE_RATIO_WEIGHT",
+                balanced_ratio_weight,
+            ),
+            (
+                "ADAPTIVE_PHASE_LIGHT_PRE_RESPONSE_RATIO_WEIGHT",
+                phase_light_ratio_weight,
+            ),
+        ] {
+            ensure!(value.is_finite() && value >= 0.0, "{name} 必须为有限非负数");
+        }
         // 默认标签保持与历史 E2E 证据可直接对照；显式覆写权重时标签写出实际列表，
         // 避免沿用旧名称误导证据读者。
-        let original_label = if original_quartic_overridden || original_targeted_overridden {
-            format!("original_env_quartic{original_quartic:?}_targets{original_targeted:?}")
+        let original_label = if original_quartic_overridden
+            || original_targeted_overridden
+            || original_ratio_overridden
+        {
+            format!(
+                "original_env_quartic{original_quartic:?}_targets{original_targeted:?}_ratio{original_ratio_weight}"
+            )
         } else {
             "original_no_phase_mag_training_quartic5e8_targets2000".into()
         };
@@ -206,9 +239,10 @@ fn main() -> Result<()> {
             || balanced_targeted_overridden
             || balanced_phase_overridden
             || balanced_logmag_overridden
+            || balanced_ratio_overridden
         {
             format!(
-                "balanced_env_phase{balanced_phase_rms_weight}_logmag{balanced_log_mag_weight}_quartic{balanced_quartic:?}_targets{balanced_targeted:?}"
+                "balanced_env_phase{balanced_phase_rms_weight}_logmag{balanced_log_mag_weight}_quartic{balanced_quartic:?}_targets{balanced_targeted:?}_ratio{balanced_ratio_weight}"
             )
         } else {
             "balanced_phase005_logmag01_quartic2p5e8_targets4000_3000".into()
@@ -218,9 +252,10 @@ fn main() -> Result<()> {
             || phase_light_phase_overridden
             || phase_light_logmag_overridden
             || phase_light_pre_response_overridden
+            || phase_light_ratio_overridden
         {
             format!(
-                "phase_light_env_phase{phase_light_phase_rms_weight}_logmag{phase_light_log_mag_weight}_pre{phase_light_pre_response_weight}_quartic{phase_light_quartic:?}_targets{phase_light_targeted:?}"
+                "phase_light_env_phase{phase_light_phase_rms_weight}_logmag{phase_light_log_mag_weight}_pre{phase_light_pre_response_weight}_quartic{phase_light_quartic:?}_targets{phase_light_targeted:?}_ratio{phase_light_ratio_weight}"
             )
         } else {
             default_profiles[2].label.clone()
@@ -228,9 +263,11 @@ fn main() -> Result<()> {
         // 三套默认研究配置由库函数研究构造；环境变量仅覆写显式研究权重并反映在标签中。
         let mut profiles = default_profiles;
         profiles[0].label = original_label;
+        profiles[0].hf.pre_response_ratio_weight = original_ratio_weight;
         profiles[0].exploration_quartic_weights = original_quartic;
         profiles[0].targeted_quadratic_weights = original_targeted;
         profiles[1].label = balanced_label;
+        profiles[1].hf.pre_response_ratio_weight = balanced_ratio_weight;
         profiles[1].hf.log_mag_weight = balanced_log_mag_weight;
         profiles[1].hf.mag_dispersion_weight = 0.0;
         profiles[1].hf.phase_rms_weight = balanced_phase_rms_weight;
@@ -241,6 +278,7 @@ fn main() -> Result<()> {
         profiles[2].hf.mag_dispersion_weight = 0.0;
         profiles[2].hf.phase_rms_weight = phase_light_phase_rms_weight;
         profiles[2].hf.pre_response_weight = phase_light_pre_response_weight;
+        profiles[2].hf.pre_response_ratio_weight = phase_light_ratio_weight;
         profiles[2].exploration_quartic_weights = phase_light_quartic;
         profiles[2].targeted_quadratic_weights = phase_light_targeted;
         let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
