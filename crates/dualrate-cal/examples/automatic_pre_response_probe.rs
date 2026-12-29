@@ -555,11 +555,12 @@ fn main() -> Result<()> {
             );
             for (strength_index, attempt) in search.attempts.iter().enumerate() {
                 println!(
-                    "  strength_index={} quartic_weight={} exploration_cost={:.9} regressed={:?}",
+                    "  strength_index={} quartic_weight={} exploration_cost={:.9} regressed={:?} regressed_peak={:?}",
                     strength_index,
                     attempt.quartic_weight,
                     attempt.exploration.compromise.weighted_cost_db,
-                    attempt.regressed_energy_positions
+                    attempt.regressed_energy_positions,
+                    attempt.regressed_peak_positions
                 );
                 for (target_index, refinement) in attempt.refinements.iter().enumerate() {
                     println!(
@@ -696,8 +697,11 @@ fn main() -> Result<()> {
         print_trial(&result.baseline);
         for (strength_index, attempt) in result.attempts.iter().enumerate() {
             println!(
-                "strength_index={} quartic_weight={} regressed={:?}",
-                strength_index, attempt.quartic_weight, attempt.regressed_energy_positions
+                "strength_index={} quartic_weight={} regressed={:?} regressed_peak={:?}",
+                strength_index,
+                attempt.quartic_weight,
+                attempt.regressed_energy_positions,
+                attempt.regressed_peak_positions
             );
             print_trial(&attempt.exploration);
             for (target_index, refinement) in attempt.refinements.iter().enumerate() {
@@ -757,8 +761,9 @@ fn main() -> Result<()> {
         );
     }
     println!(
-        "regressed={:?} selected={:?} elapsed_s={:.3} out={}",
+        "regressed={:?} regressed_peak={:?} selected={:?} elapsed_s={:.3} out={}",
         result.regressed_energy_positions,
+        result.regressed_peak_positions,
         result.selected_stage,
         started.elapsed().as_secs_f64(),
         path

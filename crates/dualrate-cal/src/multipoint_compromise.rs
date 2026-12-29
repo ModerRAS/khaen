@@ -1492,6 +1492,7 @@ pub struct PreResponseTrial {
 #[derive(Clone, Debug, Serialize)]
 pub struct AutomaticPreResponseResult {
     pub regressed_energy_positions: Vec<usize>,
+    pub regressed_peak_positions: Vec<usize>,
     pub trials: Vec<PreResponseTrial>,
     pub selected_stage: PreResponseTrialStage,
     /// 基线是否满足本调用传入的内部声学数值线；false 时回退的基线不是合格验收解。
@@ -1513,6 +1514,7 @@ pub struct AutomaticPreResponseRefinement {
 pub struct AutomaticPreResponseSearchAttempt {
     pub quartic_weight: f64,
     pub regressed_energy_positions: Vec<usize>,
+    pub regressed_peak_positions: Vec<usize>,
     pub exploration: PreResponseTrial,
     pub refinements: Vec<AutomaticPreResponseRefinement>,
 }
@@ -2691,10 +2693,12 @@ fn trial_by_candidate_coordinates<'a>(
     }
 }
 
-/// 比较探索轮与真实基线的逐座峰前能量，返回任何可辨退化的座位（固定数值容差，不是用户门槛）。
-fn pre_response_energy_regressed_positions(
+/// 按选定逐座指标比较探索轮与真实基线，返回任何可辨退化的座位（固定数值容差，不是用户门槛）。
+fn pre_response_metric_regressed_positions(
     baseline: &AcousticCompromiseAudit,
     exploration: &AcousticCompromiseAudit,
+    metric: impl Fn(&crate::selected_plan_time_domain::AcousticReferenceReport) -> f64,
+    metric_name: &str,
 ) -> Result<Vec<usize>> {
     ensure!(
         baseline.positions.len() >= 2 && baseline.positions.len() == exploration.positions.len(),
@@ -2709,7 +2713,7 @@ fn pre_response_energy_regressed_positions(
                 && baseline_by_pos[report.reference_position].is_nan(),
             "基线审计座位索引越界或重复"
         );
-        baseline_by_pos[report.reference_position] = report.max_pre_energy_db;
+        baseline_by_pos[report.reference_position] = metric(report);
     }
     for report in &exploration.positions {
         ensure!(
@@ -2717,16 +2721,53 @@ fn pre_response_energy_regressed_positions(
                 && exploration_by_pos[report.reference_position].is_nan(),
             "探索审计座位索引越界或重复"
         );
-        exploration_by_pos[report.reference_position] = report.max_pre_energy_db;
+        exploration_by_pos[report.reference_position] = metric(report);
     }
     ensure!(
         baseline_by_pos.iter().all(|v| v.is_finite())
             && exploration_by_pos.iter().all(|v| v.is_finite()),
-        "逐座回退检测的能量指标非有限或未覆盖全部座位"
+        "逐座回退检测的{}指标非有限或未覆盖全部座位",
+        metric_name
     );
     Ok((0..count)
         .filter(|&p| exploration_by_pos[p] > baseline_by_pos[p] + 1e-9)
         .collect())
+}
+
+/// 相对真实基线的逐座峰前能量回退（升序）。
+fn pre_response_energy_regressed_positions(
+    baseline: &AcousticCompromiseAudit,
+    exploration: &AcousticCompromiseAudit,
+) -> Result<Vec<usize>> {
+    pre_response_metric_regressed_positions(
+        baseline,
+        exploration,
+        |report| report.max_pre_energy_db,
+        "能量",
+    )
+}
+
+/// 相对真实基线的逐座峰前瞬时峰值回退（升序）；守卫同时检查峰值与能量，
+/// 只按能量触发细化会漏掉仅峰值退化的座位。
+fn pre_response_peak_regressed_positions(
+    baseline: &AcousticCompromiseAudit,
+    exploration: &AcousticCompromiseAudit,
+) -> Result<Vec<usize>> {
+    pre_response_metric_regressed_positions(
+        baseline,
+        exploration,
+        |report| report.max_pre_peak_db,
+        "峰值",
+    )
+}
+
+/// 合并能量与峰值回退座位并去重升序，用作同一次定向二次重算的掩码。
+fn union_regressed_positions(energy: &[usize], peak: &[usize]) -> Vec<usize> {
+    let mut positions = energy.to_vec();
+    positions.extend_from_slice(peak);
+    positions.sort_unstable();
+    positions.dedup();
+    positions
 }
 
 /// 跨一组扰动 plant 的审计，返回至少越过一次显式内部线的座位索引（按升序）。峰前瞬时或
@@ -3052,10 +3093,15 @@ pub fn solve_automatic_pre_response_compromise_hf_fir(
     let (artifact, trial) = run(PreResponseTrialStage::Exploration, hf)?;
     artifacts.push(artifact);
     trials.push(trial);
-    let regressed = pre_response_energy_regressed_positions(
+    let regressed_energy = pre_response_energy_regressed_positions(
         &trials[0].acoustic_audit,
         &trials[1].acoustic_audit,
     )?;
+    let regressed_peak = pre_response_peak_regressed_positions(
+        &trials[0].acoustic_audit,
+        &trials[1].acoustic_audit,
+    )?;
+    let regressed = union_regressed_positions(&regressed_energy, &regressed_peak);
     if !regressed.is_empty() {
         let mut mask = vec![0.0; effective_plants.n_positions()];
         for &p in &regressed {
@@ -3074,7 +3120,8 @@ pub fn solve_automatic_pre_response_compromise_hf_fir(
         .position(|t| t.stage == selected_stage)
         .ok_or_else(|| anyhow::anyhow!("选中的自动整定阶段缺失"))?;
     Ok(AutomaticPreResponseResult {
-        regressed_energy_positions: regressed,
+        regressed_energy_positions: regressed_energy,
+        regressed_peak_positions: regressed_peak,
         baseline_within_internal_acoustic_limits: trials[0]
             .acoustic_audit
             .all_positions_within_internal_limits,
@@ -3087,7 +3134,7 @@ pub fn solve_automatic_pre_response_compromise_hf_fir(
     })
 }
 /// 自动多强度/多定向权重研究：一次无罚项基线，随后对调用方给定的每个四次权重分别真实探索并逐座审计；
-/// 每个强度只对其实际出现峰前能量回退的座位填定向二次 mask；若有回退，再对该固定 mask 的每个给定
+/// 每个强度对其实际出现峰前能量或瞬时峰值回退的座位填定向二次 mask；若有回退，再对该固定 mask 的每个给定
 /// 二次权重分别真实重算（无回退不追加）。最后把基线与全部探索/定向候选按同一联合非回归守卫选固定
 /// 加权频率代价最低者；都未改善则返回完整基线产物。基线与探索均复用一次，不硬编码座位或预判权重优劣；
 /// 强度/定向权重列表由调用方提供：这是有限候选集的显式搜索，不宣称连续最优、通用稳健或实测合格。
@@ -3233,10 +3280,15 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
         exploration_hf.pre_response_quartic_weight = quartic_weight;
         let (artifact, exploration_trial) =
             run(PreResponseTrialStage::Exploration, &exploration_hf)?;
-        let regressed = pre_response_energy_regressed_positions(
+        let regressed_energy = pre_response_energy_regressed_positions(
             &baseline_trial.acoustic_audit,
             &exploration_trial.acoustic_audit,
         )?;
+        let regressed_peak = pre_response_peak_regressed_positions(
+            &baseline_trial.acoustic_audit,
+            &exploration_trial.acoustic_audit,
+        )?;
+        let regressed = union_regressed_positions(&regressed_energy, &regressed_peak);
         // 可选扰动引导：在训练扰动 plant 上实算该探索候选的峰前审计，得到越过内部线的风险座位；
         // 按显式 mask 模式并入或替换名义回退座位，驱动真实重算（不改守卫/名义选择/参考基线）。
         let (risk, worst_risk) = if perturbation_guided_plants.is_empty() {
@@ -3299,7 +3351,8 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
         }
         attempts.push(AutomaticPreResponseSearchAttempt {
             quartic_weight,
-            regressed_energy_positions: regressed,
+            regressed_energy_positions: regressed_energy,
+            regressed_peak_positions: regressed_peak,
             exploration: exploration_trial,
             refinements,
         });
@@ -4382,6 +4435,26 @@ mod automatic_pre_response_tests {
     }
 
     #[test]
+    fn detects_peak_only_regression_positions_and_unions_them_with_energy() {
+        let baseline = audit(
+            &[-53.0, -52.0, -52.0, -52.0, -52.0],
+            &[-44.665, -40.545, -42.416, -41.332, -42.204],
+        );
+        let mut exploration = audit(
+            &[-57.0, -51.8, -56.0, -56.0, -56.0],
+            &[-45.2, -40.9, -42.44, -41.68, -41.95],
+        );
+        let energy = pre_response_energy_regressed_positions(&baseline, &exploration).unwrap();
+        let peak = pre_response_peak_regressed_positions(&baseline, &exploration).unwrap();
+        assert_eq!(energy, vec![4]);
+        assert_eq!(peak, vec![1]);
+        assert_eq!(union_regressed_positions(&energy, &peak), vec![1, 4]);
+        assert_eq!(union_regressed_positions(&[], &[]), Vec::<usize>::new());
+        exploration.positions.pop();
+        assert!(pre_response_peak_regressed_positions(&baseline, &exploration).is_err());
+    }
+
+    #[test]
     fn selects_only_stage_with_no_frequency_or_worst_acoustic_regression() {
         let base_audit = audit(
             &[-53.418, -52.156, -52.545, -52.426, -52.95],
@@ -4865,6 +4938,7 @@ mod automatic_pre_response_tests {
                 attempts: vec![AutomaticPreResponseSearchAttempt {
                     quartic_weight: 500_000_000.0,
                     regressed_energy_positions: Vec::new(),
+                    regressed_peak_positions: Vec::new(),
                     exploration,
                     refinements: vec![AutomaticPreResponseRefinement {
                         target_quadratic_weight: 2000.0,
@@ -5096,6 +5170,7 @@ mod automatic_pre_response_tests {
                 attempts: vec![AutomaticPreResponseSearchAttempt {
                     quartic_weight: 500_000_000.0,
                     regressed_energy_positions: Vec::new(),
+                    regressed_peak_positions: Vec::new(),
                     exploration: other_exploration.clone(),
                     refinements: Vec::new(),
                 }],
@@ -5233,6 +5308,7 @@ mod automatic_pre_response_tests {
                     AutomaticPreResponseSearchAttempt {
                         quartic_weight: 250_000_000.0,
                         regressed_energy_positions: vec![0],
+                        regressed_peak_positions: Vec::new(),
                         exploration: mismatched_trial,
                         refinements: vec![AutomaticPreResponseRefinement {
                             target_quadratic_weight: 2000.0,
@@ -5242,6 +5318,7 @@ mod automatic_pre_response_tests {
                     AutomaticPreResponseSearchAttempt {
                         quartic_weight: 50_000_000.0,
                         regressed_energy_positions: Vec::new(),
+                        regressed_peak_positions: Vec::new(),
                         exploration: regression.clone(),
                         refinements: Vec::new(),
                     },
@@ -5434,6 +5511,7 @@ mod automatic_pre_response_tests {
                 attempts: vec![AutomaticPreResponseSearchAttempt {
                     quartic_weight: 1.0,
                     regressed_energy_positions: Vec::new(),
+                    regressed_peak_positions: Vec::new(),
                     exploration: exploration.clone(),
                     refinements: Vec::new(),
                 }],
@@ -5625,12 +5703,14 @@ mod automatic_pre_response_tests {
                     AutomaticPreResponseSearchAttempt {
                         quartic_weight: 1.0,
                         regressed_energy_positions: Vec::new(),
+                        regressed_peak_positions: Vec::new(),
                         exploration: wrong_stage,
                         refinements: Vec::new(),
                     },
                     AutomaticPreResponseSearchAttempt {
                         quartic_weight: 2.0,
                         regressed_energy_positions: Vec::new(),
+                        regressed_peak_positions: Vec::new(),
                         exploration: good_trial,
                         refinements: Vec::new(),
                     },
