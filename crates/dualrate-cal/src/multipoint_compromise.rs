@@ -2480,6 +2480,53 @@ impl AdaptivePreResponseResult {
     }
 }
 
+/// 从扫描得到的多参考稳健解析结果中按显式“最优最差余量”准则选出使用哪一项（只返回索引，
+/// 不修改任何结果/FIR）：优先 `outcome=RobustCandidate`（跨全部扰动 within）；否则取
+/// `resolved_robustness.worst_internal_acoustic_margin_db` 最大者；余量相等取
+/// `selected_nominal_weighted_cost_db` 较小者（None 视为无穷大不优先）；仍相等保留较小参考索引。
+/// 空切片返回 None。它只是合成压力研究的选择辅助，不代表实测/生产默认/Dirac 认证。
+pub fn select_best_robust_resolution_index(
+    resolutions: &[AdaptiveRobustCommonReferenceResolution],
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (index, resolution) in resolutions.iter().enumerate() {
+        let Some(best_index) = best else {
+            best = Some(index);
+            continue;
+        };
+        let current = &resolutions[best_index];
+        let candidate_is_robust = resolution.outcome == RobustSelectionOutcome::RobustCandidate;
+        let current_is_robust = current.outcome == RobustSelectionOutcome::RobustCandidate;
+        let better = if candidate_is_robust != current_is_robust {
+            candidate_is_robust
+        } else {
+            let margin = resolution
+                .resolved_robustness
+                .worst_internal_acoustic_margin_db;
+            let current_margin = current
+                .resolved_robustness
+                .worst_internal_acoustic_margin_db;
+            match margin.total_cmp(&current_margin) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => {
+                    let cost = resolution
+                        .selected_nominal_weighted_cost_db
+                        .unwrap_or(f64::INFINITY);
+                    let current_cost = current
+                        .selected_nominal_weighted_cost_db
+                        .unwrap_or(f64::INFINITY);
+                    cost.total_cmp(&current_cost) == std::cmp::Ordering::Less
+                }
+            }
+        };
+        if better {
+            best = Some(index);
+        }
+    }
+    best
+}
+
 /// 稳健选择的纯决策结果：决定选中扰动最优候选、保留 nominal 选中候选，还是回退参考基线。
 struct RobustSelectionDecision {
     outcome: RobustSelectionOutcome,
@@ -6271,6 +6318,100 @@ mod automatic_pre_response_tests {
         assert_eq!(decision.outcome, RobustSelectionOutcome::RobustCandidate);
         assert_eq!(decision.robust_candidate_index, Some(0));
         assert_eq!(decision.nominal_candidate_index, None);
+    }
+
+    #[test]
+    fn best_robust_resolution_prefers_all_within_then_margin_then_lower_cost_and_index() {
+        let make = |outcome: RobustSelectionOutcome,
+                    all_within: bool,
+                    margin_db: f64,
+                    cost: Option<f64>| {
+            let mut robustness = robust_summary(all_within, -40.0 - margin_db);
+            robustness.worst_internal_acoustic_margin_db = margin_db;
+            AdaptiveRobustCommonReferenceResolution {
+                nominal_selection: nominal_robust_selection(None, false),
+                reference_baseline_robustness: robust_summary(false, -39.0),
+                outcome,
+                selected_profile_index: None,
+                selected_label: None,
+                selected_stage: None,
+                selected_strength_index: None,
+                selected_target_index: None,
+                selected_nominal_weighted_cost_db: cost,
+                fallback_to_reference_baseline: false,
+                nominal_within_internal_acoustic_limits: true,
+                all_perturbed_trials_within_internal_acoustic_limits: all_within,
+                resolved_robustness: robustness,
+                robust_candidates: Vec::new(),
+                resolved_artifact: artifact_from_trial(&trial(
+                    PreResponseTrialStage::Baseline,
+                    4.0,
+                    audit(&[-50.0, -50.0], &[-42.0, -42.0]),
+                )),
+            }
+        };
+        assert_eq!(select_best_robust_resolution_index(&[]), None);
+        // 无全过候选：margin 最大者胜；早先参考的 fallback 不被误选。
+        let nominal = vec![
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                false,
+                -0.4429,
+                Some(4.05),
+            ),
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                false,
+                -0.0309,
+                Some(5.06),
+            ),
+            make(
+                RobustSelectionOutcome::ReferenceBaselineFallback,
+                false,
+                -1.6340,
+                Some(4.08),
+            ),
+        ];
+        assert_eq!(select_best_robust_resolution_index(&nominal), Some(1));
+        // RobustCandidate 优先于 margin 更大的非全过结果（正常不可能更大，此处验证显式优先）。
+        let robust = vec![
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                false,
+                0.5,
+                Some(4.0),
+            ),
+            make(
+                RobustSelectionOutcome::RobustCandidate,
+                true,
+                0.01,
+                Some(4.1),
+            ),
+        ];
+        assert_eq!(select_best_robust_resolution_index(&robust), Some(1));
+        // margin 相等：selected nominal cost 较小者优先；None 视为无穷大；全部相等保留较早索引。
+        let tied = vec![
+            make(RobustSelectionOutcome::NominalCandidate, false, -0.1, None),
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                false,
+                -0.1,
+                Some(4.2),
+            ),
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                false,
+                -0.1,
+                Some(4.1),
+            ),
+            make(
+                RobustSelectionOutcome::NominalCandidate,
+                false,
+                -0.1,
+                Some(4.1),
+            ),
+        ];
+        assert_eq!(select_best_robust_resolution_index(&tied), Some(2));
     }
 
     #[test]
