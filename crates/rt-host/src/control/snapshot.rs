@@ -24,7 +24,7 @@ pub struct RuntimeSnapshot {
     pub status: RuntimeStatus,
     /// 安全监督器累计故障数（RuntimeStatus 没有这个字段，单独带上）。
     pub faults: u64,
-    /// 设备生命周期快照（T42o：absent/absent_since/reopen_attempts/last_device_error）。
+    /// 设备生命周期快照（absent/absent_since/reopen_attempts/last_device_error）。
     pub lifecycle: DeviceLifecycle,
     /// 数据面执行器格式（进程生命周期内固定；format op 不会改它）。
     pub format: EngineConfig,

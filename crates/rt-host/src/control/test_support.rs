@@ -585,7 +585,7 @@ impl Harness {
         Self::build(command_timeout, None, None)
     }
 
-    /// 带进程内校准装配（T70f-c：cal op 全流程测试用）。
+    /// 带进程内校准装配（cal op 全流程测试用）。
     pub(crate) fn with_calibration(setup: CalibrationSetup) -> Self {
         Self::build(Duration::from_secs(2), Some(setup), None)
     }

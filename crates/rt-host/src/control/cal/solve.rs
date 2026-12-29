@@ -1,14 +1,14 @@
 //! cal_solve：用最近一次测量算单点设计（FIR），返回 design JSON + 建议 plan 摘要。
 //!
 //! 只接当前已有能力（不复用旧 emperor 12k 专有逻辑）：
-//! 1. T62/T61 反卷积 IR 已在测量阶段产出（khaen-calibration ir_extract）；
+//! 1. 反卷积 IR 已在测量阶段产出（khaen-calibration ir_extract）；
 //! 2. 逐通道目标 FIR：khaen-calibration peq_fit::fit_target_fir_only（flat / tilt10）；
 //! 3. 方案编译：khaen-calibration fir_plan::compile_fir_plan（crossover 承载 FIR）；
 //! 4. 准入 + 图编译校验：khaen-host admission::admit + graph::PlanGraph::compile
 //!    （用正在跑的运行时格式校验，设计不可编译就如实失败，不交付假方案）。
 //!
 //! 关键约束：**不提交、不改正在跑的输出**。产物写到测量 session 目录下的 solve/，
-//! 由 daemon/操作者显式走 T70f-a 的 prepare/commit 才可能生效。
+//! 由 daemon/操作者显式走控制面的 prepare/commit 才可能生效。
 
 use std::fs;
 use std::path::Path;

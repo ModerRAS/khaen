@@ -926,7 +926,7 @@ impl ChannelsState {
                     "malformed": stats.malformed,
                     "duplicates": stats.duplicates,
                     "out_of_order": stats.out_of_order,
-                    // T322：接收侧重排/丢包归因（与 /var/lib/khaen/rt-host-status.json 同口径）。
+                    // 接收侧重排/丢包归因（与 /var/lib/khaen/rt-host-status.json 同口径）。
                     // 外部验收要能区分「socket 层丢包」「序号层丢包」「吸收了几毫秒乱序」，
                     // 以及「付了多少延迟」——这些字段缺一个，归因就会回到猜。
                     "write_behind_accepted": stats.write_behind_accepted,
@@ -965,8 +965,8 @@ impl ChannelsState {
                 "map": config.channels_map,
                 "output_channels": config.output_channels,
                 "jitter_frames": config.jitter_target_frames,
-                // T311：缓冲模式来自配置，不是猜的。
-                // T311e：缺省模式改成 adaptive，所以 mode_source 不能再由 `config.adaptive`
+                // 缓冲模式来自配置，不是猜的。
+                // 缺省模式改成 adaptive，所以 mode_source 不能再由 `config.adaptive`
                 // 推导（那样缺省开的 adaptive 会被说成"用户配的"）；来源由启动配置给出，
                 // 与状态文件 input_buffers[].mode/mode_source 同口径。
                 "mode": if config.adaptive { "adaptive" } else { "fixed" },

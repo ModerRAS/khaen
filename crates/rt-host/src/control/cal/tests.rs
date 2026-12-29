@@ -1,4 +1,4 @@
-//! T70f-c 校准模式测试（Windows 本机必须全跑；真机路径只做 Linux cfg 编译/探针测试）。
+//! 校准模式测试（Windows 本机必须全跑；真机路径只做 Linux cfg 编译/探针测试）。
 //!
 //! 覆盖点：
 //! - 配置/环境解析（默认值来自旧 cal_control/cal_umik 常量、mic 声明、非法值点名）；
@@ -538,7 +538,7 @@ fn fake_measure_remeasure_solve_and_leave_flow() {
     );
     assert_eq!(quality["clipped_samples"], json!(0));
     assert_eq!(quality["all_onsets_valid"], json!(true));
-    // UMIK 独立 USB 时钟：clock ppm + 不确定度必须有来源（T62 时基），不编数。
+    // UMIK 独立 USB 时钟：clock ppm + 不确定度必须有来源（采集时基），不编数。
     assert!(quality["clock_ppm"].is_number(), "clock_ppm: {quality}");
     assert!(
         quality["clock_ppm_uncertainty_ppm"].is_number(),

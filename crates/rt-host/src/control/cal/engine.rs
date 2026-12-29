@@ -1,10 +1,10 @@
-//! 校准引擎 seam（T70f-c）：把「测量会话怎么播放/怎么采集」和「校准状态机」分开。
+//! 校准引擎 seam：把「测量会话怎么播放/怎么采集」和「校准状态机」分开。
 //!
 //! 两种实现：
-//! - [FakeCalFactory]：离线合成引擎（T67 FakeEngine 的包装），平台无关；
+//! - [FakeCalFactory]：离线合成引擎（FakeEngine 的包装），平台无关；
 //!   Windows 本机测试与干跑用，产出的测量**必须**标 simulated（不冒充真机测量）。
 //! - InProcessCalFactory（cfg(target_os = "linux")）：真机路径。播放不另开进程/设备：
-//!   T61 时间轴在非实时线程预渲染成交错 f32，经 T70f-a 的命令通道交给块线程
+//!   时间轴在非实时线程预渲染成交错 f32，经控制面命令通道交给块线程
 //!   （ControlCommand::CalPlaybackBegin），块线程用 Runtime::run_calibration_block
 //!   逐块写已打开的 MOTU；UMIK 采集在同一个非实时线程里用 ALSA capture 读块。
 //!   **不抢设备 owner、不新开 socket、不退出进程**。
@@ -157,7 +157,7 @@ pub trait CalEngineFactory: Send + Sync {
 // Fake（平台无关；测试/干跑）
 // ===========================================================================
 
-/// 离线合成引擎工厂（T67 FakeEngine + 进度镜像）。
+/// 离线合成引擎工厂（FakeEngine + 进度镜像）。
 pub struct FakeCalFactory {
     config: FakeEngineConfig,
 }
@@ -208,7 +208,7 @@ impl CalEngineFactory for FakeCalFactory {
     }
 }
 
-/// 包一层 T67 FakeEngine：把离线合成会话的进度镜像给 status（假引擎不碰设备，永远不冒充真机）。
+/// 包一层 FakeEngine：把离线合成会话的进度镜像给 status（假引擎不碰设备，永远不冒充真机）。
 struct FakeCalEngine {
     inner: FakeEngine,
     progress: Arc<CalProgress>,
@@ -255,7 +255,7 @@ pub struct InProcessCalFactory {
 
 #[cfg(target_os = "linux")]
 impl InProcessCalFactory {
-    /// 构造：命令通道 = T70f-a 控制面发给块线程的同一条通道。
+    /// 构造：命令通道 = 控制面发给块线程的同一条通道。
     pub fn new(commands: Sender<ControlCommand>) -> Self {
         Self { commands }
     }

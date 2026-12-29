@@ -211,9 +211,9 @@ fn channels_status_reports_startup_input_streams() {
     );
 }
 
-/// T311/T311e：channels_status 的每流条带出缓冲模式与**来源**。
+/// channels_status 的每流条带出缓冲模式与**来源**。
 ///
-/// T311e 起缺省模式是 adaptive，所以 `mode_source` 不能再由 `config.adaptive` 推导：
+/// 缺省模式是 adaptive，所以 `mode_source` 不能再由 `config.adaptive` 推导：
 /// 缺省开的 adaptive 必须说成 default，只有设置文件显式写了才是 config。
 #[test]
 fn channels_status_reports_buffer_mode_and_source_from_startup_config() {

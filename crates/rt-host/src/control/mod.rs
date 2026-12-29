@@ -1,8 +1,8 @@
-//! rt-host 跨进程控制通道（T70f-a）：契约 B 的行 JSON 服务端。
+//! rt-host 跨进程控制通道：契约 B 的行 JSON 服务端。
 //!
 //! daemon（控制面，REST）与 rt-host（数据面，AES67 -> 方案图 -> ALSA）是两个进程；
 //! 本模块在 rt-host 进程内提供控制通道，把契约 B 的 op 变成对块线程唯一 owner 的 Runtime
-//! 的块边界动作。daemon 侧的代理（把 REST 请求转成本协议的客户端）不在本任务（T70f-b）。
+//! 的块边界动作。daemon 侧的代理（把 REST 请求转成本协议的客户端）不在本模块。
 //!
 //! # 分层（传输与协议核心解耦）
 //!
@@ -19,7 +19,7 @@
 //! - 控制线程不直接碰 Runtime/AudioBackend：只发命令，等一次性 ack 回执；
 //! - Runtime::run_block（RT 路径）一行不加：命令在块循环的块边界用 try_recv 取出执行，
 //!   状态快照在块循环里发布，控制线程只读快照（附 age），不阻塞块线程；
-//! - 设备缺失（T42o absent）时控制通道照常响应 status；设备缺失期间块循环用小片睡眠轮询命令，
+//! - 设备缺失（设备 absent）时控制通道照常响应 status；设备缺失期间块循环用小片睡眠轮询命令，
 //!   所以 mute / commit 仍会被受理，图在恢复出块后的第一个块边界生效（如实上报 applied_block）。
 //!
 //! # 传输
@@ -50,7 +50,7 @@ pub mod cal;
 pub mod command;
 pub mod core;
 pub mod reconfigure;
-/// RT 纯度自检（T21 / D-037）：控制面 op rt_purity 的实测来源。
+/// RT 纯度自检（D-037）：控制面 op rt_purity 的实测来源。
 pub mod rt_purity;
 pub mod snapshot;
 pub mod test_tone;

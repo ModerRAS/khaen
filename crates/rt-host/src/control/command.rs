@@ -48,7 +48,7 @@ pub enum ControlCommand {
         /// 一次性回执通道。
         ack: Sender<CommandReply>,
     },
-    /// 校准模式（T70f-c）：开始一段预渲染扫频播放（控制线程已把 T61 时间轴渲染成交错 f32）。
+    /// 校准模式：开始一段预渲染扫频播放（控制线程已把时间轴渲染成交错 f32）。
     /// 块线程只做块边界登记；真正的逐块写出在 [ControlTarget::run_calibration_block] 路径。
     CalPlaybackBegin {
         /// 预渲染好的整段播放数据 + 进度共享句柄。
@@ -316,7 +316,7 @@ impl<P: PcmOutput> ControlTarget for Runtime<P> {
         })?;
         self.set_calibration_bypass(true);
         let receipt = self.request_mute(true);
-        // T47：校准进入会把输出静音（保护性/运行态静音，**不写**用户配置）；留痕 source=calibration。
+        // 校准进入会把输出静音（保护性/运行态静音，**不写**用户配置）；留痕 source=calibration。
         audit_calibration_mute(&receipt, true);
         Ok(prior_mute)
     }
@@ -358,7 +358,7 @@ impl<P: PcmOutput> ControlTarget for Runtime<P> {
     }
 }
 
-/// 校准静音的审计（T47）：进入/离开各一条，`source=calibration`，**只在真的变化时**记。
+/// 校准静音的审计：进入/离开各一条，`source=calibration`，**只在真的变化时**记。
 ///
 /// 抽成纯函数是为了可测：测试直接构造回执调它，不需要真的打开设备。
 pub(crate) fn audit_calibration_mute(receipt: &MuteReceipt, entering: bool) {
@@ -379,7 +379,7 @@ pub(crate) fn audit_calibration_mute(receipt: &MuteReceipt, entering: bool) {
     );
 }
 
-/// 热重配（channels_commit）的临时静音/恢复审计（T47）：`source=channels_commit`。
+/// 热重配（channels_commit）的临时静音/恢复审计：`source=channels_commit`。
 ///
 /// `stage` 取 `"temp"`（块边界临时静音）或其它（恢复用户静音，带实测 gap_ms）。
 pub(crate) fn audit_channels_commit_mute(
@@ -521,7 +521,7 @@ pub fn execute_command<T: ControlTarget>(
             let was_muted = target.user_mute_requested();
             let started = Instant::now();
             let muted_receipt = target.request_mute(true);
-            // T47：热重配的临时静音（安全方向）留痕；用户静音开关本身不改。
+            // 热重配的临时静音（安全方向）留痕；用户静音开关本身不改。
             audit_channels_commit_mute(&muted_receipt, "temp", None);
             let result = target.reconfigure(ReconfigureRequest {
                 config: *config,
