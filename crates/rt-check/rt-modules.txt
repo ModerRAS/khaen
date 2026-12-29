@@ -42,6 +42,7 @@ host/src/admission.rs  # 准入预算：图编译前的控制面校验，不在�
 host/src/aes67_settings.rs  # AES67 设置 JSON 读写，启动期控制面
 host/src/control/mod.rs  # 主机控制协议（契约 B），控制面
 host/src/control/serve.rs  # 行协议循环，控制面
+host/src/electrical_latency.rs  # 导出/准入离线电信号延迟核对（有限脉冲仿真），不在音频线程
 host/src/lib.rs  # crate 根：只有 mod/重导出，无执行代码
 host/src/owner.rs  # 设备所有权注册表，文档明确只在打开/关闭时触碰（非实时）
 host/src/supervisor.rs  # 设备生命周期状态机，控制面
