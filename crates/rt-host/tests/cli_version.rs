@@ -50,8 +50,9 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[test]
 fn version_flag_prints_and_exits_zero_without_starting_the_data_plane() {
-    let (code, stdout, stderr) = run_with_deadline(&["--version"], TIMEOUT)
-        .expect("khaen-rt-host --version 没有在 15 s 内退出：说明它启动数据面了（T34 缺陷复现）");
+    let (code, stdout, stderr) = run_with_deadline(&["--version"], TIMEOUT).expect(
+        "khaen-rt-host --version 没有在 15 s 内退出：说明它启动数据面了（启动数据面缺陷复现）",
+    );
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
     assert!(stdout.starts_with("khaen-rt-host "), "stdout={stdout}");
     assert!(

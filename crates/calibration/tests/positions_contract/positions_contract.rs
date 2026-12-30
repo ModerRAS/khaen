@@ -1,8 +1,7 @@
-// T63（多点位置/重复质量/设计验证分组/job 恢复）私有测试。
+// 多点位置/重复质量/设计验证分组/job 恢复私有测试。
 //
-// 本文件经 crates/calibration/src/positions.rs 末尾的
-//   #[cfg(test)] mod t63_tests { include!("../tests/T63/positions_contract.rs"); }
-// 编进 lib 单测（cargo 不自动发现 tests/<子目录>；公共注册属 integrator，不要重复注册）。
+// 本文件经 crates/calibration/src/positions.rs 末尾注册并编进 lib 单测
+// （cargo 不自动发现 tests/<子目录>；公共注册属 integrator，不要重复注册）。
 // 运行：cargo test -p khaen-calibration positions
 //
 // 离线：不打开 ALSA / 不碰板端；用合成度量夹具验证 label/role/weight 必填、不要求 xyz、
@@ -23,10 +22,10 @@ use crate::job::{
     CHECKPOINT_FILE_NAME,
 };
 
-const T63_SESSION: &str = "t63-session-2026-11-17";
-// 听音位麦克风朝向（ACCEPTANCE §0.1.2：多声道听音位 90°；与本 crate T62 capture 常量同值）。
-const T63_MIC_ORIENTATION: &str = "90deg";
-const T63_PHASE_REF: &str =
+const POSITIONS_SESSION: &str = "t63-session-2026-11-17";
+// 听音位麦克风朝向（ACCEPTANCE §0.1.2：多声道听音位 90°；与本 crate capture 常量同值）。
+const POSITIONS_MIC_ORIENTATION: &str = "90deg";
+const POSITIONS_PHASE_REF: &str =
     "aligned_segment(已去粗延迟); absolute_phase_deg = phase_deg - 360*f*delay_samples/fs";
 
 // ---------------------------------------------------------------------------
@@ -46,23 +45,23 @@ fn positions_plan(design: usize, holdout: usize) -> MultipointPlan {
         positions.push(
             MultipointPosition::design(format!("D{index}"), 1.0)
                 .unwrap()
-                .with_mic_orientation(T63_MIC_ORIENTATION),
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
         );
     }
     for index in 0..holdout {
         positions.push(
             MultipointPosition::validation(format!("V{index}"), 1.0)
                 .unwrap()
-                .with_mic_orientation(T63_MIC_ORIENTATION),
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
         );
     }
     MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "4.1.2",
         48_000,
         positions_participants(),
         CommonD0::new(137).unwrap(),
-        T63_PHASE_REF,
+        POSITIONS_PHASE_REF,
         positions,
     )
     .unwrap()
@@ -91,7 +90,7 @@ fn positions_good_repeat(repeat: u32) -> RepeatQualityInput {
         clock_ppm_uncertainty_ppm: Some(0.3),
         clock_ppm_ok: Some(true),
         clock_drift_corrected: None,
-        phase_ref: Some(T63_PHASE_REF.to_string()),
+        phase_ref: Some(POSITIONS_PHASE_REF.to_string()),
         phase_deg: Some(-12.0),
         delay_samples: Some(123.4),
         residual_phase_10k_deg: Some(4.0),
@@ -197,7 +196,7 @@ fn positions_plan_requires_label_role_weight_but_not_xyz() {
     assert!(plan
         .positions
         .iter()
-        .all(|position| position.mic_orientation.as_deref() == Some(T63_MIC_ORIENTATION)));
+        .all(|position| position.mic_orientation.as_deref() == Some(POSITIONS_MIC_ORIENTATION)));
     // 坐标在测点对象上可选：提供时合法即可（plan 里不要求 xyz）。
     let positioned = MultipointPosition::design("D-xyz", 1.5)
         .unwrap()
@@ -240,30 +239,30 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
     let positions = vec![
         MultipointPosition::design("P1", 1.0)
             .unwrap()
-            .with_mic_orientation(T63_MIC_ORIENTATION),
+            .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
         MultipointPosition::validation("P1", 1.0)
             .unwrap()
-            .with_mic_orientation(T63_MIC_ORIENTATION),
+            .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
     ];
     let duplicate = MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "4.1.2",
         48_000,
         positions_participants(),
         CommonD0::new(0).unwrap(),
-        T63_PHASE_REF,
+        POSITIONS_PHASE_REF,
         positions,
     )
     .unwrap_err();
     assert_eq!(duplicate.code(), "E_POS_PLAN_DUPLICATE_LABEL");
     // 采样率必须是 runtime 口径。
     let err = MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "4.1.2",
         44_100,
         positions_participants(),
         CommonD0::new(0).unwrap(),
-        T63_PHASE_REF,
+        POSITIONS_PHASE_REF,
         vec![
             MultipointPosition::design("D0", 1.0).unwrap(),
             MultipointPosition::validation("V0", 1.0).unwrap(),
@@ -278,12 +277,12 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
         vec!["fl".to_string()],
     ] {
         let err = MultipointPlan::new(
-            T63_SESSION,
+            POSITIONS_SESSION,
             "4.1.2",
             48_000,
             participants,
             CommonD0::new(0).unwrap(),
-            T63_PHASE_REF,
+            POSITIONS_PHASE_REF,
             vec![
                 MultipointPosition::design("D0", 1.0).unwrap(),
                 MultipointPosition::validation("V0", 1.0).unwrap(),
@@ -295,7 +294,7 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
     // phase_ref 缺失/不支持（delay_removed 无可机读延迟）。
     for phase_ref in ["", "delay_removed(1ms)", "unknown-semantics"] {
         let err = MultipointPlan::new(
-            T63_SESSION,
+            POSITIONS_SESSION,
             "4.1.2",
             48_000,
             positions_participants(),
@@ -311,30 +310,30 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
     }
     // design-only（没有 validation/holdout）必须合法：holdout 可选，不得强制第二点。
     let plan = MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "4.1.2",
         48_000,
         positions_participants(),
         CommonD0::new(0).unwrap(),
-        T63_PHASE_REF,
+        POSITIONS_PHASE_REF,
         vec![MultipointPosition::design("D0", 1.0)
             .unwrap()
-            .with_mic_orientation(T63_MIC_ORIENTATION)],
+            .with_mic_orientation(POSITIONS_MIC_ORIENTATION)],
     )
     .expect("design-only plan is valid");
     assert_eq!(plan.design_count(), 1);
     assert_eq!(plan.validation_count(), 0);
     // 只有 validation、没有 design：没有可拟合点，必须拒绝。
     let err = MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "4.1.3",
         48_000,
         positions_participants(),
         CommonD0::new(0).unwrap(),
-        T63_PHASE_REF,
+        POSITIONS_PHASE_REF,
         vec![MultipointPosition::validation("V0", 1.0)
             .unwrap()
-            .with_mic_orientation(T63_MIC_ORIENTATION)],
+            .with_mic_orientation(POSITIONS_MIC_ORIENTATION)],
     )
     .unwrap_err();
     assert_eq!(err.code(), "E_POS_CONFIG");
@@ -346,16 +345,16 @@ fn positions_plan_groups_design_and_validation_without_overlap() {
         .map(|index| {
             MultipointPosition::design(format!("D{index}"), 0.5)
                 .unwrap()
-                .with_mic_orientation(T63_MIC_ORIENTATION)
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION)
         })
         .collect();
     positions.extend((0..4).map(|index| {
         MultipointPosition::validation(format!("V{index}"), 1.5)
             .unwrap()
-            .with_mic_orientation(T63_MIC_ORIENTATION)
+            .with_mic_orientation(POSITIONS_MIC_ORIENTATION)
     }));
     let plan = MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "5.3.2",
         96_000,
         positions_participants(),
@@ -379,9 +378,9 @@ fn positions_plan_groups_design_and_validation_without_overlap() {
 
 #[test]
 fn positions_listening_session_requires_90deg_mic_orientation() {
-    // T62/T63 共用同一朝向字面值（ACCEPTANCE §0.1.2）。
+    // capture 与多测点测试共用同一朝向字面值（ACCEPTANCE §0.1.2）。
     assert_eq!(
-        T63_MIC_ORIENTATION,
+        POSITIONS_MIC_ORIENTATION,
         crate::capture::UMIK_ORIENTATION_VERTICAL
     );
     // 全部 90deg -> plan 通过，JSON 记录 90deg。
@@ -389,7 +388,7 @@ fn positions_listening_session_requires_90deg_mic_orientation() {
     assert!(plan
         .positions
         .iter()
-        .all(|position| position.mic_orientation.as_deref() == Some(T63_MIC_ORIENTATION)));
+        .all(|position| position.mic_orientation.as_deref() == Some(POSITIONS_MIC_ORIENTATION)));
     assert!(plan.to_json().contains("\"mic_orientation\":\"90deg\""));
     // 0deg/其它值/未声明 -> E_POS_MIC_ORIENTATION（听音位会话拒绝非 90°）。
     for orientation in [Some("0deg"), Some("90"), Some("vertical"), None] {
@@ -397,22 +396,22 @@ fn positions_listening_session_requires_90deg_mic_orientation() {
             .map(|index| {
                 MultipointPosition::design(format!("D{index}"), 1.0)
                     .unwrap()
-                    .with_mic_orientation(T63_MIC_ORIENTATION)
+                    .with_mic_orientation(POSITIONS_MIC_ORIENTATION)
             })
             .collect();
         positions.extend((0..3).map(|index| {
             MultipointPosition::validation(format!("V{index}"), 1.0)
                 .unwrap()
-                .with_mic_orientation(T63_MIC_ORIENTATION)
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION)
         }));
         positions[2].mic_orientation = orientation.map(str::to_string);
         let error = MultipointPlan::new(
-            T63_SESSION,
+            POSITIONS_SESSION,
             "4.1.2",
             48_000,
             positions_participants(),
             CommonD0::new(137).unwrap(),
-            T63_PHASE_REF,
+            POSITIONS_PHASE_REF,
             positions,
         )
         .unwrap_err();
@@ -481,20 +480,20 @@ fn positions_plan_json_roundtrip_is_deterministic_and_hash_bound() {
     );
     // 坐标是可选字段：含坐标的 plan 也能 roundtrip。
     let with_xyz = MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "4.1.2",
         48_000,
         positions_participants(),
         CommonD0::new(137).unwrap(),
-        T63_PHASE_REF,
+        POSITIONS_PHASE_REF,
         vec![
             MultipointPosition::design("D0", 1.0)
                 .unwrap()
                 .with_coordinates([1.0, 2.0, 3.0])
-                .with_mic_orientation(T63_MIC_ORIENTATION),
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
             MultipointPosition::validation("V0", 1.0)
                 .unwrap()
-                .with_mic_orientation(T63_MIC_ORIENTATION),
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
         ],
     )
     .unwrap();
@@ -976,23 +975,23 @@ fn positions_quality_json_is_deterministic_and_stale_plan_rejected() {
         positions.push(
             MultipointPosition::design(format!("Q{index}"), 1.0)
                 .unwrap()
-                .with_mic_orientation(T63_MIC_ORIENTATION),
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
         );
     }
     for index in 0..3 {
         positions.push(
             MultipointPosition::validation(format!("W{index}"), 1.0)
                 .unwrap()
-                .with_mic_orientation(T63_MIC_ORIENTATION),
+                .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
         );
     }
     let other_plan = MultipointPlan::new(
-        T63_SESSION,
+        POSITIONS_SESSION,
         "4.1.2",
         48_000,
         positions_participants(),
         CommonD0::new(137).unwrap(),
-        T63_PHASE_REF,
+        POSITIONS_PHASE_REF,
         positions,
     )
     .unwrap();
@@ -1072,23 +1071,23 @@ fn positions_resume_state_loads_artifacts_after_restart() {
             positions.push(
                 MultipointPosition::design(format!("Z{index}"), 1.0)
                     .unwrap()
-                    .with_mic_orientation(T63_MIC_ORIENTATION),
+                    .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
             );
         }
         for index in 0..3 {
             positions.push(
                 MultipointPosition::validation(format!("Y{index}"), 1.0)
                     .unwrap()
-                    .with_mic_orientation(T63_MIC_ORIENTATION),
+                    .with_mic_orientation(POSITIONS_MIC_ORIENTATION),
             );
         }
         MultipointPlan::new(
-            T63_SESSION,
+            POSITIONS_SESSION,
             "4.1.2",
             48_000,
             positions_participants(),
             CommonD0::new(137).unwrap(),
-            T63_PHASE_REF,
+            POSITIONS_PHASE_REF,
             positions,
         )
         .unwrap()
@@ -1105,9 +1104,9 @@ fn positions_resume_state_loads_artifacts_after_restart() {
 // job 可恢复：QualityCheck/Holdout stage 写 artifact + 重启读回
 // ---------------------------------------------------------------------------
 
-struct T63Safety;
+struct PositionsSafety;
 
-impl SafeOutputController for T63Safety {
+impl SafeOutputController for PositionsSafety {
     fn acquire_calibration_owner(&self) -> Result<(), SafetyError> {
         Ok(())
     }
@@ -1129,13 +1128,13 @@ impl SafeOutputController for T63Safety {
     }
 }
 
-struct T63Backend {
+struct PositionsBackend {
     plan: MultipointPlan,
     design: PositionQualityReport,
     validation: PositionQualityReport,
 }
 
-impl CalibrationJobBackend for T63Backend {
+impl CalibrationJobBackend for PositionsBackend {
     fn run_stage(&mut self, stage: JobStage, ctx: &mut StageCtx<'_>) -> Result<(), StageFailure> {
         match stage {
             JobStage::QualityCheck => {
@@ -1182,7 +1181,7 @@ fn positions_job_config(root: &Path) -> JobManagerConfig {
 fn positions_full_request() -> JobRequest {
     JobRequest {
         kind: JobKind::Full,
-        label: "T63 multipoint".to_string(),
+        label: "multipoint".to_string(),
         layout: "4.1.2".to_string(),
         sample_rate: 48_000,
         design_points: T6_MIN_DESIGN_POINTS as u32,
@@ -1202,12 +1201,12 @@ fn positions_job_stage_writes_artifacts_and_restart_resume() {
     let design = positions_design_report(&plan);
     let validation = positions_validation_report(&plan);
     let root = positions_job_root("job");
-    let safety: Arc<T63Safety> = Arc::new(T63Safety);
+    let safety: Arc<PositionsSafety> = Arc::new(PositionsSafety);
     let manager = JobManager::new(positions_job_config(&root), safety.clone()).unwrap();
     let job_id = manager
         .start(
             positions_full_request(),
-            Box::new(T63Backend {
+            Box::new(PositionsBackend {
                 plan: plan.clone(),
                 design,
                 validation,
@@ -1257,12 +1256,13 @@ fn positions_job_stage_writes_artifacts_and_restart_resume() {
 }
 
 // ---------------------------------------------------------------------------
-// 契约样例（设置 KHAEN_T63_EVIDENCE_DIR 时才写盘；CI 默认无副作用）
+// 契约样例（设置 KHAEN_POSITIONS_EVIDENCE_DIR 时才写盘；CI 默认无副作用）
 // ---------------------------------------------------------------------------
 
 #[test]
 fn positions_writes_evidence_examples_when_requested() {
-    let Some(directory) = std::env::var_os("KHAEN_T63_EVIDENCE_DIR").map(PathBuf::from) else {
+    let Some(directory) = std::env::var_os("KHAEN_POSITIONS_EVIDENCE_DIR").map(PathBuf::from)
+    else {
         return;
     };
     fs::create_dir_all(&directory).unwrap();

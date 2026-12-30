@@ -1,7 +1,6 @@
-// NOTE(port): T70h-b 私有集成测试（`crate::offline_job` 生产 backend）。
+// NOTE(port): offline_job 私有集成测试（`crate::offline_job` 生产 backend）。
 //
-// 注册方式：crates/calibration/src/offline_job.rs 末尾
-//   #[cfg(test)] mod t70h_tests { include!("../tests/T70h/offline_job.rs"); }
+// 注册方式：由 crates/calibration/src/offline_job.rs 末尾挂入 lib 单测。
 // 运行：cargo test -p khaen-calibration t70h_
 //
 // 覆盖：JobManager 全链路（成功/FAIL 判定/INCOMPLETE/取消/失败稳定码/断点 resume/不跳步）、
@@ -123,7 +122,7 @@ fn offline_config(root: &Path, applied_gain_db: f64) -> OfflineJobConfig {
 fn offline_request(sample_rate: u32) -> JobRequest {
     JobRequest {
         kind: JobKind::SinglePointOffline,
-        label: "T70h offline job".to_string(),
+        label: "offline job".to_string(),
         layout: "2.0".to_string(),
         sample_rate,
         design_points: 1,
@@ -220,9 +219,8 @@ fn assert_artifacts_integrity(snapshot: &JobSnapshot) {
     assert!(!snapshot.artifacts.is_empty());
     for record in &snapshot.artifacts {
         let path = Path::new(&snapshot.artifacts_dir).join(&record.relative_path);
-        let bytes = fs::read(&path).unwrap_or_else(|err| {
-            panic!("artifact {} unreadable: {err}", record.relative_path)
-        });
+        let bytes = fs::read(&path)
+            .unwrap_or_else(|err| panic!("artifact {} unreadable: {err}", record.relative_path));
         assert_eq!(
             bytes.len() as u64,
             record.bytes,
@@ -305,13 +303,23 @@ fn offline_job_full_pipeline_completes_with_evidence() {
     let report = read_text(&Path::new(&snapshot.artifacts_dir).join(CLOSED_LOOP_REPORT_FILE));
     assert!(report.contains("\"verdict\":\"PASS\""), "report: {report}");
     let summary = read_text(&Path::new(&snapshot.artifacts_dir).join(CLOSED_LOOP_SUMMARY_FILE));
-    assert!(summary.contains("\"verdict\":\"PASS\""), "summary: {summary}");
-    assert!(summary.contains("\"compared_bands\":1"), "summary: {summary}");
+    assert!(
+        summary.contains("\"verdict\":\"PASS\""),
+        "summary: {summary}"
+    );
+    assert!(
+        summary.contains("\"compared_bands\":1"),
+        "summary: {summary}"
+    );
 
     // 编译报告与方案互相印证（ABI v3、sha256 稳定）。
     let compile_report = read_text(&Path::new(&snapshot.artifacts_dir).join(COMPILE_REPORT_FILE));
     let plan_bytes = artifact_bytes(&snapshot, PLAN_FILE);
-    assert_eq!(plan_bytes, identity_plan_bytes(), "plan.bin must be deterministic");
+    assert_eq!(
+        plan_bytes,
+        identity_plan_bytes(),
+        "plan.bin must be deterministic"
+    );
     assert!(
         compile_report.contains(&format!("\"plan_sha256\":\"{}\"", sha256_hex(&plan_bytes))),
         "compile report sha mismatch: {compile_report}"
@@ -323,9 +331,18 @@ fn offline_job_full_pipeline_completes_with_evidence() {
     let manifest = read_text(&Path::new(&snapshot.artifacts_dir).join("bundle/manifest.json"));
     let baseline = fs::read(root.join("baseline.wav")).unwrap();
     let applied = fs::read(root.join("applied.wav")).unwrap();
-    assert!(manifest.contains(&format!("\"baseline_wav_sha256\":\"{}\"", sha256_hex(&baseline))));
-    assert!(manifest.contains(&format!("\"applied_wav_sha256\":\"{}\"", sha256_hex(&applied))));
-    assert!(!manifest.contains(root.to_string_lossy().as_ref()), "artifact must not embed absolute paths");
+    assert!(manifest.contains(&format!(
+        "\"baseline_wav_sha256\":\"{}\"",
+        sha256_hex(&baseline)
+    )));
+    assert!(manifest.contains(&format!(
+        "\"applied_wav_sha256\":\"{}\"",
+        sha256_hex(&applied)
+    )));
+    assert!(
+        !manifest.contains(root.to_string_lossy().as_ref()),
+        "artifact must not embed absolute paths"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +399,10 @@ fn offline_job_reports_incomplete_when_reference_is_silent() {
         summary.contains("\"verdict\":\"INCOMPLETE\""),
         "summary: {summary}"
     );
-    assert!(summary.contains("\"compared_bands\":0"), "summary: {summary}");
+    assert!(
+        summary.contains("\"compared_bands\":0"),
+        "summary: {summary}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -468,10 +488,7 @@ fn offline_job_sample_rate_mismatch_has_alignment_code() {
     config.plan_bin = Some(write_plan(&root));
     let snapshot = run_to_terminal(&root, config, offline_request(SAMPLE_RATE));
     assert_eq!(snapshot.state, JobState::Failed);
-    assert_eq!(
-        snapshot.failure.expect("failure").code,
-        error::ALIGNMENT
-    );
+    assert_eq!(snapshot.failure.expect("failure").code, error::ALIGNMENT);
 }
 
 #[test]
@@ -495,8 +512,14 @@ fn offline_job_design_json_compiles_plan() {
     let mut design = PeqDesign::new(SAMPLE_RATE, DesignMode::ModalOnly).expect("design");
     let mut channel = ChannelPeq::new("L", 0).expect("channel");
     channel.push_band(
-        ModalBand::from_params(BandType::Peaking, 2_000.0, 4.0, -3.0, f64::from(SAMPLE_RATE))
-            .expect("band"),
+        ModalBand::from_params(
+            BandType::Peaking,
+            2_000.0,
+            4.0,
+            -3.0,
+            f64::from(SAMPLE_RATE),
+        )
+        .expect("band"),
     );
     design.add_channel(channel).expect("add channel");
     let design_path = root.join("design.json");
@@ -686,7 +709,10 @@ fn single_point_offline_plan_and_names_are_frozen() {
     );
     for stage in JobKind::SinglePointOffline.plan() {
         assert_eq!(JobStage::parse(stage.as_str()), Some(*stage));
-        assert_eq!(JobState::parse(stage.as_str()), Some(JobState::Active(*stage)));
+        assert_eq!(
+            JobState::parse(stage.as_str()),
+            Some(JobState::Active(*stage))
+        );
     }
     assert_eq!(JobKind::SinglePointOffline.plan().len(), 5);
 }

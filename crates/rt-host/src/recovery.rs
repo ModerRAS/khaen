@@ -1199,7 +1199,7 @@ mod tests {
         assert!(!report["blocking"]["covered_ms"].is_null());
     }
 
-    /// 控制通道与 T42o 恢复循环共存——设备 absent 期间命令照常受理，
+    /// 控制通道与恢复循环共存——设备 absent 期间命令照常受理，
     /// 图/静音在恢复出块后的第一个块边界生效；status 快照照常发布（设备字段如实 absent）。
     #[test]
     fn drive_loop_with_control_serves_commands_while_device_absent() {

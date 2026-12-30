@@ -202,7 +202,7 @@ pub fn solve_design(
                     "dac_channels": routing.dac_channels,
                     "routes": routing.routes,
                 })),
-                "reasons": "design lanes follow the T61 playback channel numbers of the measurement (lane = measured DAC channel); if the running plan routes lanes to different DAC channels, remap lanes before applying. T57 layout resolver and multipoint design are not wired in this task, so the plan routing is reported for the operator, not re-derived",
+                "reasons": "design lanes follow the playback channel numbers of the measurement (lane = measured DAC channel); if the running plan routes lanes to different DAC channels, remap lanes before applying. Layout resolver and multipoint design are not wired in this task, so the plan routing is reported for the operator, not re-derived",
             }),
             None => json!({
                 "present": false,
@@ -211,7 +211,7 @@ pub fn solve_design(
         },
         "apply": {
             "supported": false,
-            "reason": "cal_solve never commits: load plan.bin through the T70f-a control channel (prepare + commit) when you decide to apply it; the running graph is untouched by this call",
+            "reason": "cal_solve never commits: load plan.bin through the control channel (prepare + commit) when you decide to apply it; the running graph is untouched by this call",
         },
         "artifacts_dir": solve_dir.display().to_string(),
         "reasons": {

@@ -1,9 +1,9 @@
-//! T60 私有集成测试（crate 公共 API 契约） —— WBS T60 写域：crates/calibration/tests/T60/。
+//! 公共 API 契约私有集成测试 —— 写域：crates/calibration/tests/job_contract/。
 //!
-//! 注册纪律（rt-stack/README.md §5）：leaf 测试放 tests/<Txx>/，由 integrator 在
-//! tests/public_registration.rs 加 #[path = "T60/job_contract.rs"] mod job_contract; 后由 cargo 执行。
-//! 本文件只用 khaen_calibration::job 的公开 API（模拟 T42/T44/T61-T66 的最小消费方式），
-//! 因此也可用 rustc --test 直接对 build 出的 rlib 做独立编译/执行验证（见 evidence/T60/MANIFEST.md）。
+//! 注册纪律（rt-stack/README.md §5）：leaf 测试放 tests/<domain>/，由 integrator 在
+//! tests/public_registration.rs 注册后由 cargo 执行。
+//! 本文件只用 khaen_calibration::job 的公开 API（模拟最小消费方式），
+//! 因此也可用 rustc --test 直接对 build 出的 rlib 做独立编译/执行验证。
 //!
 //! 覆盖：R48/P08/P12/K14/K56 的最小公共契约：start/status/cancel/apply/rollback、设备互斥、
 //! 失败 last-good、SHA-256 artifact、Retest plan、checkpoint 文件。
@@ -180,7 +180,7 @@ fn manager(root: &Path) -> (JobManager, Arc<TestSafety>) {
 fn full_request(auto_apply: bool) -> JobRequest {
     JobRequest {
         kind: JobKind::Full,
-        label: "T60 public api".to_string(),
+        label: "public api contract".to_string(),
         layout: "4.1.2".to_string(),
         sample_rate: 48_000,
         design_points: 1,

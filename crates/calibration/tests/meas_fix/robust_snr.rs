@@ -1,5 +1,5 @@
 // NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/tests/meas_fix/robust_snr.rs —— 原样迁入；无改动。
-// meas-fix（T3 remeasure SNR 断崖）合成单测。
+// 复测信噪比断崖（remeasure SNR）合成单测。
 //
 // 注册方式：crates/calibration/src/capture.rs 末尾
 //   #[cfg(test)] mod meas_fix_tests { include!("tests/meas_fix/robust_snr.rs"); }
@@ -36,7 +36,7 @@ const NOISE_DBFS: f64 = -74.0;
 const SWEEP_RMS_DBFS: f64 = -57.0;
 const POP_PEAK_DBFS: f64 = -31.57;
 const POP_TAU_SECONDS: f64 = 0.050;
-const T3_GATE_DB: f64 = 15.0; // 14:30 复测冻结门值的合成对照值
+const SNR_GATE_DB: f64 = 15.0; // 14:30 复测冻结门值的合成对照值
 
 fn fake_grid() -> RepeatGrid {
     let sweep = (SWEEP_SECONDS * FS as f64) as u64;
@@ -94,7 +94,7 @@ fn sweep_sample_amplitude(rms_dbfs: f64) -> f64 {
     10.0f64.powf(rms_dbfs / 20.0) * std::f64::consts::SQRT_2
 }
 
-/// 对数扫频（与 T62 同相位公式）；rms 目标 = 单遍扫频正弦 RMS。
+/// 对数扫频（与 capture 扫频同相位公式）；rms 目标 = 单遍扫频正弦 RMS。
 fn log_sweep_sample(grid: &RepeatGrid, frames_from_onset: f64, rms_dbfs: f64) -> f64 {
     let sweep_frames = grid.sweep_frames as f64;
     if !(0.0..sweep_frames).contains(&frames_from_onset) {
@@ -214,7 +214,7 @@ fn meas_fix_pop_at_6ms_old_logic_fails_new_estimator_passes() {
     .expect("legacy estimate");
     // 旧口径：噪声窗 [0, 2.695 s) 含 pop → SNR 判死（远低于门）。
     assert!(
-        !gate_passes(Some(legacy), T3_GATE_DB),
+        !gate_passes(Some(legacy), SNR_GATE_DB),
         "pre-fix fixed pre-silence window must fail on the stream-close pop, got {legacy} dB"
     );
     assert!(legacy < 10.0, "legacy SNR should collapse, got {legacy} dB");
@@ -258,8 +258,8 @@ fn meas_fix_pop_at_6ms_old_logic_fails_new_estimator_passes() {
         "compute_snr_db must delegate to the robust estimator"
     );
     assert!(
-        gate_passes(Some(end_to_end), T3_GATE_DB),
-        "post-fix SNR {} dB must pass the frozen T3 gate {T3_GATE_DB} dB",
+        gate_passes(Some(end_to_end), SNR_GATE_DB),
+        "post-fix SNR {} dB must pass the frozen SNR gate {SNR_GATE_DB} dB",
         end_to_end
     );
     assert!(end_to_end - legacy > 10.0);
@@ -284,12 +284,12 @@ fn meas_fix_true_noise_rise_still_fails() {
     .expect("robust estimate");
     assert_eq!(robust.onset_source, OnsetSource::Detected);
     assert!(
-        robust.snr_db < T3_GATE_DB,
-        "true noise rise must still fail the {T3_GATE_DB} dB gate, got {} dB",
+        robust.snr_db < SNR_GATE_DB,
+        "true noise rise must still fail the {SNR_GATE_DB} dB gate, got {} dB",
         robust.snr_db
     );
     assert!(
-        !gate_passes(Some(robust.snr_db), T3_GATE_DB),
+        !gate_passes(Some(robust.snr_db), SNR_GATE_DB),
         "gate must FAIL on real noise rise"
     );
     assert!(
@@ -300,7 +300,7 @@ fn meas_fix_true_noise_rise_still_fails() {
     // 端到端同样 FAIL（不能修成永远通过）。
     assert!(!gate_passes(
         compute_snr_db(&samples, &grid, SEED_RENDER_FRAME),
-        T3_GATE_DB
+        SNR_GATE_DB
     ));
 }
 
@@ -325,7 +325,7 @@ fn meas_fix_clean_capture_matches_legacy_estimate() {
         (robust - legacy).abs() <= 2.0,
         "clean capture: robust {robust} dB vs legacy {legacy} dB"
     );
-    assert!(gate_passes(Some(robust), T3_GATE_DB));
+    assert!(gate_passes(Some(robust), SNR_GATE_DB));
 }
 
 // ---------------------------------------------------------------------------
@@ -347,12 +347,12 @@ fn meas_fix_silent_capture_is_not_estimable() {
         None => {}
         Some(estimate) => {
             assert!(estimate.snr_db <= SILENCE_DBFS || estimate.signal_rms_dbfs <= SILENCE_DBFS);
-            assert!(!gate_passes(Some(estimate.snr_db), T3_GATE_DB));
+            assert!(!gate_passes(Some(estimate.snr_db), SNR_GATE_DB));
         }
     }
     assert!(!gate_passes(
         compute_snr_db(&samples, &grid, SEED_RENDER_FRAME),
-        T3_GATE_DB
+        SNR_GATE_DB
     ));
 }
 
