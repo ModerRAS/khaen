@@ -444,7 +444,7 @@ fn main() -> Result<()> {
                     "phase_deg": augment_phase_deg,
                     "perturbed_sets": perturbed_sets,
                     "augmented_positions": augmented_positions,
-                    "note": "名义座位后追加训练扰动座位；启用 ADAPTIVE_SEPARATE_TRAINING_AUDIT=1 时无罚项基线与公共参考固定在纯名义 plant 求解、训练集合只驱动探索/定向候选，否则也参与基线与公共参考守卫；robustness 仍在原始名义 plant 的测试扰动上评估，训练种子与测试种子重叠时非留出；仅研究非实测/通用"
+                        "note": "名义座位后追加训练扰动座位；启用 ADAPTIVE_SEPARATE_TRAINING_AUDIT=1 时无罚项基线与公共参考固定在纯名义 plant 求解、训练集合只驱动探索/定向候选（相对公共参考回退座位的定向二次掩码按座位名映射到训练集合同名座与训练扰动副本，可配合参考残余迭代细化），否则也参与基线与公共参考守卫；robustness 仍在原始名义 plant 的测试扰动上评估，训练种子与测试种子重叠时非留出；仅研究非实测/通用"
                 }),
             )
         };
@@ -537,10 +537,6 @@ fn main() -> Result<()> {
             !(separate_training_audit_requested && guided_requested),
             "ADAPTIVE_SEPARATE_TRAINING_AUDIT 与 ADAPTIVE_GUIDED_REFINEMENT_SEEDS 不能同时启用"
         );
-        ensure!(
-            !(separate_training_audit_requested && !reference_residual_weights.is_empty()),
-            "ADAPTIVE_SEPARATE_TRAINING_AUDIT 与 ADAPTIVE_REFERENCE_RESIDUAL_WEIGHTS 不能同时启用"
-        );
         let (guided_plant_sets, guided_refinement, guided_mask_mode) = if guided_requested {
             ensure!(
                 !training_perturbation_requested,
@@ -632,6 +628,7 @@ fn main() -> Result<()> {
                     COMPROMISE_FULL_BAND_HZ,
                     &emphasis,
                     &acoustic,
+                    &reference_residual_weights,
                 )?;
             let resolution = result.resolve_all_trials_against_common_reference_with_policy(
                 reference_profile_index,
@@ -1342,6 +1339,75 @@ fn compute_plant_perturbation_robustness(
                 "energy"
             }
         });
+        // 可选留出扰动审计：显式给出 HOLDOUT_ROBUSTNESS_SEEDS 时，另用与排序/守卫无关的扰动种子
+        // 对最终选中的真实产物与参考基线重做逐座声学审计；只报告留出结果，不回写选择或候选行，
+        // 防止把用于候选排序的扰动种子误称为留出。仍为合成扰动，非实测/生产/Dirac。
+        let holdout_robustness = match std::env::var("HOLDOUT_ROBUSTNESS_SEEDS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let holdout_seeds: Vec<u64> = raw
+                    .split(',')
+                    .map(|part| part.trim())
+                    .filter(|part| !part.is_empty())
+                    .map(|part| part.parse::<u64>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                ensure!(
+                    !holdout_seeds.is_empty(),
+                    "HOLDOUT_ROBUSTNESS_SEEDS 不能为空"
+                );
+                ensure!(
+                    holdout_seeds.len() <= 32,
+                    "HOLDOUT_ROBUSTNESS_SEEDS 最多 32 个"
+                );
+                let holdout_trials = match std::env::var("HOLDOUT_ROBUSTNESS_TRIALS") {
+                    Ok(value) => value.trim().parse::<usize>()?,
+                    Err(_) => trials,
+                };
+                ensure!(
+                    (1..=32).contains(&holdout_trials),
+                    "HOLDOUT_ROBUSTNESS_TRIALS 须在 1..=32"
+                );
+                let holdout_sets = research_perturbed_plant_sets(
+                    plants,
+                    amplitude_db,
+                    phase_deg,
+                    &holdout_seeds,
+                    holdout_trials,
+                )?;
+                let mut holdout_resolved_audits = Vec::with_capacity(holdout_sets.len());
+                let mut holdout_baseline_audits = Vec::with_capacity(holdout_sets.len());
+                for perturbed in &holdout_sets {
+                    holdout_resolved_audits.push(audit_compromise_hf_fir_acoustically(
+                        cfg,
+                        xover,
+                        perturbed,
+                        &robust.resolved_artifact,
+                        acoustic,
+                    )?);
+                    if let Some(baseline_artifact) = &reference_baseline_artifact {
+                        holdout_baseline_audits.push(audit_compromise_hf_fir_acoustically(
+                            cfg,
+                            xover,
+                            perturbed,
+                            baseline_artifact,
+                            acoustic,
+                        )?);
+                    }
+                }
+                json!({
+                    "seeds": holdout_seeds,
+                    "trials_per_seed": holdout_trials,
+                    "trials": holdout_sets.len(),
+                    "resolved_artifact": summarize_robustness_audits(&holdout_resolved_audits)?,
+                    "reference_baseline_artifact": if holdout_baseline_audits.is_empty() {
+                        Value::Null
+                    } else {
+                        summarize_robustness_audits(&holdout_baseline_audits)?
+                    },
+                    "note": "留出扰动种子只用于最终产物稳健审计，不参与候选排序、公共参考守卫或参考基线选择；仍为合成扰动，非实测/生产/Dirac"
+                })
+            }
+            _ => Value::Null,
+        };
         return Ok(json!({
             "amplitude_db": amplitude_db,
             "phase_deg": phase_deg,
@@ -1371,6 +1437,12 @@ fn compute_plant_perturbation_robustness(
             } else {
                 Value::Null
             },
+            "selection_note": if holdout_robustness.is_null() {
+                "候选排序与报告使用同一组 ROBUSTNESS_* 扰动种子；未设置 HOLDOUT_ROBUSTNESS_SEEDS，因此报告的 resolved_artifact 不是留出结果"
+            } else {
+                "候选排序/参考基线选择使用 ROBUSTNESS_* 扰动；最终产物与参考基线在 HOLDOUT_ROBUSTNESS_* 种子上独立审计，未参与选择"
+            },
+            "holdout_robustness": holdout_robustness,
         }));
     }
     let mut resolved_audits = Vec::with_capacity(total_trials);

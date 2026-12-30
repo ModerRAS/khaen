@@ -1535,6 +1535,45 @@ pub fn audit_compromise_hf_fir_acoustically(
     })
 }
 
+/// 分离训练/审计模式：把审计座位索引映射到训练 PlantSet 的索引，并把同名训练扰动副本一起纳入。
+/// 审计座位名在训练集合中必须唯一出现；训练扰动副本按 `__training_perturbation_` 后缀归属其名义座位。
+/// 仅用于把相对审计公共参考回退座位的峰前二次罚项掩码正确施加到训练集合，不改守卫或门槛。
+fn training_mask_positions_for_audit_positions(
+    training: &PlantSet,
+    audit: &PlantSet,
+    audit_positions: &[usize],
+) -> Result<Vec<usize>> {
+    let mut mapped = Vec::new();
+    for &audit_position in audit_positions {
+        let name = audit
+            .positions
+            .get(audit_position)
+            .ok_or_else(|| anyhow::anyhow!("审计回退座位索引 {audit_position} 越界"))?
+            .name
+            .as_str();
+        ensure!(!name.trim().is_empty(), "审计座位名不能为空");
+        let replica_prefix = format!("{name}__training_perturbation_");
+        let mut nominal_index = None;
+        for (training_index, position) in training.positions.iter().enumerate() {
+            if position.name == name {
+                ensure!(
+                    nominal_index.is_none(),
+                    "训练 PlantSet 中审计座位名 {name} 重复"
+                );
+                nominal_index = Some(training_index);
+            } else if position.name.starts_with(&replica_prefix) {
+                mapped.push(training_index);
+            }
+        }
+        let nominal_index =
+            nominal_index.ok_or_else(|| anyhow::anyhow!("分离训练/审计模式缺少审计座位 {name}"))?;
+        mapped.push(nominal_index);
+    }
+    mapped.sort_unstable();
+    mapped.dedup();
+    Ok(mapped)
+}
+
 /// 用给定 plants 对已有折中产物重新计算折中报告（不改 FIR/目标）；用于训练 plant 与审计/守卫
 /// plant 分离时，把 trial 的频率/相位/加权代价与声学审计统一到同一名义审计座位集合。
 #[allow(clippy::too_many_arguments)]
@@ -3909,8 +3948,18 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
         trial_targets.push(None);
         let mut refinements = Vec::new();
         if !targeted_positions.is_empty() {
+            // 分离训练/审计模式：相对公共参考的回退座位索引属于审计 PlantSet，须映射回训练
+            // PlantSet（含同座训练扰动副本）才把定向二次罚项施加到对应候选，而不是误罚别的座位。
+            let mask_positions = match audit_effective_plants.as_ref() {
+                Some(audit) => training_mask_positions_for_audit_positions(
+                    &effective_plants,
+                    audit,
+                    &targeted_positions,
+                )?,
+                None => targeted_positions.clone(),
+            };
             let mut mask = vec![0.0; effective_plants.n_positions()];
-            for &p in &targeted_positions {
+            for &p in &mask_positions {
                 mask[p] = 1.0;
             }
             for (target_index, &target_weight) in targeted_quadratic_weights.iter().enumerate() {
@@ -3980,8 +4029,16 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                         if residual_positions.is_empty() {
                             break;
                         }
+                        let mask_positions = match audit_effective_plants.as_ref() {
+                            Some(audit) => training_mask_positions_for_audit_positions(
+                                &effective_plants,
+                                audit,
+                                &residual_positions,
+                            )?,
+                            None => residual_positions.clone(),
+                        };
                         let mut mask = vec![0.0; effective_plants.n_positions()];
-                        for &position in &residual_positions {
+                        for &position in &mask_positions {
                             mask[position] = 1.0;
                         }
                         let mut residual_hf = exploration_hf.clone();
@@ -4734,7 +4791,9 @@ pub fn solve_adaptive_pre_response_compromise_with_common_reference_residual_ref
 /// 折中报告 PlantSet”（`audit_plants`，通常为原始名义座位）：无罚项基线阶段与公共参考在
 /// 审计集合上实算，探索/定向细化的候选搜索与折中排序在训练集合上实算，每个已实算 trial 的
 /// acoustic_audit 与 compromise 报告在审计集合上重新计算，随后进入原有非回归守卫/公共参考解析/
-/// 稳健判定。仅 opt-in 研究入口，默认入口不受影响；不声称实测/生产/Dirac。
+/// 稳健判定。相对公共参考回退座位的定向二次掩码会按座位名映射到训练集合的同名座与其训练扰动
+/// 副本（不再把审计索引原样套到训练座位顺序），可配合公共参考残余迭代细化使用。
+/// 仅 opt-in 研究入口，默认入口不受影响；不声称实测/生产/Dirac。
 /// 两组 PlantSet 的扬声器/输入/HF 路数、频率网格、采样率须一致。
 #[allow(clippy::too_many_arguments)]
 pub fn solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
@@ -4751,6 +4810,7 @@ pub fn solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_
     band_hz: (f64, f64),
     emphasis: &CompromiseEmphasis,
     acoustic: &AcousticReferenceCheckOptions,
+    reference_residual_weights: &[f64],
 ) -> Result<AdaptivePreResponseResult> {
     solve_adaptive_pre_response_compromise_guided_impl(
         cfg,
@@ -4768,7 +4828,7 @@ pub fn solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_
         &[],
         PerturbationGuidedMaskMode::UnionWithRegressed,
         true,
-        &[],
+        reference_residual_weights,
         Some(audit_plants),
     )
 }
@@ -7904,6 +7964,45 @@ mod automatic_pre_response_tests {
         assert!(
             augment_plants_with_training_perturbations(&invalid_reference, &perturbed).is_err()
         );
+    }
+
+    #[test]
+    fn training_mask_positions_maps_audit_seats_to_nominal_and_perturbed_replicas() {
+        use crate::model::PositionPlant;
+        let mut base = tiny_perturbation_plant();
+        base.positions.push(PositionPlant {
+            name: "辅助".into(),
+            weight: 0.8,
+            h: base.positions[0].h.clone(),
+        });
+        let perturbed = research_perturbed_plant_sets(&base, 0.5, 3.0, &[11, 12], 1).unwrap();
+        let augmented = augment_plants_with_training_perturbations(&base, &perturbed).unwrap();
+        assert_eq!(augmented.n_positions(), 6);
+        assert_eq!(
+            training_mask_positions_for_audit_positions(&augmented, &base, &[1, 0]).unwrap(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            training_mask_positions_for_audit_positions(&augmented, &base, &[1]).unwrap(),
+            vec![1, 3, 5]
+        );
+        assert_eq!(
+            training_mask_positions_for_audit_positions(&augmented, &base, &[0]).unwrap(),
+            vec![0, 2, 4]
+        );
+        let mut out_of_range = base.clone();
+        out_of_range.positions.pop();
+        assert!(
+            training_mask_positions_for_audit_positions(&augmented, &out_of_range, &[2]).is_err()
+        );
+        let mut unknown_name = base.clone();
+        unknown_name.positions[1].name = "缺少".into();
+        assert!(
+            training_mask_positions_for_audit_positions(&augmented, &unknown_name, &[1]).is_err()
+        );
+        let mut duplicate_name = augmented.clone();
+        duplicate_name.positions[4].name = "辅助".into();
+        assert!(training_mask_positions_for_audit_positions(&duplicate_name, &base, &[1]).is_err());
     }
 
     #[test]
