@@ -5015,6 +5015,60 @@ pub fn solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_
     )
 }
 
+/// 多训练集合候选池融合的 opt-in 研究入口：对每个训练池分别调用单池求解（每池带各自的扰动训练集与
+/// 共同的名义审计集），再用 `merge_training_pools` 按训练种子加前缀合并为同一结果，供后续公共参考
+/// 守卫/稳健选择比较。仅驱动候选生成方式，不改审计/守卫/默认入口；不声称实测/生产/Dirac。
+/// `training_pools` 必须非空且与 `training_seeds` 等长，每个池的几何/频率网格须与审计集一致。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_compromise_training_pools_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    training_pools: &[PlantSet],
+    training_seeds: &[u64],
+    audit_plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+    reference_residual_weights: &[f64],
+) -> Result<AdaptivePreResponseResult> {
+    ensure!(
+        !training_pools.is_empty(),
+        "多训练集合候选池融合至少需要一个训练池"
+    );
+    ensure!(
+        training_pools.len() == training_seeds.len(),
+        "训练池数量须等于训练种子数量"
+    );
+    let mut pool_results = Vec::with_capacity(training_pools.len());
+    for pool in training_pools {
+        pool_results.push(
+            solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
+                cfg,
+                xover,
+                target,
+                pool,
+                audit_plants,
+                weights,
+                joint,
+                profiles,
+                budget,
+                position_weights,
+                band_hz,
+                emphasis,
+                acoustic,
+                reference_residual_weights,
+            )?,
+        );
+    }
+    AdaptivePreResponseResult::merge_training_pools(pool_results, training_seeds)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_adaptive_pre_response_compromise_guided_impl(
     cfg: &DualRateConfig,

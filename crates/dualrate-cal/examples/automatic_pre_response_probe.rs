@@ -9,16 +9,17 @@ use khaen_dualrate_cal::multipoint_compromise::{
     research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
     seat_pre_response_risk_rows, select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
+    solve_adaptive_pre_response_compromise_training_pools_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_residual_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
-    AdaptiveAllTrialsCommonReferenceSelection, AdaptivePreResponseResult,
-    AdaptiveRatioMaskShiftVariant, CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance,
-    CompromiseEmphasis, PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary,
-    PreResponseTrialStage, RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
+    AdaptiveAllTrialsCommonReferenceSelection, AdaptiveRatioMaskShiftVariant,
+    CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
+    PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
+    RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
     BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
@@ -798,7 +799,7 @@ fn main() -> Result<()> {
         };
         let (result, resolved_common_reference) = if separate_training_audit_requested {
             let result = if multi_training_pool_fusion {
-                let mut pool_results = Vec::with_capacity(augment_seeds.len());
+                let mut training_pools = Vec::with_capacity(augment_seeds.len());
                 for &training_seed in &augment_seeds {
                     let sets = research_perturbed_plant_sets(
                         &pool_base_training_plants,
@@ -813,26 +814,25 @@ fn main() -> Result<()> {
                             &sets,
                             augment_weight_scale,
                         )?;
-                    pool_results.push(
-                        solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
-                            &cfg,
-                            &xover,
-                            &target,
-                            &pool_training_plants,
-                            &plants,
-                            &weights,
-                            &joint,
-                            &profiles,
-                            &budget,
-                            None,
-                            COMPROMISE_FULL_BAND_HZ,
-                            &emphasis,
-                            &acoustic,
-                            &reference_residual_weights,
-                        )?,
-                    );
+                    training_pools.push(pool_training_plants);
                 }
-                AdaptivePreResponseResult::merge_training_pools(pool_results, &augment_seeds)?
+                solve_adaptive_pre_response_compromise_training_pools_hf_fir(
+                    &cfg,
+                    &xover,
+                    &target,
+                    &training_pools,
+                    &augment_seeds,
+                    &plants,
+                    &weights,
+                    &joint,
+                    &profiles,
+                    &budget,
+                    None,
+                    COMPROMISE_FULL_BAND_HZ,
+                    &emphasis,
+                    &acoustic,
+                    &reference_residual_weights,
+                )?
             } else {
                 solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
                     &cfg,
