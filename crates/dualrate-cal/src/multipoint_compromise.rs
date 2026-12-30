@@ -1535,6 +1535,52 @@ pub fn audit_compromise_hf_fir_acoustically(
     })
 }
 
+/// 用给定 plants 对已有折中产物重新计算折中报告（不改 FIR/目标）；用于训练 plant 与审计/守卫
+/// plant 分离时，把 trial 的频率/相位/加权代价与声学审计统一到同一名义审计座位集合。
+#[allow(clippy::too_many_arguments)]
+fn compromise_report_for_artifact_on_plants(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    plants: &PlantSet,
+    artifact: &CompromiseHfFirArtifact,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<MultipointCompromiseReport> {
+    let mut candidate_cfg = cfg.clone();
+    candidate_cfg.target_delay = artifact.system_delay_samples;
+    candidate_cfg.hf_taps = artifact.hf_taps;
+    candidate_cfg.validate()?;
+    ensure!(
+        artifact.lf_taps > 0 && artifact.lf_filters.len() == plants.n_speakers,
+        "折中产物 LF taps/输出路数与审计测量集合不一致"
+    );
+    ensure!(
+        artifact.hf_fir.len() == plants.n_hf_speakers && artifact.hf_taps > 0,
+        "折中产物 HF FIR 路数/抽头数与审计测量集合不一致"
+    );
+    let lf = crate::model::LfSolution {
+        taps: artifact.lf_taps,
+        filters: artifact.lf_filters.clone(),
+    };
+    let hf = crate::model::HfSolution {
+        mode: crate::model::HfMode::Fir,
+        phase: crate::model::PhaseMode::Mixed,
+        fir: artifact.hf_fir.clone(),
+        peq: Vec::new(),
+    };
+    let total = crate::model::total_response(plants, &lf, &hf, xover, &candidate_cfg)?;
+    let aligned_target = candidate_target_with_delay(target, candidate_cfg.target_delay);
+    evaluate_multipoint_compromise(
+        &candidate_cfg,
+        plants,
+        &total,
+        &aligned_target,
+        band_hz,
+        emphasis,
+    )
+}
+
 /// 自动直接时域整定的阶段：先无罚项基线、再全局峰敏感探索、最后仅对真实回退座定向补二次能量项。
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub enum PreResponseTrialStage {
@@ -3607,6 +3653,7 @@ pub fn solve_automatic_pre_response_portfolio_hf_fir(
         PerturbationGuidedMaskMode::UnionWithRegressed,
         None,
         &[],
+        None,
     )
 }
 
@@ -3633,6 +3680,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     guided_mask_mode: PerturbationGuidedMaskMode,
     reference_baseline_audit: Option<&AcousticCompromiseAudit>,
     reference_residual_weights: &[f64],
+    audit_plants: Option<&PlantSet>,
 ) -> Result<AutomaticPreResponseSearchResult> {
     ensure!(
         !exploration_quartic_weights.is_empty()
@@ -3674,6 +3722,34 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     );
     emphasis.validate()?;
     let effective_plants = plants_with_position_weights(plants, position_weights)?;
+    let audit_effective_plants = match audit_plants {
+        Some(audit) => {
+            ensure!(
+                audit.n_speakers == plants.n_speakers
+                    && audit.n_inputs == plants.n_inputs
+                    && audit.n_hf_speakers == plants.n_hf_speakers,
+                "分离审计 PlantSet 的扬声器/输入/HF 路数与训练 PlantSet 不一致"
+            );
+            ensure!(
+                audit.fs == plants.fs
+                    && audit.freqs.len() == plants.freqs.len()
+                    && audit
+                        .freqs
+                        .iter()
+                        .zip(&plants.freqs)
+                        .all(|(left, right)| left == right),
+                "分离审计 PlantSet 的频率网格/采样率与训练 PlantSet 不一致"
+            );
+            audit.validate(cfg)?;
+            Some(match position_weights {
+                Some(ws) if ws.len() == audit.n_positions() => {
+                    plants_with_position_weights(audit, Some(ws))?
+                }
+                _ => audit.clone(),
+            })
+        }
+        None => None,
+    };
     let mut baseline_hf = hf.clone();
     baseline_hf.pre_response_weight = 0.0;
     baseline_hf.pre_response_quartic_weight = 0.0;
@@ -3694,20 +3770,41 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
             run_hf,
             budget,
         )?;
-        let Some(artifact) =
+        let Some(mut artifact) =
             select_compromise_hf_fir(&effective_plants, &search, target, band_hz, emphasis)?
         else {
             bail!("自动时域整定阶段 {stage:?} 没有有限折中代价候选");
         };
-        let acoustic_audit =
-            audit_compromise_hf_fir_acoustically(cfg, xover, plants, &artifact, acoustic_options)?;
+        let (acoustic_audit, compromise) = if let Some(audit) = audit_effective_plants.as_ref() {
+            let acoustic_audit = audit_compromise_hf_fir_acoustically(
+                cfg,
+                xover,
+                audit,
+                &artifact,
+                acoustic_options,
+            )?;
+            let compromise = compromise_report_for_artifact_on_plants(
+                cfg, xover, audit, &artifact, target, band_hz, emphasis,
+            )?;
+            artifact.compromise = compromise.clone();
+            (acoustic_audit, compromise)
+        } else {
+            let acoustic_audit = audit_compromise_hf_fir_acoustically(
+                cfg,
+                xover,
+                plants,
+                &artifact,
+                acoustic_options,
+            )?;
+            (acoustic_audit, artifact.compromise.clone())
+        };
         let trial = PreResponseTrial {
             stage,
             penalty: PreResponsePenaltySetting::from_hf(run_hf),
             candidate_index: artifact.candidate_index,
             system_delay_samples: artifact.system_delay_samples,
             hf_taps: artifact.hf_taps,
-            compromise: artifact.compromise.clone(),
+            compromise,
             acoustic_audit,
         };
         Ok((artifact, trial))
@@ -3715,10 +3812,21 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
 
     let (baseline_artifact, baseline_trial) = run(PreResponseTrialStage::Baseline, &baseline_hf)?;
     let ratio_targets_db = if hf.pre_response_ratio_weight > 0.0 {
-        Some(pre_response_energy_ratio_targets_db(
-            reference_baseline_audit.unwrap_or(&baseline_trial.acoustic_audit),
-            effective_plants.n_positions(),
-        )?)
+        let reference = reference_baseline_audit.unwrap_or(&baseline_trial.acoustic_audit);
+        let audit_positions = reference.positions.len();
+        let base_targets = pre_response_energy_ratio_targets_db(reference, audit_positions)?;
+        let training_positions = effective_plants.n_positions();
+        Some(if training_positions == audit_positions {
+            base_targets
+        } else {
+            ensure!(
+                audit_positions > 0 && training_positions % audit_positions == 0,
+                "训练座位数须为审计座位数整数倍以便扩展峰前能量比目标"
+            );
+            (0..training_positions)
+                .map(|position| base_targets[position % audit_positions])
+                .collect()
+        })
     } else {
         None
     };
@@ -4515,6 +4623,7 @@ pub fn solve_adaptive_pre_response_compromise_with_perturbation_guided_refinemen
         guided_mask_mode,
         false,
         &[],
+        None,
     )
 }
 
@@ -4556,6 +4665,7 @@ pub fn solve_adaptive_pre_response_compromise_with_common_reference_refinement_h
         PerturbationGuidedMaskMode::UnionWithRegressed,
         true,
         &[],
+        None,
     )
 }
 
@@ -4608,6 +4718,50 @@ pub fn solve_adaptive_pre_response_compromise_with_common_reference_residual_ref
         PerturbationGuidedMaskMode::UnionWithRegressed,
         true,
         reference_residual_weights,
+        None,
+    )
+}
+
+/// 与公共参考细化入口相同的自适应多 profile 搜索与公共参考/稳健解析流程，但显式分离
+/// “训练/候选搜索 PlantSet”（`training_plants`，可含追加训练扰动座位）与“守卫/声学审计/
+/// 折中报告 PlantSet”（`audit_plants`，通常为原始名义座位）：搜索与折中排序在训练集合上实算，
+/// 每个已实算 trial 的 acoustic_audit 与 compromise 报告在审计集合上重新计算，随后进入原有
+/// 非回归守卫/公共参考解析/稳健判定。仅 opt-in 研究入口，默认入口不受影响；不声称实测/生产/Dirac。
+/// 两组 PlantSet 的扬声器/输入/HF 路数、频率网格、采样率须一致。
+#[allow(clippy::too_many_arguments)]
+pub fn solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    training_plants: &PlantSet,
+    audit_plants: &PlantSet,
+    weights: &Weights,
+    joint: &JointOptions,
+    profiles: &[AdaptivePreResponseProfile],
+    budget: &SystemBudgetSearchOptions,
+    position_weights: Option<&[f64]>,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+    acoustic: &AcousticReferenceCheckOptions,
+) -> Result<AdaptivePreResponseResult> {
+    solve_adaptive_pre_response_compromise_guided_impl(
+        cfg,
+        xover,
+        target,
+        training_plants,
+        weights,
+        joint,
+        profiles,
+        budget,
+        position_weights,
+        band_hz,
+        emphasis,
+        acoustic,
+        &[],
+        PerturbationGuidedMaskMode::UnionWithRegressed,
+        true,
+        &[],
+        Some(audit_plants),
     )
 }
 
@@ -4629,6 +4783,7 @@ fn solve_adaptive_pre_response_compromise_guided_impl(
     guided_mask_mode: PerturbationGuidedMaskMode,
     reference_refinement: bool,
     reference_residual_weights: &[f64],
+    audit_plants: Option<&PlantSet>,
 ) -> Result<AdaptivePreResponseResult> {
     ensure!(!profiles.is_empty(), "自适应搜索至少需要一个训练配置");
     ensure!(
@@ -4670,6 +4825,7 @@ fn solve_adaptive_pre_response_compromise_guided_impl(
             } else {
                 &[]
             },
+            audit_plants,
         )?;
         if reference_refinement && reference_baseline_audit.is_none() {
             reference_baseline_audit = Some(search.baseline.acoustic_audit.clone());

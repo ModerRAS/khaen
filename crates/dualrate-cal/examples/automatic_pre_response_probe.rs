@@ -11,6 +11,7 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_residual_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
+    solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
     AdaptiveAllTrialsCommonReferenceSelection, CommonReferenceAdmissionPolicy,
@@ -513,6 +514,33 @@ fn main() -> Result<()> {
             reference_residual_weights.is_empty() || reference_refinement_requested,
             "ADAPTIVE_REFERENCE_RESIDUAL_WEIGHTS 需要 ADAPTIVE_REFERENCE_REFINEMENT=1"
         );
+        let separate_training_audit_requested =
+            match std::env::var("ADAPTIVE_SEPARATE_TRAINING_AUDIT") {
+                Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" | "" => false,
+                    _ => anyhow::bail!(
+                        "ADAPTIVE_SEPARATE_TRAINING_AUDIT 必须是 0/1/true/false 或留空"
+                    ),
+                },
+                Err(_) => false,
+            };
+        ensure!(
+            !separate_training_audit_requested || !augment_seeds.is_empty(),
+            "ADAPTIVE_SEPARATE_TRAINING_AUDIT 需要 ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_SEEDS"
+        );
+        ensure!(
+            !separate_training_audit_requested || reference_refinement_requested,
+            "ADAPTIVE_SEPARATE_TRAINING_AUDIT 需要 ADAPTIVE_REFERENCE_REFINEMENT=1"
+        );
+        ensure!(
+            !(separate_training_audit_requested && guided_requested),
+            "ADAPTIVE_SEPARATE_TRAINING_AUDIT 与 ADAPTIVE_GUIDED_REFINEMENT_SEEDS 不能同时启用"
+        );
+        ensure!(
+            !(separate_training_audit_requested && !reference_residual_weights.is_empty()),
+            "ADAPTIVE_SEPARATE_TRAINING_AUDIT 与 ADAPTIVE_REFERENCE_RESIDUAL_WEIGHTS 不能同时启用"
+        );
         let (guided_plant_sets, guided_refinement, guided_mask_mode) = if guided_requested {
             ensure!(
                 !training_perturbation_requested,
@@ -588,7 +616,29 @@ fn main() -> Result<()> {
         } else {
             CommonReferenceAdmissionPolicy::RequireQualifiedReference
         };
-        let (result, resolved_common_reference) = if guided_requested {
+        let (result, resolved_common_reference) = if separate_training_audit_requested {
+            let result =
+                solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
+                    &cfg,
+                    &xover,
+                    &target,
+                    &training_plants,
+                    &plants,
+                    &weights,
+                    &joint,
+                    &profiles,
+                    &budget,
+                    None,
+                    COMPROMISE_FULL_BAND_HZ,
+                    &emphasis,
+                    &acoustic,
+                )?;
+            let resolution = result.resolve_all_trials_against_common_reference_with_policy(
+                reference_profile_index,
+                admission_policy,
+            )?;
+            (result, resolution)
+        } else if guided_requested {
             let result =
                 solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir(
                     &cfg,
@@ -716,6 +766,7 @@ fn main() -> Result<()> {
             "robust_selection_requested": robust_selection_requested,
             "training_perturbation": training_perturbation,
             "augmented_training_perturbation": augmented_training_perturbation,
+            "separate_training_audit": separate_training_audit_requested,
             "guided_refinement": guided_refinement,
             "reference_refinement": reference_refinement_requested,
             "reference_residual_weights": reference_residual_weights,
@@ -746,6 +797,10 @@ fn main() -> Result<()> {
         }
         println!("guided_refinement {}", guided_refinement);
         println!("reference_refinement {}", reference_refinement_requested);
+        println!(
+            "separate_training_audit {}",
+            separate_training_audit_requested
+        );
         if !reference_residual_weights.is_empty() {
             println!(
                 "reference_residual_weights {:?}",
