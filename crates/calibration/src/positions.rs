@@ -1243,7 +1243,7 @@ impl MultipointPlan {
     }
 
     /// 设计中必须满足的 正式多点验收 最低点数（6 design + 3 holdout；5+3 仅 pilot -> I-03，不得 PASS）。
-    pub fn require_t6_minimums(&self) -> Result<(), PositionsError> {
+    pub fn require_position_minimums(&self) -> Result<(), PositionsError> {
         let design = self.design_count();
         if design < POSITIONS_MIN_DESIGN_POINTS {
             return Err(PositionsError::PlanDesignPoints {

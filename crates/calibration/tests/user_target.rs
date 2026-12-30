@@ -133,7 +133,7 @@ fn run_fit(
     // 逐段关掉质量门与最小值（与 cal-tools l2 求解入口同形），只留 255 taps 目标 FIR。
     let mut options = PeqFitOptions {
         require_design_quality: false,
-        require_t6_minimums: false,
+        require_position_minimums: false,
         ..PeqFitOptions::default()
     };
     options.target_fir.taps = 255;
@@ -483,7 +483,7 @@ fn user_curve_at_max_boost_never_hits_producer_clamp() {
             ..TargetFirOptions::default()
         },
         require_design_quality: false,
-        require_t6_minimums: false,
+        require_position_minimums: false,
         ..PeqFitOptions::default()
     };
     let warnings = options.validate(FS).expect("options");

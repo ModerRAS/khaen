@@ -192,7 +192,7 @@ fn positions_plan_requires_label_role_weight_but_not_xyz() {
         .positions
         .iter()
         .all(|position| position.coordinates_m.is_none()));
-    plan.require_t6_minimums().unwrap();
+    plan.require_position_minimums().unwrap();
     assert!(plan
         .positions
         .iter()
@@ -431,19 +431,19 @@ fn positions_listening_session_requires_90deg_mic_orientation() {
 }
 
 #[test]
-fn positions_plan_requires_t6_minimums() {
+fn positions_plan_requires_position_minimums() {
     let pilot = positions_plan(5, 3);
     assert_eq!(
-        pilot.require_t6_minimums().unwrap_err().code(),
+        pilot.require_position_minimums().unwrap_err().code(),
         "E_POS_PLAN_DESIGN_POINTS"
     );
     let few_holdout = positions_plan(6, 2);
     assert_eq!(
-        few_holdout.require_t6_minimums().unwrap_err().code(),
+        few_holdout.require_position_minimums().unwrap_err().code(),
         "E_POS_PLAN_HOLDOUT_POINTS"
     );
-    positions_plan(6, 3).require_t6_minimums().unwrap();
-    positions_plan(9, 5).require_t6_minimums().unwrap();
+    positions_plan(6, 3).require_position_minimums().unwrap();
+    positions_plan(9, 5).require_position_minimums().unwrap();
 }
 
 #[test]

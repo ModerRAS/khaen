@@ -528,7 +528,7 @@ pub fn run(capture_path: &Path, config: &L2Config) -> StepResult<L2Outcome> {
     ];
     let options = PeqFitOptions {
         require_design_quality: false,
-        require_t6_minimums: false,
+        require_position_minimums: false,
         ..PeqFitOptions::default()
     };
     let request = PeqFitRequest::new(&plan, &target_curve, &curves).with_options(options);

@@ -336,7 +336,7 @@ pub struct PeqFitOptions {
     pub trim_range_db: [f64; 2],
     pub target_fir: TargetFirOptions,
     pub require_design_quality: bool,
-    pub require_t6_minimums: bool,
+    pub require_position_minimums: bool,
 }
 
 impl Default for PeqFitOptions {
@@ -354,7 +354,7 @@ impl Default for PeqFitOptions {
             trim_range_db: [TRIM_MIN_DB, TRIM_MAX_DB],
             target_fir: TargetFirOptions::default(),
             require_design_quality: true,
-            require_t6_minimums: false,
+            require_position_minimums: false,
         }
     }
 }
@@ -1471,7 +1471,7 @@ pub struct FitOptionsReport {
     pub target_fir_band_hz: [f64; 2],
     pub target_fir_allow_positive_db: f64,
     pub require_design_quality: bool,
-    pub require_t6_minimums: bool,
+    pub require_position_minimums: bool,
 }
 
 /// 时轴/公共 D0 报告（T49 口径；P 链延迟信息）。
@@ -1612,8 +1612,9 @@ impl PeqFitReport {
                         J::Bool(self.options.require_design_quality),
                     ),
                     (
+                        // wire schema 键保持 `require_t6_minimums` 兼容，待专项评审后再统一改名。
                         "require_t6_minimums",
-                        J::Bool(self.options.require_t6_minimums),
+                        J::Bool(self.options.require_position_minimums),
                     ),
                 ]),
             ),
@@ -1962,8 +1963,8 @@ fn prepare_context(request: &PeqFitRequest<'_>) -> Result<FitContext, PeqFitErro
     let plan = request.plan;
     plan.validate()
         .map_err(|error| PeqFitError::new(E_FIT_PLAN, error.to_string()))?;
-    if request.options.require_t6_minimums {
-        plan.require_t6_minimums()
+    if request.options.require_position_minimums {
+        plan.require_position_minimums()
             .map_err(|error| PeqFitError::new(E_FIT_PLAN, error.to_string()))?;
     }
     let fs = plan.sample_rate_hz;
@@ -4373,7 +4374,7 @@ fn assemble_output(
         target_fir_band_hz: request.options.target_fir.band_hz,
         target_fir_allow_positive_db: request.options.effective_fir_positive_cap_db(),
         require_design_quality: request.options.require_design_quality,
-        require_t6_minimums: request.options.require_t6_minimums,
+        require_position_minimums: request.options.require_position_minimums,
     };
     let delay = FitDelayReport {
         phase_basis: context.phase_basis.clone(),
@@ -4487,7 +4488,7 @@ pub fn fit_target_fir_from_points(
     ];
     let mut options = PeqFitOptions::default();
     options.require_design_quality = false;
-    options.require_t6_minimums = false;
+    options.require_position_minimums = false;
     options.wide_max_stages = 2;
     options.max_total_stages = 4;
     options.target_fir.taps = 65;

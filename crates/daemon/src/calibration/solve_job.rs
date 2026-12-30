@@ -2774,7 +2774,7 @@ fn fit_group(
     let options = PeqFitOptions {
         // 声明：measure-only 链路还没有 design scope 质量报告，代之以第 2 步的质量门。
         require_design_quality: false,
-        require_t6_minimums: false,
+        require_position_minimums: false,
         ..PeqFitOptions::default()
     };
     let request = PeqFitRequest::new(&plan, &target.target, &curves)
@@ -5908,7 +5908,7 @@ mod tests {
                 ..Default::default()
             },
             require_design_quality: false,
-            require_t6_minimums: false,
+            require_position_minimums: false,
             ..PeqFitOptions::default()
         };
         let request = PeqFitRequest::new(&plan, &target.target, &curves)
