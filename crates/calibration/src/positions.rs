@@ -80,11 +80,12 @@ pub const QUALITY_DESIGN_ARTIFACT_PATH: &str = "positions/quality-design.json";
 pub const QUALITY_VALIDATION_ARTIFACT_PATH: &str = "positions/quality-validation.json";
 
 /// 4.1.2 正式 T6 的 design 测点下限（mimo-t6 §3.2：>=6；5+3 仅 pilot=I-03）。
-pub const T6_MIN_DESIGN_POINTS: usize = 6;
+pub const POSITIONS_MIN_DESIGN_POINTS: usize = 6;
 /// 4.1.2 正式 T6 的 holdout/validation 测点下限（mimo-t6 §3.2：>=3）。
-pub const T6_MIN_HOLDOUT_POINTS: usize = 3;
+pub const POSITIONS_MIN_HOLDOUT_POINTS: usize = 3;
 /// 推荐总测点数（mimo-t6 §3.2：6+3）。
-pub const T6_RECOMMENDED_POINTS: usize = T6_MIN_DESIGN_POINTS + T6_MIN_HOLDOUT_POINTS;
+pub const POSITIONS_RECOMMENDED_POINTS: usize =
+    POSITIONS_MIN_DESIGN_POINTS + POSITIONS_MIN_HOLDOUT_POINTS;
 
 /// 单个 plan 的测点总数上限（T60 JobRequest：design <=64、holdout <=16）。
 pub const MAX_POINTS: usize = 80;
@@ -172,9 +173,9 @@ pub const Q_POLARITY_INCONSISTENT: &str = "E_POS_POLARITY_INCONSISTENT";
 pub const Q_COHERENCE_LOW: &str = "E_POS_COHERENCE_LOW";
 /// 质量门：onset 无效（T62 onset_invalid=true）。
 pub const Q_ONSET_INVALID: &str = "E_POS_ONSET_INVALID";
-/// 门：design 可用测点数不足 T6_MIN_DESIGN_POINTS。
+/// 门：design 可用测点数不足 POSITIONS_MIN_DESIGN_POINTS。
 pub const Q_DESIGN_POINTS_USABLE: &str = "E_POS_DESIGN_POINTS_USABLE";
-/// 门：validation/holdout 可用测点数不足 T6_MIN_HOLDOUT_POINTS。
+/// 门：validation/holdout 可用测点数不足 POSITIONS_MIN_HOLDOUT_POINTS。
 pub const Q_VALIDATION_POINTS_USABLE: &str = "E_POS_VALIDATION_POINTS_USABLE";
 /// job stage 门：质量报告不允许继续（应失败/INCOMPLETE，不得拟合）。
 pub const Q_QUALITY_INCOMPLETE: &str = "E_POS_QUALITY_INCOMPLETE";
@@ -1244,17 +1245,17 @@ impl MultipointPlan {
     /// 设计中必须满足的 T6 最低点数（6 design + 3 holdout；5+3 仅 pilot -> I-03，不得 PASS）。
     pub fn require_t6_minimums(&self) -> Result<(), PositionsError> {
         let design = self.design_count();
-        if design < T6_MIN_DESIGN_POINTS {
+        if design < POSITIONS_MIN_DESIGN_POINTS {
             return Err(PositionsError::PlanDesignPoints {
                 actual: design,
-                required: T6_MIN_DESIGN_POINTS,
+                required: POSITIONS_MIN_DESIGN_POINTS,
             });
         }
         let validation = self.validation_count();
-        if validation < T6_MIN_HOLDOUT_POINTS {
+        if validation < POSITIONS_MIN_HOLDOUT_POINTS {
             return Err(PositionsError::PlanHoldoutPoints {
                 actual: validation,
-                required: T6_MIN_HOLDOUT_POINTS,
+                required: POSITIONS_MIN_HOLDOUT_POINTS,
             });
         }
         Ok(())
@@ -1597,8 +1598,8 @@ impl QualityScope {
     /// 本 scope 的 T6 最低可用点数。
     pub const fn min_usable_points(self) -> usize {
         match self {
-            QualityScope::Design => T6_MIN_DESIGN_POINTS,
-            QualityScope::Validation => T6_MIN_HOLDOUT_POINTS,
+            QualityScope::Design => POSITIONS_MIN_DESIGN_POINTS,
+            QualityScope::Validation => POSITIONS_MIN_HOLDOUT_POINTS,
         }
     }
 }

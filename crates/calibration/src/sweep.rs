@@ -61,7 +61,7 @@ use crate::job::{CancelToken, StageFailure};
 pub const SWEEP_SCHEMA: &str = "khaen-sweep-timeline/v1";
 
 /// T1 电学环回固定驱动电平（ACCEPTANCE §0.4.1，不得再用 −30 dBFS）。
-pub const T1_LOOPBACK_LEVEL_DBFS: f64 = -12.0;
+pub const SWEEP_LOOPBACK_LEVEL_DBFS: f64 = -12.0;
 /// 声学 T2/T4 默认驱动电平（ACCEPTANCE §0.4.1；SNR <25 dB 时提高到 −12 dBFS 重测）。
 pub const ACOUSTIC_LEVEL_DBFS: f64 = -30.0;
 /// 测量峰值门：扫频/节目素材峰值 ≤ −1 dBFS（ACCEPTANCE §0.5.1/§5 削波门）。
@@ -127,7 +127,7 @@ impl SweepSessionKind {
     /// 默认驱动电平（dBFS）。
     pub const fn default_level_dbfs(self) -> f64 {
         match self {
-            SweepSessionKind::Loopback => T1_LOOPBACK_LEVEL_DBFS,
+            SweepSessionKind::Loopback => SWEEP_LOOPBACK_LEVEL_DBFS,
             SweepSessionKind::Acoustic => ACOUSTIC_LEVEL_DBFS,
         }
     }
@@ -332,7 +332,7 @@ impl SweepStimulus {
             20.0,
             20_000.0,
             5.0,
-            T1_LOOPBACK_LEVEL_DBFS,
+            SWEEP_LOOPBACK_LEVEL_DBFS,
             DEFAULT_FADE_MS,
             1,
             LOOPBACK_REPEAT_GAP_SECONDS,
@@ -2450,8 +2450,8 @@ mod tests {
     #[test]
     fn sweep_level_and_trim_policy_match_acceptance() {
         let t1 = compiled(&short_config(1, 1));
-        assert_eq!(t1.level.drive_level_dbfs, T1_LOOPBACK_LEVEL_DBFS);
-        assert_eq!(t1.level.effective_level_dbfs, T1_LOOPBACK_LEVEL_DBFS);
+        assert_eq!(t1.level.drive_level_dbfs, SWEEP_LOOPBACK_LEVEL_DBFS);
+        assert_eq!(t1.level.effective_level_dbfs, SWEEP_LOOPBACK_LEVEL_DBFS);
         assert!((t1.level.peak_linear - 10f64.powf(-12.0 / 20.0)).abs() < 1.0e-12);
         assert_eq!(
             t1.protection.peak_ceiling_dbfs,
@@ -2922,7 +2922,7 @@ mod tests {
     fn sweep_default_constructors_match_acceptance_defaults() {
         let loopback = SweepConfig::loopback("loop", outputs(2));
         assert_eq!(loopback.session_kind, SweepSessionKind::Loopback);
-        assert_eq!(loopback.stimulus.level_dbfs, T1_LOOPBACK_LEVEL_DBFS);
+        assert_eq!(loopback.stimulus.level_dbfs, SWEEP_LOOPBACK_LEVEL_DBFS);
         assert_eq!(
             loopback.stimulus.repeat_gap_seconds,
             LOOPBACK_REPEAT_GAP_SECONDS

@@ -184,10 +184,10 @@ fn positions_first_repeat_mut(input: &mut MultipointQualityInput) -> &mut Repeat
 #[test]
 fn positions_plan_requires_label_role_weight_but_not_xyz() {
     // 坐标可选（P1 只要求 label/role/weight），但听音位朝向必须是 90deg。
-    let plan = positions_plan(T6_MIN_DESIGN_POINTS, T6_MIN_HOLDOUT_POINTS);
-    assert_eq!(plan.total_count(), T6_RECOMMENDED_POINTS);
-    assert_eq!(plan.design_count(), T6_MIN_DESIGN_POINTS);
-    assert_eq!(plan.validation_count(), T6_MIN_HOLDOUT_POINTS);
+    let plan = positions_plan(POSITIONS_MIN_DESIGN_POINTS, POSITIONS_MIN_HOLDOUT_POINTS);
+    assert_eq!(plan.total_count(), POSITIONS_RECOMMENDED_POINTS);
+    assert_eq!(plan.design_count(), POSITIONS_MIN_DESIGN_POINTS);
+    assert_eq!(plan.validation_count(), POSITIONS_MIN_HOLDOUT_POINTS);
     assert!(plan
         .positions
         .iter()
@@ -541,7 +541,7 @@ fn positions_quality_design_scope_passes_with_full_metrics() {
     assert_eq!(report.plan_sha256, plan.plan_sha256());
     assert_eq!(report.plan_design_total, 6);
     assert_eq!(report.plan_validation_total, 3);
-    assert_eq!(report.required_usable_points(), T6_MIN_DESIGN_POINTS);
+    assert_eq!(report.required_usable_points(), POSITIONS_MIN_DESIGN_POINTS);
     assert!(report.reasons.is_empty());
     assert_eq!(quality_stage_failure(&report), None);
     let point = positions_point(&report, "D0");
@@ -566,10 +566,13 @@ fn positions_quality_validation_scope_passes_three_holdout_points() {
     let plan = positions_plan(6, 3);
     let report = positions_validation_report(&plan);
     assert_eq!(report.scope, QualityScope::Validation);
-    assert_eq!(report.points_total, T6_MIN_HOLDOUT_POINTS);
-    assert_eq!(report.points_usable, T6_MIN_HOLDOUT_POINTS);
+    assert_eq!(report.points_total, POSITIONS_MIN_HOLDOUT_POINTS);
+    assert_eq!(report.points_usable, POSITIONS_MIN_HOLDOUT_POINTS);
     assert!(report.continue_allowed());
-    assert_eq!(report.required_usable_points(), T6_MIN_HOLDOUT_POINTS);
+    assert_eq!(
+        report.required_usable_points(),
+        POSITIONS_MIN_HOLDOUT_POINTS
+    );
     assert_eq!(report.plan_design_total, 6);
     assert_eq!(report.plan_validation_total, 3);
     let labels: Vec<&str> = report
@@ -1184,8 +1187,8 @@ fn positions_full_request() -> JobRequest {
         label: "multipoint".to_string(),
         layout: "4.1.2".to_string(),
         sample_rate: 48_000,
-        design_points: T6_MIN_DESIGN_POINTS as u32,
-        holdout_points: T6_MIN_HOLDOUT_POINTS as u32,
+        design_points: POSITIONS_MIN_DESIGN_POINTS as u32,
+        holdout_points: POSITIONS_MIN_HOLDOUT_POINTS as u32,
         repeats: MIN_DESIGN_REPEATS,
         drive_level_dbfs: -30.0,
         audible_sweep_authorized: true,

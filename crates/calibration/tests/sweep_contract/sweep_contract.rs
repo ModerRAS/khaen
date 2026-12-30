@@ -14,7 +14,7 @@ use khaen_calibration::sweep::{
     compile_timeline, FakeSweepSink, SweepBlockInfo, SweepConfig, SweepError, SweepOutput,
     SweepPlaybackSink, SweepPlayer, SweepSegmentKind, SweepSinkAck, SweepStimulus, SweepStopReason,
     SweepTimeline, TrimPolicy, ACOUSTIC_LEVEL_DBFS, MEASUREMENT_PEAK_CEILING_DBFS,
-    T1_LOOPBACK_LEVEL_DBFS,
+    SWEEP_LOOPBACK_LEVEL_DBFS,
 };
 
 fn outputs(count: usize) -> Vec<SweepOutput> {
@@ -62,7 +62,7 @@ fn public_api_loopback_sweep_matches_t1_contract() {
     assert_eq!(config.k_main_trim_db, 0.0);
     assert_eq!(config.trim_policy, TrimPolicy::RecordOnly);
     let timeline = compile_timeline(&config).expect("timeline");
-    assert_eq!(timeline.level.drive_level_dbfs, T1_LOOPBACK_LEVEL_DBFS);
+    assert_eq!(timeline.level.drive_level_dbfs, SWEEP_LOOPBACK_LEVEL_DBFS);
     assert_eq!(timeline.level.k_main_trim_db, 0.0);
     assert_eq!(
         timeline.protection.peak_ceiling_dbfs,
