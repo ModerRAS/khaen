@@ -224,6 +224,19 @@ fn main() -> Result<()> {
         ] {
             ensure!(value.is_finite() && value >= 0.0, "{name} 必须为有限非负数");
         }
+        let ratio_target_shift_db: Vec<f64> =
+            match std::env::var("ADAPTIVE_REFERENCE_RATIO_TARGET_SHIFT_DB") {
+                Ok(raw) => raw
+                    .split(',')
+                    .filter(|part| !part.trim().is_empty())
+                    .map(|part| part.trim().parse::<f64>().map_err(Into::into))
+                    .collect::<Result<Vec<f64>>>()?,
+                Err(_) => Vec::new(),
+            };
+        ensure!(
+            ratio_target_shift_db.iter().all(|value| value.is_finite()),
+            "ADAPTIVE_REFERENCE_RATIO_TARGET_SHIFT_DB 必须全部有限"
+        );
         // 默认标签保持与历史 E2E 证据可直接对照；显式覆写权重时标签写出实际列表，
         // 避免沿用旧名称误导证据读者。
         let original_label = if original_quartic_overridden
@@ -282,6 +295,14 @@ fn main() -> Result<()> {
         profiles[2].hf.pre_response_ratio_weight = phase_light_ratio_weight;
         profiles[2].exploration_quartic_weights = phase_light_quartic;
         profiles[2].targeted_quadratic_weights = phase_light_targeted;
+        for profile in &mut profiles {
+            profile.hf.pre_response_ratio_target_shift_db = ratio_target_shift_db.clone();
+            if !ratio_target_shift_db.is_empty() {
+                profile
+                    .label
+                    .push_str(&format!("_rshift{ratio_target_shift_db:?}"));
+            }
+        }
         let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
             Ok(raw) => raw.trim().parse::<usize>()?,
             Err(_) => 0,
@@ -313,9 +334,27 @@ fn main() -> Result<()> {
             }
             Err(_) => 0.0,
         };
+        let nominal_phase_guard_slack_deg =
+            match std::env::var("ADAPTIVE_NOMINAL_PHASE_GUARD_SLACK_DEG") {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        0.0
+                    } else {
+                        let value = trimmed.parse::<f64>()?;
+                        ensure!(
+                            value.is_finite() && value >= 0.0,
+                            "ADAPTIVE_NOMINAL_PHASE_GUARD_SLACK_DEG 必须为有限非负数"
+                        );
+                        value
+                    }
+                }
+                Err(_) => 0.0,
+            };
         let guard_tolerance = CommonReferenceGuardTolerance {
             weighted_cost_db: 0.0,
             pre_response_db: nominal_guard_slack_db,
+            phase_rms_deg: nominal_phase_guard_slack_deg,
         };
         let robust_selection_requested = match std::env::var("ADAPTIVE_ROBUST_SELECTION") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -747,6 +786,7 @@ fn main() -> Result<()> {
             allow_unqualified_reference,
             robust_selection_requested,
             nominal_guard_slack_db,
+            nominal_phase_guard_slack_deg,
         )?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
@@ -758,6 +798,7 @@ fn main() -> Result<()> {
             "note": "五座合成研究；有限显式配置集按真实守卫合规改善与实测加权代价自适应选择；common_reference 以指定参考 profile（默认0）真实基线评估全部最终产物；common_reference_all_trials 将候选扩大到每个 profile 的全部已实算试验（含被拒中间候选），按同一联合非回归守卫取合格中最低真实 cost；resolved_common_reference 在无 eligible 候选时显式回退参考基线 FIR 并标记；reference_sensitivity 对各 profile 基线轮流作参考各评估一次；allow_unqualified_reference=false（默认）要求参考与候选均过内部线，true 时 common_reference_all_trials/resolved_common_reference 改用显式恢复准入：候选须过内部线且相对参考全部不退化，参考可自身不合格并在 reference_within_internal_acoustic_limits 如实记录；robustness 启用时另对全部 nominal eligible 候选按确定性合成 plant 扰动评估并按最差内部线余量排序；ADAPTIVE_ROBUST_SELECTION=1（需同时启用非零扰动）时由库稳健解析在这些扰动审计上选真实 FIR，仅当存在跨全部扰动 within 的候选才升级为 RobustCandidate，否则保留 nominal 选中候选或参考基线回退并在 robustness.robust_selection 如实标记 outcome；仅研究压力测试，非实测/生产默认/Dirac/声学合格认证",
             "allow_unqualified_reference": allow_unqualified_reference,
             "nominal_guard_slack_db": nominal_guard_slack_db,
+            "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
             "position_weights": effective_position_weights,
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
@@ -767,6 +808,7 @@ fn main() -> Result<()> {
             "guided_refinement": guided_refinement,
             "reference_refinement": reference_refinement_requested,
             "reference_residual_weights": reference_residual_weights,
+            "reference_ratio_target_shift_db": ratio_target_shift_db,
             "final_resolved_artifact_source": if robust_selection_requested {
                 "robustness.resolved_artifact"
             } else {
@@ -789,11 +831,21 @@ fn main() -> Result<()> {
         );
         println!("position_weights {:?}", effective_position_weights);
         println!("nominal_guard_slack_db {}", nominal_guard_slack_db);
+        println!(
+            "nominal_phase_guard_slack_deg {}",
+            nominal_phase_guard_slack_deg
+        );
         if let Some(training) = &training_perturbation {
             println!("training_perturbation {}", training);
         }
         println!("guided_refinement {}", guided_refinement);
         println!("reference_refinement {}", reference_refinement_requested);
+        if !ratio_target_shift_db.is_empty() {
+            println!(
+                "reference_ratio_target_shift_db {:?}",
+                ratio_target_shift_db
+            );
+        }
         println!(
             "separate_training_audit {}",
             separate_training_audit_requested
@@ -1090,6 +1142,7 @@ fn compute_plant_perturbation_robustness(
     allow_unqualified_reference: bool,
     robust_selection_requested: bool,
     nominal_guard_slack_db: f64,
+    nominal_phase_guard_slack_deg: f64,
 ) -> Result<Value> {
     let parse_f64 = |name: &str| -> Result<f64> {
         Ok(match std::env::var(name) {
@@ -1168,6 +1221,7 @@ fn compute_plant_perturbation_robustness(
         let guard_tolerance = CommonReferenceGuardTolerance {
             weighted_cost_db: 0.0,
             pre_response_db: nominal_guard_slack_db,
+            phase_rms_deg: nominal_phase_guard_slack_deg,
         };
         let fallback_policy = match std::env::var("ADAPTIVE_ROBUST_FALLBACK") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -1269,6 +1323,7 @@ fn compute_plant_perturbation_robustness(
             "outcome": robust.outcome,
             "fallback_policy": fallback_policy,
             "nominal_guard_slack_db": nominal_guard_slack_db,
+            "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
             "reference_choice": if robust_reference_choice_best {
                 "best_in_scan"
             } else {
@@ -1393,6 +1448,54 @@ fn compute_plant_perturbation_robustness(
                         )?);
                     }
                 }
+                let holdout_all_eligible = match std::env::var("HOLDOUT_ROBUSTNESS_ALL_ELIGIBLE") {
+                    Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" => true,
+                        "0" | "false" | "no" | "" => false,
+                        _ => anyhow::bail!(
+                            "HOLDOUT_ROBUSTNESS_ALL_ELIGIBLE 必须是 0/1/true/false 或留空"
+                        ),
+                    },
+                    Err(_) => false,
+                };
+                let holdout_eligible_candidates = if holdout_all_eligible {
+                    let mut entries = Vec::with_capacity(robust.robust_candidates.len());
+                    for candidate in &robust.robust_candidates {
+                        let profile = result
+                            .profiles
+                            .get(candidate.profile_index)
+                            .ok_or_else(|| anyhow::anyhow!("留出审计候选 profile 越界"))?;
+                        let artifact = profile
+                            .search
+                            .trial_artifacts
+                            .iter()
+                            .find(|item| {
+                                item.stage == candidate.stage
+                                    && item.strength_index == candidate.strength_index
+                                    && item.target_index == candidate.target_index
+                            })
+                            .map(|item| &item.artifact)
+                            .ok_or_else(|| anyhow::anyhow!("留出审计找不到候选产物"))?;
+                        let mut audits = Vec::with_capacity(holdout_sets.len());
+                        for perturbed in &holdout_sets {
+                            audits.push(audit_compromise_hf_fir_acoustically(
+                                cfg, xover, perturbed, artifact, acoustic,
+                            )?);
+                        }
+                        entries.push(json!({
+                            "profile_index": candidate.profile_index,
+                            "label": candidate.label,
+                            "stage": candidate.stage,
+                            "strength_index": candidate.strength_index,
+                            "target_index": candidate.target_index,
+                            "weighted_cost_db": candidate.weighted_cost_db,
+                            "holdout": summarize_robustness_audits(&audits)?,
+                        }));
+                    }
+                    Value::Array(entries)
+                } else {
+                    Value::Null
+                };
                 json!({
                     "seeds": holdout_seeds,
                     "trials_per_seed": holdout_trials,
@@ -1403,6 +1506,7 @@ fn compute_plant_perturbation_robustness(
                     } else {
                         summarize_robustness_audits(&holdout_baseline_audits)?
                     },
+                    "eligible_candidates": holdout_eligible_candidates,
                     "note": "留出扰动种子只用于最终产物稳健审计，不参与候选排序、公共参考守卫或参考基线选择；仍为合成扰动，非实测/生产/Dirac"
                 })
             }
@@ -1412,6 +1516,7 @@ fn compute_plant_perturbation_robustness(
             "amplitude_db": amplitude_db,
             "phase_deg": phase_deg,
             "nominal_guard_slack_db": nominal_guard_slack_db,
+            "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
             "trials": total_trials,
             "trials_per_seed": trials,
             "seeds": seeds,

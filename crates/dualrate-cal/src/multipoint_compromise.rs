@@ -1830,7 +1830,11 @@ impl PreResponseGuardChecks {
             reference_frequency_nonregression: finite
                 && reference_frequency_nonregression(base, candidate),
             per_position_phase_nonregression: finite
-                && phase_rms_per_position_nonregression(&base.compromise, &candidate.compromise),
+                && phase_rms_per_position_nonregression(
+                    &base.compromise,
+                    &candidate.compromise,
+                    tolerance.phase_rms_deg,
+                ),
         }
     }
 
@@ -2069,6 +2073,8 @@ pub enum CommonReferenceAdmissionPolicy {
 pub struct CommonReferenceGuardTolerance {
     pub weighted_cost_db: f64,
     pub pre_response_db: f64,
+    /// 逐座相位 RMS 非回归容差（度）；0 保持严格逐座相位非回归。
+    pub phase_rms_deg: f64,
 }
 
 impl CommonReferenceGuardTolerance {
@@ -2078,7 +2084,9 @@ impl CommonReferenceGuardTolerance {
             self.weighted_cost_db.is_finite()
                 && self.weighted_cost_db >= 0.0
                 && self.pre_response_db.is_finite()
-                && self.pre_response_db >= 0.0,
+                && self.pre_response_db >= 0.0
+                && self.phase_rms_deg.is_finite()
+                && self.phase_rms_deg >= 0.0,
             "名义守卫容差必须为有限非负数"
         );
         Ok(self)
@@ -3453,6 +3461,7 @@ fn reference_frequency_nonregression(
 fn phase_rms_per_position_nonregression(
     base: &MultipointCompromiseReport,
     candidate: &MultipointCompromiseReport,
+    tolerance_deg: f64,
 ) -> bool {
     if base.positions.is_empty() || base.positions.len() != candidate.positions.len() {
         return false;
@@ -3478,7 +3487,7 @@ fn phase_rms_per_position_nonregression(
             return false;
         };
         if !candidate_pos.phase_rms_err_deg.is_finite()
-            || candidate_pos.phase_rms_err_deg > base_pos.phase_rms_err_deg + 1e-12
+            || candidate_pos.phase_rms_err_deg > base_pos.phase_rms_err_deg + tolerance_deg + 1e-12
         {
             return false;
         }
@@ -3860,7 +3869,28 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     let ratio_targets_db = if hf.pre_response_ratio_weight > 0.0 {
         let reference = reference_baseline_audit.unwrap_or(&baseline_trial.acoustic_audit);
         let audit_positions = reference.positions.len();
-        let base_targets = pre_response_energy_ratio_targets_db(reference, audit_positions)?;
+        let shifts = &hf.pre_response_ratio_target_shift_db;
+        ensure!(
+            shifts.len() <= 1 || shifts.len() == audit_positions,
+            "峰前能量比目标逐座偏移长度须为空/单元素或等于审计座位数"
+        );
+        ensure!(
+            shifts.iter().all(|value| value.is_finite()),
+            "峰前能量比目标偏移必须有限"
+        );
+        let base_targets: Vec<f64> =
+            pre_response_energy_ratio_targets_db(reference, audit_positions)?
+                .into_iter()
+                .enumerate()
+                .map(|(position, target)| {
+                    let shift = match shifts.len() {
+                        0 => 0.0,
+                        1 => shifts[0],
+                        _ => shifts[position],
+                    };
+                    target + shift
+                })
+                .collect();
         let training_positions = effective_plants.n_positions();
         Some(if training_positions == audit_positions {
             base_targets
@@ -6696,6 +6726,60 @@ mod automatic_pre_response_tests {
     }
 
     #[test]
+    fn guard_tolerance_phase_slack_allows_explicit_small_phase_concession() {
+        let reference = two_position_trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            &[-45.0, -52.0],
+            &[-45.0, -45.0],
+            &[1.0, 1.2],
+        );
+        let other_baseline = two_position_trial(
+            PreResponseTrialStage::Baseline,
+            4.5,
+            &[-45.0, -52.0],
+            &[-45.0, -45.0],
+            &[1.0, 1.2],
+        );
+        let candidate = two_position_trial(
+            PreResponseTrialStage::Exploration,
+            3.0,
+            &[-46.0, -53.0],
+            &[-45.5, -45.5],
+            &[1.0, 1.21],
+        );
+        let adaptive = AdaptivePreResponseResult::from_profile_results(vec![
+            retained_baseline_profile("公共参考", reference, true),
+            retained_exploration_profile("候选", &other_baseline, &candidate),
+        ])
+        .unwrap();
+        let strict = adaptive
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+                CommonReferenceGuardTolerance::default(),
+            )
+            .unwrap();
+        assert!(!strict.evaluations[2].per_position_phase_nonregression);
+        assert!(!strict.evaluations[2].eligible);
+        let slack = adaptive
+            .select_all_trials_against_common_reference_with_policy_and_guard_tolerance(
+                0,
+                CommonReferenceAdmissionPolicy::RequireQualifiedReference,
+                CommonReferenceGuardTolerance {
+                    weighted_cost_db: 0.0,
+                    pre_response_db: 0.0,
+                    phase_rms_deg: 0.02,
+                },
+            )
+            .unwrap();
+        assert!(slack.evaluations[2].per_position_phase_nonregression);
+        assert!(slack.evaluations[2].eligible);
+        assert_eq!(slack.selected_profile_index, Some(1));
+        assert_eq!(slack.selected_weighted_cost_db, Some(3.0));
+    }
+
+    #[test]
     fn guard_tolerance_allows_explicit_small_nominal_concession_only_within_slack() {
         let reference = two_position_trial(
             PreResponseTrialStage::Baseline,
@@ -6743,6 +6827,7 @@ mod automatic_pre_response_tests {
                 CommonReferenceGuardTolerance {
                     weighted_cost_db: 0.0,
                     pre_response_db: 0.5,
+                    phase_rms_deg: 0.0,
                 },
             )
             .unwrap();
@@ -6755,6 +6840,7 @@ mod automatic_pre_response_tests {
                 CommonReferenceGuardTolerance {
                     weighted_cost_db: 0.0,
                     pre_response_db: 0.7,
+                    phase_rms_deg: 0.0,
                 },
             )
             .unwrap();
@@ -6773,6 +6859,7 @@ mod automatic_pre_response_tests {
                 CommonReferenceGuardTolerance {
                     weighted_cost_db: 0.5,
                     pre_response_db: 0.0,
+                    phase_rms_deg: 0.0,
                 },
             )
             .unwrap();
@@ -6785,6 +6872,7 @@ mod automatic_pre_response_tests {
                 CommonReferenceGuardTolerance {
                     weighted_cost_db: f64::NAN,
                     pre_response_db: 0.0,
+                    phase_rms_deg: 0.0,
                 },
             )
             .is_err());
@@ -6795,6 +6883,7 @@ mod automatic_pre_response_tests {
                 CommonReferenceGuardTolerance {
                     weighted_cost_db: 0.0,
                     pre_response_db: -0.1,
+                    phase_rms_deg: 0.0,
                 },
             )
             .is_err());

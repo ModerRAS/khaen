@@ -131,6 +131,10 @@ pub struct SystemHfOptions {
     /// 启用 `pre_response_ratio_weight > 0` 时的逐座比值目标（dB，长度须等于位置数且全部有限）；
     /// 通常取参考基线审计的逐座 `max_pre_energy_db`，使仅高于参考的座位受罚，低于目标不再拉低。
     pub pre_response_ratio_target_db: Vec<f64>,
+    /// 可选：计算逐座比值目标时叠加的 dB 偏移（仅 ratio_weight>0 生效；空保持参考审计原值，
+    /// 单元素广播到全部座位，否则长度须等于审计座位数逐座指定；负值把目标收紧，要求座位
+    /// 比参考基线再低若干 dB）；全部须有限，非用户门槛或 Dirac 认证。
+    pub pre_response_ratio_target_shift_db: Vec<f64>,
 }
 
 impl Default for SystemHfOptions {
@@ -150,6 +154,7 @@ impl Default for SystemHfOptions {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_target_shift_db: Vec::new(),
         }
     }
 }
@@ -681,6 +686,13 @@ pub fn optimize_hf_system_response(
     }
     if !options.pre_response_ratio_weight.is_finite() || options.pre_response_ratio_weight < 0.0 {
         bail!("pre_response_ratio_weight 必须为有限非负数");
+    }
+    if options
+        .pre_response_ratio_target_shift_db
+        .iter()
+        .any(|value| !value.is_finite())
+    {
+        bail!("pre_response_ratio_target_shift_db 所有元素必须有限");
     }
     if options.pre_response_ratio_weight > 0.0
         && (options.pre_response_ratio_target_db.len() != plants.n_positions()
@@ -1506,6 +1518,30 @@ mod tests {
     }
 
     #[test]
+    fn ratio_target_shift_must_be_finite() {
+        for shift in [
+            vec![f64::NAN],
+            vec![-1.0, f64::INFINITY],
+            vec![f64::NEG_INFINITY, -1.0, -2.0],
+        ] {
+            let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+            let lf = zero_lf(&cfg, 2);
+            let initial = delayed_hf(&cfg, 2, 0.5);
+            let options = SystemHfOptions {
+                pre_response_ratio_target_shift_db: shift.clone(),
+                ..SystemHfOptions::default()
+            };
+            assert!(
+                optimize_hf_system_response(
+                    &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options
+                )
+                .is_err(),
+                "ratio target shift={shift:?} 非有限时应被拒绝"
+            );
+        }
+    }
+
+    #[test]
     fn quadratic_seat_weights_require_matching_positions_nonnegative_and_nonzero() {
         for bad in [
             vec![1.0],
@@ -1568,6 +1604,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_target_shift_db: Vec::new(),
         };
         let plain = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &base_opts,
@@ -1635,6 +1672,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_target_shift_db: Vec::new(),
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1685,6 +1723,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_target_shift_db: Vec::new(),
         };
         let out = optimize_hf_system_response(
             &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options,
@@ -1756,6 +1795,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_target_shift_db: Vec::new(),
         };
         let joint_opts = JointOptions {
             lf_taps: cfg.lf_taps,
