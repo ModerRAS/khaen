@@ -15,10 +15,10 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
-    AdaptiveAllTrialsCommonReferenceSelection, AdaptiveRatioMaskShiftVariant,
-    CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
-    PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
-    RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
+    AdaptiveAllTrialsCommonReferenceSelection, AdaptivePreResponseResult,
+    AdaptiveRatioMaskShiftVariant, CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance,
+    CompromiseEmphasis, PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary,
+    PreResponseTrialStage, RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
     BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
@@ -580,6 +580,7 @@ fn main() -> Result<()> {
             augment_trials > 0 && augment_seeds.len().saturating_mul(augment_trials) <= 8,
             "训练追加扰动总组数须在 1..=8"
         );
+        let pool_base_training_plants = training_plants.clone();
         let (training_plants, augmented_training_perturbation) = if augment_seeds.is_empty() {
             (training_plants, json!({"enabled": false}))
         } else {
@@ -701,6 +702,25 @@ fn main() -> Result<()> {
             !(separate_training_audit_requested && guided_requested),
             "ADAPTIVE_SEPARATE_TRAINING_AUDIT 与 ADAPTIVE_GUIDED_REFINEMENT_SEEDS 不能同时启用"
         );
+        // 多训练集候选池融合（研究）：不对多个训练种子做联合座位增广，而是对每个训练种子分别
+        // 完整求解各自候选，再合并 profile 池统一进入公共参考守卫/稳健解析；校准 E2E 用，
+        // 默认关闭，不改变已有联合增广语义。
+        let multi_training_pool_fusion = match std::env::var("ADAPTIVE_MULTI_TRAINING_POOL_FUSION")
+        {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" | "" => false,
+                _ => anyhow::bail!(
+                    "ADAPTIVE_MULTI_TRAINING_POOL_FUSION 必须是 0/1/true/false 或留空"
+                ),
+            },
+            Err(_) => false,
+        };
+        ensure!(
+            !multi_training_pool_fusion
+                || (separate_training_audit_requested && augment_seeds.len() >= 2),
+            "ADAPTIVE_MULTI_TRAINING_POOL_FUSION 需要 ADAPTIVE_SEPARATE_TRAINING_AUDIT=1 且至少 2 个训练种子"
+        );
         let (guided_plant_sets, guided_refinement, guided_mask_mode) = if guided_requested {
             ensure!(
                 !training_perturbation_requested,
@@ -777,7 +797,47 @@ fn main() -> Result<()> {
             CommonReferenceAdmissionPolicy::RequireQualifiedReference
         };
         let (result, resolved_common_reference) = if separate_training_audit_requested {
-            let result =
+            let result = if multi_training_pool_fusion {
+                let mut pooled_profiles = Vec::new();
+                for (pool_index, &training_seed) in augment_seeds.iter().enumerate() {
+                    let sets = research_perturbed_plant_sets(
+                        &pool_base_training_plants,
+                        augment_amplitude_db,
+                        augment_phase_deg,
+                        &[training_seed],
+                        augment_trials,
+                    )?;
+                    let pool_training_plants =
+                        augment_plants_with_training_perturbations_and_weight_scale(
+                            &pool_base_training_plants,
+                            &sets,
+                            augment_weight_scale,
+                        )?;
+                    let pool_result =
+                        solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
+                            &cfg,
+                            &xover,
+                            &target,
+                            &pool_training_plants,
+                            &plants,
+                            &weights,
+                            &joint,
+                            &profiles,
+                            &budget,
+                            None,
+                            COMPROMISE_FULL_BAND_HZ,
+                            &emphasis,
+                            &acoustic,
+                            &reference_residual_weights,
+                        )?;
+                    for mut profile in pool_result.profiles {
+                        profile.label =
+                            format!("pool{pool_index}_train{training_seed}_{}", profile.label);
+                        pooled_profiles.push(profile);
+                    }
+                }
+                AdaptivePreResponseResult::from_profile_results(pooled_profiles)?
+            } else {
                 solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
                     &cfg,
                     &xover,
@@ -793,7 +853,8 @@ fn main() -> Result<()> {
                     &emphasis,
                     &acoustic,
                     &reference_residual_weights,
-                )?;
+                )?
+            };
             let resolution = result.resolve_all_trials_against_common_reference_with_policy(
                 reference_profile_index,
                 admission_policy,
@@ -934,6 +995,7 @@ fn main() -> Result<()> {
             "training_perturbation": training_perturbation,
             "augmented_training_perturbation": augmented_training_perturbation,
             "separate_training_audit": separate_training_audit_requested,
+            "multi_training_pool_fusion": multi_training_pool_fusion,
             "guided_refinement": guided_refinement,
             "reference_refinement": reference_refinement_requested,
             "reference_residual_weights": reference_residual_weights,
