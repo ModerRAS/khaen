@@ -798,8 +798,8 @@ fn main() -> Result<()> {
         };
         let (result, resolved_common_reference) = if separate_training_audit_requested {
             let result = if multi_training_pool_fusion {
-                let mut pooled_profiles = Vec::new();
-                for (pool_index, &training_seed) in augment_seeds.iter().enumerate() {
+                let mut pool_results = Vec::with_capacity(augment_seeds.len());
+                for &training_seed in &augment_seeds {
                     let sets = research_perturbed_plant_sets(
                         &pool_base_training_plants,
                         augment_amplitude_db,
@@ -813,7 +813,7 @@ fn main() -> Result<()> {
                             &sets,
                             augment_weight_scale,
                         )?;
-                    let pool_result =
+                    pool_results.push(
                         solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
                             &cfg,
                             &xover,
@@ -829,14 +829,10 @@ fn main() -> Result<()> {
                             &emphasis,
                             &acoustic,
                             &reference_residual_weights,
-                        )?;
-                    for mut profile in pool_result.profiles {
-                        profile.label =
-                            format!("pool{pool_index}_train{training_seed}_{}", profile.label);
-                        pooled_profiles.push(profile);
-                    }
+                        )?,
+                    );
                 }
-                AdaptivePreResponseResult::from_profile_results(pooled_profiles)?
+                AdaptivePreResponseResult::merge_training_pools(pool_results, &augment_seeds)?
             } else {
                 solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
                     &cfg,

@@ -2026,6 +2026,30 @@ impl AdaptivePreResponseResult {
         })
     }
 
+    /// 合并多个训练候选池各自的独立求解结果：按池顺序为每个 profile 标签加
+    /// `pool{i}_train{seed}_` 前缀并保留全部实算试验，再由 `from_profile_results` 重建，
+    /// 之后沿用调用方既有的公共参考守卫/稳健选择；不改写任何滤波器或审计数值。
+    /// 池列表为空、或池数量与训练种子数量不一致时拒绝。
+    pub fn merge_training_pools(pools: Vec<Self>, training_seeds: &[u64]) -> Result<Self> {
+        ensure!(!pools.is_empty(), "训练候选池结果不能为空");
+        ensure!(
+            pools.len() == training_seeds.len(),
+            "训练候选池数量 {} 必须等于训练种子数量 {}",
+            pools.len(),
+            training_seeds.len()
+        );
+        let mut profiles = Vec::new();
+        for (pool_index, (pool, &training_seed)) in
+            pools.into_iter().zip(training_seeds.iter()).enumerate()
+        {
+            for mut profile in pool.profiles {
+                profile.label = format!("pool{pool_index}_train{training_seed}_{}", profile.label);
+                profiles.push(profile);
+            }
+        }
+        Self::from_profile_results(profiles)
+    }
+
     /// 是否真实选中了某个 profile 的守卫合规改善；false 时 artifact 必为 None，
     /// 调用方不得用任何 profile 的基线或回退结果替换自己的基线。
     pub fn has_guard_compliant_improvement(&self) -> bool {
@@ -5893,6 +5917,53 @@ mod automatic_pre_response_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn merge_training_pools_prefixes_profiles_and_validates_seed_count() {
+        let reference = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -50.0], &[-45.0, -45.0]),
+        );
+        let other = trial(
+            PreResponseTrialStage::Baseline,
+            3.0,
+            audit(&[-50.0, -50.0], &[-45.0, -45.0]),
+        );
+        let pool_a =
+            AdaptivePreResponseResult::from_profile_results(vec![retained_baseline_profile(
+                "参考",
+                reference.clone(),
+                true,
+            )])
+            .unwrap();
+        let pool_b =
+            AdaptivePreResponseResult::from_profile_results(vec![retained_baseline_profile(
+                "第二池",
+                other,
+                true,
+            )])
+            .unwrap();
+        let merged = AdaptivePreResponseResult::merge_training_pools(
+            vec![pool_a, pool_b],
+            &[20261227, 20261228],
+        )
+        .unwrap();
+        assert_eq!(merged.profiles.len(), 2);
+        assert_eq!(merged.profiles[0].label, "pool0_train20261227_参考");
+        assert_eq!(merged.profiles[1].label, "pool1_train20261228_第二池");
+        assert_eq!(
+            merged.profiles[0].search.selected_stage,
+            PreResponseTrialStage::Baseline
+        );
+        assert!(AdaptivePreResponseResult::merge_training_pools(Vec::new(), &[]).is_err());
+        let single =
+            AdaptivePreResponseResult::from_profile_results(vec![retained_baseline_profile(
+                "参考", reference, true,
+            )])
+            .unwrap();
+        assert!(AdaptivePreResponseResult::merge_training_pools(vec![single], &[1, 2]).is_err());
     }
 
     fn search_result(
