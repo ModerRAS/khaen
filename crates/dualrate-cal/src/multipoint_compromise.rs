@@ -5015,6 +5015,51 @@ pub fn solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_
     )
 }
 
+/// 按训练种子逐个构造训练候选池：每个种子生成独立的 `research_perturbed_plant_sets` 扰动集，
+/// 再以 `augment_plants_with_training_perturbations_and_weight_scale` 追加到训练基准座位后得到一池
+/// （名义座位 + 该种子扰动座位）。供 `solve_adaptive_pre_response_compromise_training_pools_hf_fir` 与
+/// 探针共用，避免各自复制构造逻辑；最多 8 个种子，仅驱动候选生成，不改审计/守卫/默认入口。
+pub fn build_training_perturbation_pools(
+    training_base: &PlantSet,
+    training_seeds: &[u64],
+    amplitude_db: f64,
+    phase_deg: f64,
+    trials_per_seed: usize,
+    perturbation_weight_scale: f64,
+) -> Result<Vec<PlantSet>> {
+    ensure!(!training_seeds.is_empty(), "训练候选池至少需要一个训练种子");
+    ensure!(training_seeds.len() <= 8, "训练候选池最多 8 个训练种子");
+    ensure!(
+        amplitude_db.is_finite() && amplitude_db >= 0.0,
+        "训练候选池幅度扰动必须为有限非负数"
+    );
+    ensure!(
+        phase_deg.is_finite() && phase_deg >= 0.0,
+        "训练候选池相位扰动必须为有限非负数"
+    );
+    ensure!(trials_per_seed > 0, "训练候选池每种子试验数必须 > 0");
+    ensure!(
+        perturbation_weight_scale.is_finite() && perturbation_weight_scale >= 0.0,
+        "训练候选池扰动座位权重缩放必须为有限非负数"
+    );
+    let mut pools = Vec::with_capacity(training_seeds.len());
+    for &seed in training_seeds {
+        let sets = research_perturbed_plant_sets(
+            training_base,
+            amplitude_db,
+            phase_deg,
+            &[seed],
+            trials_per_seed,
+        )?;
+        pools.push(augment_plants_with_training_perturbations_and_weight_scale(
+            training_base,
+            &sets,
+            perturbation_weight_scale,
+        )?);
+    }
+    Ok(pools)
+}
+
 /// 多训练集合候选池融合的 opt-in 研究入口：对每个训练池分别调用单池求解（每池带各自的扰动训练集与
 /// 共同的名义审计集），再用 `merge_training_pools` 按训练种子加前缀合并为同一结果，供后续公共参考
 /// 守卫/稳健选择比较。仅驱动候选生成方式，不改审计/守卫/默认入口；不声称实测/生产/Dirac。
@@ -8426,6 +8471,29 @@ mod automatic_pre_response_tests {
         assert!(research_perturbed_plant_sets(&base, 0.0, f64::NAN, &[1], 1).is_err());
         assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[], 1).is_err());
         assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[1], 0).is_err());
+    }
+
+    #[test]
+    fn training_perturbation_pools_build_per_seed_and_validate() {
+        let base = tiny_perturbation_plant();
+        let pools = build_training_perturbation_pools(&base, &[11, 12], 0.5, 3.0, 1, 0.5).unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0].n_positions(), base.n_positions() * 2);
+        assert_eq!(pools[1].n_positions(), base.n_positions() * 2);
+        assert_eq!(pools[0].positions[0].h, base.positions[0].h);
+        assert_eq!(pools[1].positions[0].h, base.positions[0].h);
+        assert_eq!(pools[0].positions[0].weight, base.positions[0].weight);
+        assert!(pools[0].positions[1].weight <= base.positions[0].weight);
+        assert_ne!(pools[0].positions[1].h, pools[1].positions[1].h);
+        let again = build_training_perturbation_pools(&base, &[11, 12], 0.5, 3.0, 1, 0.5).unwrap();
+        assert_eq!(pools[0].positions[1].h, again[0].positions[1].h);
+        assert_eq!(pools[1].positions[1].h, again[1].positions[1].h);
+        assert!(build_training_perturbation_pools(&base, &[], 0.5, 3.0, 1, 0.5).is_err());
+        assert!(build_training_perturbation_pools(&base, &[1; 9], 0.5, 3.0, 1, 0.5).is_err());
+        assert!(build_training_perturbation_pools(&base, &[1], -0.1, 3.0, 1, 0.5).is_err());
+        assert!(build_training_perturbation_pools(&base, &[1], 0.5, f64::NAN, 1, 0.5).is_err());
+        assert!(build_training_perturbation_pools(&base, &[1], 0.5, 3.0, 0, 0.5).is_err());
+        assert!(build_training_perturbation_pools(&base, &[1], 0.5, 3.0, 1, -0.1).is_err());
     }
 
     #[test]

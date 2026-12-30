@@ -5,9 +5,9 @@ use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
     adaptive_ratio_mask_shift_variant_profiles, audit_compromise_hf_fir_acoustically,
-    augment_plants_with_training_perturbations_and_weight_scale, plants_with_position_weights,
-    research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
-    seat_pre_response_risk_rows, select_robust_resolution_index,
+    augment_plants_with_training_perturbations_and_weight_scale, build_training_perturbation_pools,
+    plants_with_position_weights, research_adaptive_pre_response_profiles,
+    research_perturbed_plant_sets, seat_pre_response_risk_rows, select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_training_pools_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir,
@@ -799,23 +799,14 @@ fn main() -> Result<()> {
         };
         let (result, resolved_common_reference) = if separate_training_audit_requested {
             let result = if multi_training_pool_fusion {
-                let mut training_pools = Vec::with_capacity(augment_seeds.len());
-                for &training_seed in &augment_seeds {
-                    let sets = research_perturbed_plant_sets(
-                        &pool_base_training_plants,
-                        augment_amplitude_db,
-                        augment_phase_deg,
-                        &[training_seed],
-                        augment_trials,
-                    )?;
-                    let pool_training_plants =
-                        augment_plants_with_training_perturbations_and_weight_scale(
-                            &pool_base_training_plants,
-                            &sets,
-                            augment_weight_scale,
-                        )?;
-                    training_pools.push(pool_training_plants);
-                }
+                let training_pools = build_training_perturbation_pools(
+                    &pool_base_training_plants,
+                    &augment_seeds,
+                    augment_amplitude_db,
+                    augment_phase_deg,
+                    augment_trials,
+                    augment_weight_scale,
+                )?;
                 solve_adaptive_pre_response_compromise_training_pools_hf_fir(
                     &cfg,
                     &xover,
