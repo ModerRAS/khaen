@@ -334,14 +334,49 @@ fn main() -> Result<()> {
                 }
                 _ => Vec::new(),
             };
-        for (variant_index, shift) in ratio_shift_variants.into_iter().enumerate() {
-            let mut variant = profiles[2].clone();
-            variant.hf.pre_response_ratio_target_shift_db = shift.clone();
-            variant
-                .label
-                .push_str(&format!("_rshiftvar{variant_index}_{shift:?}"));
-            profiles.push(variant);
-        }
+        // 掩码模式多起点：每个变体显式选择比值罚项使用全座位掩码（all）或沿用二次回退掩码（shared）。
+        // 同一轮求解/守卫/稳健选择可同时比较两种非单调模式与各自偏移，避免跨进程全局开关。
+        let ratio_mask_variants: Vec<(bool, Vec<f64>)> = match std::env::var(
+            "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS",
+        ) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let mut variants = Vec::new();
+                for token in raw.split(';') {
+                    let token = token.trim();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    let Some((mask_name, shift_raw)) = token.split_once(':') else {
+                        anyhow::bail!(
+                                "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 每个变体须为 all:<shiftvec> 或 shared:<shiftvec>"
+                            );
+                    };
+                    let all_seats = match mask_name.trim().to_ascii_lowercase().as_str() {
+                        "all" | "all_seats" | "allseats" => true,
+                        "shared" | "shared_mask" | "quadratic" => false,
+                        _ => anyhow::bail!(
+                            "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 掩码须为 all 或 shared"
+                        ),
+                    };
+                    let values = shift_raw
+                        .split(',')
+                        .filter(|part| !part.trim().is_empty())
+                        .map(|part| part.trim().parse::<f64>().map_err(Into::into))
+                        .collect::<Result<Vec<f64>>>()?;
+                    ensure!(
+                        !values.is_empty() && values.iter().all(|value| value.is_finite()),
+                        "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 每个变体必须是非空有限 dB 向量"
+                    );
+                    variants.push((all_seats, values));
+                }
+                ensure!(
+                    variants.len() <= 4,
+                    "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 最多 4 个变体"
+                );
+                variants
+            }
+            _ => Vec::new(),
+        };
         // 研究：把逐座比值目标施加到所有座位，而不是仅沿用定向二次掩码内的座位；
         // 否则被二次掩码排除的座位（如某些种子中的 seat1）的目标偏移不会产生任何梯度。
         let ratio_penalty_all_seats = match std::env::var("ADAPTIVE_RATIO_PENALTY_ALL_SEATS") {
@@ -356,6 +391,28 @@ fn main() -> Result<()> {
             for profile in &mut profiles {
                 profile.hf.pre_response_ratio_seat_weights = vec![1.0; plants.n_positions()];
             }
+        }
+        for (variant_index, shift) in ratio_shift_variants.into_iter().enumerate() {
+            let mut variant = profiles[2].clone();
+            variant.hf.pre_response_ratio_target_shift_db = shift.clone();
+            variant
+                .label
+                .push_str(&format!("_rshiftvar{variant_index}_{shift:?}"));
+            profiles.push(variant);
+        }
+        for (variant_index, (all_seats, shift)) in ratio_mask_variants.into_iter().enumerate() {
+            let mut variant = profiles[2].clone();
+            variant.hf.pre_response_ratio_target_shift_db = shift.clone();
+            variant.hf.pre_response_ratio_seat_weights = if all_seats {
+                vec![1.0; plants.n_positions()]
+            } else {
+                Vec::new()
+            };
+            variant.label.push_str(&format!(
+                "_rmaskvar{variant_index}_{}_{shift:?}",
+                if all_seats { "all" } else { "shared" }
+            ));
+            profiles.push(variant);
         }
         let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
             Ok(raw) => raw.trim().parse::<usize>()?,
