@@ -131,6 +131,10 @@ pub struct SystemHfOptions {
     /// 启用 `pre_response_ratio_weight > 0` 时的逐座比值目标（dB，长度须等于位置数且全部有限）；
     /// 通常取参考基线审计的逐座 `max_pre_energy_db`，使仅高于参考的座位受罚，低于目标不再拉低。
     pub pre_response_ratio_target_db: Vec<f64>,
+    /// 可选：仅作用于峰前能量比罚项的逐座位乘数；空 vec 沿用 `pre_response_quadratic_seat_weights`
+    /// （旧行为）；非空时长度须等于位置数、有限非负且至少一项 > 0。用于让比值目标可独立施加到
+    /// 未被定向二次掩码覆盖的座位，不改频率权重、二次项掩码或声学评价。
+    pub pre_response_ratio_seat_weights: Vec<f64>,
     /// 可选：计算逐座比值目标时叠加的 dB 偏移（仅 ratio_weight>0 生效；空保持参考审计原值，
     /// 单元素广播到全部座位，否则长度须等于审计座位数逐座指定；负值把目标收紧，要求座位
     /// 比参考基线再低若干 dB）；全部须有限，非用户门槛或 Dirac 认证。
@@ -154,6 +158,7 @@ impl Default for SystemHfOptions {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_seat_weights: Vec::new(),
             pre_response_ratio_target_shift_db: Vec::new(),
         }
     }
@@ -217,6 +222,7 @@ struct LaneProblem<'a> {
     pre_response_weight: f64,
     pre_response_quartic_weight: f64,
     quadratic_position_weights: Vec<f64>,
+    ratio_position_weights: Vec<f64>,
     pre_response_ratio_weight: f64,
     pre_response_ratio_target_db: Vec<f64>,
     pre_response_cut: usize,
@@ -439,6 +445,11 @@ impl LaneProblem<'_> {
             for p in 0..np {
                 let y_time = self.fft.irfft(&y_by_bin[p]);
                 let seat_weight = self.quadratic_position_weights[p];
+                let ratio_seat_weight = if self.pre_response_ratio_weight > 0.0 {
+                    self.ratio_position_weights[p]
+                } else {
+                    0.0
+                };
                 let energy: f64 = y_time[..cut].iter().map(|v| v * v).sum();
                 let ratio_active = self.pre_response_ratio_weight > 0.0;
                 let total_energy: f64 = if ratio_active {
@@ -465,18 +476,18 @@ impl LaneProblem<'_> {
                 } else {
                     0.0
                 };
-                if ratio_active && seat_weight > 0.0 {
-                    pre_ratio += self.pw[p] * seat_weight * ratio_excess * ratio_excess;
+                if ratio_active && ratio_seat_weight > 0.0 {
+                    pre_ratio += self.pw[p] * ratio_seat_weight * ratio_excess * ratio_excess;
                 }
-                let build_pre_mask =
-                    seat_weight > 0.0 && (quadratic_grad || (ratio_grad && ratio_excess > 0.0));
-                if build_pre_mask {
+                let need_quad_grad = quadratic_grad && seat_weight > 0.0;
+                let need_ratio_grad = ratio_grad && ratio_excess > 0.0 && ratio_seat_weight > 0.0;
+                if need_quad_grad || need_ratio_grad {
                     let mut masked = vec![Cx::new(0.0, 0.0); self.nfft];
                     for (slot, value) in masked.iter_mut().zip(&y_time[..cut]) {
                         slot.re = *value;
                     }
                     self.fft.forward(&mut masked);
-                    if quadratic_grad {
+                    if need_quad_grad {
                         // P=Σ pw·Σ_{n<cut} y[n]²；对实系数 x 的梯度取自掩码时域
                         // 相关 R=FFT(mask·y)，正半谱累加 2/N·pow·a·conj(R)。
                         for k in 0..bins {
@@ -490,7 +501,7 @@ impl LaneProblem<'_> {
                             pre_grad[k] += self.a[p][k] * masked[k].conj() * scale;
                         }
                     }
-                    if ratio_grad && ratio_excess > 0.0 {
+                    if need_ratio_grad {
                         // 比值 R=10log10(E_pre/E_tot) 的 dB 超出量平方罚项：
                         // d(excess²)/dx = 2·excess·(10/ln10)·(dE_pre/E_pre − dE_tot/E_tot)；
                         // 总能量项使用完整时域 y 的掩码 FFT，符号为负，直接抵消分母下降。
@@ -500,7 +511,7 @@ impl LaneProblem<'_> {
                         }
                         self.fft.forward(&mut full_time);
                         let outer = self.pw[p]
-                            * seat_weight
+                            * ratio_seat_weight
                             * 2.0
                             * ratio_excess
                             * (10.0 / std::f64::consts::LN_10);
@@ -520,6 +531,8 @@ impl LaneProblem<'_> {
                         }
                     }
                 }
+                // 四次项是全局罚项（不乘二次座位掩码），梯度也必须对每个座位计算，
+                // 否则二次掩码为0的座位会出现代价含四次项而梯度缺失的不一致。
                 if quartic_grad {
                     let mut masked_cubes = vec![Cx::new(0.0, 0.0); self.nfft];
                     for (slot, value) in masked_cubes.iter_mut().zip(&y_time[..cut]) {
@@ -744,6 +757,24 @@ pub fn optimize_hf_system_response(
     } else {
         options.pre_response_quadratic_seat_weights.clone()
     };
+    if !options.pre_response_ratio_seat_weights.is_empty()
+        && (options.pre_response_ratio_seat_weights.len() != plants.n_positions()
+            || options
+                .pre_response_ratio_seat_weights
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight < 0.0)
+            || !options
+                .pre_response_ratio_seat_weights
+                .iter()
+                .any(|weight| *weight > 0.0))
+    {
+        bail!("pre_response_ratio_seat_weights 长度须等于位置数、有限非负且至少一项>0");
+    }
+    let ratio_position_weights = if options.pre_response_ratio_seat_weights.is_empty() {
+        quadratic_position_weights.clone()
+    } else {
+        options.pre_response_ratio_seat_weights.clone()
+    };
     let t_all = target.complex(cfg);
     // 与 `objective_from_total` 的分母保持一致：含全部输入（含只走 LF 的低音炮）的目标功率。
     let mut norm = 0.0f64;
@@ -829,6 +860,7 @@ pub fn optimize_hf_system_response(
             pre_response_weight: options.pre_response_weight,
             pre_response_quartic_weight: options.pre_response_quartic_weight,
             quadratic_position_weights: quadratic_position_weights.clone(),
+            ratio_position_weights: ratio_position_weights.clone(),
             pre_response_ratio_weight: options.pre_response_ratio_weight,
             pre_response_ratio_target_db: options.pre_response_ratio_target_db.clone(),
             pre_response_cut: cfg
@@ -1289,6 +1321,7 @@ mod tests {
             pre_response_quartic_weight: 100_000.0,
             pre_response_cut: 5,
             quadratic_position_weights: vec![0.3, 0.9],
+            ratio_position_weights: vec![0.3, 0.9],
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
         };
@@ -1447,6 +1480,52 @@ mod tests {
             (observed_tax - expected_tax).abs() <= 1e-10 * expected_tax.abs(),
             "完整时域波形的二次/四次矩实际代价不一致: observed={observed_tax} expected={expected_tax}"
         );
+        // 四次项梯度不随二次座位掩码为0而丢失，且比值罚项可独立作用到二次掩码之外的座位。
+        problem.pre_response_weight = 0.0;
+        problem.pre_response_quartic_weight = 100_000.0;
+        problem.pre_response_ratio_weight = 0.0;
+        problem.quadratic_position_weights = vec![0.0, 0.9];
+        problem.ratio_position_weights = vec![0.0, 0.0];
+        let (_, zero_quad_grad) = problem.evaluate(&xq, true);
+        let mut quartic_signal = 0.0f64;
+        let last_tap = xq.len() - 1;
+        for t in [0usize, 2.min(last_tap), last_tap] {
+            let mut xp = xq.clone();
+            let mut xm = xq.clone();
+            xp[t] += eps;
+            xm[t] -= eps;
+            let fd =
+                (problem.evaluate(&xp, false).0 - problem.evaluate(&xm, false).0) / (2.0 * eps);
+            let analytic = 0.5 * zero_quad_grad[t];
+            quartic_signal = quartic_signal.max(analytic.abs());
+            assert!(
+                (fd - analytic).abs() <= 2e-3 * (analytic.abs() + 1e-9),
+                "quartic zero-mask tap {t}: analytic={analytic} finite_diff={fd}"
+            );
+        }
+        assert!(quartic_signal > 1e-6);
+        problem.pre_response_quartic_weight = 0.0;
+        problem.pre_response_ratio_weight = 1.0e3;
+        problem.pre_response_ratio_target_db = vec![0.0, 0.0];
+        problem.quadratic_position_weights = vec![0.0, 0.0];
+        problem.ratio_position_weights = vec![0.8, 0.3];
+        let (_, ratio_mask_grad) = problem.evaluate(&xq, true);
+        let mut ratio_mask_signal = 0.0f64;
+        for t in [0usize, 2.min(last_tap), last_tap] {
+            let mut xp = xq.clone();
+            let mut xm = xq.clone();
+            xp[t] += eps;
+            xm[t] -= eps;
+            let fd =
+                (problem.evaluate(&xp, false).0 - problem.evaluate(&xm, false).0) / (2.0 * eps);
+            let analytic = 0.5 * ratio_mask_grad[t];
+            ratio_mask_signal = ratio_mask_signal.max(analytic.abs());
+            assert!(
+                (fd - analytic).abs() <= 2e-3 * (analytic.abs() + 1e-9),
+                "ratio mask tap {t}: analytic={analytic} finite_diff={fd}"
+            );
+        }
+        assert!(ratio_mask_signal > 1e-6);
     }
 
     #[test]
@@ -1542,6 +1621,48 @@ mod tests {
     }
 
     #[test]
+    fn ratio_seat_weights_require_matching_positions_nonnegative_and_nonzero() {
+        for bad in [
+            vec![1.0],
+            vec![1.0, 2.0, 3.0],
+            vec![-0.1, 1.0],
+            vec![f64::NAN, 1.0],
+            vec![f64::INFINITY, 1.0],
+            vec![0.0, 0.0],
+        ] {
+            let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+            let lf = zero_lf(&cfg, 2);
+            let initial = delayed_hf(&cfg, 2, 0.5);
+            let options = SystemHfOptions {
+                pre_response_ratio_weight: 1.0,
+                pre_response_ratio_target_db: vec![-40.0, -40.0],
+                pre_response_ratio_seat_weights: bad.clone(),
+                ..SystemHfOptions::default()
+            };
+            assert!(
+                optimize_hf_system_response(
+                    &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options
+                )
+                .is_err(),
+                "ratio seat weights={bad:?} 非法时应被拒绝"
+            );
+        }
+        let (cfg, plants, xover, target, weights) = flat_cfg(2, 2);
+        let lf = zero_lf(&cfg, 2);
+        let initial = delayed_hf(&cfg, 2, 0.5);
+        let options = SystemHfOptions {
+            pre_response_ratio_weight: 1.0,
+            pre_response_ratio_target_db: vec![-40.0, -40.0],
+            pre_response_ratio_seat_weights: vec![1.0, 0.0],
+            ..SystemHfOptions::default()
+        };
+        assert!(optimize_hf_system_response(
+            &plants, &cfg, &xover, &target, &weights, &lf, &initial, &options
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn quadratic_seat_weights_require_matching_positions_nonnegative_and_nonzero() {
         for bad in [
             vec![1.0],
@@ -1604,6 +1725,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_seat_weights: Vec::new(),
             pre_response_ratio_target_shift_db: Vec::new(),
         };
         let plain = optimize_hf_system_response(
@@ -1672,6 +1794,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_seat_weights: Vec::new(),
             pre_response_ratio_target_shift_db: Vec::new(),
         };
         let out = optimize_hf_system_response(
@@ -1723,6 +1846,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_seat_weights: Vec::new(),
             pre_response_ratio_target_shift_db: Vec::new(),
         };
         let out = optimize_hf_system_response(
@@ -1795,6 +1919,7 @@ mod tests {
             pre_response_quadratic_seat_weights: Vec::new(),
             pre_response_ratio_weight: 0.0,
             pre_response_ratio_target_db: Vec::new(),
+            pre_response_ratio_seat_weights: Vec::new(),
             pre_response_ratio_target_shift_db: Vec::new(),
         };
         let joint_opts = JointOptions {

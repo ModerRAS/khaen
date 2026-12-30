@@ -304,6 +304,59 @@ fn main() -> Result<()> {
                     .push_str(&format!("_rshift{ratio_target_shift_db:?}"));
             }
         }
+        // 多起点研究：复制 phase_light 配置为若干仅比值目标偏移不同的变体，让同一轮求解/守卫/
+        // 稳健选择比较多个逐座收紧方向，避免单偏移的非单调局部极小。最多 4 个变体，仅探针开关。
+        let ratio_shift_variants: Vec<Vec<f64>> =
+            match std::env::var("ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS") {
+                Ok(raw) if !raw.trim().is_empty() => {
+                    let mut variants = Vec::new();
+                    for token in raw.split(';') {
+                        let token = token.trim();
+                        if token.is_empty() {
+                            continue;
+                        }
+                        let values = token
+                            .split(',')
+                            .filter(|part| !part.trim().is_empty())
+                            .map(|part| part.trim().parse::<f64>().map_err(Into::into))
+                            .collect::<Result<Vec<f64>>>()?;
+                        ensure!(
+                        !values.is_empty() && values.iter().all(|value| value.is_finite()),
+                        "ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS 每个变体必须是非空有限 dB 向量"
+                    );
+                        variants.push(values);
+                    }
+                    ensure!(
+                        variants.len() <= 4,
+                        "ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS 最多 4 个变体"
+                    );
+                    variants
+                }
+                _ => Vec::new(),
+            };
+        for (variant_index, shift) in ratio_shift_variants.into_iter().enumerate() {
+            let mut variant = profiles[2].clone();
+            variant.hf.pre_response_ratio_target_shift_db = shift.clone();
+            variant
+                .label
+                .push_str(&format!("_rshiftvar{variant_index}_{shift:?}"));
+            profiles.push(variant);
+        }
+        // 研究：把逐座比值目标施加到所有座位，而不是仅沿用定向二次掩码内的座位；
+        // 否则被二次掩码排除的座位（如某些种子中的 seat1）的目标偏移不会产生任何梯度。
+        let ratio_penalty_all_seats = match std::env::var("ADAPTIVE_RATIO_PENALTY_ALL_SEATS") {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" | "" => false,
+                _ => anyhow::bail!("ADAPTIVE_RATIO_PENALTY_ALL_SEATS 必须是 0/1/true/false 或留空"),
+            },
+            Err(_) => false,
+        };
+        if ratio_penalty_all_seats {
+            for profile in &mut profiles {
+                profile.hf.pre_response_ratio_seat_weights = vec![1.0; plants.n_positions()];
+            }
+        }
         let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
             Ok(raw) => raw.trim().parse::<usize>()?,
             Err(_) => 0,
@@ -833,6 +886,7 @@ fn main() -> Result<()> {
             "nominal_guard_slack_db": nominal_guard_slack_db,
             "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
             "nominal_reference_frequency_slack_db": nominal_reference_frequency_slack_db,
+            "ratio_penalty_all_seats": ratio_penalty_all_seats,
             "position_weights": effective_position_weights,
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
@@ -869,6 +923,7 @@ fn main() -> Result<()> {
             "nominal_phase_guard_slack_deg {}",
             nominal_phase_guard_slack_deg
         );
+        println!("ratio_penalty_all_seats {}", ratio_penalty_all_seats);
         println!(
             "nominal_reference_frequency_slack_db {}",
             nominal_reference_frequency_slack_db

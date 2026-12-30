@@ -3608,6 +3608,7 @@ pub fn solve_automatic_pre_response_compromise_hf_fir(
     baseline_hf.pre_response_weight = 0.0;
     baseline_hf.pre_response_quartic_weight = 0.0;
     baseline_hf.pre_response_quadratic_seat_weights.clear();
+    baseline_hf.pre_response_ratio_seat_weights.clear();
     baseline_hf.pre_response_ratio_weight = 0.0;
     baseline_hf.pre_response_ratio_target_db.clear();
 
@@ -3937,6 +3938,40 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     } else {
         None
     };
+    // 可选独立比值座位掩码：空时沿用定向二次掩码（旧行为）；非空时允许把逐座比值目标独立施加到
+    // 二次掩码之外的座位，支持审计座位数到训练座位数的整数倍扩展。
+    let ratio_seat_weights_for_training =
+        if hf.pre_response_ratio_weight > 0.0 && !hf.pre_response_ratio_seat_weights.is_empty() {
+            let training_positions = effective_plants.n_positions();
+            let audit_positions = reference_baseline_audit
+                .map(|reference| reference.positions.len())
+                .unwrap_or_else(|| baseline_trial.acoustic_audit.positions.len());
+            let weights = &hf.pre_response_ratio_seat_weights;
+            ensure!(
+                weights
+                    .iter()
+                    .all(|weight| weight.is_finite() && *weight >= 0.0)
+                    && weights.iter().any(|weight| *weight > 0.0),
+                "pre_response_ratio_seat_weights 必须有限非负且至少一项>0"
+            );
+            if weights.len() == training_positions {
+                Some(weights.clone())
+            } else {
+                ensure!(
+                    audit_positions > 0
+                        && training_positions % audit_positions == 0
+                        && weights.len() == audit_positions,
+                    "pre_response_ratio_seat_weights 长度须等于训练座位数或可整除扩展的审计座位数"
+                );
+                Some(
+                    (0..training_positions)
+                        .map(|position| weights[position % audit_positions])
+                        .collect(),
+                )
+            }
+        } else {
+            None
+        };
     let mut artifacts = vec![baseline_artifact];
     let mut trials = vec![baseline_trial.clone()];
     let mut trial_strengths: Vec<Option<usize>> = vec![None];
@@ -3948,6 +3983,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
         // 归一化比值罚项只用于定向细化（相对参考基线回退时），不改变无罚项基线/全局探索行为。
         exploration_hf.pre_response_ratio_weight = 0.0;
         exploration_hf.pre_response_ratio_target_db.clear();
+        exploration_hf.pre_response_ratio_seat_weights.clear();
         let (artifact, exploration_trial) =
             run(PreResponseTrialStage::Exploration, &exploration_hf)?;
         let regressed_energy = pre_response_energy_regressed_positions(
@@ -4027,6 +4063,9 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                 let mut refined_hf = exploration_hf.clone();
                 refined_hf.pre_response_weight = target_weight;
                 refined_hf.pre_response_quadratic_seat_weights = mask.clone();
+                if let Some(weights) = &ratio_seat_weights_for_training {
+                    refined_hf.pre_response_ratio_seat_weights = weights.clone();
+                }
                 refined_hf.pre_response_ratio_weight = hf.pre_response_ratio_weight;
                 if let Some(targets) = &ratio_targets_db {
                     refined_hf.pre_response_ratio_target_db = targets.clone();
@@ -4105,6 +4144,9 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
                         let mut residual_hf = exploration_hf.clone();
                         residual_hf.pre_response_weight = residual_weight;
                         residual_hf.pre_response_quadratic_seat_weights = mask;
+                        if let Some(weights) = &ratio_seat_weights_for_training {
+                            residual_hf.pre_response_ratio_seat_weights = weights.clone();
+                        }
                         residual_hf.pre_response_ratio_weight = hf.pre_response_ratio_weight;
                         if let Some(targets) = &ratio_targets_db {
                             residual_hf.pre_response_ratio_target_db = targets.clone();
