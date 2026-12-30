@@ -352,10 +352,28 @@ fn main() -> Result<()> {
                 }
                 Err(_) => 0.0,
             };
+        let nominal_reference_frequency_slack_db =
+            match std::env::var("ADAPTIVE_NOMINAL_REFERENCE_FREQUENCY_SLACK_DB") {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        0.0
+                    } else {
+                        let value = trimmed.parse::<f64>()?;
+                        ensure!(
+                            value.is_finite() && value >= 0.0,
+                            "ADAPTIVE_NOMINAL_REFERENCE_FREQUENCY_SLACK_DB 必须为有限非负数"
+                        );
+                        value
+                    }
+                }
+                Err(_) => 0.0,
+            };
         let guard_tolerance = CommonReferenceGuardTolerance {
             weighted_cost_db: 0.0,
             pre_response_db: nominal_guard_slack_db,
             phase_rms_deg: nominal_phase_guard_slack_deg,
+            reference_frequency_db: nominal_reference_frequency_slack_db,
         };
         let robust_selection_requested = match std::env::var("ADAPTIVE_ROBUST_SELECTION") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -800,6 +818,7 @@ fn main() -> Result<()> {
             robust_selection_requested,
             nominal_guard_slack_db,
             nominal_phase_guard_slack_deg,
+            nominal_reference_frequency_slack_db,
             &augment_seeds,
         )?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
@@ -813,6 +832,7 @@ fn main() -> Result<()> {
             "allow_unqualified_reference": allow_unqualified_reference,
             "nominal_guard_slack_db": nominal_guard_slack_db,
             "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
+            "nominal_reference_frequency_slack_db": nominal_reference_frequency_slack_db,
             "position_weights": effective_position_weights,
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
@@ -848,6 +868,10 @@ fn main() -> Result<()> {
         println!(
             "nominal_phase_guard_slack_deg {}",
             nominal_phase_guard_slack_deg
+        );
+        println!(
+            "nominal_reference_frequency_slack_db {}",
+            nominal_reference_frequency_slack_db
         );
         if let Some(training) = &training_perturbation {
             println!("training_perturbation {}", training);
@@ -1157,6 +1181,7 @@ fn compute_plant_perturbation_robustness(
     robust_selection_requested: bool,
     nominal_guard_slack_db: f64,
     nominal_phase_guard_slack_deg: f64,
+    nominal_reference_frequency_slack_db: f64,
     training_perturbation_seeds: &[u64],
 ) -> Result<Value> {
     let parse_f64 = |name: &str| -> Result<f64> {
@@ -1237,6 +1262,7 @@ fn compute_plant_perturbation_robustness(
             weighted_cost_db: 0.0,
             pre_response_db: nominal_guard_slack_db,
             phase_rms_deg: nominal_phase_guard_slack_deg,
+            reference_frequency_db: nominal_reference_frequency_slack_db,
         };
         let fallback_policy = match std::env::var("ADAPTIVE_ROBUST_FALLBACK") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -1339,6 +1365,7 @@ fn compute_plant_perturbation_robustness(
             "fallback_policy": fallback_policy,
             "nominal_guard_slack_db": nominal_guard_slack_db,
             "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
+            "nominal_reference_frequency_slack_db": nominal_reference_frequency_slack_db,
             "reference_choice": if robust_reference_choice_best {
                 "best_in_scan"
             } else {
@@ -1542,6 +1569,7 @@ fn compute_plant_perturbation_robustness(
             "phase_deg": phase_deg,
             "nominal_guard_slack_db": nominal_guard_slack_db,
             "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
+            "nominal_reference_frequency_slack_db": nominal_reference_frequency_slack_db,
             "trials": total_trials,
             "trials_per_seed": trials,
             "seeds": seeds,
