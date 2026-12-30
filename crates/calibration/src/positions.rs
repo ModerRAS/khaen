@@ -1,4 +1,4 @@
-//! [NONRT] 多点位置/重复质量/设计验证分组（WBS T63，deps T62/T49/T60） ——本文件是 WBS T63 写域。
+//! [NONRT] 多点位置/重复质量/设计验证分组（WBS 多点位置模块；依赖 UMIK 采集模块/公共时基/作业上下文） ——本文件是 WBS 多点位置模块写域。
 //!
 //! 职责：把「多点 UMIK 声学测量」的预声明测点集合（label/role/weight，不要求 xyz 坐标）
 //! 与逐测点重复质量门做成可离线验证、可持久化、可在 job 重启后恢复的 [NONRT] 层：
@@ -6,7 +6,7 @@
 //! 1. MultipointPlan：一个 session 的测点计划 —— label/role/weight 必填（design/validation
 //!    显式分组），坐标可选（绝不要求 xyz），但听音位麦克风朝向必须声明为 90deg
 //!    （ACCEPTANCE §0.1.2；0deg/未声明一律拒收，见 E_POS_MIC_ORIENTATION）；公共
-//!    session/layout/fs/participants/T6 FC-04 公共整数 D0/相位基准声明一并冻结；
+//!    session/layout/fs/participants/正式多点验收 FC-04 公共整数 D0/相位基准声明一并冻结；
 //!    plan_sha256 是自 hash，变更即 stale。
 //! 2. evaluate_quality：按 scope 对 design 或 validation 组做重复质量门。每个
 //!    (测点, participant) 的每遍 measurement 必须同时具备 SNR（全带 + 低频带）、
@@ -18,12 +18,12 @@
 //! 3. 设计/验证分组：design 组只用于拟合，validation/holdout 组不参与拟合；evaluate_quality
 //!    的 QualityScope::Design 会拒收 validation 测点输入（反之亦然），防止 holdout 污染。
 //! 4. job 可恢复：plan/quality 产物是确定性 JSON（同输入逐字节相同）并带 plan 自 hash；
-//!    write_positions_stage_artifacts 通过 T60 StageCtx 登记 artifact（重跑同内容幂等，
+//!    write_positions_stage_artifacts 通过 作业上下文 StageCtx 登记 artifact（重跑同内容幂等，
 //!    内容变化触发 job artifact immutability 拒收）；load_resume_state 在进程重启后从
 //!    artifact 目录重建 plan + quality 摘要并校验 plan hash/stale，不重放采集。
 //!
 //! 权威契约（只读输入）：
-//! - WBS T63 行与 §1/§5/§6/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
+//! - WBS 多点位置模块行与 §1/§5/§6/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
 //! - DSP-HOST-DECISION §2.1（UMIK 多点仅 label/role/weight 必填、坐标/朝向可选、
 //!   design/validation 独立、预声明测点/频带/质量掩码、不看 holdout 再挑点）与 §2.6
 //!   （job 状态机/可恢复/失败 last-good/mute）；
@@ -33,23 +33,23 @@
 //!   残余相位 15°/公共 D ±0.5 sample）、§5.1-§5.3（holdout 不参与调参、密封）、§8.4（I-03/I-07）；
 //! - calibration-spec/ACCEPTANCE（只读）：T2 UMIK 重复性/漂移/SNR、§0.2.2 clock ppm+sigma、
 //!   §0.2.4 残余相位跨度、§0.5 峰值门；
-//! - rt-stack/README.md §3 写域纪律；T60 crates/calibration/src/job.rs（artifact/checkpoint）；
-//! - T62 crates/calibration/src/capture.rs（clock/onset/timebase 生产者语义：本模块只消费其
-//!   per-repeat 度量，不重新做 onset/反卷积；capture_peak_dbfs 门属 T62/T73）；
-//! - T49 crates/modal-design/src/timebase.rs（CommonD0/PhaseBasis 语义，本模块直接复用，
+//! - rt-stack/README.md §3 写域纪律；作业上下文 crates/calibration/src/job.rs（artifact/checkpoint）；
+//! - UMIK采集模块 crates/calibration/src/capture.rs（clock/onset/timebase 生产者语义：本模块只消费其
+//!   per-repeat 度量，不重新做 onset/反卷积；capture_peak_dbfs 门属 UMIK采集模块/holdout密封协议）；
+//! - 公共时基 crates/modal-design/src/timebase.rs（CommonD0/PhaseBasis 语义，本模块直接复用，
 //!   不另立互斥 D0/相位定义）；
-//! - T48 crates/modal-design/src/ingest.rs（PositionRole 显式角色，不从名称/坐标推断）。
+//! - 激励/诊断契约 crates/modal-design/src/ingest.rs（PositionRole 显式角色，不从名称/坐标推断）。
 //!
 //! 实现边界（NOT_RUN）：
 //! - 纯 [NONRT] 计算 + 文件 artifact 生成：不打开 ALSA/不采音/不驱动扫频/不拟合/不求解/
-//!   apply（T61/T62/T64-T66/T67 职责）；不访问网络/不启动进程；
-//! - 不实现 holdout 密封协议（T73/T68）和跨轮预注册（T68/T69），只保证 plan hash/角色分组
+//!   apply（逐输出扫频模块/UMIK采集模块/设计流程-求解流程/验收流程 职责）；不访问网络/不启动进程；
+//! - 不实现 holdout 密封协议（holdout密封协议/跨轮预注册）和跨轮预注册（跨轮预注册/复现流程），只保证 plan hash/角色分组
 //!   可供这些上层引用；
-//! - 不决定最终 T6 PASS：本模块只判「质量门是否允许继续」，最终 I/T20/复现门属 T67-T69/T31；
-//! - 无真实 UMIK/MOTU/板端数据：单测全部为合成度量夹具（见 tests/T63）；evidence/T63 记录
+//! - 不决定最终 多点正式验收 PASS：本模块只判「质量门是否允许继续」，最终 I/T20/复现门属 验收流程-复现流程/整体验收；
+//! - 无真实 UMIK/MOTU/板端数据：单测全部为合成度量夹具（见 tests/positions_contract）；evidence/positions 记录
 //!   NOT_RUN 项；
 //! - 不注册公共 mod/CLI、不改 Cargo.toml/lib.rs/tests/public_registration.rs；测试用本文件末尾
-//!   #[cfg(test)] mod t63_tests { include!(...) } 自注册（T06 纪律）。
+//!   #[cfg(test)] mod t63_tests { include!(...) } 自注册（模块自注册 纪律）。
 
 #![forbid(unsafe_code)]
 
@@ -64,10 +64,10 @@ use crate::capture::UMIK_ORIENTATION_VERTICAL;
 use crate::job::{sha256_hex, ArtifactKind, ArtifactRecord, StageCtx, StageFailure};
 
 // ---------------------------------------------------------------------------
-// schema / 上限 / 质量门常量（mimo-t6 §3.2/§3.5、ACCEPTANCE §0.2、WBS T63）
+// schema / 上限 / 质量门常量（多点规范 §3.2/§3.5、ACCEPTANCE §0.2、WBS 多点位置模块）
 // ---------------------------------------------------------------------------
 
-/// 测点计划 artifact schema（positions/plan.json；T6 冻结清单 positions 段的机读来源）。
+/// 测点计划 artifact schema（positions/plan.json；正式多点验收 冻结清单 positions 段的机读来源）。
 pub const POSITION_PLAN_SCHEMA: &str = "khaen-calibration-positions/v1";
 /// 测点质量报告 schema（positions/quality-<scope>.json）。
 pub const POSITION_QUALITY_SCHEMA: &str = "khaen-calibration-position-quality/v1";
@@ -79,19 +79,19 @@ pub const QUALITY_DESIGN_ARTIFACT_PATH: &str = "positions/quality-design.json";
 /// validation/holdout 组质量报告 artifact 路径。
 pub const QUALITY_VALIDATION_ARTIFACT_PATH: &str = "positions/quality-validation.json";
 
-/// 4.1.2 正式 T6 的 design 测点下限（mimo-t6 §3.2：>=6；5+3 仅 pilot=I-03）。
+/// 4.1.2 正式 正式多点验收 的 design 测点下限（多点规范 §3.2：>=6；5+3 仅 pilot=I-03）。
 pub const POSITIONS_MIN_DESIGN_POINTS: usize = 6;
-/// 4.1.2 正式 T6 的 holdout/validation 测点下限（mimo-t6 §3.2：>=3）。
+/// 4.1.2 正式 正式多点验收 的 holdout/validation 测点下限（多点规范 §3.2：>=3）。
 pub const POSITIONS_MIN_HOLDOUT_POINTS: usize = 3;
-/// 推荐总测点数（mimo-t6 §3.2：6+3）。
+/// 推荐总测点数（多点规范 §3.2：6+3）。
 pub const POSITIONS_RECOMMENDED_POINTS: usize =
     POSITIONS_MIN_DESIGN_POINTS + POSITIONS_MIN_HOLDOUT_POINTS;
 
-/// 单个 plan 的测点总数上限（T60 JobRequest：design <=64、holdout <=16）。
+/// 单个 plan 的测点总数上限（作业上下文 JobRequest：design <=64、holdout <=16）。
 pub const MAX_POINTS: usize = 80;
-/// design 测点数上限（与 T60 JobRequest.design_points 上限一致）。
+/// design 测点数上限（与 作业上下文 JobRequest.design_points 上限一致）。
 pub const MAX_DESIGN_POINTS: usize = 64;
-/// validation/holdout 测点数上限（与 T60 JobRequest.holdout_points 上限一致）。
+/// validation/holdout 测点数上限（与 作业上下文 JobRequest.holdout_points 上限一致）。
 pub const MAX_VALIDATION_POINTS: usize = 16;
 /// 测点 label 最大字符数。
 pub const MAX_LABEL_CHARS: usize = 64;
@@ -99,39 +99,39 @@ pub const MAX_LABEL_CHARS: usize = 64;
 pub const MAX_ID_CHARS: usize = 128;
 /// 相位基准声明串最大字符数。
 pub const MAX_PHASE_REF_CHARS: usize = 256;
-/// 权重上界（仅防溢出/坏输入；不归一化，归一化由 T52/T53 负责）。
+/// 权重上界（仅防溢出/坏输入；不归一化，归一化由 权重归一化/权重归一化 负责）。
 pub const MAX_WEIGHT: f64 = 1.0e9;
 
-/// design/off 每测点最少有效重复次数（mimo-t6 §3.4：design/off >=3，与 B2 T2 对齐）。
+/// design/off 每测点最少有效重复次数（多点规范 §3.4：design/off >=3，与 B2 T2 对齐）。
 pub const MIN_DESIGN_REPEATS: u32 = 3;
-/// on 每测点最少有效重复次数（mimo-t6 §3.4：on >=2）。
+/// on 每测点最少有效重复次数（多点规范 §3.4：on >=2）。
 pub const MIN_ON_REPEATS: u32 = 2;
-/// 每测点重复次数上限（T61/T62 MAX_REPEATS=10）。
+/// 每测点重复次数上限（逐输出扫频模块/UMIK采集模块 MAX_REPEATS=10）。
 pub const MAX_REPEATS: u32 = 10;
 
-/// 重复延迟极差上限（sample；mimo-t6 §3.5：3 次重复 <=0.3 sample）。
+/// 重复延迟极差上限（sample；多点规范 §3.5：3 次重复 <=0.3 sample）。
 pub const DELAY_SPREAD_MAX_SAMPLES: f64 = 0.3;
-/// 重复幅频极差上限（dB；mimo-t6 §3.5：1/12 oct 平滑后 <=0.4 dB）。
+/// 重复幅频极差上限（dB；多点规范 §3.5：1/12 oct 平滑后 <=0.4 dB）。
 pub const MAGNITUDE_SPREAD_MAX_DB: f64 = 0.4;
-/// 幅频极差检查频带（Hz；mimo-t6 §3.5 / B2 T2 100-10k）。
+/// 幅频极差检查频带（Hz；多点规范 §3.5 / B2 T2 100-10k）。
 pub const MAGNITUDE_SPREAD_BAND_HZ: (f64, f64) = (100.0, 10_000.0);
-/// SNR 双门之一：全带 200 Hz-8 kHz（带限用自身通带）>=25 dB（ACCEPTANCE §0.5 / mimo-t6 §3.5）。
+/// SNR 双门之一：全带 200 Hz-8 kHz（带限用自身通带）>=25 dB（ACCEPTANCE §0.5 / 多点规范 §3.5）。
 pub const SNR_MIN_DB: f64 = 25.0;
-/// SNR 双门之二：T6-M 低带 63-250 Hz >=25 dB（mimo-t6 §3.5）。
+/// SNR 双门之二：正式多点验收-M 低带 63-250 Hz >=25 dB（多点规范 §3.5）。
 pub const LOW_BAND_SNR_MIN_DB: f64 = 25.0;
 /// SNR 全带约定频带（报告/复核用，本模块不重算频谱）。
 pub const SNR_FULL_BAND_HZ: (f64, f64) = (200.0, 8_000.0);
 /// SNR 低频带（报告/复核用，本模块不重算频谱）。
 pub const SNR_LOW_BAND_HZ: (f64, f64) = (63.0, 250.0);
 
-/// 相干性门（mimo-t6 §3.5：magnitude-squared coherence >=0.9 的点 >=80%）。
+/// 相干性门（多点规范 §3.5：magnitude-squared coherence >=0.9 的点 >=80%）。
 pub const COHERENCE_MIN: f64 = 0.9;
-/// 相干性门覆盖比例（mimo-t6 §3.5）。
+/// 相干性门覆盖比例（多点规范 §3.5）。
 pub const COHERENCE_MIN_FRACTION: f64 = 0.8;
 
-/// 补偿后 10 kHz 残余相位上限（deg；mimo-t6 §3.5 / ACCEPTANCE §0.2.4）。
+/// 补偿后 10 kHz 残余相位上限（deg；多点规范 §3.5 / ACCEPTANCE §0.2.4）。
 pub const RESIDUAL_PHASE_10K_MAX_DEG: f64 = 15.0;
-/// 残余相位可用性要求 sigma_ppm（mimo-t6 §3.5 / ACCEPTANCE §0.2.4）。
+/// 残余相位可用性要求 sigma_ppm（多点规范 §3.5 / ACCEPTANCE §0.2.4）。
 pub const RESIDUAL_PHASE_SIGMA_MAX_PPM: f64 = 0.4;
 /// 残余相位 15° 判定的默认时间跨度（秒；ACCEPTANCE §0.2.4）。
 pub const RESIDUAL_PHASE_DEFAULT_SPAN_SECONDS: f64 = 10.4;
@@ -140,9 +140,9 @@ pub const RESIDUAL_PHASE_MIN_SPAN_SECONDS: f64 = 60.0;
 /// 残余相位 15° 判定的替代重复数（ACCEPTANCE §0.2.4 >=5 遍）。
 pub const RESIDUAL_PHASE_MIN_REPEATS: u32 = 5;
 
-/// 漂移显著性因子：|ppm| > 2 sigma 才可称漂移并要求声明校正（ACCEPTANCE §0.2.2 / mimo-t6 FC-06）。
+/// 漂移显著性因子：|ppm| > 2 sigma 才可称漂移并要求声明校正（ACCEPTANCE §0.2.2 / 多点规范 FC-06）。
 pub const DRIFT_SIGNIFICANCE_SIGMA: f64 = 2.0;
-/// 测得公共延迟相对声明 D0 的允许残差（sample；mimo-t6 §3.5：<=±0.5 sample）。
+/// 测得公共延迟相对声明 D0 的允许残差（sample；多点规范 §3.5：<=±0.5 sample）。
 pub const COMMON_D_RESIDUAL_MAX_SAMPLES: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
@@ -171,7 +171,7 @@ pub const Q_MAGNITUDE_SPREAD: &str = "E_POS_MAGNITUDE_SPREAD";
 pub const Q_POLARITY_INCONSISTENT: &str = "E_POS_POLARITY_INCONSISTENT";
 /// 质量门：相干性低于 0.9。
 pub const Q_COHERENCE_LOW: &str = "E_POS_COHERENCE_LOW";
-/// 质量门：onset 无效（T62 onset_invalid=true）。
+/// 质量门：onset 无效（UMIK采集模块 onset_invalid=true）。
 pub const Q_ONSET_INVALID: &str = "E_POS_ONSET_INVALID";
 /// 门：design 可用测点数不足 POSITIONS_MIN_DESIGN_POINTS。
 pub const Q_DESIGN_POINTS_USABLE: &str = "E_POS_DESIGN_POINTS_USABLE";
@@ -211,7 +211,7 @@ pub const E_COHERENCE_INVALID: &str = "E_POS_COHERENCE_INVALID";
 // 错误
 // ---------------------------------------------------------------------------
 
-/// T63 [NONRT] 错误（稳定 code 供 REST/log/evidence；未知/越界一律拒绝，不静默降级）。
+/// 多点位置模块 [NONRT] 错误（稳定 code 供 REST/log/evidence；未知/越界一律拒绝，不静默降级）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PositionsError {
     /// 配置/字段非法（字段级消息）。
@@ -235,14 +235,14 @@ pub enum PositionsError {
         /// 细节。
         detail: String,
     },
-    /// design 测点数不足 T6 下限（mimo-t6 §3.2 I-03）。
+    /// design 测点数不足 正式多点验收 下限（多点规范 §3.2 I-03）。
     PlanDesignPoints {
         /// 实际。
         actual: usize,
         /// 要求。
         required: usize,
     },
-    /// validation/holdout 测点数不足 T6 下限。
+    /// validation/holdout 测点数不足 正式多点验收 下限。
     PlanHoldoutPoints {
         /// 实际。
         actual: usize,
@@ -428,12 +428,12 @@ impl fmt::Display for PositionsError {
             ),
             PositionsError::PlanDesignPoints { actual, required } => write!(
                 f,
-                "{}: design points {actual} < required {required} (mimo-t6 §3.2)",
+                "{}: design points {actual} < required {required} (多点规范 §3.2)",
                 self.code()
             ),
             PositionsError::PlanHoldoutPoints { actual, required } => write!(
                 f,
-                "{}: holdout/validation points {actual} < required {required} (mimo-t6 §3.2)",
+                "{}: holdout/validation points {actual} < required {required} (多点规范 §3.2)",
                 self.code()
             ),
             PositionsError::PlanPhaseRef { detail } => {
@@ -983,9 +983,9 @@ fn is_participant_name(value: &str) -> bool {
 pub struct MultipointPosition {
     /// 测点 label（唯一、非空、<=64 字符、无控制字符）。
     pub label: String,
-    /// 显式角色（design/validation；不从名称/坐标推断，T48 PositionRole）。
+    /// 显式角色（design/validation；不从名称/坐标推断，激励/诊断契约 PositionRole）。
     pub role: PositionRole,
-    /// 设计/验证权重（有限、>0；归一化由 T52/T53 负责）。
+    /// 设计/验证权重（有限、>0；归一化由 权重归一化/权重归一化 负责）。
     pub weight: f64,
     /// 粗略空间坐标（米，可选；P1 不要求）。
     pub coordinates_m: Option<[f64; 3]>,
@@ -1083,17 +1083,17 @@ impl MultipointPosition {
 /// （ACCEPTANCE §0.1.2；0deg 只用于单只近场，不得进入听音位 session）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultipointPlan {
-    /// session id（与 T61/T62/T48 session 一致）。
+    /// session id（与 逐输出扫频模块/UMIK采集模块/激励/诊断契约 session 一致）。
     pub session_id: String,
-    /// 目标布局 id（如 4.1.2；实际 overlay 解析归 T57）。
+    /// 目标布局 id（如 4.1.2；实际 overlay 解析归 layout解析）。
     pub layout: String,
     /// 采样率（Hz；core-v1 §3.2：48k/96k）。
     pub sample_rate_hz: u32,
     /// 低频 MIMO 显式参与角色（有序；<=8；不从角色名推断）。
     pub participants: Vec<String>,
-    /// T6 FC-04 预声明公共整数 D0（samples@fs；baseline/on/两轮同一值）。
+    /// 正式多点验收 FC-04 预声明公共整数 D0（samples@fs；baseline/on/两轮同一值）。
     pub common_d0: CommonD0,
-    /// 预声明相位基准语义串（aligned_segment/absolute；T49 PhaseBasis 解释）。
+    /// 预声明相位基准语义串（aligned_segment/absolute；公共时基 PhaseBasis 解释）。
     pub phase_ref: String,
     /// 全部测点（design 与 validation 按声明顺序；label 全 plan 唯一）。
     pub positions: Vec<MultipointPosition>,
@@ -1242,7 +1242,7 @@ impl MultipointPlan {
         Ok(())
     }
 
-    /// 设计中必须满足的 T6 最低点数（6 design + 3 holdout；5+3 仅 pilot -> I-03，不得 PASS）。
+    /// 设计中必须满足的 正式多点验收 最低点数（6 design + 3 holdout；5+3 仅 pilot -> I-03，不得 PASS）。
     pub fn require_t6_minimums(&self) -> Result<(), PositionsError> {
         let design = self.design_count();
         if design < POSITIONS_MIN_DESIGN_POINTS {
@@ -1304,7 +1304,7 @@ impl MultipointPlan {
             .find(|position| position.label == label)
     }
 
-    /// 本 plan 的相位基准语义（解析后的 T49 类型）。
+    /// 本 plan 的相位基准语义（解析后的 公共时基 类型）。
     pub fn phase_basis(&self) -> Result<PhaseBasis, PositionsError> {
         PhaseBasis::parse(&self.phase_ref).map_err(|error| PositionsError::PlanPhaseRef {
             detail: error.to_string(),
@@ -1557,7 +1557,7 @@ fn parse_position_json(
 }
 
 // ---------------------------------------------------------------------------
-// 质量输入（生产者：T62 capture / T48 analysis；本模块只读）
+// 质量输入（生产者：UMIK采集模块 capture / 激励/诊断契约 analysis；本模块只读）
 // ---------------------------------------------------------------------------
 
 /// 质量评估 scope：design 拟合组或 validation/holdout 组（不允许互相混用）。
@@ -1595,7 +1595,7 @@ impl QualityScope {
         }
     }
 
-    /// 本 scope 的 T6 最低可用点数。
+    /// 本 scope 的 正式多点验收 最低可用点数。
     pub const fn min_usable_points(self) -> usize {
         match self {
             QualityScope::Design => POSITIONS_MIN_DESIGN_POINTS,
@@ -1613,9 +1613,9 @@ impl fmt::Display for QualityScope {
 /// 重复质量使用的策略（design/off 要求 >=3、on 要求 >=2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepeatPolicy {
-    /// design/off 测量（mimo-t6 §3.4：>=3 次有效重复）。
+    /// design/off 测量（多点规范 §3.4：>=3 次有效重复）。
     DesignOff,
-    /// on 测量（mimo-t6 §3.4：>=2 次）。
+    /// on 测量（多点规范 §3.4：>=2 次）。
     On,
 }
 
@@ -1654,20 +1654,20 @@ impl fmt::Display for RepeatPolicy {
 
 /// 一遍测量的质量度量（SNR/clock/phase 三组均为 Option；缺任一 -> 不继续）。
 ///
-/// 字段语义与生产者（T62/T48/T49）对齐：
+/// 字段语义与生产者（UMIK采集模块/激励/诊断契约/公共时基）对齐：
 /// - snr_db：全带 200 Hz-8 kHz（带限用自身通带）SNR（dB）；
-/// - snr_lowband_db：T6 低带 63-250 Hz SNR（dB）；
+/// - snr_lowband_db：正式多点验收 低带 63-250 Hz SNR（dB）；
 /// - clock_ppm/clock_ppm_uncertainty_ppm/clock_ppm_ok：ACCEPTANCE §0.2.2 口径
 ///   （只有 |ppm|>2σ 才是漂移；clock_ppm_ok=false -> 该遍无效）；
 /// - clock_drift_corrected：显著漂移时是否已声明校正（true 才允许）；
-/// - phase_ref/phase_deg/delay_samples：T49 PhaseBasis 语义下的相位/传播延迟；
+/// - phase_ref/phase_deg/delay_samples：公共时基 PhaseBasis 语义下的相位/传播延迟；
 /// - residual_phase_10k_deg/residual_phase_span_seconds/residual_phase_sigma_ppm：
 ///   ACCEPTANCE §0.2.4 的补偿后残余相位证据；
-/// - common_d_residual_samples：实测公共延迟相对声明 D0 的残差（mimo-t6 §3.5 +-0.5）；
+/// - common_d_residual_samples：实测公共延迟相对声明 D0 的残差（多点规范 §3.5 +-0.5）；
 /// - polarity：+-1；0/None = unknown（不得猜）；
 /// - magnitude_db：与 MeasurementQualityInput.magnitude_grid_hz 同长的幅频（重复极差用）；
 /// - coherence：可选相干性（若提供则 >=0.9 才记有效点比例）；
-/// - onset_invalid：T62 onset 有效性（true -> 该遍无效）。
+/// - onset_invalid：UMIK采集模块 onset 有效性（true -> 该遍无效）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RepeatQualityInput {
     /// 重复序号（0-based；必须 0..n-1 连续）。
@@ -1684,11 +1684,11 @@ pub struct RepeatQualityInput {
     pub clock_ppm_ok: Option<bool>,
     /// 显著漂移是否已声明校正（|ppm|>2σ 时必需 true）。
     pub clock_drift_corrected: Option<bool>,
-    /// 相位基准语义串（T49 PhaseBasis）。
+    /// 相位基准语义串（公共时基 PhaseBasis）。
     pub phase_ref: Option<String>,
     /// 相位（deg；具体频点由生产者声明）。
     pub phase_deg: Option<f64>,
-    /// 实测传播延迟（样本；T49 provenance）。
+    /// 实测传播延迟（样本；公共时基 provenance）。
     pub delay_samples: Option<f64>,
     /// 补偿后 10 kHz 残余相位（deg）。
     pub residual_phase_10k_deg: Option<f64>,
@@ -1704,7 +1704,7 @@ pub struct RepeatQualityInput {
     pub magnitude_db: Option<Vec<f64>>,
     /// magnitude-squared coherence（可选）。
     pub coherence: Option<f64>,
-    /// onset 是否无效（T62；true -> 该遍无效）。
+    /// onset 是否无效（UMIK采集模块；true -> 该遍无效）。
     pub onset_invalid: Option<bool>,
 }
 
@@ -1851,7 +1851,7 @@ pub struct PositionQuality {
     pub label: String,
     /// 角色。
     pub role: PositionRole,
-    /// 权重（与 plan 一致；用于 T52/T53 报告）。
+    /// 权重（与 plan 一致；用于 权重归一化/权重归一化 报告）。
     pub weight: f64,
     /// 是否可用（全部 participant measurement 可用）。
     pub usable: bool,
@@ -1891,12 +1891,12 @@ pub struct PositionQualityReport {
 }
 
 impl PositionQualityReport {
-    /// 是否允许继续（显式方法便于 T64/T66 消费）。
+    /// 是否允许继续（显式方法便于 设计流程/求解流程 消费）。
     pub fn continue_allowed(&self) -> bool {
         self.continue_allowed
     }
 
-    /// 本 scope 要求的 T6 最低可用点数。
+    /// 本 scope 要求的 正式多点验收 最低可用点数。
     pub fn required_usable_points(&self) -> usize {
         self.scope.min_usable_points()
     }
@@ -2985,7 +2985,7 @@ pub fn quality_stage_artifact(
     ))
 }
 
-/// 通过 T60 StageCtx 登记 plan + quality artifact（job 可恢复/幂等）。
+/// 通过 作业上下文 StageCtx 登记 plan + quality artifact（job 可恢复/幂等）。
 ///
 /// 约束：同一 job 内重跑 stage 时同路径同内容 -> job.rs 返回已登记记录（幂等）；
 /// plan 变化导致内容不同 -> job.rs E_ARTIFACT_IMMUTABLE 拒收（stale 保护）。

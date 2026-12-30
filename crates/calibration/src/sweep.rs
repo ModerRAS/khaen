@@ -1,13 +1,13 @@
-//! [NONRT] 新 host 逐输出扫频（T61） ——WBS T61 写域。
+//! [NONRT] 新 host 逐输出扫频（逐输出扫频模块） ——WBS 逐输出扫频模块写域。
 //!
 //! 职责：校准 daemon 通过**新 host** 经 MOTU DAC 逐输出播放对数扫频（log sine sweep），
 //! 生成可直接交给 playback 图/ALSA 写线程的 planar f32 block，并输出**公共 render frame/slot
-//! 时间轴**（session/epoch/graph、每个 slot 的扫频起点与每遍起点 render frame），供 T62
-//! UMIK 采集与 T49 公共时基重建消费。本模块是控制面/离线可测实现，**不是 RT 模块**：
-//! 允许分配/格式化，不触碰声卡；真实 DAC 由 T17 backend + T26 集成。
+//! 时间轴**（session/epoch/graph、每个 slot 的扫频起点与每遍起点 render frame），供 UMIK 采集模块
+//! 与公共时基模块重建消费。本模块是控制面/离线可测实现，**不是 RT 模块**：
+//! 允许分配/格式化，不触碰声卡；真实 DAC 由 DAC 后端与运行时集成。
 //!
 //! 契约来源：
-//! - WBS T61 行（逐输出扫频、公共 render frame/slot、电平/ramp/保护/clip 停止/cancel、fake backend 逐段验证）。
+//! - WBS 逐输出扫频模块行（逐输出扫频、公共 render frame/slot、电平/ramp/保护/clip 停止/cancel、fake backend 逐段验证）。
 //! - DSP-HOST-DECISION §2.1/§2.2（daemon 经新 host 逐输出扫频；UMIK 独立 USB ADC；公共 render frame/slot；
 //!   可闻扫频安全电平/保护）。
 //! - calibration-spec/ACCEPTANCE §0.2（同一次采集内全部通道依次播放、通道间静音、重复间隔）、
@@ -17,7 +17,7 @@
 //!   pre_seconds/post_seconds/repeats）。
 //! - core-v1 §6.1/§6.2（block 身份/字段/flags：VALID/DRAIN_TAIL/EPOCH_FIRST）、§3.2/§3.3（48k/96k、
 //!   B∈{64,128}、SPSC 4 槽）、§5.4（校准 owner 独占；本模块不打开设备）。
-//! - T48 modal-design/src/ingest.rs 的 session/stimulus/diag 字段与 T49 timebase 的
+//! - 激励/诊断契约 modal-design/src/ingest.rs 的 session/stimulus/diag 字段与 公共时基 timebase 的
 //!   render_frame_index/repeat_render_frames 语义：扫频起点 = host render frame（>0），
 //!   slot 间隔期望 = repeats × (sweep_seconds + repeat_gap_seconds) × fs。
 //!
@@ -36,12 +36,12 @@
 //!    playback/format 层回报 clipped_samples > 0 时（abort_on_clip=true 默认）立即停止并
 //!    报告 ClipStopped，绝不继续输出。
 //! 6. **cancel**：每个 block 边界检查 job::CancelToken；扫频中取消先淡出再停，报告
-//!    Cancelled（映射 T60 StageFailure::cancelled）。
+//!    Cancelled（映射 作业上下文 StageFailure::cancelled）。
 //!
-//! 未实现/不越界：不打开 ALSA、不写 /dev/snd、不启动外部进程、不做 UMIK 采集（T62）、
-//! 不做拟合/求解/应用（T63–T66）、不解析 layout YAML（T57 提供 outputs）。
+//! 未实现/不越界：不打开 ALSA、不写 /dev/snd、不启动外部进程、不做 UMIK 采集（UMIK采集模块）、
+//! 不做拟合/求解/应用（多点位置模块–求解流程）、不解析 layout YAML（layout解析 提供 outputs）。
 //!
-//! 写域：WBS T61 = 本文件 + tests/T61 + evidence/T61；本模块不注册公共 API（lib.rs 已由 T06 注册）。
+//! 写域：WBS 逐输出扫频模块 = 本文件 + tests/sweep_contract + evidence/sweep；本模块不注册公共 API（lib.rs 已由 模块自注册 注册）。
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -54,10 +54,10 @@ use khaen_core::rt::{
 use crate::job::{CancelToken, StageFailure};
 
 // ---------------------------------------------------------------------------
-// 常量（WBS T61 / ACCEPTANCE / core-v1）
+// 常量（WBS 逐输出扫频模块 / ACCEPTANCE / core-v1）
 // ---------------------------------------------------------------------------
 
-/// 扫频 session/timeline schema（本文件产物；T48/T49 消费的 stimulus/diag 子集）。
+/// 扫频 session/timeline schema（本文件产物；激励/诊断契约/公共时基 消费的 stimulus/diag 子集）。
 pub const SWEEP_SCHEMA: &str = "khaen-sweep-timeline/v1";
 
 /// T1 电学环回固定驱动电平（ACCEPTANCE §0.4.1，不得再用 −30 dBFS）。
@@ -76,7 +76,7 @@ pub const DEFAULT_FADE_MS: f64 = 10.0;
 pub const LOOPBACK_REPEAT_GAP_SECONDS: f64 = 0.2;
 /// 声学会话的默认遍间静音（秒）；ACCEPTANCE §0.2.1 通道间 ≥0.5 s 静音。
 pub const ACOUSTIC_REPEAT_GAP_SECONDS: f64 = 0.5;
-/// 前静音最短（秒）：保证 T48 diag 的 render_frame_index > 0。
+/// 前静音最短（秒）：保证 激励/诊断契约字段 的 render_frame_index > 0。
 pub const MIN_PRE_SECONDS: f64 = 0.1;
 /// 后静音最短（秒）。
 pub const MIN_POST_SECONDS: f64 = 0.1;
@@ -84,7 +84,7 @@ pub const MIN_POST_SECONDS: f64 = 0.1;
 pub const MIN_SWEEP_SECONDS: f64 = 0.05;
 /// 单遍扫频时长上限（秒；避免误配置长时间全功率发声）。
 pub const MAX_SWEEP_SECONDS: f64 = 120.0;
-/// 每 slot 重复次数上限（T48 StimulusInfo [1..=8] 的工程上界；JobRequest 允许 10）。
+/// 每 slot 重复次数上限（激励/诊断契约 StimulusInfo [1..=8] 的工程上界；JobRequest 允许 10）。
 pub const MAX_REPEATS: u32 = 10;
 /// 会话总时长上限（秒；保护/证据可控）。
 pub const MAX_TOTAL_SECONDS: f64 = 3600.0;
@@ -160,7 +160,7 @@ impl TrimPolicy {
     }
 }
 
-/// 激励类型（T61 只实现对数扫频；T48 允许的其它类型不由本模块生成）。
+/// 激励类型（逐输出扫频模块 只实现对数扫频；激励/诊断契约 允许的其它类型不由本模块生成）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepKind {
     /// 对数正弦扫频（log sine sweep）。
@@ -168,7 +168,7 @@ pub enum SweepKind {
 }
 
 impl SweepKind {
-    /// 机器名（= T48 stimulus.kind）。
+    /// 机器名（= 激励/诊断契约 stimulus.kind）。
     pub const fn as_str(self) -> &'static str {
         match self {
             SweepKind::LogSweep => "log_sweep",
@@ -176,14 +176,14 @@ impl SweepKind {
     }
 }
 
-/// 一个被测输出（layout 解析结果由 T57 提供；本模块不猜 role）。
+/// 一个被测输出（layout 解析结果由 layout解析 提供；本模块不猜 role）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepOutput {
-    /// layout 容器槽位（0-based；T48 diag 的 slot）。
+    /// layout 容器槽位（0-based；激励/诊断契约字段 的 slot）。
     pub slot: u32,
-    /// 角色 id（^[A-Z][A-Z0-9]*$；T48 diag 的 speaker）。
+    /// 角色 id（^[A-Z][A-Z0-9]*$；激励/诊断契约字段 的 speaker）。
     pub speaker: String,
-    /// 播放设备通道号（0-based；= T48 diag 的 channel / out_index）。
+    /// 播放设备通道号（0-based；= 激励/诊断契约字段 的 channel / out_index）。
     pub channel: u32,
 }
 
@@ -227,7 +227,7 @@ impl SweepDirection {
     }
 }
 
-/// 扫频参数（对应 CONTRACT §2.2 measurement.sweep + T48 StimulusInfo 子集）。
+/// 扫频参数（对应 CONTRACT §2.2 measurement.sweep + 激励/诊断契约 StimulusInfo 子集）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SweepStimulus {
     /// 激励类型。
@@ -381,13 +381,13 @@ impl Default for SweepProtection {
 /// 扫频会话配置（一次 T1/T2/T4 测量会话对应一个 config）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SweepConfig {
-    /// session 唯一 id（进入 timeline/T48 diag）。
+    /// session 唯一 id（进入 timeline/激励/诊断契约字段）。
     pub session_id: String,
-    /// host epoch id（>0；T48 diag 公共 render frame 基准）。
+    /// host epoch id（>0；激励/诊断契约字段 公共 render frame 基准）。
     pub epoch_id: u64,
     /// host graph id（64 lowercase hex、非全零；测量图版本）。
     pub graph_id: String,
-    /// layout id（例如 4.1.2；实际 role→DAC 解析归 T57）。
+    /// layout id（例如 4.1.2；实际 role→DAC 解析归 layout解析）。
     pub layout: String,
     /// 会话种类。
     pub session_kind: SweepSessionKind,
@@ -397,7 +397,7 @@ pub struct SweepConfig {
     pub block_frames: u16,
     /// 播放设备通道数（1..=22；输出 buffer 全通道写零/单通道信号）。
     pub playback_channels: u16,
-    /// block 描述里的输入通道数（playback-only 可为 0；T26 接入时按实际 capture 改写）。
+    /// block 描述里的输入通道数（playback-only 可为 0；运行时集成接入时按实际 capture 改写）。
     pub n_in: u16,
     /// 逐输出（顺序 = 播放顺序）。
     pub outputs: Vec<SweepOutput>,
@@ -483,7 +483,7 @@ impl SweepConfig {
     }
 }
 
-/// 实际（block 对齐后）激励参数；T48 session.stimulus / T49 期望间隔必须用这些 actual 值
+/// 实际（block 对齐后）激励参数；激励/诊断契约 session.stimulus 与公共时基期望间隔必须用这些 actual 值
 /// （否则 repeat 间隔期望会因 block 取整产生 >2 sample 的残差）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SweepActualStimulus {
@@ -578,7 +578,7 @@ impl SweepSegment {
     }
 }
 
-/// 一个 slot 的公共 render frame 时间轴（T48/T49 消费）。
+/// 一个 slot 的公共 render frame 时间轴（激励/诊断契约/公共时基 消费）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepSlotTimeline {
     /// layout 容器槽位。
@@ -618,7 +618,7 @@ pub struct SweepTimeline {
     pub n_in: u16,
     /// 请求的激励参数。
     pub stimulus: SweepStimulus,
-    /// 实际（block 对齐后）激励参数（T48 session 必须记录这些值）。
+    /// 实际（block 对齐后）激励参数（激励/诊断契约 session 必须记录这些值）。
     pub actual_stimulus: SweepActualStimulus,
     /// 电平/trim 口径。
     pub level: SweepLevelInfo,
@@ -645,12 +645,12 @@ pub struct SweepTimeline {
 }
 
 impl SweepTimeline {
-    /// 首段扫频起点 render frame（用于确认 T48 diag render_frame_index > 0）。
+    /// 首段扫频起点 render frame（用于确认 激励/诊断契约字段 render_frame_index > 0）。
     pub fn first_sweep_render_frame(&self) -> Option<u64> {
         self.slots.first().map(|slot| slot.render_frame_index)
     }
 
-    /// 逐 slot 期望间隔帧数（T49：repeats × (actual sweep + actual gap) × fs）。
+    /// 逐 slot 期望间隔帧数（公共时基：repeats × (actual sweep + actual gap) × fs）。
     pub fn expected_slot_interval_frames(&self) -> u64 {
         self.stimulus.repeats as u64
             * (self.actual_stimulus.sweep_frames + self.actual_stimulus.gap_frames)
@@ -661,7 +661,7 @@ impl SweepTimeline {
         self.outputs.get(output_index).map(|output| output.channel)
     }
 
-    /// 时间轴 JSON（确定性；无第三方依赖）。T62/报告可直接写 artifact。
+    /// 时间轴 JSON（确定性；无第三方依赖）。UMIK采集模块/报告可直接写 artifact。
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(4096);
         out.push('{');
@@ -831,7 +831,7 @@ impl SweepTimeline {
     }
 }
 
-/// 编译配置 -> 公共 render frame/slot 时间轴（纯函数；T62/T66 可独立调用）。
+/// 编译配置 -> 公共 render frame/slot 时间轴（纯函数；UMIK采集模块/求解流程 可独立调用）。
 pub fn compile_timeline(config: &SweepConfig) -> Result<SweepTimeline, SweepError> {
     validate_config(config)?;
 
@@ -982,7 +982,7 @@ pub fn compile_timeline(config: &SweepConfig) -> Result<SweepTimeline, SweepErro
         if render_frame_index == 0 {
             return Err(invalid(
                 "pre_seconds",
-                "first sweep must start after a non-empty pre-silence (render_frame_index > 0 for T48 diag)",
+                "first sweep must start after a non-empty pre-silence (render_frame_index > 0 for sweep slot diagnostics)",
             ));
         }
         slot_timelines.push(SweepSlotTimeline {
@@ -1314,7 +1314,7 @@ impl SweepBlockInfo {
     }
 }
 
-/// playback sink 回报（格式层 clip/nonfinite 统计；T22/T17 提供）。
+/// playback sink 回报（格式层 clip/nonfinite 统计；播放回调/DAC后端 提供）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepSinkAck {
     /// 本 block 被饱和/clip 的样本数。
@@ -1330,7 +1330,7 @@ impl SweepSinkAck {
     }
 }
 
-/// 扫频 playback sink（真实 host 由 T26 接到 SPSC/ALSA；fake 见 [FakeSweepSink]）。
+/// 扫频 playback sink（真实 host 由 运行时集成 接到 SPSC/ALSA；fake 见 [FakeSweepSink]）。
 pub trait SweepPlaybackSink {
     /// 写一个 block（planar，channel-major：planar[ch * B + frame]）。
     fn write_block(
@@ -1904,7 +1904,7 @@ impl SweepError {
         }
     }
 
-    /// 是否协作式取消（映射 T60 cancel）。
+    /// 是否协作式取消（映射 作业上下文 cancel）。
     pub fn is_cancelled(&self) -> bool {
         matches!(self, SweepError::Cancelled(_))
     }
@@ -1914,7 +1914,7 @@ impl SweepError {
         matches!(self, SweepError::ClipDetected(_))
     }
 
-    /// 映射为 T60 CalibrationJobBackend 的 stage 失败（取消/失败分派）。
+    /// 映射为 作业上下文 CalibrationJobBackend 的 stage 失败（取消/失败分派）。
     pub fn stage_failure(&self) -> StageFailure {
         match self {
             SweepError::Cancelled(report) => StageFailure::cancelled(format!(
@@ -1967,7 +1967,7 @@ impl fmt::Display for SweepError {
 impl std::error::Error for SweepError {}
 
 // ---------------------------------------------------------------------------
-// fake backend（离线逐段样本验证；也可被 T62/T26 复用）
+// fake backend（离线逐段样本验证；也可被 UMIK采集模块/运行时集成 复用）
 // ---------------------------------------------------------------------------
 
 /// fake sink 记录的一个 block。
@@ -2186,7 +2186,7 @@ fn json_option_u32(value: Option<u32>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 单元测试（WBS T61：fake backend 样本逐段验证；cargo test -p khaen-calibration sweep）
+// 单元测试（WBS 逐输出扫频模块：fake backend 样本逐段验证；cargo test -p khaen-calibration sweep）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2644,7 +2644,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_slot_timeline_matches_t48_t49_expectations() {
+    fn sweep_slot_timeline_matches_stimulus_and_timebase_expectations() {
         let mut config = short_config(2, 2);
         config.stimulus.repeats = 2;
         let timeline = compiled(&config);
@@ -2660,7 +2660,7 @@ mod tests {
         for slot in &timeline.slots {
             assert!(
                 slot.render_frame_index > 0,
-                "T48 diag requires render_frame_index > 0"
+                "sweep slot diagnostics requires render_frame_index > 0"
             );
             assert_eq!(slot.repeat_render_frames.len(), 2);
             let delta = slot.repeat_render_frames[1] - slot.repeat_render_frames[0];
