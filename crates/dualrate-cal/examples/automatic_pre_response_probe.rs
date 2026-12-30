@@ -444,7 +444,7 @@ fn main() -> Result<()> {
                     "phase_deg": augment_phase_deg,
                     "perturbed_sets": perturbed_sets,
                     "augmented_positions": augmented_positions,
-                    "note": "名义座位后追加训练扰动座位参与求解/公共参考守卫/参考基线；robustness 仍在原始名义 plant 的测试扰动上评估，训练种子与测试种子重叠时非留出；仅研究非实测/通用"
+                    "note": "名义座位后追加训练扰动座位；启用 ADAPTIVE_SEPARATE_TRAINING_AUDIT=1 时无罚项基线与公共参考固定在纯名义 plant 求解、训练集合只驱动探索/定向候选，否则也参与基线与公共参考守卫；robustness 仍在原始名义 plant 的测试扰动上评估，训练种子与测试种子重叠时非留出；仅研究非实测/通用"
                 }),
             )
         };

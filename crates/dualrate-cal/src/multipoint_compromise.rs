@@ -3760,8 +3760,15 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
     let run = |stage: PreResponseTrialStage,
                run_hf: &SystemHfOptions|
      -> Result<(CompromiseHfFirArtifact, PreResponseTrial)> {
+        // 分离训练/审计时，无罚项基线与公共参考固定在纯名义审计 PlantSet 上求解，
+        // 训练 PlantSet（可含追加扰动座位）只驱动探索/定向细化候选生成；否则训练扰动会
+        // 改写参考基线本身，使偏离名义参考的候选无法按名义口径比较。
+        let search_plants = match (stage, audit_effective_plants.as_ref()) {
+            (PreResponseTrialStage::Baseline, Some(audit)) => audit,
+            _ => &effective_plants,
+        };
         let search = search_system_budget(
-            &effective_plants,
+            search_plants,
             cfg,
             xover,
             target,
@@ -3771,7 +3778,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
             budget,
         )?;
         let Some(mut artifact) =
-            select_compromise_hf_fir(&effective_plants, &search, target, band_hz, emphasis)?
+            select_compromise_hf_fir(search_plants, &search, target, band_hz, emphasis)?
         else {
             bail!("自动时域整定阶段 {stage:?} 没有有限折中代价候选");
         };
@@ -4724,9 +4731,10 @@ pub fn solve_adaptive_pre_response_compromise_with_common_reference_residual_ref
 
 /// 与公共参考细化入口相同的自适应多 profile 搜索与公共参考/稳健解析流程，但显式分离
 /// “训练/候选搜索 PlantSet”（`training_plants`，可含追加训练扰动座位）与“守卫/声学审计/
-/// 折中报告 PlantSet”（`audit_plants`，通常为原始名义座位）：搜索与折中排序在训练集合上实算，
-/// 每个已实算 trial 的 acoustic_audit 与 compromise 报告在审计集合上重新计算，随后进入原有
-/// 非回归守卫/公共参考解析/稳健判定。仅 opt-in 研究入口，默认入口不受影响；不声称实测/生产/Dirac。
+/// 折中报告 PlantSet”（`audit_plants`，通常为原始名义座位）：无罚项基线阶段与公共参考在
+/// 审计集合上实算，探索/定向细化的候选搜索与折中排序在训练集合上实算，每个已实算 trial 的
+/// acoustic_audit 与 compromise 报告在审计集合上重新计算，随后进入原有非回归守卫/公共参考解析/
+/// 稳健判定。仅 opt-in 研究入口，默认入口不受影响；不声称实测/生产/Dirac。
 /// 两组 PlantSet 的扬声器/输入/HF 路数、频率网格、采样率须一致。
 #[allow(clippy::too_many_arguments)]
 pub fn solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir(
