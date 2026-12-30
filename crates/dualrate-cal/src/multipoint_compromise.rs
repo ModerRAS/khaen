@@ -1933,6 +1933,61 @@ pub fn research_adaptive_pre_response_profiles(
     ]
 }
 
+/// 显式 opt-in 研究：一个仅比值目标座位掩码与逐座比值目标偏移不同的 profile 变体规格。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdaptiveRatioMaskShiftVariant {
+    /// true：比值罚项使用全审计座位独立掩码；false：沿用定向二次回退掩码（空比值座位掩码）。
+    pub ratio_penalty_all_audit_positions: bool,
+    /// 逐座比值目标偏移 dB；空/单元素广播/长度等于审计座位数，全部须有限。
+    pub ratio_target_shift_db: Vec<f64>,
+}
+
+/// 从基准 profile 复制出若干仅比值座位掩码/比值目标偏移不同的变体 profile，供同一轮自适应
+/// 求解、守卫与稳健选择比较。审计座位数 `audit_positions` 必须 >0；最多 8 个变体。all 掩码
+/// 使用长度等于审计座位数的全 1 掩码（求解器在分离训练/审计时扩展到训练座位），shared 掩码
+/// 为空并沿用各阶段定向二次回退掩码。仅研究性多起点构造，不改默认求解/守卫或阈值。
+pub fn adaptive_ratio_mask_shift_variant_profiles(
+    base: &AdaptivePreResponseProfile,
+    audit_positions: usize,
+    variants: &[AdaptiveRatioMaskShiftVariant],
+) -> Result<Vec<AdaptivePreResponseProfile>> {
+    ensure!(audit_positions > 0, "比值掩码/偏移变体需要正的审计座位数");
+    ensure!(variants.len() <= 8, "比值掩码/偏移变体最多 8 个");
+    let mut out = Vec::with_capacity(variants.len());
+    for (index, variant) in variants.iter().enumerate() {
+        ensure!(
+            variant.ratio_target_shift_db.len() <= 1
+                || variant.ratio_target_shift_db.len() == audit_positions,
+            "比值目标偏移长度须为空/单元素或等于审计座位数"
+        );
+        ensure!(
+            variant
+                .ratio_target_shift_db
+                .iter()
+                .all(|value| value.is_finite()),
+            "比值目标偏移必须全部有限"
+        );
+        let mut profile = base.clone();
+        profile.hf.pre_response_ratio_target_shift_db = variant.ratio_target_shift_db.clone();
+        profile.hf.pre_response_ratio_seat_weights = if variant.ratio_penalty_all_audit_positions {
+            vec![1.0; audit_positions]
+        } else {
+            Vec::new()
+        };
+        profile.label.push_str(&format!(
+            "_ratio_variant{index}_{}_{:?}",
+            if variant.ratio_penalty_all_audit_positions {
+                "all"
+            } else {
+                "shared"
+            },
+            variant.ratio_target_shift_db
+        ));
+        out.push(profile);
+    }
+    Ok(out)
+}
+
 /// 一个训练配置真实实算后的完整搜索证据（含该配置自己的基线/候选/回退或选中 FIR/资格标志）。
 #[derive(Clone, Debug, Serialize)]
 pub struct AdaptivePreResponseProfileResult {
@@ -7210,6 +7265,78 @@ mod automatic_pre_response_tests {
             profiles[2].targeted_quadratic_weights,
             vec![2000.0, 3000.0, 10000.0, 20000.0, 40000.0]
         );
+    }
+
+    #[test]
+    fn ratio_mask_shift_variant_profiles_are_validated_and_preserve_base() {
+        let base_hf = SystemHfOptions::default();
+        let base = research_adaptive_pre_response_profiles(&base_hf)[2].clone();
+        let variants = adaptive_ratio_mask_shift_variant_profiles(
+            &base,
+            5,
+            &[
+                AdaptiveRatioMaskShiftVariant {
+                    ratio_penalty_all_audit_positions: true,
+                    ratio_target_shift_db: vec![-1.0, -2.4, -1.0, -1.0, -1.0],
+                },
+                AdaptiveRatioMaskShiftVariant {
+                    ratio_penalty_all_audit_positions: false,
+                    ratio_target_shift_db: vec![-1.0, -3.5, -1.0, -1.0, -1.0],
+                },
+                AdaptiveRatioMaskShiftVariant {
+                    ratio_penalty_all_audit_positions: true,
+                    ratio_target_shift_db: vec![-2.0],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(variants.len(), 3);
+        assert_eq!(variants[0].hf.pre_response_ratio_seat_weights, vec![1.0; 5]);
+        assert_eq!(
+            variants[0].hf.pre_response_ratio_target_shift_db,
+            vec![-1.0, -2.4, -1.0, -1.0, -1.0]
+        );
+        assert!(variants[0].label.starts_with(&base.label));
+        assert!(variants[0].label.contains("_ratio_variant0_all"));
+        assert!(variants[1].hf.pre_response_ratio_seat_weights.is_empty());
+        assert!(variants[1].label.contains("_ratio_variant1_shared"));
+        assert_eq!(variants[2].hf.pre_response_ratio_seat_weights, vec![1.0; 5]);
+        assert_eq!(
+            variants[2].hf.pre_response_ratio_target_shift_db,
+            vec![-2.0]
+        );
+        // 基准 profile 不被修改；旧字段/列表保留。
+        assert!(base.hf.pre_response_ratio_seat_weights.is_empty());
+        assert!(base.hf.pre_response_ratio_target_shift_db.is_empty());
+        assert_eq!(
+            variants[0].exploration_quartic_weights,
+            base.exploration_quartic_weights
+        );
+        assert_eq!(
+            variants[0].targeted_quadratic_weights,
+            base.targeted_quadratic_weights
+        );
+        // 非法输入。
+        assert!(adaptive_ratio_mask_shift_variant_profiles(&base, 0, &[]).is_err());
+        for variants in [
+            vec![AdaptiveRatioMaskShiftVariant {
+                ratio_penalty_all_audit_positions: true,
+                ratio_target_shift_db: vec![f64::NAN],
+            }],
+            vec![AdaptiveRatioMaskShiftVariant {
+                ratio_penalty_all_audit_positions: true,
+                ratio_target_shift_db: vec![-1.0, -2.0],
+            }],
+            vec![
+                AdaptiveRatioMaskShiftVariant {
+                    ratio_penalty_all_audit_positions: true,
+                    ratio_target_shift_db: vec![],
+                };
+                9
+            ],
+        ] {
+            assert!(adaptive_ratio_mask_shift_variant_profiles(&base, 5, &variants).is_err());
+        }
     }
 
     #[test]

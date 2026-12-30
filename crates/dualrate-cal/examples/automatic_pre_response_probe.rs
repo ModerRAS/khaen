@@ -4,7 +4,7 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    audit_compromise_hf_fir_acoustically,
+    adaptive_ratio_mask_shift_variant_profiles, audit_compromise_hf_fir_acoustically,
     augment_plants_with_training_perturbations_and_weight_scale, plants_with_position_weights,
     research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
     seat_pre_response_risk_rows, select_robust_resolution_index,
@@ -15,11 +15,11 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
     worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
-    AdaptiveAllTrialsCommonReferenceSelection, CommonReferenceAdmissionPolicy,
-    CommonReferenceGuardTolerance, CompromiseEmphasis, PerturbationGuidedMaskMode,
-    PerturbedPlantAcousticSummary, PreResponseTrialStage, RobustFallbackPolicy,
-    RobustReferenceChoice, RobustResolutionPolicy, BALANCED_PHASE_LOG_ABS_WEIGHT,
-    COMPROMISE_FULL_BAND_HZ,
+    AdaptiveAllTrialsCommonReferenceSelection, AdaptiveRatioMaskShiftVariant,
+    CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
+    PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
+    RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
+    BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
@@ -304,81 +304,7 @@ fn main() -> Result<()> {
                     .push_str(&format!("_rshift{ratio_target_shift_db:?}"));
             }
         }
-        // 多起点研究：复制 phase_light 配置为若干仅比值目标偏移不同的变体，让同一轮求解/守卫/
-        // 稳健选择比较多个逐座收紧方向，避免单偏移的非单调局部极小。最多 4 个变体，仅探针开关。
-        let ratio_shift_variants: Vec<Vec<f64>> =
-            match std::env::var("ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS") {
-                Ok(raw) if !raw.trim().is_empty() => {
-                    let mut variants = Vec::new();
-                    for token in raw.split(';') {
-                        let token = token.trim();
-                        if token.is_empty() {
-                            continue;
-                        }
-                        let values = token
-                            .split(',')
-                            .filter(|part| !part.trim().is_empty())
-                            .map(|part| part.trim().parse::<f64>().map_err(Into::into))
-                            .collect::<Result<Vec<f64>>>()?;
-                        ensure!(
-                        !values.is_empty() && values.iter().all(|value| value.is_finite()),
-                        "ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS 每个变体必须是非空有限 dB 向量"
-                    );
-                        variants.push(values);
-                    }
-                    ensure!(
-                        variants.len() <= 4,
-                        "ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS 最多 4 个变体"
-                    );
-                    variants
-                }
-                _ => Vec::new(),
-            };
-        // 掩码模式多起点：每个变体显式选择比值罚项使用全座位掩码（all）或沿用二次回退掩码（shared）。
-        // 同一轮求解/守卫/稳健选择可同时比较两种非单调模式与各自偏移，避免跨进程全局开关。
-        let ratio_mask_variants: Vec<(bool, Vec<f64>)> = match std::env::var(
-            "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS",
-        ) {
-            Ok(raw) if !raw.trim().is_empty() => {
-                let mut variants = Vec::new();
-                for token in raw.split(';') {
-                    let token = token.trim();
-                    if token.is_empty() {
-                        continue;
-                    }
-                    let Some((mask_name, shift_raw)) = token.split_once(':') else {
-                        anyhow::bail!(
-                                "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 每个变体须为 all:<shiftvec> 或 shared:<shiftvec>"
-                            );
-                    };
-                    let all_seats = match mask_name.trim().to_ascii_lowercase().as_str() {
-                        "all" | "all_seats" | "allseats" => true,
-                        "shared" | "shared_mask" | "quadratic" => false,
-                        _ => anyhow::bail!(
-                            "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 掩码须为 all 或 shared"
-                        ),
-                    };
-                    let values = shift_raw
-                        .split(',')
-                        .filter(|part| !part.trim().is_empty())
-                        .map(|part| part.trim().parse::<f64>().map_err(Into::into))
-                        .collect::<Result<Vec<f64>>>()?;
-                    ensure!(
-                        !values.is_empty() && values.iter().all(|value| value.is_finite()),
-                        "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 每个变体必须是非空有限 dB 向量"
-                    );
-                    variants.push((all_seats, values));
-                }
-                ensure!(
-                    variants.len() <= 4,
-                    "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 最多 4 个变体"
-                );
-                variants
-            }
-            _ => Vec::new(),
-        };
-        // 研究：把逐座比值目标施加到所有座位，而不是仅沿用定向二次掩码内的座位；
-        // 否则被二次掩码排除的座位（如某些种子中的 seat1）的目标偏移不会产生任何梯度。
+        // 研究：把逐座比值目标施加到所有审计座位，而不是仅沿用定向二次掩码内的座位。
         let ratio_penalty_all_seats = match std::env::var("ADAPTIVE_RATIO_PENALTY_ALL_SEATS") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" => true,
@@ -392,26 +318,84 @@ fn main() -> Result<()> {
                 profile.hf.pre_response_ratio_seat_weights = vec![1.0; plants.n_positions()];
             }
         }
-        for (variant_index, shift) in ratio_shift_variants.into_iter().enumerate() {
-            let mut variant = profiles[2].clone();
-            variant.hf.pre_response_ratio_target_shift_db = shift.clone();
-            variant
-                .label
-                .push_str(&format!("_rshiftvar{variant_index}_{shift:?}"));
-            profiles.push(variant);
+        let parse_shift_vector = |raw: &str, context: &str| -> Result<Vec<f64>> {
+            let values = raw
+                .split(',')
+                .filter(|part| !part.trim().is_empty())
+                .map(|part| part.trim().parse::<f64>().map_err(Into::into))
+                .collect::<Result<Vec<f64>>>()?;
+            ensure!(
+                !values.is_empty() && values.iter().all(|value| value.is_finite()),
+                "{context} 每个变体必须是非空有限 dB 向量"
+            );
+            Ok(values)
+        };
+        let mut variant_specs: Vec<AdaptiveRatioMaskShiftVariant> = Vec::new();
+        match std::env::var("ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let mut count = 0usize;
+                for token in raw.split(';') {
+                    let token = token.trim();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    variant_specs.push(AdaptiveRatioMaskShiftVariant {
+                        ratio_penalty_all_audit_positions: ratio_penalty_all_seats,
+                        ratio_target_shift_db: parse_shift_vector(
+                            token,
+                            "ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS",
+                        )?,
+                    });
+                    count += 1;
+                    ensure!(
+                        count <= 4,
+                        "ADAPTIVE_PHASE_LIGHT_RATIO_SHIFT_VARIANTS 最多 4 个变体"
+                    );
+                }
+            }
+            _ => {}
         }
-        for (variant_index, (all_seats, shift)) in ratio_mask_variants.into_iter().enumerate() {
-            let mut variant = profiles[2].clone();
-            variant.hf.pre_response_ratio_target_shift_db = shift.clone();
-            variant.hf.pre_response_ratio_seat_weights = if all_seats {
-                vec![1.0; plants.n_positions()]
-            } else {
-                Vec::new()
-            };
-            variant.label.push_str(&format!(
-                "_rmaskvar{variant_index}_{}_{shift:?}",
-                if all_seats { "all" } else { "shared" }
-            ));
+        match std::env::var("ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let mut count = 0usize;
+                for token in raw.split(';') {
+                    let token = token.trim();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    let Some((mask_name, shift_raw)) = token.split_once(':') else {
+                        anyhow::bail!(
+                            "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 每个变体须为 all:<shiftvec> 或 shared:<shiftvec>"
+                        );
+                    };
+                    let all_seats = match mask_name.trim().to_ascii_lowercase().as_str() {
+                        "all" | "all_seats" | "allseats" => true,
+                        "shared" | "shared_mask" | "quadratic" => false,
+                        _ => anyhow::bail!(
+                            "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 掩码须为 all 或 shared"
+                        ),
+                    };
+                    variant_specs.push(AdaptiveRatioMaskShiftVariant {
+                        ratio_penalty_all_audit_positions: all_seats,
+                        ratio_target_shift_db: parse_shift_vector(
+                            shift_raw,
+                            "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS",
+                        )?,
+                    });
+                    count += 1;
+                    ensure!(
+                        count <= 4,
+                        "ADAPTIVE_PHASE_LIGHT_RATIO_MASK_VARIANTS 最多 4 个变体"
+                    );
+                }
+            }
+            _ => {}
+        }
+        for variant in adaptive_ratio_mask_shift_variant_profiles(
+            &profiles[2],
+            plants.n_positions(),
+            &variant_specs,
+        )? {
             profiles.push(variant);
         }
         let reference_profile_index = match std::env::var("ADAPTIVE_REFERENCE_PROFILE_INDEX") {
