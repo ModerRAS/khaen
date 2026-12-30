@@ -61,7 +61,7 @@ pub const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const HISTORY_LIMIT: usize = 16;
 
 // ===========================================================================
-// 设备速率只读探测（T392）：控制线程在 status 里限频读 /proc/asound
+// 设备速率只读探测：控制线程在 status 里限频读 /proc/asound
 // ===========================================================================
 
 /// 缓存的有效期：控制线程两次 `/proc` 读之间的最小间隔。
@@ -287,7 +287,7 @@ pub struct ControlCoreConfig {
     pub initial_version: u64,
     /// ack 等待上限。
     pub command_timeout: Duration,
-    /// 进程内校准装配（T70f-c）：None = 本进程不支持校准（cal_* 全部 unsupported + not_wired）。
+    /// 进程内校准装配：None = 本进程不支持校准（cal_* 全部 unsupported + not_wired）。
     pub calibration: Option<CalibrationSetup>,
     /// 热重配协议上下文（M3b）：None = channels_* 全部 unsupported + not_wired。
     pub channels: Option<ChannelsConfig>,
@@ -297,7 +297,7 @@ pub struct ControlCoreConfig {
     pub rt_purity: Option<Arc<RtPurityState>>,
 }
 
-/// T404 content worker 的 opt-in 配置（进程级，只读一次环境变量）。
+/// content worker 的 opt-in 配置（进程级，只读一次环境变量）。
 ///
 /// 启动 plan 与后续控制面 prepare/commit 必须用同一份配置：启动 plan 走
 /// [`crate::control::core::content_worker_config`]，控制核心的新建也读同一份缓存，
@@ -390,7 +390,7 @@ pub struct ControlCore {
     /// 数据面执行器格式（进程内固定）。
     data_plane_format: EngineConfig,
     limits: AdmissionLimits,
-    /// T404 实验开关（默认 0）：方案编译时启用的 content HF FIR helper 线程数。
+    /// 实验开关（默认 0）：方案编译时启用的 content HF FIR helper 线程数。
     /// 来自进程环境 `KHAEN_CONTENT_WORKERS`（仅 0/1 合法；生产默认单线程）。
     content_workers: usize,
     /// 显式绑核目标（`KHAEN_CONTENT_WORKER_CPU`，默认 2；仅 workers>0 时有效）。
@@ -409,7 +409,7 @@ pub struct ControlCore {
     base_plan: Option<Plan>,
     /// 已生效方案有限历史（版本升序）。
     history: Vec<CommittedPlan>,
-    /// 进程内校准模式（T70f-c）；None = 未接通。
+    /// 进程内校准模式；None = 未接通。
     calibration: Option<CalibrationCore>,
     /// 热重配状态机（M3b）；None = 未接通（channels_* -> unsupported + not_wired）。
     channels: Option<ChannelsState>,
@@ -423,7 +423,7 @@ pub struct ControlCore {
     test_tone: Arc<TestToneSlot>,
     /// RT 纯度自检槽（块线程写、这里读；None = 本进程没接通）。
     rt_purity: Option<Arc<RtPurityState>>,
-    /// 设备速率只读探测（T392）：控制线程在 status 里限频读 `/proc/asound`；RT 块路径一行不碰。
+    /// 设备速率只读探测：控制线程在 status 里限频读 `/proc/asound`；RT 块路径一行不碰。
     /// None = 本进程没接通（status 如实给 null + 原因）。
     device_rate: Option<Arc<DeviceRateProbe>>,
 }
@@ -489,7 +489,7 @@ fn draft_error(err: RuntimeError) -> ControlError {
 }
 
 impl ControlCore {
-    /// 解析 T404 opt-in 开关值：只有 `1` 启用一个 content helper；`0`/空/缺失/非法均为 0。
+    /// 解析 opt-in 开关值：只有 `1` 启用一个 content helper；`0`/空/缺失/非法均为 0。
     fn content_workers_from_value(raw: Option<&str>) -> usize {
         match raw.map(str::trim) {
             Some("1") => 1,
@@ -501,7 +501,7 @@ impl ControlCore {
         }
     }
 
-    /// 解析 T404 worker 绑核：仅 workers>0 时有效；缺省/空 = CPU2；非法返回错误由调用方关掉 workers。
+    /// 解析 worker 绑核：仅 workers>0 时有效；缺省/空 = CPU2；非法返回错误由调用方关掉 workers。
     fn content_worker_cpu_from_value(
         raw: Option<&str>,
         workers: usize,
@@ -520,7 +520,7 @@ impl ControlCore {
 
     /// 新建控制核心。
     pub fn new(config: ControlCoreConfig) -> Self {
-        // T404 opt-in：启动 plan 与控制面共用同一份进程级配置（main 已提前初始化）。
+        // content worker opt-in：启动 plan 与控制面共用同一份进程级配置（main 已提前初始化）。
         let content = content_worker_config();
         let content_workers = content.workers;
         let content_worker_cpu = content.cpu;
@@ -539,7 +539,7 @@ impl ControlCore {
         // 热重配状态机（M3b）：初始配置来自启动时的运行时配置。
         let channels = config.channels.map(|channels| {
             // 每路 mode 的来源跟着启动配置进状态机：channels_status 的 mode_source 要能
-            // 说出"adaptive 是缺省给的还是用户配的"（T311e）。
+            // 说出"adaptive 是缺省给的还是用户配的"。
             let mode_sources = channels.input_mode_sources.unwrap_or_default();
             ChannelsState::new(
                 channels.config,
@@ -586,7 +586,7 @@ impl ControlCore {
         }
     }
 
-    /// 接上设备速率只读探测（T392）：status 的 `device_rate`/`rate_asserted` 来源之一。
+    /// 接上设备速率只读探测：status 的 `device_rate`/`rate_asserted` 来源之一。
     ///
     /// 只在控制线程里被读（`status` 限频读 `/proc/asound`）；块线程不持有、不调用。
     pub fn with_device_rate(mut self, probe: Arc<DeviceRateProbe>) -> Self {
@@ -743,7 +743,7 @@ impl ControlCore {
                 let data = object.get("data").cloned().unwrap_or_else(|| json!({}));
                 self.prepare_surface_json(surface, &data)
             }
-            // 进程内校准（T70f-c）：全部经同一控制通道，不新开 socket。
+            // 进程内校准：全部经同一控制通道，不新开 socket。
             "cal_status" => self.cal_status(),
             "cal_enter" => self.cal_enter(object),
             "cal_leave" => self.cal_leave(),
@@ -755,7 +755,7 @@ impl ControlCore {
             "channels_prepare" => self.channels_prepare(object),
             "channels_commit" => self.channels_commit_json(object),
             "channels_abort" => self.channels_abort_json(object),
-            // RT 纯度自检（T21 / D-037）：调度策略/优先级、mlockall、线程栈、最近一分钟最长阻塞、xrun。
+            // RT 纯度自检（D-037）：调度策略/优先级、mlockall、线程栈、最近一分钟最长阻塞、xrun。
             "rt_purity" => self.rt_purity_json().ok_or_else(Self::rt_purity_not_wired),
             // 通道识别测试音（SPEAKER-MAPPING P3.5 / API v1.2 §12.2）：复用校准播放 seam。
             "test_tone" => self.test_tone_start(object),
@@ -777,7 +777,7 @@ impl ControlCore {
     }
 
     // ---------------------------------------------------------------
-    // 进程内校准（T70f-c）
+    // 进程内校准
     // ---------------------------------------------------------------
 
     /// 校准核心是否接通（None = 本进程不支持，如实报 unsupported）。
@@ -1130,7 +1130,7 @@ impl ControlCore {
         if self.channels.is_none() {
             return Err(Self::channels_not_wired());
         }
-        // 与 T70f-c 互斥：校准模式中提交会换设备/格式，直接拒绝。
+        // 与进程内校准互斥：校准模式中提交会换设备/格式，直接拒绝。
         if self.calibration.as_ref().map(CalibrationCore::mode) == Some(CalMode::Calibration) {
             return Err(ControlError::new(
                 super::cal::error::BUSY,
@@ -1361,7 +1361,7 @@ impl ControlCore {
         format
     }
 
-    /// 运行态/安全状态的审计（T47）：在自报 status 时按**变化**留痕。
+    /// 运行态/安全状态的审计：在自报 status 时按**变化**留痕。
     ///
     /// 为什么在这里：`runtime_state` 的迁移发生在 khaen-host 的运行时（不在本次授权改动的文件里），
     /// rt-host 只能在自报状态时看到它；daemon 每秒轮询几次 status，所以迁移后 1 s 内就会留下一条
@@ -1396,7 +1396,7 @@ impl ControlCore {
         }
     }
 
-    /// 设备速率断言（T392）：**设备监督器接线时保持它的口径**（`device_rate` 有值即接线），
+    /// 设备速率断言：**设备监督器接线时保持它的口径**（`device_rate` 有值即接线），
     /// 未接线时走控制线程的只读 `/proc/asound` 探测；两边都读不到就是 `None` + 原因，不编。
     fn rate_assertion(
         &self,
@@ -1427,7 +1427,7 @@ impl ControlCore {
                 "snapshot".to_string(),
                 json!("the control channel is up before the block loop published its first runtime snapshot; retry status"),
             );
-            // T392：还没快照 = 方案速率未知；设备速率仍可如实回读（读到就给读数，读不到给原因）。
+            // 还没快照 = 方案速率未知；设备速率仍可如实回读（读到就给读数，读不到给原因）。
             let rate = self.rate_assertion(None, None);
             if rate.device_rate.is_none() {
                 reasons.insert("device_rate".to_string(), json!(device_rate_reason(&rate)));
@@ -1529,7 +1529,7 @@ impl ControlCore {
             );
         }
         let device = &status.device;
-        // T392：设备实际播放速率回读。设备监督器接线时以它的口径为准；未接线时控制线程限频读
+        // 设备实际播放速率回读。设备监督器接线时以它的口径为准；未接线时控制线程限频读
         // `/proc/asound`（hw_params 优先、stream0 兜底）。读不到 = null/false + 原因，不编。
         let rate = self.rate_assertion(
             Some(status.plan_rate),
@@ -1601,7 +1601,7 @@ impl ControlCore {
                 "malformed": status.input.malformed,
                 "jitter_fill": status.input.jitter_fill,
                 "ssrc": status.input.ssrc,
-                // T322：单流聚合视图也给重排/写回口径，和 input_streams[].stats 一致。
+                // 单流聚合视图也给重排/写回口径，和 input_streams[].stats 一致。
                 "write_behind_accepted": status.input.write_behind_accepted,
                 "reorder_depth_max_pkts": status.input.reorder_depth_max_pkts,
                 "reorder_depth_max_ms": status.input.reorder_depth_max_ms,
@@ -1723,7 +1723,7 @@ impl ControlCore {
                 applied_block,
                 idempotent,
             } => {
-                // T47：静音**真的变化**才留痕（source=control:mute）；幂等重压不记。
+                // 静音**真的变化**才留痕（source=control:mute）；幂等重压不记。
                 // 这样"谁把静音改回去了"在 journal 里能直接 grep 到调用点。
                 if !idempotent {
                     crate::mute_audit(
@@ -1897,7 +1897,7 @@ impl ControlCore {
             } => (applied_block, idempotent),
             other => return Err(unexpected_reply(other)),
         };
-        // T47：surface=mode 的 commit **会**改写输出静音开关（target==Off 静音、aes67/on 解除）。
+        // surface=mode 的 commit **会**改写输出静音开关（target==Off 静音、aes67/on 解除）。
         // 这是既有语义（本次不改），但必须留痕：source=commit_mode。也就是说，只要有人在
         // 改模式界面后 commit，刚解除的静音可能被"off -> 静音"这一条改回去——现在查得出来。
         if !idempotent {

@@ -1,27 +1,27 @@
 #![recursion_limit = "256"]
-//! khaen 实时主机进程（T70f）：AES67 RTP 输入 → 方案图 → ALSA 播放。
+//! khaen 实时主机进程：AES67 RTP 输入 → 方案图 → ALSA 播放。
 //!
 //! 这个进程是**验证工具 + 实时数据面**，不是最终形态：
 //! - 它独占音频设备（ALSA PCM），**不要**和 MOTU keeper / prod_bridge / aplay 同时跑；
-//! - 设备监督器的生产装配留到与 daemon 的联动（T70f 后续），本进程默认
+//! - 设备监督器的生产装配留到与 daemon 的联动（后续），本进程默认
 //!   `SupervisorOptions::enabled = false`（状态如实为 absent，不假装断言过速率）；
 //! - 方案切换：启动时读一次方案文件（`KHAEN_PLAN`）；运行期可经 Unix socket 控制通道
-//!   （T70f-a 已实现服务端：status/mute/prepare/commit/abort/coeff/inspect/surface/rollback/format；
-//!   T70f-c 校准 cal_*；M3b 热重配 channels_status/prepare/commit/abort）
-//!   在块边界换图/静音。daemon 侧的代理客户端（把 REST 转发成本协议）是 T70f-b，尚未实现；
+//!   （已实现服务端：status/mute/prepare/commit/abort/coeff/inspect/surface/rollback/format；
+//!   校准 cal_*；M3b 热重配 channels_status/prepare/commit/abort）
+//!   在块边界换图/静音。daemon 侧的代理客户端（把 REST 转发成本协议）尚未实现；
 //!   在它接上之前，daemon 的 `/api/*` 仍只作用于 daemon 自己的控制面副本，不代表已作用于本进程。
 //! - 采样率回读：打开 PCM 前后回读 `/proc/asound/.../hw_params` 的 `rate:`；若与方案速率
 //!   不一致（例如 MOTU 被外部改到 192 kHz），fail-closed 不播放、关掉设备并按退避重试，
 //!   状态文件记录 `last_device_error`（不带着错速播放，也不退出进程）。回读依赖 `hw:`
 //!   直连设备名；`default`/`plughw:` 读不到时只打印 unknown，不假装断言成功。
-//! - 状态里的速率回读（T392）：控制通道 `status` 的 `device_rate`/`rate_asserted` 在没有设备
+//! - 状态里的速率回读：控制通道 `status` 的 `device_rate`/`rate_asserted` 在没有设备
 //!   监督器接线时，由**控制线程**限频（≤1 次/秒）只读 `/proc/asound` 补齐——
 //!   `card<N>/pcm<D>p/sub0/hw_params` 的 `rate:` 优先、`card<N>/stream0` 的
 //!   `Momentary freq = N Hz` 兜底；读不到就是 `null`/`false` + `reasons.device_rate` 与
 //!   `rate_readback`（来源/节点/原因），不编数值。读到但与方案速率不一致时给
 //!   `rate_mismatch {device, plan}` 并打一行非 RT 日志。**RT 块路径一行未加**。
 //!
-//! # 声卡掉线不退出（T42o）
+//! # 声卡掉线不退出
 //!
 //! 声卡被拔掉/重新枚举（ALSA 写 `alsa pcm disconnected`）或启动时不在位时，进程**不退出**：
 //! 关闭 PCM 句柄、进入 fail-closed 的 `absent` 状态（不输出、状态文件 `safe=true`），按固定
@@ -30,7 +30,7 @@
 //! 不变，块计数继续增长回到 running。设备缺失永不导致退出；只有配置/方案准入类错误与无法
 //! 恢复的内部错误才退出（稳定退出码）。
 //!
-//! # 跨进程控制通道（T70f-a）
+//! # 跨进程控制通道
 //!
 //! 进程内跑契约 B 的行 JSON 服务端（`control` 模块）：Unix domain socket，一行 JSON 请求 /
 //! 一行 JSON 响应，每连接一个处理线程；路径取 `KHAEN_CONTROL_SOCKET`（默认
@@ -48,7 +48,7 @@
 //!   格式不匹配的方案 commit 仍回 `not_applied`，不会把不匹配的图塞进引擎；
 //! - 传输层不做认证（本机可信连接，socket 权限由部署/umask 决定）；跨机/多用户部署需要另外的
 //!   鉴权层，不在本任务；
-//! - 设备缺失（T42o absent）时控制通道照常响应 status，mute/commit 仍受理，图在恢复出块后的
+//! - 设备缺失（absent）时控制通道照常响应 status，mute/commit 仍受理，图在恢复出块后的
 //!   第一个块边界生效（如实上报 `applied_block`）。
 //!
 //! # 热重配（M3b，进程/PID 不变）
@@ -94,7 +94,7 @@
 //!
 //! # 状态文件字段（schema 仍是 `khaen-rt-status/v1`，均为向后兼容的纯增量）
 //!
-//! 原有字段不变；T42o 新增：`device_state`（`present`/`absent`）、`absent_since`（本次缺失起点，
+//! 原有字段不变；新增：`device_state`（`present`/`absent`）、`absent_since`（本次缺失起点，
 //! 进程内单调毫秒，present 为 `null`）、`reopen_attempts`（本次缺失期间的重开次数）、
 //! `last_device_error`（最近一次设备错误文本或 `null`）。设备缺失期间 `safe` 恒为 `true`。
 //! M3b 新增：`format`（数据面块长/速率/通道）与 `reconfigure`（`generation`、`last_gap_ms`、
@@ -106,7 +106,7 @@
 //! 2 = 配置/环境错误（含方案文件读取/ABI 错误）。**设备缺失/掉线永不退出**。
 //!
 //! `--version` / `-V` 与 `--help` / `-h`：打印后退出 **0**，不启动数据面（不打开 ALSA、不起线程）；
-//! 不认识的参数退出 **2**（T34：二进制必须能"问一句就走"，绝不能一边挂着启动一边当版本探测）。
+//! 不认识的参数退出 **2**（二进制必须能"问一句就走"，绝不能一边挂着启动一边当版本探测）。
 //!
 //! # 实时约束说明（重要）
 //!
@@ -126,7 +126,7 @@
 //! Windows 只打一条说明并退出 2。
 /// 进程入口：**先看参数**，再决定是否真的启动数据面。
 ///
-/// 为什么参数必须排在最前面（T34，2026-12-13 实测）：`khaen-daemon --version` 曾经不被识别，
+/// 为什么参数必须排在最前面（2026-12-13 实测）：`khaen-daemon --version` 曾经不被识别，
 /// 于是继续走启动流程、挂在监听端口上永不退出；设备上留下一个残留进程，部署门禁扫进程时把它
 /// 当成"正在提供服务的进程"而假红。本进程同样处理：`--version` / `--help` 打印后 **exit 0**，
 /// 不打开 ALSA、不起收包线程、不建控制 socket；不认识的参数 exit 2（宁可不启动）。
@@ -156,7 +156,7 @@ fn platform_main() -> std::process::ExitCode {
 }
 
 // ---------------------------------------------------------------------------
-// 静音/运行态审计（T47）
+// 静音/运行态审计
 // ---------------------------------------------------------------------------
 
 /// 审计出口类型：生产恒为 `None`（只打 stdout，systemd 收进 journal）；测试注入 sink。
@@ -186,7 +186,7 @@ fn audit_sink() -> Option<MuteAuditSink> {
     None
 }
 
-/// 打一条静音/安全状态审计行（T47）：**只在状态真的变化时**调用，避免每次轮询刷屏。
+/// 打一条静音/安全状态审计行：**只在状态真的变化时**调用，避免每次轮询刷屏。
 ///
 /// 为什么需要（2026-12-13 用户实测）：点网页「保存并重启」后没声音、之后解除静音也像没反应；
 /// 带外只能看到 status 里的值又变回 true，翻 journal 无法确定是谁改的（候选：启动 fail-closed
@@ -231,7 +231,7 @@ pub(crate) fn mute_audit(
     println!("{line}");
 }
 
-/// 启动静音的审计（T47）：**只在真的变化时**记一条 `source=startup`。
+/// 启动静音的审计：**只在真的变化时**记一条 `source=startup`。
 ///
 /// 抽成纯函数是为了可测：测试直接构造一份 `MuteReceipt` 调它（不需要真的打开设备），
 /// 与 `app::apply_startup_mute` 调用的是同一个函数，不会出现"测的和跑的不是一份"。
@@ -251,7 +251,7 @@ pub(crate) fn audit_startup_mute(receipt: &khaen_host::engine::MuteReceipt) {
     );
 }
 
-/// 命令行参数（T34）：只认 `--version` / `-V` / `--help` / `-h`。
+/// 命令行参数：只认 `--version` / `-V` / `--help` / `-h`。
 ///
 /// 与 `khaen-daemon` 同一套语义（两个二进制都得能"问一句就走"）：打印后 exit 0、不启动服务；
 /// 不认识的参数 exit 2。版本来源是 `KHAEN_BUILD_VERSION`（build-release.sh 注入，与 daemon 的
@@ -372,12 +372,12 @@ khaen-rt-host —— khaen 实时主机进程（AES67 RTP 输入 → 方案图 �
     }
 }
 
-// 设备缺失/重开监督循环（T42o）：平台无关（时钟/设备都可注入），Windows 上同样参与
+// 设备缺失/重开监督循环：平台无关（时钟/设备都可注入），Windows 上同样参与
 // 编译与单元测试；只有 Linux 的 main 会真正跑它。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod recovery;
 
-// 跨进程控制通道（T70f-a）：契约 B 的行 JSON 服务端。协议核心/命令/快照平台无关
+// 跨进程控制通道：契约 B 的行 JSON 服务端。协议核心/命令/快照平台无关
 // （Windows 上同样参与编译与单元测试）；Unix socket 传输只在 cfg(unix) 下编译。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod control;
@@ -661,7 +661,7 @@ mod app {
                 block_frames,
                 jitter_target_frames: jitter_frames,
                 expected_ssrc: None,
-                // T311e：与其余路径同一条缺省——额外流也默认开自适应；这个文件格式没有
+                // 与其余路径同一条缺省——额外流也默认开自适应；这个文件格式没有
                 // "每流 mode"字段（加字段属于契约变更），所以来源恒为 default。
                 adaptive: true,
                 adaptive_min_frames: 0,
@@ -810,7 +810,7 @@ mod app {
     }
 
     // =======================================================================
-    // 设备实际播放速率回读（T392：控制/监督路径只读探测，不碰 RT 块路径）
+    // 设备实际播放速率回读（控制/监督路径只读探测，不碰 RT 块路径）
     // =======================================================================
 
     /// 本平台没有 ALSA `/proc/asound` 树（Windows/macOS）时的人读原因。
@@ -1001,7 +1001,7 @@ mod app {
     pub enum RateProvenance {
         /// 设备监督器回读（`KHAEN_RATE_READ`/`KHAEN_RATE_ASSERT` 接线时；口径以它为准）。
         DeviceSupervisor,
-        /// rt-host 只读 `/proc/asound` 探测（监督器未接线时的兜底，T392）。
+        /// rt-host 只读 `/proc/asound` 探测（监督器未接线时的兜底）。
         ProcAsound,
     }
 
@@ -1282,7 +1282,7 @@ mod app {
         Ok((settings, text, sha256))
     }
 
-    /// 设置文件里没写 `mode` 时的缺省缓冲模式（T311e：用户要求默认开自适应）。
+    /// 设置文件里没写 `mode` 时的缺省缓冲模式（用户要求默认开自适应）。
     ///
     /// 这是**部署策略**而不是引擎开关：host 的 `build_runtime` 保持"没写 mode 就 fixed"的
     /// 引擎语义不变（引擎侧 adaptive 上下界/开关一律不动），由 rt-host 在设置映射这一层把缺省
@@ -1306,8 +1306,8 @@ mod app {
     /// 设置文件（已解析）→ 运行时输入表（主流 + 额外流 + 每路 mode 来源）。
     ///
     /// 这是 rt-host settings 路径的**唯一实现**；抽成纯函数是为了能在测试里锁住
-    /// `latency_ms`/`mode` 在 rt-host 侧的落点（T311 验收：毫秒/模式真的进 config；
-    /// T311e：缺省 mode = adaptive 且来源如实标 default）。
+    /// `latency_ms`/`mode` 在 rt-host 侧的落点（验收：毫秒/模式真的进 config；
+    /// 缺省 mode = adaptive 且来源如实标 default）。
     /// 逐流校验（1–50 ms、未知 mode 拒绝、map 长度等）全部由 host 的 build_runtime 做，
     /// 这里不重复、也不 clamp（界面上写的数字必须和实际一致）。
     ///
@@ -1365,7 +1365,7 @@ mod app {
         // 只是**起点**，不是最终水位：自适应控制器会自己探测并收敛到「峰峰值 + 1 块」。
         // 用户否决了拍一个更大的魔法默认值（要 BBR 式自动探测），所以这里保持 192（4 ms）；
         // 用户仍可经 KHAEN_JITTER_FRAMES 或每流 latency_ms/jitter_frames 覆盖（1–50 ms）。
-        // T311e：缺省也从这里起步——没写 mode 的流跑 adaptive，初始目标就是这 192 帧
+        // 缺省也从这里起步——没写 mode 的流跑 adaptive，初始目标就是这 192 帧
         // （48 kHz 下 4 ms，正好一块 128 帧 + 半块余量），控制器再按实测到达偏差收敛。
         let jitter_frames: usize = env_parse("KHAEN_JITTER_FRAMES", 192)?;
         // 自适应目标下限（KHAEN_JITTER_MIN_FRAMES，缺省 0 = 一块）：对全部输入流生效（主流+额外流+设置文件）。
@@ -1538,7 +1538,7 @@ mod app {
             block_frames,
             jitter_target_frames: jitter_frames,
             expected_ssrc: None,
-            // T311e：缺省开自适应（与设置文件路径的缺省一致）。这条链上没有"每流 mode"旋钮，
+            // 缺省开自适应（与设置文件路径的缺省一致）。这条链上没有"每流 mode"旋钮，
             // 所以来源如实标 default（见 ResolvedInputs::mode_sources）。
             adaptive: true,
             adaptive_min_frames: jitter_min_frames,
@@ -1708,7 +1708,7 @@ mod app {
     ///
     /// 字段级契约见 docs/DEPLOY.md 4.3；只在控制/统计周期调用，不在 run_block 路径上。
     ///
-    /// T42o 新增设备缺失字段（schema 仍是 khaen-rt-status/v1，向后兼容的纯增量）：
+    /// 新增设备缺失字段（schema 仍是 khaen-rt-status/v1，向后兼容的纯增量）：
     /// `device_state`=present|absent、`absent_since`（进程内单调毫秒或 null）、
     /// `reopen_attempts`（本次缺失期间的重开次数）、`last_device_error`（null 或转义后的错误文本）。
     /// 设备缺失期间 `safe` 恒为 true（fail-closed：没有输出）。
@@ -1752,10 +1752,10 @@ mod app {
     // ==== input_buffers：能拿到的一律给真值；拿不到的 null + 具体原因（不编数值）====
     //
     // 纪律：有数据来源的字段一律给真值；没有数据来源的一律 null，并写明为什么。
-    // T311b：host 交出了到达时刻与无锁快照（`AdaptiveSnapshot`），于是 probe / 最近调整 /
+    // host 交出了到达时刻与无锁快照（`AdaptiveSnapshot`），于是 probe / 最近调整 /
     // underruns_after_decrease 都变成真值；仍然 null 的只剩「这条链上根本不存在的数据」
     // （alignment / not_due / skips），它们的 reason 常量就是答案的一部分。
-    // T311d：调整记录补上 host `AdjustmentRecord` 本来就有的 cause / deficit_frames /
+    // 调整记录补上 host `AdjustmentRecord` 本来就有的 cause / deficit_frames /
     // floor_frames（三列「为什么调」）；快照在的时候它们恒有真值，所以这里不需要原因字段。
 
     /// `probe` 为 null 的原因（快照在，但还没有任何到达样本）。
@@ -1845,7 +1845,7 @@ mod app {
         pub recent_adjustments: Vec<AdjustmentView>,
         /// "最近一次下调"期间发生的欠载块数（fixed 恒 0）。
         pub underruns_after_decrease: u64,
-        /// 输入事件探针快照（T319；关闭时 enabled == false、events 为空）。
+        /// 输入事件探针快照：关闭时 enabled == false、events 为空。
         pub input_probe: khaen_host::input_probe::InputProbeSnapshot,
     }
 
@@ -1912,7 +1912,7 @@ mod app {
         pub ids: &'a [InputStreamId],
         /// 每路输入的自适应快照视图（与 `status.input_streams` 同序）。
         pub views: &'a [InputBufferView],
-        /// 每路输入的到达形态 / 环低水位 / 星期快照（T342；与 `status.input_streams` 同序）。
+        /// 每路输入的到达形态 / 环低水位 / 星期快照（与 `status.input_streams` 同序）。
         pub gaps: &'a [khaen_host::aes67_input::RxGapStats],
     }
 
@@ -1988,7 +1988,7 @@ mod app {
                                     "before_frames": record.before_frames,
                                     "after_frames": record.after_frames,
                                     "reason": record.reason,
-                                    // 控制器原因 + 决策依据（T311d）：逐条真值，不让读方从
+                                    // 控制器原因 + 决策依据：逐条真值，不让读方从
                                     // reason 反推（reason 是方向，cause 是证据）。
                                     "cause": record.cause,
                                     "deficit_frames": record.deficit_frames,
@@ -2092,7 +2092,7 @@ mod app {
     /// 增量版状态文件写入：`format`（数据面块长/速率/通道）与 `reconfigure`（M3b 热重配
     /// generation/last_gap_ms/last_result/在飞）是向后兼容的纯增量字段。
     ///
-    /// `input_buffers`（T311/T311b）是逐流输入缓冲的标识 + 自适应快照视图：与
+    /// `input_buffers` 是逐流输入缓冲的标识 + 自适应快照视图：与
     /// `status.input_streams` 同序；只有测试入口会传 None（此时相关字段为 null + 原因）。
     #[allow(clippy::too_many_arguments)]
     pub fn write_status_file_ext(
@@ -2153,7 +2153,7 @@ mod app {
             None => "null".to_string(),
         };
         // IO I3d：每路 AES67 输入统计（加法字段；顺序与 channels_status.input_streams 一致）。
-        // T319：每项再加 `probe`（输入事件探针）；关闭时只有一个键，不占体积。
+        // 每项再加 `probe`（输入事件探针）；关闭时只有一个键，不占体积。
         let input_streams_json: serde_json::Value = serde_json::Value::Array(
             status
                 .input_streams
@@ -2171,7 +2171,7 @@ mod app {
                         "late": stream.late,
                         "reanchors": stream.reanchors,
                         "future_reanchors": stream.future_reanchors,
-                        // T343：欠载不再偷媒体后的可观测口径。
+                        // 欠载不再偷媒体后的可观测口径。
                         // - silence_inserted_frames：所有静音补位（含丢包等长补位）；
                         // - hole_concealed_frames：其中「丢包空洞等长补位」的部分；
                         // - hole_skipped_frames：预填期跨洞（正常应 ≈0）；
@@ -2180,10 +2180,10 @@ mod app {
                         "hole_concealed_frames": stream.hole_concealed_frames,
                         "hole_skipped_frames": stream.hole_skipped_frames,
                         "media_credit_frames": stream.media_credit_frames,
-                        // T55（丢包补位 PLC）：改前这两个字段恒 0 = 补位在硬切。
+                        // 丢包补位 PLC：改前这两个字段恒 0 = 补位在硬切。
                         "plc_concealed_frames": stream.plc_concealed_frames,
                         "plc_crossfades": stream.plc_crossfades,
-                        // T322：接收侧重排的可观测面（口径与发送端对齐）。
+                        // 接收侧重排的可观测面（口径与发送端对齐）。
                         // - write_behind_accepted / reorder_absorbed_ms：实际吸收了多少（帧→ms）；
                         // - reorder_depth_max_pkts / _ms：观测到的最深重排（包数 + 媒体时间，跨 ptime 可比）；
                         // - write_behind_window_ms / read_cursor_lag_ms：上限与已付成本；
@@ -2216,7 +2216,7 @@ mod app {
                                 .and_then(|buffers| buffers.views.get(index))
                                 .map(|view| &view.input_probe),
                         ),
-                        // T342：到达形态 / 环低水位 / 星期（加法字段；取不到给 reason，不填 0）。
+                        // 到达形态 / 环低水位 / 星期（加法字段；取不到给 reason，不填 0）。
                         "gap": render_rx_gap(
                             input_buffers.and_then(|buffers| buffers.gaps.get(index)),
                         ),
@@ -2255,12 +2255,12 @@ mod app {
                 .collect(),
         );
         let input_streams_json = input_streams_json.to_string();
-        // T311/T311b：每路接收缓冲的可观测视图（形状一次定死；没有数据来源的字段
+        // 每路接收缓冲的可观测视图（形状一次定死；没有数据来源的字段
         // 一律 null + 具体原因，不填 0、不造假样本——见 render_input_buffers 的常量）。
         let input_buffers_doc =
             render_input_buffers(&status.input_streams, input_buffers, status.plan_rate);
         let input_buffers_json = input_buffers_doc.to_string();
-        // T322：收包 socket 的缓冲与内核丢弃——**读不到就给 null + 原因码**，不填 0：
+        // 收包 socket 的缓冲与内核丢弃——**读不到就给 null + 原因码**，不填 0：
         // - rcvbuf_requested_bytes：我们请求的 SO_RCVBUF（配置/环境变量解析结果）；
         // - socket_rcvbuf_bytes：getsockopt 回读的**实际**值（内核会翻倍并按 rmem_max 截断）；
         // - socket_drops：/proc/net/snmp 的 Udp RcvbufErrors（命名空间级累计值）；
@@ -2318,7 +2318,7 @@ mod app {
             Some(slot) => slot.status_json().to_string(),
             None => "null".to_string(),
         };
-        // T41：ASRC 状态（未启用为 null；纯增量字段，旧读方忽略即可）。
+        // ASRC 状态（未启用为 null；纯增量字段，旧读方忽略即可）。
         let asrc_json = match status.input.asrc {
             Some(asrc) => {
                 let last_error = match asrc.last_error {
@@ -2408,7 +2408,7 @@ mod app {
         std::fs::rename(&temporary, path)
     }
 
-    /// 每路输入的到达形态快照 → JSON（T342）。
+    /// 每路输入的到达形态快照 → JSON。
     ///
     /// 字段全部是 host `RxGapStats` 的累计事实，与 `input_streams` 同序逐路给；
     /// 取不到快照时给 `{"reason": ...}`（不填 0：0 在这些字段上是"健康"的含义）。
@@ -2450,7 +2450,7 @@ mod app {
         }
     }
 
-    /// 输入事件探针 → JSON（T319）：**关闭时只有一个键** `{"enabled": false}`，不占体积。
+    /// 输入事件探针 → JSON：**关闭时只有一个键** `{"enabled": false}`，不占体积。
     ///
     /// 开启时给 `dropped`（环形缓冲被覆盖的旧记录数，不是音频丢帧）与最近 ≤32 条事件，
     /// 顺序是旧 → 新（最新在后），每条字段与 host 的 `ProbeEvent` 一一对应。
@@ -2653,7 +2653,7 @@ mod app {
             return None;
         }
         let receipt = runtime.request_mute(true);
-        // T47：启动的 fail-closed 静音**必须留痕**（source=startup）——否则"重启后为什么是静音"
+        // 启动的 fail-closed 静音**必须留痕**（source=startup）——否则"重启后为什么是静音"
         // 只能靠猜。静音语义一个字没改：仍然只在 KHAEN_START_MUTED 为真时登记。
         crate::audit_startup_mute(&receipt);
         Some(receipt)
@@ -2724,7 +2724,7 @@ mod app {
 
         // 方案先于设备校验/加载：文件/ABI/准入错误属于不可恢复的配置类错误，必须退出
         // （即使声卡此刻不在位）；设备缺失不影响方案加载与 version/graph_id 语义。
-        // T404：启动 plan 与控制面共用同一份 content worker 配置（默认 0 = 单线程）。
+        // 启动 plan 与控制面共用同一份 content worker 配置（默认 0 = 单线程）。
         let content_workers = crate::control::core::content_worker_config();
         let mut initial_plan: Option<(Plan, u64)> = None;
         if let Some(path) = settings.plan_path.as_deref() {
@@ -2782,13 +2782,13 @@ mod app {
         // 热重配追踪器（M3b）：块线程在块边界执行 channels_commit 时写，控制核心与状态文件读。
         // 没有控制通道时也创建（状态文件要如实报 generation/last_gap/last_result）。
         let reconfigure = crate::control::shared_tracker();
-        // T392：设备实际播放速率的只读探测（控制线程在 status 里限频读 /proc/asound；RT 块路径
+        // 设备实际播放速率的只读探测（控制线程在 status 里限频读 /proc/asound；RT 块路径
         // 一行不碰）。非 Linux 没有 /proc/asound -> None，status 如实报 null + 原因，不编数值。
         let device_rate_probe = std::sync::Arc::new(crate::control::core::DeviceRateProbe::new(
             settings.alsa_device.clone(),
             crate::app::default_proc_asound_root().map(Path::to_path_buf),
         ));
-        // 跨进程控制通道（T70f-a）：数据面优先——控制通道起不来只打印原因并继续，不退出进程。
+        // 跨进程控制通道：数据面优先——控制通道起不来只打印原因并继续，不退出进程。
         // 块线程是 Runtime 的唯一 owner；控制线程只发块边界命令并读状态快照。
         let mut bridge =
             ControlBridge::disabled().with_reconfigure(std::sync::Arc::clone(&reconfigure));
@@ -2798,9 +2798,9 @@ mod app {
         if settings.control.enabled {
             let (command_tx, command_rx) = mpsc::channel();
             let snapshot: SharedSnapshot = Arc::new(Mutex::new(None));
-            // RT 纯度自检槽（T21）：块线程写（调度/mlockall/栈/块时长），控制线程读（rt_purity op）。
+            // RT 纯度自检槽：块线程写（调度/mlockall/栈/块时长），控制线程读（rt_purity op）。
             let rt_purity = Arc::new(crate::control::rt_purity::RtPurityState::new());
-            // 进程内校准（T70f-c）：配置非法只让 cal_* 保持 not_wired，数据面照常跑。
+            // 进程内校准：配置非法只让 cal_* 保持 not_wired，数据面照常跑。
             // 命令通道是块线程的唯一入口：真机校准播放也要经它（不新开 socket/不换设备 owner）。
             let calibration = match crate::control::CalibrationConfig::from_env() {
                 Ok(None) => None,
@@ -2852,7 +2852,7 @@ mod app {
                 reconfigure: Some(std::sync::Arc::clone(&reconfigure)),
                 rt_purity: Some(std::sync::Arc::clone(&rt_purity)),
             })
-            // T392：status 的 device_rate/rate_asserted 由控制线程只读探测补齐（监督器未接线时）。
+            // status 的 device_rate/rate_asserted 由控制线程只读探测补齐（监督器未接线时）。
             .with_device_rate(std::sync::Arc::clone(&device_rate_probe));
             // 测试音会话槽：状态文件/桥读同一份（只有控制通道起来后才有）。
             let test_tone_shared: std::sync::Arc<crate::control::test_tone::TestToneSlot> =
@@ -2897,7 +2897,7 @@ mod app {
         let mut pacer = crate::recovery::RealPacer::new();
         // control_server 必须活到块循环结束（Drop 时停止 accept 并移除 socket）。
         // 无论控制通道是否起来都走带桥的主循环：桥 disabled 时所有命令/快照操作是空操作
-        // （与既有 T42o 行为一致），但热重配追踪器始终是 app 的这一份（状态文件如实读它）。
+        // （与既有行为一致），但热重配追踪器始终是 app 的这一份（状态文件如实读它）。
         let exit = crate::recovery::drive_loop_with_control(
             &mut runtime,
             &options,
@@ -2933,7 +2933,7 @@ mod tests {
     use khaen_host::safety::RuntimeState;
     use khaen_host::supervisor::{LifecycleState, SupervisorStatus};
 
-    /// T47：每次**真的**改了静音都要留一条带稳定 source 的审计行（不真打 stdout 断言：
+    /// 每次**真的**改了静音都要留一条带稳定 source 的审计行（不真打 stdout 断言：
     /// 用可注入 sink 收行）。锁定两个要求：① 每个真实调用点都有专属 source；
     /// ② 幂等/没变化**不记**（否则 journal 刷屏，等于没有审计）。
     ///
@@ -3150,7 +3150,7 @@ mod tests {
             "default jitter inherited"
         );
         assert_eq!(streams[1].output_channels, 4);
-        // T311e：额外流也默认开自适应（这个文件格式没有每流 mode 字段）。
+        // 额外流也默认开自适应（这个文件格式没有每流 mode 字段）。
         assert!(
             streams.iter().all(|stream| stream.adaptive),
             "KHAEN_AES67_ADDITIONAL_STREAMS 的每一路都跑缺省 adaptive"
@@ -3217,7 +3217,7 @@ mod tests {
         }
     }
 
-    // ==== T311/T311e：设置文件 → 运行时输入表（latency_ms / mode 的 rt-host 侧落点）====
+    // ==== 设置文件 → 运行时输入表（latency_ms / mode 的 rt-host 侧落点）====
 
     /// 环境变量是**进程级全局状态**：几条测试靠 set_var/remove_var 构造输入，并行跑会互相踩。
     /// 用一把锁把它们串行（中毒不影响：里面只有临时 env 状态）。
@@ -3266,10 +3266,10 @@ mod tests {
         }
     }
 
-    /// T311e 的新契约：不配 latency_ms/mode ⇒ **缺省开自适应**，初始目标仍是 192 帧
+    /// 新契约：不配 latency_ms/mode ⇒ **缺省开自适应**，初始目标仍是 192 帧
     /// （48 kHz 下 4 ms，与 host 既有默认同值），来源如实标 `default`。
     ///
-    /// 旧的 "缺省等价于 fixed" 断言按用户要求作废（T311e：默认就开自适应），
+    /// 旧的 "缺省等价于 fixed" 断言按用户要求作废（默认就开自适应），
     /// 不是为了过测试保留旧默认——显式 fixed 的回退另有一条测试。
     #[test]
     fn settings_default_is_adaptive_at_four_ms_with_default_source() {
@@ -3344,7 +3344,7 @@ mod tests {
         assert_eq!(inputs.mode_sources, vec!["default", "default"]);
     }
 
-    /// T311e 验收证据：**没有任何配置文件**时，一条流最终是什么。
+    /// 验收证据：**没有任何配置文件**时，一条流最终是什么。
     ///
     /// 这不是拼出来的期望值：走真实启动路径（`app::build_settings` 就是 `run()` 用的那一份），
     /// 清掉设置文件相关环境变量让它落到手工 env 分支；再把这份 config 交给**真实的 host 输入
@@ -3563,7 +3563,7 @@ mod tests {
         }
     }
 
-    // ==== T311/T311b：input_buffers（形状一次定死；有快照给真值，没有则 null + 具体原因）====
+    // ==== input_buffers（形状一次定死；有快照给真值，没有则 null + 具体原因）====
 
     fn fixed_stats(underruns: u64, target_frames: u64) -> Aes67InputStats {
         Aes67InputStats {
@@ -3681,12 +3681,12 @@ mod tests {
         app::InputBuffersStatus {
             ids,
             views,
-            // T342：这个 helper 不造到达形态快照（另一条测试专门覆盖 gap）。
+            // 这个 helper 不造到达形态快照（另一条测试专门覆盖 gap）。
             gaps: &[],
         }
     }
 
-    /// T342：每路 `gap` 是**加法字段** —— 有快照给真值（数值），没有给 reason（不填 0）。
+    /// 每路 `gap` 是**加法字段** —— 有快照给真值（数值），没有给 reason（不填 0）。
     #[test]
     fn status_file_reports_rx_gap_per_stream() {
         let gap = khaen_host::aes67_input::RxGapStats {
@@ -3873,7 +3873,7 @@ mod tests {
     }
 
     /// adaptive 开、有 2 次调整（欠载抬升 + 迟到缺口抬升）、probe 有样本：
-    /// T311b/T311d 里"以前拿不到"的六个字段全变真值。
+    /// "以前拿不到"的六个字段全变真值。
     ///
     /// 这段 JSON 就是给前端看的样例（真实字段名/类型；数值取自 128 帧块、margin 2 块的
     /// 控制器实际路径：欠载证据把 floor 抬到 448，随后迟到峰值把目标抬到缺口 512）。
@@ -3944,7 +3944,7 @@ mod tests {
         assert_eq!(first["before_frames"], serde_json::json!(192));
         assert_eq!(first["after_frames"], serde_json::json!(448));
         assert_eq!(first["reason"], serde_json::json!("raise"));
-        // T311d：控制器原因 + 决策依据（host AdjustmentRecord 的真值，不靠 reason 反推）。
+        // 控制器原因 + 决策依据（host AdjustmentRecord 的真值，不靠 reason 反推）。
         assert_eq!(first["cause"], serde_json::json!("underrun_raise"));
         assert_eq!(first["deficit_frames"], serde_json::json!(384));
         assert_eq!(first["floor_frames"], serde_json::json!(448));
@@ -3970,7 +3970,7 @@ mod tests {
         );
     }
 
-    // ==== T319：输入事件探针（input_streams[].probe）====
+    // ==== 输入事件探针（input_streams[].probe）====
 
     /// 关闭时只有一个键（不占体积；读方按 enabled 分流）。
     #[test]
@@ -4111,7 +4111,7 @@ mod tests {
         assert_eq!(list[0]["fill_frames"], serde_json::json!(192));
         assert_eq!(list[3]["distance_to_write_cursor"], serde_json::json!(64));
         assert_eq!(list[4]["frames"], serde_json::json!(128));
-        // T322：重排/写回/丢弃的可观测面必须出现在流级状态里（字段名固定，口径与发送端对齐）。
+        // 重排/写回/丢弃的可观测面必须出现在流级状态里（字段名固定，口径与发送端对齐）。
         let mut streams = doc["input_streams"].as_array().expect("streams").iter();
         let stream = streams.next().expect("stream 0");
         for key in [
@@ -4179,7 +4179,7 @@ mod tests {
         assert_eq!(app::adjustment_reason_name(Reason::Lower), "lower");
     }
 
-    /// 控制器原因（T311d）的稳定字符串（与 host `AdaptiveCause::as_str` 一一对应）。
+    /// 控制器原因的稳定字符串（与 host `AdaptiveCause::as_str` 一一对应）。
     ///
     /// 这四句就是前端 "控制器原因" 那列的机读契约：改名字等于改接口，必须同时改 host
     /// 的 `AdaptiveCause::as_str`（本函数只转发，不维护第二份映射表）。
@@ -4282,7 +4282,7 @@ mod tests {
         );
         assert_eq!(buffers[1]["mode"], serde_json::json!("adaptive"));
         assert_eq!(buffers[1]["target_ms"], serde_json::json!(6.0));
-        // T311b：probe / starting / 下调后欠载都是快照真值。
+        // probe / starting / 下调后欠载都是快照真值。
         assert_eq!(
             buffers[1]["starting"],
             serde_json::json!(true),
@@ -4336,11 +4336,11 @@ mod tests {
         assert_eq!(doc["input_streams"][0]["packets"], serde_json::json!(34));
         assert_eq!(doc["input_mode"], serde_json::json!("aes67"));
         assert_eq!(doc["capture"], serde_json::Value::Null);
-        // T41：未启用 ASRC 时 input.asrc 为 null（纯增量字段）。
+        // 未启用 ASRC 时 input.asrc 为 null（纯增量字段）。
         assert_eq!(doc["input"]["asrc"], serde_json::Value::Null);
         assert_eq!(doc["graph_id"], serde_json::Value::Null);
         assert_eq!(doc["last_error"], serde_json::Value::Null);
-        // T42o 设备缺失字段：present 时 absent_since/last_device_error 为 null、attempts=0。
+        // 设备缺失字段：present 时 absent_since/last_device_error 为 null、attempts=0。
         assert_eq!(doc["device_state"], serde_json::json!("present"));
         assert_eq!(doc["absent_since"], serde_json::Value::Null);
         assert_eq!(doc["reopen_attempts"], serde_json::json!(0));
@@ -4747,7 +4747,7 @@ mod tests {
         );
     }
 
-    /// T392：`stream0` 的 `Momentary freq = N Hz` 是兜底速率来源；只认 `Playback:` 段。
+    /// `stream0` 的 `Momentary freq = N Hz` 是兜底速率来源；只认 `Playback:` 段。
     #[test]
     fn stream0_momentary_freq_is_the_fallback_rate_source() {
         // 真机形态（2026-12-14 N150 MOTU UltraLite-mk5 的 /proc/asound/card2/stream0 摘录）。
@@ -4769,7 +4769,7 @@ mod tests {
         assert_eq!(app::parse_stream0_rate(""), None);
     }
 
-    /// T392：`hw_params` 优先、`stream0` 兜底；两者都没有 = `None` + 原因（**不编**）。
+    /// `hw_params` 优先、`stream0` 兜底；两者都没有 = `None` + 原因（**不编**）。
     #[test]
     fn read_device_rate_prefers_hw_params_and_falls_back_to_stream0() {
         let root = std::env::temp_dir().join(format!(
@@ -4848,7 +4848,7 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
-    /// T392：断言口径 —— 两边都已知且相等才是 true；读不到既不是“一致”也不是“不一致”。
+    /// 断言口径 —— 两边都已知且相等才是 true；读不到既不是“一致”也不是“不一致”。
     #[test]
     fn rate_assertion_requires_both_sides_known() {
         assert_eq!(app::assert_rate(Some(48_000), Some(48_000)), (true, None));

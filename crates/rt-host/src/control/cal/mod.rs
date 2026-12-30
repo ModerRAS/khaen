@@ -1,4 +1,4 @@
-//! rt-host 进程内校准模式（T70f-c）：cal_status / cal_enter / cal_leave /
+//! rt-host 进程内校准模式：cal_status / cal_enter / cal_leave /
 //! cal_measure / cal_remeasure / cal_solve。
 //!
 //! 设计来源：旧 rt-host 的 cal_control.rs + cal_umik.rs（legacy/pre-rewrite，
@@ -10,7 +10,7 @@
 //!
 //! - 校准是 rt-host 的一种模式，不新开 socket、不换设备 owner、不抢 PCM：播放仍由
 //!   块线程写它已打开的 MOTU；UMIK 采集在控制面线程（非实时）用 ALSA capture 读。
-//! - 测量链路复用 khaen-calibration 的 T61 时间轴 / T62 采集时基 / T67 stage 后端，
+//! - 测量链路复用 khaen-calibration 的时间轴 / 采集时基 / stage 后端，
 //!   不在 rt-host 里重写扫频、反卷积、时基、质量门数学。
 //! - 设备 absent / 静音 / 安全故障时测量请求返回明确错误（device_absent /
 //!   audio_blocked），**不做假测量**；离线合成引擎（fake）的测量结果必须标
@@ -24,7 +24,7 @@
 //! 全部来自 legacy/pre-rewrite rt-stack/crates/rt-host/src/cal_control.rs：
 //! SWEEP_RATE_HZ=48000、SWEEP_SECONDS=5.0、SWEEP_LEVEL=0.25118864（= −12 dBFS）、
 //! 20 Hz..20 kHz、pre 1.5 s；cal_umik.rs：UMIK 48 kHz / S24_3LE / period 128 /
-//! buffer 512 / 采集 2ch 取第 1 路。重复遍数 3 与 gap 0.5 s 取 T61/T62 声学口径
+//! buffer 512 / 采集 2ch 取第 1 路。重复遍数 3 与 gap 0.5 s 取声学口径
 //! （时钟 ppm 需要多遍；单遍无法估计 drift）。
 
 use std::fs;
@@ -93,7 +93,7 @@ pub const CAL_UMIK_ORIENTATION_ENV: &str = "KHAEN_UMIK_ORIENTATION";
 pub const CAL_CAPTURE_CHANNELS_ENV: &str = "KHAEN_CAL_CAPTURE_CHANNELS";
 /// 播放通道列表（逗号分隔 DAC 通道号；默认 = 旧 cal_control 的 4.1.2 物理列表 0,1,2,3,4,5,7）。
 pub const CAL_CHANNELS_ENV: &str = "KHAEN_CAL_CHANNELS";
-/// layout id（默认 4.1.2，与旧 status 一致；新栈 T57 布局解析器未接线，通道列表是显式声明）。
+/// layout id（默认 4.1.2，与旧 status 一致；新栈布局解析器未接线，通道列表是显式声明）。
 pub const CAL_LAYOUT_ENV: &str = "KHAEN_CAL_LAYOUT";
 /// 驱动电平（dBFS；默认 −12 = 旧 SWEEP_LEVEL 0.25118864）。
 pub const CAL_LEVEL_ENV: &str = "KHAEN_CAL_LEVEL_DBFS";
@@ -114,12 +114,12 @@ pub const DEFAULT_CHANNELS: [u32; 7] = [0, 1, 2, 3, 4, 5, 7];
 pub const DEFAULT_LEVEL_DBFS: f64 = -12.0;
 /// 默认采集读块通道数（旧 cal_umik 按 2ch 打开）。
 pub const DEFAULT_CAPTURE_CHANNELS: u16 = 2;
-/// 采集读块选中的通道（2ch 时取第 1 路；T62 契约仍是 1ch dense）。
+/// 采集读块选中的通道（2ch 时取第 1 路；契约仍是 1ch dense）。
 pub const DEFAULT_CAPTURE_CHANNEL: u16 = 0;
 /// 默认 ALSA 采集 buffer 帧数（4096 = 85 ms @48k；512 在 22ch 输出 + 播放启动命令的
 /// 短暂停顿下会 xrun，snd_pcm_readi 返回 EPIPE）。旧 cal_umik 用 512，已实测不够。
 pub const DEFAULT_BUFFER_FRAMES: u32 = 4096;
-/// 默认 settle（ms；T62/T67 板端口径 1200）。
+/// 默认 settle（ms；板端口径 1200）。
 pub const DEFAULT_SETTLE_MS: u64 = 1_200;
 /// cal_enter 请求内 mic 覆盖的校准文件上限（1 MiB；与 daemon MicProfile 上传限制一致）。
 pub const MIC_CAL_FILE_MAX_BYTES: u64 = 1024 * 1024;
@@ -141,9 +141,9 @@ pub const LEGACY_SWEEP_FADE_MS: f64 = 10.0;
 pub const LEGACY_SWEEP_PRE_SECONDS: f64 = 1.5;
 /// 旧扫频常量：后静音（s）。
 pub const LEGACY_SWEEP_POST_SECONDS: f64 = 1.5;
-/// 重复遍数（T61/T62 声学口径 3 遍：时钟 ppm 需要多遍）。
+/// 重复遍数（声学口径 3 遍：时钟 ppm 需要多遍）。
 pub const SWEEP_REPEATS: u32 = 3;
-/// 遍间静音（s；T61/T62 声学口径）。
+/// 遍间静音（s；声学口径）。
 pub const SWEEP_REPEAT_GAP_SECONDS: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
@@ -527,7 +527,7 @@ impl CalibrationConfig {
                     config.mic_missing_reason = None;
                 }
             } else {
-                // 校准文件不在本机：只做声明（T62 不读该文件；sha256 由部署方保证）。
+                // 校准文件不在本机：只做声明（不读该文件；sha256 由部署方保证）。
                 config.mic = Some(declared);
                 config.mic_missing_reason = None;
             }
@@ -1763,7 +1763,7 @@ impl CalibrationCore {
         })
     }
 
-    /// 组装 T67 stage 配置（几何/电平/扫频常量；不触碰设备）。
+    /// 组装 stage 配置（几何/电平/扫频常量；不触碰设备）。
     fn build_stage_config(
         &self,
         mic: &UmikDeviceConfig,
@@ -1790,7 +1790,7 @@ impl CalibrationCore {
             })
             .collect();
         let devices = StageDeviceConfig {
-            // 播放设备由 rt-host 块线程持有（校准播放 seam）；这里只是 T67 配置字段，
+            // 播放设备由 rt-host 块线程持有（校准播放 seam）；这里只是配置字段，
             // 真实设备名不属于校准配置（不抢 owner）。
             playback_device: "rt-host-owned".to_string(),
             playback_channels: u16::try_from(self.runtime_format.output_channels).map_err(
@@ -2194,7 +2194,7 @@ fn json_opt_f64(value: Option<f64>) -> Value {
     }
 }
 
-/// 扫频常量 JSON（证据：每项注明来自旧 cal_control.rs 还是 T61/T62 口径）。
+/// 扫频常量 JSON（证据：每项注明来自旧 cal_control.rs 还是既有口径）。
 fn sweep_json() -> Value {
     json!({
         "start_hz": LEGACY_SWEEP_START_HZ,
@@ -2243,7 +2243,7 @@ fn engine_error(error: &StageError) -> ControlError {
     ControlError::new(code, format!("{}: {}", error.code, error.message))
 }
 
-/// T67 配置校验失败 -> ControlError（稳定码按 stage code 映射）。
+/// 配置校验失败 -> ControlError（稳定码按 stage code 映射）。
 fn tax_config_error(failure: StageFailure) -> ControlError {
     use khaen_calibration::stage_backend::{E_LEVEL_NOT_AUTHORIZED, E_MIC_DECLARATION};
     let code = match failure.code.as_str() {
@@ -2261,7 +2261,7 @@ fn tax_config_error(failure: StageFailure) -> ControlError {
 }
 
 // ===========================================================================
-// 测量线程：T61/T62/T67 测量 -> 产物 -> IR -> 结果
+// 测量线程：测量 -> 产物 -> IR -> 结果
 // ===========================================================================
 
 fn run_measure_worker(args: WorkerArgs) {
@@ -2285,7 +2285,7 @@ fn run_measure_worker(args: WorkerArgs) {
     progress.set_phase("preflight");
     let mut channels: Vec<ChannelMeasurement> = Vec::with_capacity(options.channels.len());
     let mut failure: Option<CalFailure> = None;
-    // 多通道 = 逐通道一次 T67 测量会话（T61/T62 的质量门/时基口径按单输出会话设计；
+    // 多通道 = 逐通道一次测量会话（的质量门/时基口径按单输出会话设计；
     // 一次会话里依次播多路会让稳健噪声底把后一路扫频当噪声，质量门会失败而不是给假数）。
     for (index, channel) in options.channels.iter().enumerate() {
         if cancel.is_requested() {
@@ -2536,7 +2536,7 @@ struct ChannelMeasurement {
     measurement: Value,
 }
 
-/// 一个通道的完整产物（T62 报告 / WAV / 反卷积 IR / 质量指标）。
+/// 一个通道的完整产物（报告 / WAV / 反卷积 IR / 质量指标）。
 fn finish_channel(
     config: &CalibrationConfig,
     channel: u32,
@@ -2986,12 +2986,12 @@ fn artifacts_json(artifacts: &[ArtifactFile]) -> Value {
     )
 }
 
-/// 单通道质量指标 JSON（T62/T67 报告里的真实值；不可估计为 null）。
+/// 单通道质量指标 JSON（报告里的真实值；不可估计为 null）。
 fn quality_json(
     summary: &khaen_calibration::stage_backend::MeasurementSummary,
     clock: &ClockSummary,
 ) -> Value {
-    // 截断判据：采集覆盖 seed + 时间轴（成功路径已由 T67 E_CAPTURE_INCOMPLETE 把关，这里如实写出来）。
+    // 截断判据：采集覆盖 seed + 时间轴（成功路径已由 E_CAPTURE_INCOMPLETE 把关，这里如实写出来）。
     let capture_complete =
         summary.capture_frames as f64 + summary.seed_render_frame >= summary.timeline_frames as f64;
     json!({
@@ -3046,7 +3046,7 @@ fn aggregate_quality_json(channels: &[ChannelMeasurement], summary: &CalSummary)
     })
 }
 
-/// 单通道的 T67 measurement 摘要 JSON（SNR 估计/seed/notes）。
+/// 单通道的 measurement 摘要 JSON（SNR 估计/seed/notes）。
 fn measurement_json(
     summary: &khaen_calibration::stage_backend::MeasurementSummary,
     output: &MeasurementOutput,
