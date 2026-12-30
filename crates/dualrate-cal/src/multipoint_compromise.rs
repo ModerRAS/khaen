@@ -597,6 +597,91 @@ pub struct CompromiseHfFirArtifact {
     pub compromise: MultipointCompromiseReport,
 }
 
+/// 将若干训练扰动 PlantSet 的全部座位追加到名义 PlantSet 后，返回同时覆盖名义座位与训练扰动
+/// 座位的联合 PlantSet，用于让同一优化/守卫直接面对训练扰动而不是只优化名义座位。要求声学维度
+/// （扬声器/输入/HF 扬声器/频点数/采样率）一致、频率网格逐点匹配、座位名非空、权重有限非负；
+/// 追加座位权重限制为首位名义参考权重以内，确保原参考座位（索引0且权重最大）不被替换。该函数
+/// 只构造训练集合；守卫、阈值、参考解析与最终稳健评估仍由调用方原有逻辑决定，非实测/通用保证。
+pub fn augment_plants_with_training_perturbations(
+    nominal: &PlantSet,
+    training_perturbations: &[PlantSet],
+) -> Result<PlantSet> {
+    ensure!(
+        !nominal.positions.is_empty(),
+        "名义 PlantSet 至少需要一个座位"
+    );
+    ensure!(
+        !training_perturbations.is_empty(),
+        "训练扰动 PlantSet 至少需要一个"
+    );
+    let reference_weight = nominal.positions[0].weight;
+    ensure!(
+        reference_weight.is_finite()
+            && reference_weight >= 0.0
+            && nominal.positions.iter().all(|position| {
+                position.weight.is_finite()
+                    && position.weight >= 0.0
+                    && position.weight <= reference_weight
+            }),
+        "名义参考座位(索引0)权重必须有限非负且不小于其他名义座位"
+    );
+    let mut augmented = nominal.clone();
+    for (set_index, perturbed) in training_perturbations.iter().enumerate() {
+        ensure!(
+            perturbed.n_speakers == nominal.n_speakers
+                && perturbed.n_inputs == nominal.n_inputs
+                && perturbed.n_hf_speakers == nominal.n_hf_speakers,
+            "训练扰动 PlantSet 扬声器/输入/HF 数量必须与名义一致"
+        );
+        ensure!(
+            perturbed.fs.is_finite() && (perturbed.fs - nominal.fs).abs() <= 1e-9,
+            "训练扰动采样率必须与名义一致"
+        );
+        ensure!(
+            perturbed.freqs.len() == nominal.freqs.len()
+                && perturbed
+                    .freqs
+                    .iter()
+                    .zip(&nominal.freqs)
+                    .all(|(left, right)| {
+                        left.is_finite()
+                            && right.is_finite()
+                            && (left - right).abs() <= 1e-9 * (1.0 + left.abs().max(right.abs()))
+                    }),
+            "训练扰动频率网格必须与名义一致"
+        );
+        ensure!(
+            perturbed.n_positions() == nominal.n_positions(),
+            "训练扰动座位数必须与名义一致"
+        );
+        for (position_index, position) in perturbed.positions.iter().enumerate() {
+            ensure!(!position.name.trim().is_empty(), "训练扰动座位名不能为空");
+            ensure!(
+                position.weight.is_finite() && position.weight >= 0.0,
+                "训练扰动座位权重必须有限非负"
+            );
+            ensure!(
+                position.h.len() == nominal.n_speakers
+                    && position
+                        .h
+                        .iter()
+                        .all(|response| response.len() == nominal.freqs.len()),
+                "训练扰动座位响应维度与名义不一致"
+            );
+            let mut appended = position.clone();
+            appended.name = format!(
+                "{}__training_perturbation_{}_{}",
+                position.name,
+                set_index + 1,
+                position_index + 1
+            );
+            appended.weight = position.weight.min(reference_weight);
+            augmented.positions.push(appended);
+        }
+    }
+    Ok(augmented)
+}
+
 /// 返回应用了显式座位权重的测量集合副本；校验规则与求解入口一致（参考位索引0不能被悄悄替换）。
 /// 默认 `None` 返回原集合副本。报告、搜索和折中排序应共用这一份有效权重，避免各算各的。
 pub fn plants_with_position_weights(
@@ -7615,6 +7700,46 @@ mod automatic_pre_response_tests {
         assert!(research_perturbed_plant_sets(&base, 0.0, f64::NAN, &[1], 1).is_err());
         assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[], 1).is_err());
         assert!(research_perturbed_plant_sets(&base, 0.0, 0.0, &[1], 0).is_err());
+    }
+
+    #[test]
+    fn augment_plants_appends_perturbed_positions_and_keeps_nominal_reference() {
+        use crate::model::PositionPlant;
+        let mut base = tiny_perturbation_plant();
+        base.positions.push(PositionPlant {
+            name: "辅助".into(),
+            weight: 0.8,
+            h: base.positions[0].h.clone(),
+        });
+        let perturbed = research_perturbed_plant_sets(&base, 0.5, 3.0, &[11], 1).unwrap();
+        let augmented = augment_plants_with_training_perturbations(&base, &perturbed).unwrap();
+        assert_eq!(augmented.n_positions(), 4);
+        assert_eq!(augmented.positions[0].h, base.positions[0].h);
+        assert_eq!(augmented.positions[1].h, base.positions[1].h);
+        assert!(augmented.positions[2]
+            .name
+            .contains("training_perturbation_1_1"));
+        assert!(augmented.positions[3]
+            .name
+            .contains("training_perturbation_1_2"));
+        assert!(augmented.positions[2].weight <= base.positions[0].weight);
+        assert_eq!(crate::metrics::reference_position(&augmented), 0);
+        assert_eq!(augmented.n_speakers, base.n_speakers);
+        assert_eq!(augmented.n_inputs, base.n_inputs);
+        assert_eq!(augmented.n_hf_speakers, base.n_hf_speakers);
+        assert_eq!(augmented.freqs, base.freqs);
+        assert!(augment_plants_with_training_perturbations(&base, &[]).is_err());
+        let mut wrong_freqs = perturbed[0].clone();
+        wrong_freqs.freqs[0] += 1.0;
+        assert!(augment_plants_with_training_perturbations(&base, &[wrong_freqs]).is_err());
+        let mut nonfinite_weight = perturbed[0].clone();
+        nonfinite_weight.positions[0].weight = f64::NAN;
+        assert!(augment_plants_with_training_perturbations(&base, &[nonfinite_weight]).is_err());
+        let mut invalid_reference = base.clone();
+        invalid_reference.positions[0].weight = 0.5;
+        assert!(
+            augment_plants_with_training_perturbations(&invalid_reference, &perturbed).is_err()
+        );
     }
 
     #[test]

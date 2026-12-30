@@ -4,9 +4,9 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    audit_compromise_hf_fir_acoustically, plants_with_position_weights,
-    research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
-    seat_pre_response_risk_rows, select_robust_resolution_index,
+    audit_compromise_hf_fir_acoustically, augment_plants_with_training_perturbations,
+    plants_with_position_weights, research_adaptive_pre_response_profiles,
+    research_perturbed_plant_sets, seat_pre_response_risk_rows, select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_residual_refinement_hf_fir,
@@ -368,6 +368,85 @@ fn main() -> Result<()> {
             }
             _ => (Some(json!({"enabled": false})), plants.clone()),
         };
+        // 训练扰动追加（研究）：把名义 PlantSet 与若干训练扰动 PlantSet 的座位合并为联合 plant 集，
+        // 让基线/探索/定向细化/公共参考守卫直接在名义+训练扰动座位上求解与核对；测试扰动评估仍用
+        // 原始名义 plants，训练种子与 ROBUSTNESS_SEEDS 重叠时非留出。
+        let augment_seeds: Vec<u64> =
+            match std::env::var("ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_SEEDS") {
+                Ok(raw) => {
+                    let mut parsed = Vec::new();
+                    for part in raw.split(',') {
+                        let trimmed = part.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        parsed.push(trimmed.parse::<u64>()?);
+                    }
+                    ensure!(
+                        parsed.len() <= 8,
+                        "ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_SEEDS 最多 8 个"
+                    );
+                    parsed
+                }
+                Err(_) => Vec::new(),
+            };
+        let augment_trials: usize =
+            match std::env::var("ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_TRIALS") {
+                Ok(raw) => raw.trim().parse::<usize>()?,
+                Err(_) => 1,
+            };
+        let augment_amplitude_db: f64 =
+            match std::env::var("ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_AMP_DB") {
+                Ok(raw) => raw.trim().parse::<f64>()?,
+                Err(_) => 0.5,
+            };
+        let augment_phase_deg: f64 =
+            match std::env::var("ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_PHASE_DEG") {
+                Ok(raw) => raw.trim().parse::<f64>()?,
+                Err(_) => 3.0,
+            };
+        ensure!(
+            augment_amplitude_db.is_finite()
+                && augment_amplitude_db >= 0.0
+                && augment_phase_deg.is_finite()
+                && augment_phase_deg >= 0.0,
+            "ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_AMP_DB/PHASE_DEG 必须为有限非负数"
+        );
+        ensure!(
+            augment_amplitude_db > 0.0 || augment_phase_deg > 0.0,
+            "训练追加扰动幅度与相位不能同时为 0"
+        );
+        ensure!(
+            augment_trials > 0 && augment_seeds.len().saturating_mul(augment_trials) <= 8,
+            "训练追加扰动总组数须在 1..=8"
+        );
+        let (training_plants, augmented_training_perturbation) = if augment_seeds.is_empty() {
+            (training_plants, json!({"enabled": false}))
+        } else {
+            let sets = research_perturbed_plant_sets(
+                &training_plants,
+                augment_amplitude_db,
+                augment_phase_deg,
+                &augment_seeds,
+                augment_trials,
+            )?;
+            let perturbed_sets = sets.len();
+            let augmented = augment_plants_with_training_perturbations(&training_plants, &sets)?;
+            let augmented_positions = augmented.n_positions();
+            (
+                augmented,
+                json!({
+                    "enabled": true,
+                    "seeds": augment_seeds,
+                    "trials_per_seed": augment_trials,
+                    "amplitude_db": augment_amplitude_db,
+                    "phase_deg": augment_phase_deg,
+                    "perturbed_sets": perturbed_sets,
+                    "augmented_positions": augmented_positions,
+                    "note": "名义座位后追加训练扰动座位参与求解/公共参考守卫/参考基线；robustness 仍在原始名义 plant 的测试扰动上评估，训练种子与测试种子重叠时非留出；仅研究非实测/通用"
+                }),
+            )
+        };
         // 扰动引导候选生成（研究）：在训练扰动 plant 上实算每个探索候选的峰前风险座位，并入
         // 定向二次掩码后再真实重算候选；只在启用时生效，评估仍用下方 ROBUSTNESS 扰动集合。
         let guided_seeds: Vec<u64> = match std::env::var("ADAPTIVE_GUIDED_REFINEMENT_SEEDS") {
@@ -636,6 +715,7 @@ fn main() -> Result<()> {
             "reference_profile_index": reference_profile_index,
             "robust_selection_requested": robust_selection_requested,
             "training_perturbation": training_perturbation,
+            "augmented_training_perturbation": augmented_training_perturbation,
             "guided_refinement": guided_refinement,
             "reference_refinement": reference_refinement_requested,
             "reference_residual_weights": reference_residual_weights,
