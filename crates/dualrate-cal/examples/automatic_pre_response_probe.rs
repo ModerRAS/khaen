@@ -489,7 +489,7 @@ fn main() -> Result<()> {
                 augmented,
                 json!({
                     "enabled": true,
-                    "seeds": augment_seeds,
+                    "seeds": augment_seeds.clone(),
                     "trials_per_seed": augment_trials,
                     "amplitude_db": augment_amplitude_db,
                     "phase_deg": augment_phase_deg,
@@ -800,6 +800,7 @@ fn main() -> Result<()> {
             robust_selection_requested,
             nominal_guard_slack_db,
             nominal_phase_guard_slack_deg,
+            &augment_seeds,
         )?;
         let has_guard_compliant_improvement = result.has_guard_compliant_improvement();
         let selected_profile_index = result.selected_profile_index;
@@ -1156,6 +1157,7 @@ fn compute_plant_perturbation_robustness(
     robust_selection_requested: bool,
     nominal_guard_slack_db: f64,
     nominal_phase_guard_slack_deg: f64,
+    training_perturbation_seeds: &[u64],
 ) -> Result<Value> {
     let parse_f64 = |name: &str| -> Result<f64> {
         Ok(match std::env::var(name) {
@@ -1520,6 +1522,16 @@ fn compute_plant_perturbation_robustness(
                         summarize_robustness_audits(&holdout_baseline_audits)?
                     },
                     "eligible_candidates": holdout_eligible_candidates,
+                    "holdout_seed_overlaps_training_perturbation": holdout_seeds
+                        .iter()
+                        .copied()
+                        .filter(|seed| training_perturbation_seeds.contains(seed))
+                        .collect::<Vec<u64>>(),
+                    "holdout_seed_overlaps_selection": holdout_seeds
+                        .iter()
+                        .copied()
+                        .filter(|seed| seeds.contains(seed))
+                        .collect::<Vec<u64>>(),
                     "note": "留出扰动种子只用于最终产物稳健审计，不参与候选排序、公共参考守卫或参考基线选择；仍为合成扰动，非实测/生产/Dirac"
                 })
             }
@@ -1533,6 +1545,12 @@ fn compute_plant_perturbation_robustness(
             "trials": total_trials,
             "trials_per_seed": trials,
             "seeds": seeds,
+            "training_perturbation_seeds": training_perturbation_seeds,
+            "selection_seed_overlaps_training_perturbation": seeds
+                .iter()
+                .copied()
+                .filter(|seed| training_perturbation_seeds.contains(seed))
+                .collect::<Vec<u64>>(),
             "seed": seeds.first().copied().unwrap_or(seed),
             "resolved_artifact": robust.resolved_robustness,
             "reference_baseline_artifact": robust.reference_baseline_robustness,
