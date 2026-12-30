@@ -4,9 +4,10 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::joint::JointOptions;
 use khaen_dualrate_cal::model::{DualRateConfig, PlantSet, Weights};
 use khaen_dualrate_cal::multipoint_compromise::{
-    audit_compromise_hf_fir_acoustically, augment_plants_with_training_perturbations,
-    plants_with_position_weights, research_adaptive_pre_response_profiles,
-    research_perturbed_plant_sets, seat_pre_response_risk_rows, select_robust_resolution_index,
+    audit_compromise_hf_fir_acoustically,
+    augment_plants_with_training_perturbations_and_weight_scale, plants_with_position_weights,
+    research_adaptive_pre_response_profiles, research_perturbed_plant_sets,
+    seat_pre_response_risk_rows, select_robust_resolution_index,
     solve_adaptive_pre_response_common_reference_with_policy_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_common_reference_residual_refinement_hf_fir,
@@ -445,12 +446,19 @@ fn main() -> Result<()> {
                 Ok(raw) => raw.trim().parse::<f64>()?,
                 Err(_) => 3.0,
             };
+        let augment_weight_scale: f64 =
+            match std::env::var("ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_WEIGHT_SCALE") {
+                Ok(raw) => raw.trim().parse::<f64>()?,
+                Err(_) => 1.0,
+            };
         ensure!(
             augment_amplitude_db.is_finite()
                 && augment_amplitude_db >= 0.0
                 && augment_phase_deg.is_finite()
-                && augment_phase_deg >= 0.0,
-            "ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_AMP_DB/PHASE_DEG 必须为有限非负数"
+                && augment_phase_deg >= 0.0
+                && augment_weight_scale.is_finite()
+                && augment_weight_scale >= 0.0,
+            "ADAPTIVE_AUGMENT_TRAINING_PERTURBATION_AMP_DB/PHASE_DEG/WEIGHT_SCALE 必须为有限非负数"
         );
         ensure!(
             augment_amplitude_db > 0.0 || augment_phase_deg > 0.0,
@@ -471,7 +479,11 @@ fn main() -> Result<()> {
                 augment_trials,
             )?;
             let perturbed_sets = sets.len();
-            let augmented = augment_plants_with_training_perturbations(&training_plants, &sets)?;
+            let augmented = augment_plants_with_training_perturbations_and_weight_scale(
+                &training_plants,
+                &sets,
+                augment_weight_scale,
+            )?;
             let augmented_positions = augmented.n_positions();
             (
                 augmented,
@@ -483,7 +495,8 @@ fn main() -> Result<()> {
                     "phase_deg": augment_phase_deg,
                     "perturbed_sets": perturbed_sets,
                     "augmented_positions": augmented_positions,
-                        "note": "名义座位后追加训练扰动座位；启用 ADAPTIVE_SEPARATE_TRAINING_AUDIT=1 时无罚项基线与公共参考固定在纯名义 plant 求解、训练集合只驱动探索/定向候选（相对公共参考回退座位的定向二次掩码按座位名映射到训练集合同名座与训练扰动副本，可配合参考残余迭代细化），否则也参与基线与公共参考守卫；robustness 仍在原始名义 plant 的测试扰动上评估，训练种子与测试种子重叠时非留出；仅研究非实测/通用"
+                    "weight_scale": augment_weight_scale,
+                        "note": "名义座位后追加训练扰动座位（权重按 weight_scale 缩放后再限制在名义参考权重以内）；启用 ADAPTIVE_SEPARATE_TRAINING_AUDIT=1 时无罚项基线与公共参考固定在纯名义 plant 求解、训练集合只驱动探索/定向候选（相对公共参考回退座位的定向二次掩码按座位名映射到训练集合同名座与训练扰动副本，可配合参考残余迭代细化），否则也参与基线与公共参考守卫；robustness 仍在原始名义 plant 的测试扰动上评估，训练种子与测试种子重叠时非留出；仅研究非实测/通用"
                 }),
             )
         };

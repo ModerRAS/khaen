@@ -606,6 +606,26 @@ pub fn augment_plants_with_training_perturbations(
     nominal: &PlantSet,
     training_perturbations: &[PlantSet],
 ) -> Result<PlantSet> {
+    augment_plants_with_training_perturbations_and_weight_scale(
+        nominal,
+        training_perturbations,
+        1.0,
+    )
+}
+
+/// 与 `augment_plants_with_training_perturbations` 相同，但把每个追加训练扰动座位的权重乘以
+/// `perturbation_weight_scale`（有限非负；1.0 与旧接口逐值一致，0 保留座位但权重为 0）再限制在
+/// 名义参考权重以内。用于在加入多组训练扰动时保持名义座位的权重主导、避免扰动副本凭数量压过名义
+/// 座位；仍只构造训练集合，不改守卫、阈值或最终稳健评估，非实测/通用保证。
+pub fn augment_plants_with_training_perturbations_and_weight_scale(
+    nominal: &PlantSet,
+    training_perturbations: &[PlantSet],
+    perturbation_weight_scale: f64,
+) -> Result<PlantSet> {
+    ensure!(
+        perturbation_weight_scale.is_finite() && perturbation_weight_scale >= 0.0,
+        "训练扰动座位权重缩放必须为有限非负数"
+    );
     ensure!(
         !nominal.positions.is_empty(),
         "名义 PlantSet 至少需要一个座位"
@@ -675,7 +695,7 @@ pub fn augment_plants_with_training_perturbations(
                 set_index + 1,
                 position_index + 1
             );
-            appended.weight = position.weight.min(reference_weight);
+            appended.weight = (position.weight * perturbation_weight_scale).min(reference_weight);
             augmented.positions.push(appended);
         }
     }
@@ -8053,6 +8073,34 @@ mod automatic_pre_response_tests {
         assert!(
             augment_plants_with_training_perturbations(&invalid_reference, &perturbed).is_err()
         );
+        let scaled =
+            augment_plants_with_training_perturbations_and_weight_scale(&base, &perturbed, 0.25)
+                .unwrap();
+        for appended in &scaled.positions[base.n_positions()..] {
+            assert!(appended.weight <= 0.25 + 1e-12);
+        }
+        let zero_weight =
+            augment_plants_with_training_perturbations_and_weight_scale(&base, &perturbed, 0.0)
+                .unwrap();
+        assert!(zero_weight.positions[base.n_positions()..]
+            .iter()
+            .all(|position| position.weight == 0.0));
+        let legacy = augment_plants_with_training_perturbations(&base, &perturbed).unwrap();
+        let unit_scale =
+            augment_plants_with_training_perturbations_and_weight_scale(&base, &perturbed, 1.0)
+                .unwrap();
+        assert_eq!(legacy.n_positions(), unit_scale.n_positions());
+        for (left, right) in legacy.positions.iter().zip(&unit_scale.positions) {
+            assert_eq!(left.name, right.name);
+            assert_eq!(left.weight, right.weight);
+            assert_eq!(left.h, right.h);
+        }
+        for bad_scale in [-0.1, f64::NAN, f64::INFINITY] {
+            assert!(augment_plants_with_training_perturbations_and_weight_scale(
+                &base, &perturbed, bad_scale
+            )
+            .is_err());
+        }
     }
 
     #[test]
