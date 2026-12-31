@@ -4,6 +4,10 @@
 //! 旧单测点路径保持原语义（name="single-point"、weight=1.0）；多点路径按测点权重把
 //! role="design" 的位置放进优化 PlantSet（加权稳健折中），role="validation" 的位置
 //! **不进入优化**，只在 design JSON 中作为 holdout 如实披露。单点结果不会冒充多点。
+//! 产出方案后，用同一最终滤波包（FilterPackage 的 config/crossover/lf/hf/target）对每个输入位置
+//! （design 与 validation，单点路径 1 条 single-point）逐一构造单位置 PlantSet 做模型预测
+//! （`total_response` + `evaluate_system` 四频带），写入 `design.position_reports`；validation
+//! 位置仅 post-hoc holdout 评估、不参与优化，逐位置指标不是实测、不是 Dirac 合格结论。
 //! 调用 `design_single_point_budget_with_hf_refine` 产出 ABI v3 方案字节与结构化诊断；
 //! 外层 HF/LF 迭代由库内复合判据（Full 不劣化 + 分带守卫 + 内部质量门不降级）决定是否采用。
 //! 延迟账本只包含：用户总延迟预算、调用方给出（当前为 0）的其他阶段延迟、
@@ -20,9 +24,10 @@ use khaen_calibration::plan_compile::CompiledPlan;
 use khaen_core::plan::Plan;
 use khaen_designer::mixed_phase_budget::ChannelRole;
 use khaen_dualrate_cal::crossover::Crossover;
-use khaen_dualrate_cal::export::PlanExportOptions;
+use khaen_dualrate_cal::export::{FilterPackage, PlanExportOptions};
 use khaen_dualrate_cal::measured_plant::{plant_from_measured_irs, MeasuredPositionIrs};
-use khaen_dualrate_cal::model::{DualRateConfig, TargetCurve, Weights};
+use khaen_dualrate_cal::metrics::{evaluate_system, BandMetrics};
+use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
     default_candidates, SinglePointBudgetRequest, SinglePointCandidate, SinglePointStatus,
@@ -98,6 +103,67 @@ fn smaller_tap_candidates() -> Vec<SinglePointCandidate> {
             lf_taps: None,
         })
         .collect()
+}
+
+/// 逐测点响应报告的输入：位置元数据 + 统一扬声器顺序（sub 最后）的 f64 IR。
+struct PositionReportInput {
+    position_id: String,
+    label: String,
+    role: String,
+    weight: f64,
+    optimization_role: &'static str,
+    speaker_ir: Vec<Vec<f64>>,
+}
+
+/// 非有限浮点（NaN/±Inf）序列化为 JSON null，不伪造数值。
+fn finite_json(value: f64) -> Value {
+    if value.is_finite() {
+        json!(value)
+    } else {
+        Value::Null
+    }
+}
+
+/// 单频带 `BandMetrics` → JSON（逐字段显式映射，非有限值置 null）。
+fn band_metrics_json(band: &BandMetrics) -> Value {
+    json!({
+        "name": band.name,
+        "f_lo_hz": finite_json(band.f_lo_hz),
+        "f_hi_hz": finite_json(band.f_hi_hz),
+        "rms_complex_err_db": finite_json(band.rms_complex_err_db),
+        "ref_rms_complex_err_db": finite_json(band.ref_rms_complex_err_db),
+        "avg_mag_dev_mean_db": finite_json(band.avg_mag_dev_mean_db),
+        "avg_mag_dev_max_db": finite_json(band.avg_mag_dev_max_db),
+        "mag_mean_abs_dev_db": finite_json(band.mag_mean_abs_dev_db),
+        "mag_max_abs_dev_db": finite_json(band.mag_max_abs_dev_db),
+        "phase_rms_err_deg": finite_json(band.phase_rms_err_deg),
+        "spatial_std_mean_db": finite_json(band.spatial_std_mean_db),
+        "spatial_std_max_db": finite_json(band.spatial_std_max_db),
+        "mean_group_delay_ms": finite_json(band.mean_group_delay_ms),
+        "max_group_delay_ms": finite_json(band.max_group_delay_ms),
+    })
+}
+
+/// 用同一最终滤波包对一个测点做逐座位响应模型预测：
+/// 单位置 PlantSet（weight=1.0、同一扬声器顺序与 n_hf_speakers、pkg.config）
+/// → `total_response` → `evaluate_system`（四频带）。不是实测，不是二次优化。
+fn evaluate_position_bands(
+    pkg: &FilterPackage,
+    position_id: &str,
+    speaker_ir: &[Vec<f64>],
+    n_hf_speakers: usize,
+) -> Result<Vec<BandMetrics>, String> {
+    let positions = [MeasuredPositionIrs {
+        name: position_id.to_string(),
+        weight: 1.0,
+        sample_rate_hz: pkg.config.fs,
+        speaker_ir: speaker_ir.to_vec(),
+    }];
+    let plants = plant_from_measured_irs(&pkg.config, &positions, n_hf_speakers)
+        .map_err(|e| format!("构造单位置 PlantSet 失败：{e}"))?;
+    let total = total_response(&plants, &pkg.lf, &pkg.hf, &pkg.crossover, &pkg.config)
+        .map_err(|e| format!("计算总响应失败：{e}"))?;
+    Ok(evaluate_system(&pkg.config, &plants, &total, &pkg.target))
 }
 
 /// 主入口：单测点 + 总延迟预算 → ABI v3 方案字节 + design 诊断。
@@ -272,6 +338,8 @@ pub(crate) fn design_budget_hybrid(
     let mut plant_positions: Vec<MeasuredPositionIrs> = Vec::new();
     let mut optimization_positions: Vec<Value> = Vec::new();
     let mut validation_positions: Vec<Value> = Vec::new();
+    // 逐座位响应报告输入：每个输入测点（design + validation，单点 1 条）各一份。
+    let mut position_report_inputs: Vec<PositionReportInput> = Vec::new();
     let position_mode = if multipoint {
         "multipoint"
     } else {
@@ -284,12 +352,26 @@ pub(crate) fn design_budget_hybrid(
     };
     if multipoint {
         for position in request.positions {
+            let speaker_ir = speaker_ir_for(position.irs_f32);
+            let is_design = position.role == "design";
+            position_report_inputs.push(PositionReportInput {
+                position_id: position.position_id.to_string(),
+                label: position.label.to_string(),
+                role: position.role.to_string(),
+                weight: position.weight,
+                optimization_role: if is_design {
+                    "design"
+                } else {
+                    "validation_holdout"
+                },
+                speaker_ir: speaker_ir.clone(),
+            });
             if position.role == "design" {
                 plant_positions.push(MeasuredPositionIrs {
                     name: position.position_id.to_string(),
                     weight: position.weight,
                     sample_rate_hz: f64::from(request.sample_rate_hz),
-                    speaker_ir: speaker_ir_for(position.irs_f32),
+                    speaker_ir,
                 });
                 optimization_positions.push(json!({
                     "id": position.position_id,
@@ -308,11 +390,20 @@ pub(crate) fn design_budget_hybrid(
             }
         }
     } else {
+        let speaker_ir = speaker_ir_for(request.irs_f32);
+        position_report_inputs.push(PositionReportInput {
+            position_id: "single-point".to_string(),
+            label: "single-point".to_string(),
+            role: "design".to_string(),
+            weight: 1.0,
+            optimization_role: "design",
+            speaker_ir: speaker_ir.clone(),
+        });
         plant_positions.push(MeasuredPositionIrs {
             name: "single-point".to_string(),
             weight: 1.0,
             sample_rate_hz: f64::from(request.sample_rate_hz),
-            speaker_ir: speaker_ir_for(request.irs_f32),
+            speaker_ir,
         });
         optimization_positions.push(json!({
             "id": null,
@@ -502,6 +593,74 @@ pub(crate) fn design_budget_hybrid(
     outcome.budget.actual_total_delay_ms = Some(host_latency_samples as f64 / fs * 1000.0);
     outcome.budget.remaining_budget_samples =
         Some((total_budget_samples_floor as usize).saturating_sub(host_latency_samples as usize));
+    // 逐座位响应报告：同一最终 FilterPackage 对每个输入测点逐一做模型预测（非实测）。
+    let mut position_reports: Vec<Value> = Vec::new();
+    let mut position_report_errors: Vec<String> = Vec::new();
+    let mut design_worst_full_rms_db: Option<f64> = None;
+    let mut holdout_worst_full_rms_db: Option<f64> = None;
+    let mut design_positions_reported = 0usize;
+    let mut holdout_positions_reported = 0usize;
+    match outcome.filter_package.as_ref() {
+        Some(pkg) => {
+            for input in &position_report_inputs {
+                let is_holdout = input.optimization_role == "validation_holdout";
+                match evaluate_position_bands(
+                    pkg,
+                    &input.position_id,
+                    &input.speaker_ir,
+                    n_hf_speakers,
+                ) {
+                    Ok(bands) => {
+                        let full_rms = bands
+                            .iter()
+                            .find(|band| band.name.starts_with("Full"))
+                            .map(|band| band.rms_complex_err_db)
+                            .filter(|value| value.is_finite());
+                        if let Some(full_rms) = full_rms {
+                            let slot = if is_holdout {
+                                &mut holdout_worst_full_rms_db
+                            } else {
+                                &mut design_worst_full_rms_db
+                            };
+                            *slot = Some(slot.map_or(full_rms, |cur| cur.max(full_rms)));
+                        }
+                        if is_holdout {
+                            holdout_positions_reported += 1;
+                        } else {
+                            design_positions_reported += 1;
+                        }
+                        position_reports.push(json!({
+                            "position_id": input.position_id,
+                            "label": input.label,
+                            "role": input.role,
+                            "weight": finite_json(input.weight),
+                            "optimization_role": input.optimization_role,
+                            "metrics": bands.iter().map(band_metrics_json).collect::<Vec<Value>>(),
+                        }));
+                    }
+                    Err(error) => {
+                        position_report_errors.push(format!("{:?}: {error}", input.position_id));
+                        position_reports.push(json!({
+                            "position_id": input.position_id,
+                            "label": input.label,
+                            "role": input.role,
+                            "weight": finite_json(input.weight),
+                            "optimization_role": input.optimization_role,
+                            "metrics": [],
+                            "metrics_error": error,
+                        }));
+                    }
+                }
+            }
+        }
+        None => position_report_errors.push(
+            "最终 FilterPackage 缺失（outcome.filter_package=None），无法生成逐座位模型预测"
+                .to_string(),
+        ),
+    }
+    let holdout_full_rms_complex_err_db =
+        holdout_worst_full_rms_db.map_or(Value::Null, finite_json);
+    let design_full_rms_complex_err_db = design_worst_full_rms_db.map_or(Value::Null, finite_json);
     let sha256 = sha256_hex(&bytes);
     let graph_id = plan.graph_id_hex();
     let plan_latency_ledger =
@@ -565,6 +724,17 @@ pub(crate) fn design_budget_hybrid(
         } else {
             "单点预算设计：position_mode=single_point，仅由单测点 IR 优化（name=single-point、weight=1.0），不冒充多点，不包含任何验证测点".to_string()
         },
+        "逐座位响应指标（position_reports）是用同一最终滤波包（FilterPackage 的 config/crossover/lf/hf/target）在各测点原始 IR 上做的模型预测：逐测点构造单位置 PlantSet（weight=1.0、同一扬声器顺序与 n_hf_speakers、pkg.config），经 total_response + evaluate_system 得到四频带 BandMetrics；不是实测、不是 Dirac 合格结论。非有限值（NaN/Inf）序列化为 null，不伪造数值".to_string(),
+        if multipoint {
+            "design 位置参与加权优化（权重仅用于 design 优化加权），validation 位置仅作 post-hoc holdout 评估、不参与优化；逐位置报告不做任何二次优化或调权；holdout_full_rms_complex_err_db = validation 位置中 Full 25-16k 频带 rms_complex_err_db 的最大值（按频带名前缀 Full 匹配），design_full_rms_complex_err_db 同理针对 design 位置；无有效有限值时为 null".to_string()
+        } else {
+            "单点路径仅 1 条 position_report（position_id/label=single-point、optimization_role=design、weight=1.0），不存在 holdout 测点，holdout_full_rms_complex_err_db 为 null".to_string()
+        },
+        if position_report_errors.is_empty() {
+            format!("逐座位报告覆盖 {} 个 design 位置与 {} 个 validation(holdout) 位置；全部完成模型预测", design_positions_reported, holdout_positions_reported)
+        } else {
+            format!("逐座位报告存在 {} 个评估失败：{}", position_report_errors.len(), position_report_errors.join("；"))
+        },
     ];
     let design = json!({
         "mode": "budget_hybrid",
@@ -592,6 +762,17 @@ pub(crate) fn design_budget_hybrid(
         "position_count": position_count,
         "optimization_positions": optimization_positions,
         "validation_positions": validation_positions,
+        "position_reports": position_reports,
+        "position_report_summary": {
+            "source": "final FilterPackage (config/crossover/lf/hf/target) -> per-position single-position PlantSet (weight=1.0, same speaker order & n_hf_speakers) -> total_response + evaluate_system (4 bands); model prediction, NOT measured, NOT Dirac qualification",
+            "worst_case_band": "Full 25-16k (matched by band name prefix Full)",
+            "worst_case_definition": "max over positions of metrics[band=Full 25-16k].rms_complex_err_db; null when no finite value",
+            "design_positions_reported": design_positions_reported,
+            "holdout_positions_reported": holdout_positions_reported,
+            "evaluation_errors": position_report_errors,
+        },
+        "holdout_full_rms_complex_err_db": holdout_full_rms_complex_err_db,
+        "design_full_rms_complex_err_db": design_full_rms_complex_err_db,
         "channel_mapping_assumption": mapping_assumption,
         "subwoofer_dac": subwoofer_dac,
         "subwoofer_source": subwoofer_source,

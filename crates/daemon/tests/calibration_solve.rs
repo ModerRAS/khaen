@@ -5959,6 +5959,244 @@ async fn solve_job_detail_exposes_real_dedicated_override_mapping_preview_throug
 // 5) 单点 + 总延迟预算 → 预算驱动混合相位 FIR（D-62）
 // ---------------------------------------------------------------------------
 
+/// 逐座位报告里每条 BandMetrics 必须是 4 个标准频带且所有数值字段有限
+/// （非有限值会序列化为 null，`as_f64` 即为 None）。
+fn assert_position_band_metrics_finite(position: &Value, context: &str) {
+    let metrics = position["metrics"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{context}: position_reports[].metrics 必须是数组：{position}"));
+    assert_eq!(
+        metrics.len(),
+        4,
+        "{context}: evaluate_system 必须给出 4 个标准频带：{position}"
+    );
+    let expected_names = ["LF 25-150", "Xover 150-250", "HF 250-16k", "Full 25-16k"];
+    for (band, expected) in metrics.iter().zip(expected_names) {
+        assert_eq!(
+            band["name"],
+            json!(expected),
+            "{context}: 频带顺序/名称必须稳定：{position}"
+        );
+        let f_lo = band["f_lo_hz"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{context}: {expected}.f_lo_hz 必须是有限数值：{band}"));
+        let f_hi = band["f_hi_hz"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{context}: {expected}.f_hi_hz 必须是有限数值：{band}"));
+        assert!(
+            f_lo.is_finite() && f_hi.is_finite() && f_lo < f_hi,
+            "{context}: {expected} 频带边界必须有限且递增：{band}"
+        );
+        for field in [
+            "rms_complex_err_db",
+            "ref_rms_complex_err_db",
+            "avg_mag_dev_mean_db",
+            "avg_mag_dev_max_db",
+            "mag_mean_abs_dev_db",
+            "mag_max_abs_dev_db",
+            "phase_rms_err_deg",
+            "spatial_std_mean_db",
+            "spatial_std_max_db",
+            "mean_group_delay_ms",
+            "max_group_delay_ms",
+        ] {
+            let value = band[field].as_f64().unwrap_or_else(|| {
+                panic!("{context}: {expected}.{field} 必须是有限数值（非有限值应为 null）：{band}")
+            });
+            assert!(
+                value.is_finite(),
+                "{context}: {expected}.{field} 必须是有限数值：{band}"
+            );
+        }
+    }
+}
+
+/// 取一条 position_report 指定频带的 rms_complex_err_db（必须存在且有限）。
+fn position_band_rms(position: &Value, band_name: &str) -> f64 {
+    position["metrics"]
+        .as_array()
+        .expect("metrics array")
+        .iter()
+        .find(|band| band["name"] == json!(band_name))
+        .unwrap_or_else(|| panic!("频带 {band_name} 缺失：{position}"))["rms_complex_err_db"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("{band_name}.rms_complex_err_db 必须是有限数值：{position}"))
+}
+
+/// 逐测点逐频带的单行审计输出（测试加 --nocapture 可见）。
+fn position_reports_audit_line(reports: &[Value]) -> String {
+    let mut line = String::from("position_reports:");
+    for report in reports {
+        let bands = report["metrics"]
+            .as_array()
+            .expect("metrics array")
+            .iter()
+            .map(|band| {
+                format!(
+                    "{}: rms_complex_err_db={} avg_mag_dev_mean_db={} phase_rms_err_deg={}",
+                    band["name"].as_str().unwrap_or("?"),
+                    band["rms_complex_err_db"],
+                    band["avg_mag_dev_mean_db"],
+                    band["phase_rms_err_deg"]
+                )
+            })
+            .collect::<Vec<String>>()
+            .join("; ");
+        line.push_str(&format!(
+            " | id={} label={:?} role={} optimization_role={} weight={} [{}]",
+            report["position_id"],
+            report["label"].as_str().unwrap_or("?"),
+            report["role"].as_str().unwrap_or("?"),
+            report["optimization_role"].as_str().unwrap_or("?"),
+            report["weight"],
+            bands
+        ));
+    }
+    line
+}
+
+/// 断言浮点汇总字段与基准值一致（同一 f64 写入再读出，允许极小打印误差）。
+fn assert_close(actual: &Value, expected: f64, context: &str) {
+    let value = actual
+        .as_f64()
+        .unwrap_or_else(|| panic!("{context}: 期望数值，得到 {actual}"));
+    assert!(
+        (value - expected).abs() <= 1e-9,
+        "{context}: 实际 {value} 与期望 {expected} 不一致"
+    );
+}
+
+/// 单点路径：design.position_reports 恰好 1 条 single-point（optimization_role=design），
+/// 4 频带指标有限；无 validation holdout 时汇总字段必须如实为 null。
+fn assert_single_point_position_reports(design: &Value) {
+    let reports = design["position_reports"]
+        .as_array()
+        .unwrap_or_else(|| panic!("design.position_reports 必须是数组：{design}"));
+    assert_eq!(
+        reports.len(),
+        1,
+        "单点路径必须恰好 1 条 position_report：{design}"
+    );
+    let report = &reports[0];
+    assert_eq!(report["position_id"], json!("single-point"), "{report}");
+    assert_eq!(report["label"], json!("single-point"), "{report}");
+    assert_eq!(report["role"], json!("design"), "{report}");
+    assert_eq!(report["weight"], json!(1.0), "{report}");
+    assert_eq!(
+        report["optimization_role"],
+        json!("design"),
+        "单点路径的 optimization_role 必须是 design：{report}"
+    );
+    assert_position_band_metrics_finite(report, "single-point");
+    let full_rms = position_band_rms(report, "Full 25-16k");
+    assert_close(
+        &design["design_full_rms_complex_err_db"],
+        full_rms,
+        "单点 design_full_rms_complex_err_db 必须等于唯一测点 Full 25-16k 的 rms_complex_err_db",
+    );
+    assert!(
+        design["holdout_full_rms_complex_err_db"].is_null(),
+        "单点路径没有 validation holdout，holdout_full_rms_complex_err_db 必须为 null：{design}"
+    );
+    let summary = &design["position_report_summary"];
+    assert_eq!(summary["design_positions_reported"], json!(1), "{summary}");
+    assert_eq!(summary["holdout_positions_reported"], json!(0), "{summary}");
+    assert_eq!(summary["evaluation_errors"], json!([]), "{summary}");
+    // 输出可审计：--nocapture 时逐测点逐频带打印模型预测值。
+    println!("{}", position_reports_audit_line(reports));
+    let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure.contains("模型预测")
+            && disclosure.contains("不是实测")
+            && disclosure.contains("holdout")
+            && disclosure.contains("position_reports"),
+        "disclosure 必须说明逐座位指标是最终滤波包的模型预测（非实测），并交代单点无 holdout：{design}"
+    );
+}
+
+/// 多点路径：design.position_reports 恰好 3 条（2 design + 1 validation holdout），
+/// id/label/role/weight/optimization_role 与输入一致，4 频带指标有限，汇总字段与逐条指标一致。
+fn assert_multipoint_position_reports(design: &Value) {
+    let reports = design["position_reports"]
+        .as_array()
+        .unwrap_or_else(|| panic!("design.position_reports 必须是数组：{design}"));
+    assert_eq!(
+        reports.len(),
+        3,
+        "多点路径必须为 3 个测点各 1 条 position_report（2 design + 1 validation）：{design}"
+    );
+    let expected = [
+        ("main", "Main seat", "design", 1.0, "design"),
+        ("second", "Second seat", "design", 0.5, "design"),
+        (
+            "holdout",
+            "Holdout seat",
+            "validation",
+            0.6,
+            "validation_holdout",
+        ),
+    ];
+    // position_reports 保持调用方传入的 positions 顺序（当前为按 id 排序），测试按 id 查找，不依赖顺序。
+    let find = |id: &str| -> &Value {
+        reports
+            .iter()
+            .find(|report| report["position_id"] == json!(id))
+            .unwrap_or_else(|| panic!("缺少测点 {id} 的 position_report：{design}"))
+    };
+    let mut ids: Vec<&str> = reports
+        .iter()
+        .map(|report| report["position_id"].as_str().expect("position_id 字符串"))
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["holdout", "main", "second"],
+        "position_reports 必须覆盖全部 3 个测点且无重复：{design}"
+    );
+    for (id, label, role, weight, optimization_role) in expected {
+        let report = find(id);
+        assert_eq!(report["position_id"], json!(id), "{report}");
+        assert_eq!(report["label"], json!(label), "{report}");
+        assert_eq!(report["role"], json!(role), "{report}");
+        assert_eq!(report["weight"], json!(weight), "{report}");
+        assert_eq!(
+            report["optimization_role"],
+            json!(optimization_role),
+            "测点 {id} 的 optimization_role 必须如实披露：{report}"
+        );
+        assert_position_band_metrics_finite(report, id);
+    }
+    let main_full = position_band_rms(find("main"), "Full 25-16k");
+    let second_full = position_band_rms(find("second"), "Full 25-16k");
+    let holdout_full = position_band_rms(find("holdout"), "Full 25-16k");
+    assert_close(
+        &design["holdout_full_rms_complex_err_db"],
+        holdout_full,
+        "holdout_full_rms_complex_err_db 必须等于 validation 测点 holdout 的 Full 25-16k rms_complex_err_db",
+    );
+    assert_close(
+        &design["design_full_rms_complex_err_db"],
+        main_full.max(second_full),
+        "design_full_rms_complex_err_db 必须等于 design 测点 Full 25-16k rms_complex_err_db 的最大值",
+    );
+    let summary = &design["position_report_summary"];
+    assert_eq!(summary["design_positions_reported"], json!(2), "{summary}");
+    assert_eq!(summary["holdout_positions_reported"], json!(1), "{summary}");
+    assert_eq!(summary["evaluation_errors"], json!([]), "{summary}");
+    // 输出可审计：--nocapture 时逐测点逐频带打印模型预测值。
+    println!("{}", position_reports_audit_line(reports));
+    let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure.contains("模型预测")
+            && disclosure.contains("不是实测")
+            && disclosure.contains("post-hoc holdout")
+            && disclosure.contains("不参与优化")
+            && disclosure.contains("二次优化")
+            && disclosure.contains("position_reports"),
+        "disclosure 必须说明逐座位指标是最终滤波包模型预测、validation 仅 post-hoc holdout 且不参与优化/二次优化：{design}"
+    );
+}
+
 fn budget_request(
     project: &str,
     group_curves: BTreeMap<String, String>,
@@ -6135,6 +6373,8 @@ fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
             .is_some_and(|items| !items.is_empty()),
         "必须带 disclosure：{design}"
     );
+    // 2ch 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
+    assert_single_point_position_reports(design);
     // 方案身份与磁盘字节、manifest 对账一致（apply 的 verify 入口）。
     assert_eq!(solution.plan_sha256, sha256_hex(&solution.plan_bytes));
     assert_eq!(solution.plan_graph_id, plan.graph_id_hex());
@@ -6344,6 +6584,8 @@ fn budget_hybrid_seven_channel_single_point_maps_all_channels() {
         !solution.plan_bytes.is_empty() && project.path().join("plan/plan.bin").exists(),
         "7ch 预算求解必须落盘 plan/plan.bin"
     );
+    // 7ch 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
+    assert_single_point_position_reports(design);
 }
 
 #[test]
@@ -6399,6 +6641,8 @@ fn budget_hybrid_subwoofer_follows_layout_sub_group_not_max_channel() {
         design["budget_ledger"]["actual_total_delay_samples"],
         json!(host_latency_samples)
     );
+    // 5ch 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
+    assert_single_point_position_reports(design);
 }
 
 /// 多点预算混合相位端到端：2 个 design 测点（权重 1.0/0.5）加权优化 + 1 个 validation
@@ -6532,4 +6776,7 @@ fn budget_hybrid_multipoint_weighted_design_discloses_validation_holdout() {
         on_disk, solution.solution,
         "solution.json 落盘内容必须与返回一致"
     );
+    // 多点：3 条逐座位报告（main/second 为 design，holdout 为 validation_holdout），
+    // 同一最终滤波包对每个位置独立评估；指标有限且与汇总字段一致。
+    assert_multipoint_position_reports(&on_disk["design"]);
 }
