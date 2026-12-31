@@ -21,6 +21,8 @@ khaen-plan-builder = { path = "../plan-builder" }
 # designer 的 crossover 类型域（LR2/LR4/LR6/LR8、BW1..BW8 的族/阶/极性/抬高裁决）是 model 的
 # 唯一真相：/api/limits 的 crossover_types 与 IIR 分频的段数/极性都从这里读，不在 daemon 里另抄一张表。
 khaen-designer = { path = "../designer" }
+# 单点可控延迟混合相位 FIR 预算设计（dualrate-cal 库级入口）。
+khaen-dualrate-cal = { path = "../dualrate-cal" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time"] }
 # SSE 流（/api/events）：axum 的 Sse 需要一个 Stream 实现；futures-util 已随 axum 传递依赖存在于缓存。

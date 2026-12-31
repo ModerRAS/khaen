@@ -498,6 +498,7 @@ dependencies = [
  "khaen-calibration",
  "khaen-core",
  "khaen-designer",
+ "khaen-dualrate-cal",
  "khaen-host",
  "khaen-motu-cuemix",
  "khaen-plan-builder",

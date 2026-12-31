@@ -125,6 +125,9 @@ use crate::audio_profile::model::SpeakerRole;
 use crate::calibration::analysis::{
     analyze_project_with_calibration, AnalysisRequest, IrArtifact, QualityThresholds, StimulusSpec,
 };
+use crate::calibration::budget_design::{
+    design_budget_hybrid, BudgetHybridError, BudgetHybridRequest,
+};
 use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
 };
@@ -3258,6 +3261,7 @@ pub fn solve_project_with_stimulus(
         })?;
         let samples = read_ir_f32le(&ir.path, &ir.sha256)?;
         let raw_f32: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
+        ir_samples_f32.insert(dac, raw_f32.clone());
         let curve = measured_curve_with_correction(
             &samples,
             sample_rate_hz,
@@ -3288,7 +3292,6 @@ pub fn solve_project_with_stimulus(
         match &positioning {
             IrPositioning::Legacy => {
                 measured.insert(dac, curve);
-                ir_samples_f32.insert(dac, raw_f32);
             }
             IrPositioning::Multipoint(_) => {
                 let position_id = ir.position_id.clone().expect(
@@ -3351,9 +3354,21 @@ pub fn solve_project_with_stimulus(
     let mut fit_warnings: Vec<String> = Vec::new();
     let mut fitted_groups: BTreeSet<String> = BTreeSet::new();
     let mut target_blocks: Vec<Value> = Vec::with_capacity(by_group.len());
+    let mut all_target_context: Option<(String, Vec<(f64, f64)>)> = None;
     for (group, channels) in &by_group {
         let curve_id = channels[0].curve.clone();
         let loaded = load_group_target(project_dir, group, &curve_id, sample_rate_hz)?;
+        if group == GROUP_ALL {
+            all_target_context = Some((
+                format!("project_target_curve:{group}:{curve_id}"),
+                loaded
+                    .target
+                    .raw_points()
+                    .iter()
+                    .map(|point| (point.freq_hz, point.mag_db))
+                    .collect(),
+            ));
+        }
         let target_points: Vec<T403TargetPoint> = loaded
             .target
             .raw_points()
@@ -3436,6 +3451,66 @@ pub fn solve_project_with_stimulus(
         })?,
     };
     // post-FIR 只在显式请求 inputs.fir 时设计；未请求时下面的输出与旧路径逐字节相同。
+    // 预算混合相位分支：仅 fir=None + total_latency_budget_ms=Some + 单测点；其余保持旧路径字节不变。
+    let budget_single_point = request.fir.is_none()
+        && request.total_latency_budget_ms.is_some()
+        && match &positioning {
+            IrPositioning::Legacy => true,
+            IrPositioning::Multipoint(positions) => positions.len() == 1,
+        };
+    let mut budget_design_json: Option<Value> = None;
+    let budget_compiled: Option<khaen_calibration::plan_compile::CompiledPlan> =
+        if budget_single_point {
+            let (target_label, target_points_owned) = match &all_target_context {
+                Some((label, points)) => (label.clone(), Some(points.clone())),
+                None => (
+                    "default_flat_0db（项目未提供 all 组目标曲线）".to_string(),
+                    None,
+                ),
+            };
+            let budget_request = BudgetHybridRequest {
+                sample_rate_hz,
+                block_size: request.block_size,
+                plan_channels,
+                total_latency_budget_ms: request.total_latency_budget_ms.unwrap_or(0.0),
+                other_stages_delay_ms: 0.0,
+                irs_f32: &ir_samples_f32,
+                target_points: target_points_owned.as_deref(),
+                target_source_label: &target_label,
+            };
+            match design_budget_hybrid(&budget_request) {
+                Ok(outcome) => {
+                    budget_design_json = Some(outcome.design);
+                    Some(outcome.compiled)
+                }
+                Err(BudgetHybridError::Invalid { field, reason }) => {
+                    return Err(SolveError::new(
+                        E_SOLVE_INPUT,
+                        STAGE_COMPILE,
+                        format!("budget hybrid design rejected the input ({field}): {reason}"),
+                    ));
+                }
+                Err(BudgetHybridError::BudgetInsufficient {
+                    message,
+                    minimum_required_total_delay_ms,
+                    minimum_required_total_delay_samples,
+                    available_for_fir_samples,
+                }) => {
+                    return Err(SolveError::new(
+                    E_SOLVE_ADMISSION,
+                    STAGE_COMPILE,
+                    format!(
+                        "total_latency_budget_ms cannot fit any legal FIR candidate: {message}; minimum required total delay {:?} ms ({:?} samples), available for FIR {available_for_fir_samples} samples",
+                        minimum_required_total_delay_ms,
+                        minimum_required_total_delay_samples,
+                    ),
+                ));
+                }
+            }
+        } else {
+            None
+        };
+    let budget_path = budget_compiled.is_some();
     let fir_plan = match &request.fir {
         Some(fir) => Some(solve_post_fir(
             fir,
@@ -3453,22 +3528,25 @@ pub fn solve_project_with_stimulus(
         lane_gain_db: Vec::new(),
         lane_delay: Vec::new(),
     };
-    let compiled = compile_peq_design_with_post_fir(
-        &design,
-        &compile_options,
-        fir_plan.as_ref().map(|fir| &fir.section),
-    )
-    .map_err(|error| {
-        SolveError::new(
-            E_SOLVE_PLAN,
-            STAGE_COMPILE,
-            format!(
-                "plan compile rejected the solved design ({}): {}",
-                error.code(),
-                error.message()
-            ),
+    let compiled = match budget_compiled {
+        Some(compiled) => compiled,
+        None => compile_peq_design_with_post_fir(
+            &design,
+            &compile_options,
+            fir_plan.as_ref().map(|fir| &fir.section),
         )
-    })?;
+        .map_err(|error| {
+            SolveError::new(
+                E_SOLVE_PLAN,
+                STAGE_COMPILE,
+                format!(
+                    "plan compile rejected the solved design ({}): {}",
+                    error.code(),
+                    error.message()
+                ),
+            )
+        })?,
+    };
     let mut limits = AdmissionLimits::default();
     if let Some(budget_samples) =
         budget_samples_from_ms(request.total_latency_budget_ms, sample_rate_hz).map_err(
@@ -3648,7 +3726,9 @@ pub fn solve_project_with_stimulus(
         )));
         solution_notes.push(json!("fir_lanes is the machine payload of the ABI v4 post_fir section (same shape as the calibration artifact field, coeff_sha256 included); artifact_from_solution carries it into the calibration artifact and the merged apply compiles the model (not an identity plan) with these FIRs. The verdict stays PREDICTED_ONLY: no acoustic re-measurement or device apply happened"));
     }
-    let verdict_reason = if fir_plan.is_some() {
+    let verdict_reason = if budget_path {
+        "a single-point latency-budget hybrid-phase FIR design compiled into a plan ABI v3 file: the verdict is PREDICTED_ONLY (explicit latency budget ledger + internal design gate; met_gate=false means best-effort), not a measured PASS. Nothing is applied by this step: applying the plan is a separate explicit two-phase control-plane operation"
+    } else if fir_plan.is_some() {
         "a solved PEQ design and T403 per-lane FIR compiled into a plan ABI v4 file: the verdict is PREDICTED_ONLY (fit residual + designer gate + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan or the merged calibration artifact is a separate explicit control-plane operation"
     } else {
         "a solved PEQ design compiled into a plan ABI v3 file: the verdict is PREDICTED_ONLY (fit residual + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan is a separate explicit two-phase control-plane operation"
@@ -3736,6 +3816,18 @@ pub fn solve_project_with_stimulus(
         "not_applied": true,
         "notes": solution_notes,
     });
+    if let Some(design_diag) = budget_design_json.clone() {
+        let object = solution
+            .as_object_mut()
+            .expect("solution is built from a JSON object");
+        object.insert("design".to_string(), design_diag);
+        if let Some(inputs) = object.get_mut("inputs").and_then(Value::as_object_mut) {
+            inputs.insert(
+                "design_mode".to_string(),
+                Value::String("budget_hybrid".to_string()),
+            );
+        }
+    }
     if let Some(fir) = &fir_plan {
         let object = solution
             .as_object_mut()

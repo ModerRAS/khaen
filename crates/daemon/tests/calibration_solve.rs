@@ -31,8 +31,9 @@ use khaen_daemon::calibration::analysis::{render_reference, StimulusSpec};
 use khaen_daemon::calibration::measure_job::{
     CAPTURE_INDEX_SCHEMA, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
 };
+use khaen_daemon::calibration::solve_apply::{verify_solve_plan, SolvePlanExpectation};
 use khaen_daemon::calibration::solve_job::{
-    resolve_solve_request, solve_project, SolveError, SolveJobInputs, SolveRequest,
+    resolve_solve_request, solve_project, SolveError, SolveJobInputs, SolveOutcome, SolveRequest,
     E_SOLVE_ADMISSION, E_SOLVE_CURVE_GROUP_MISMATCH, E_SOLVE_CURVE_MISSING, E_SOLVE_FIT,
     E_SOLVE_GROUP_UNKNOWN, E_SOLVE_INPUT, E_SOLVE_MEASUREMENT, E_SOLVE_QUALITY, PLAN_FILE,
     SOLUTION_FILE, STAGE_BUNDLE, STAGE_COMPILE, STAGE_QUALITY_CHECK, STAGE_SOLVE_G, STAGE_VALIDATE,
@@ -5775,4 +5776,184 @@ async fn solve_job_detail_exposes_real_dedicated_override_mapping_preview_throug
         );
     }
     assert_eq!(preview["unprocessed_channels"], json!([]), "{detail}");
+}
+
+// ---------------------------------------------------------------------------
+// 5) 单点 + 总延迟预算 → 预算驱动混合相位 FIR（D-62）
+// ---------------------------------------------------------------------------
+
+fn budget_request(
+    project: &str,
+    group_curves: BTreeMap<String, String>,
+    budget_ms: f64,
+) -> SolveRequest {
+    let mut req = request(project, group_curves);
+    req.total_latency_budget_ms = Some(budget_ms);
+    req
+}
+
+fn solve_budget_fixture(tag: &str, budget_ms: f64) -> (TempProject, SolveOutcome) {
+    let project = TempProject::new(tag);
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let req = budget_request("demo", curves(&[("front", &curve)]), budget_ms);
+    let outcome = solve_project(project.path(), &req, &group).expect("budget solve");
+    (project, outcome)
+}
+
+#[test]
+fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
+    let (project, solution) = solve_budget_fixture("budget-hybrid-120", 120.0);
+    let plan = Plan::decode(&solution.plan_bytes).expect("ABI v3 decode");
+    assert_eq!(plan.sample_rate, RATE);
+    assert!(
+        plan.post_fir.is_none(),
+        "预算混合相位方案必须保持 ABI v3（不产生 post_fir）"
+    );
+    assert!(plan.crossover.is_some(), "预算方案必须含分频段");
+    let matrix = plan.matrix.as_ref().expect("预算方案必须含 lane 矩阵段");
+    assert!(matrix.rows > 0 && matrix.cols > 0, "矩阵段必须非空");
+
+    let on_disk: Value = read_json(&solution.solution_path);
+    assert_eq!(on_disk["schema"], json!("khaen-calibration-solution/v1"));
+    assert_eq!(on_disk["inputs"]["design_mode"], json!("budget_hybrid"));
+    let design = &on_disk["design"];
+    assert_eq!(design["mode"], json!("budget_hybrid"));
+    assert!(
+        design["status"].is_string(),
+        "design.status 必须存在：{design}"
+    );
+    assert!(
+        design["met_gate"].is_boolean(),
+        "design.met_gate 必须如实披露：{design}"
+    );
+    let actual_ms = design["budget_ledger"]["actual_total_delay_ms"]
+        .as_f64()
+        .expect("budget_ledger.actual_total_delay_ms");
+    assert!(
+        actual_ms <= 120.0 + 1e-9,
+        "实际总延迟 {actual_ms} ms 不得超过用户预算 120 ms"
+    );
+    assert_eq!(design["n_hf_speakers"], json!(1));
+    assert!(
+        design["channel_mapping_assumption"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "必须披露通道映射假设：{design}"
+    );
+    assert!(
+        design["target_source"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "必须披露目标曲线来源：{design}"
+    );
+    assert!(
+        design["disclosure"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "必须带 disclosure：{design}"
+    );
+    // 方案身份与磁盘字节、manifest 对账一致（apply 的 verify 入口）。
+    assert_eq!(solution.plan_sha256, sha256_hex(&solution.plan_bytes));
+    assert_eq!(solution.plan_graph_id, plan.graph_id_hex());
+    let verified = verify_solve_plan(
+        project.path(),
+        "budget-hybrid-job",
+        &SolvePlanExpectation::default(),
+    )
+    .expect("verify_solve_plan 必须接受预算方案");
+    assert_eq!(verified.plan_sha256, solution.plan_sha256);
+    assert_eq!(verified.plan_graph_id, solution.plan_graph_id);
+    assert_eq!(verified.plan_bytes, solution.plan_bytes.len() as u64);
+
+    // 同一测量走无预算旧路径：方案字节必须与新路径不同，且旧路径不写 design。
+    let legacy_project = TempProject::new("budget-legacy-control");
+    write_two_channel_measurement(legacy_project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(legacy_project.path(), "front", &layout);
+    let legacy_req = request("demo", curves(&[("front", &curve)]));
+    let legacy = solve_project(legacy_project.path(), &legacy_req, &group).expect("legacy solve");
+    let legacy_plan = Plan::decode(&legacy.plan_bytes).expect("legacy ABI v3 decode");
+    assert!(legacy_plan.post_fir.is_none());
+    assert!(legacy_plan.protection.is_some(), "旧 PEQ 路径仍产出保护段");
+    assert!(
+        legacy.solution["design"].is_null(),
+        "旧 PEQ 路径不写 design：{}",
+        legacy.solution
+    );
+    assert!(
+        legacy.solution["inputs"]["design_mode"].is_null(),
+        "旧 PEQ 路径不写 inputs.design_mode：{}",
+        legacy.solution
+    );
+    assert_ne!(
+        solution.plan_bytes, legacy.plan_bytes,
+        "预算混合相位方案必须与旧 PEQ 方案不同"
+    );
+}
+
+#[test]
+fn budget_value_changes_the_design_and_fir() {
+    let (_p120, first) = solve_budget_fixture("budget-hybrid-a", 120.0);
+    let (_p220, second) = solve_budget_fixture("budget-hybrid-b", 220.0);
+    let d120 = &first.solution["design"];
+    let d220 = &second.solution["design"];
+    let l120 = d120["budget_ledger"]["total_budget_samples_floor"]
+        .as_u64()
+        .expect("120ms ledger");
+    let l220 = d220["budget_ledger"]["total_budget_samples_floor"]
+        .as_u64()
+        .expect("220ms ledger");
+    assert_eq!(l120, 5_760, "120 ms @48k = 5760 samples");
+    assert_eq!(l220, 10_560, "220 ms @48k = 10560 samples");
+    assert_ne!(
+        first.plan_bytes, second.plan_bytes,
+        "不同预算必须驱动出不同的方案字节"
+    );
+    let a120 = d120["budget_ledger"]["actual_total_delay_ms"]
+        .as_f64()
+        .expect("actual 120");
+    let a220 = d220["budget_ledger"]["actual_total_delay_ms"]
+        .as_f64()
+        .expect("actual 220");
+    assert!(a120 <= 120.0 + 1e-9 && a220 <= 220.0 + 1e-9);
+    let taps120 = d120["selected_candidate"]["report"]["hf_taps"]
+        .as_u64()
+        .or_else(|| d120["selected_candidate"]["report"]["taps"].as_u64());
+    let taps220 = d220["selected_candidate"]["report"]["hf_taps"]
+        .as_u64()
+        .or_else(|| d220["selected_candidate"]["report"]["taps"].as_u64());
+    assert!(
+        a220 > a120 || taps120 != taps220,
+        "预算增大必须反映在实际延迟或 FIR 抽头上：120ms={a120} taps={taps120:?}; 220ms={a220} taps={taps220:?}"
+    );
+}
+
+#[test]
+fn budget_too_tight_fails_structurally_with_minimum_required() {
+    let project = TempProject::new("budget-too-tight");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let req = budget_request("demo", curves(&[("front", &curve)]), 0.5);
+    let error = solve_project(project.path(), &req, &group)
+        .expect_err("0.5 ms 无法容纳任何合法 FIR 候选，必须结构化失败而不是 panic");
+    assert_eq!(error.code(), E_SOLVE_ADMISSION, "{error}");
+    assert_eq!(error.stage(), STAGE_COMPILE, "{error}");
+    assert!(
+        error.message().contains("minimum required"),
+        "失败信息必须附最小所需延迟：{error}"
+    );
+    assert!(
+        error.message().contains("total_latency_budget_ms"),
+        "失败信息必须指出预算字段：{error}"
+    );
+    assert!(
+        !project.path().join("plan/plan.bin").exists(),
+        "预算不足不得写出假方案"
+    );
 }
