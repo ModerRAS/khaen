@@ -179,76 +179,148 @@ pub(crate) fn design_budget_hybrid(
     let mapping_assumption = format!(
         "speaker_order=sorted(measured dac channels){channels:?}; sub=last; n_hf_speakers={n_hf_speakers}; dac_routes=channels; input_channels={n_speakers}; fold_src=0..{n_speakers}"
     );
-    let base_request = |candidates: Vec<SinglePointCandidate>| SinglePointBudgetRequest {
-        total_latency_budget_ms: request.total_latency_budget_ms,
-        other_stages_delay_ms: request.other_stages_delay_ms,
-        candidates,
-        pre_ringing_threshold_db: -40.0,
-        joint_rounds: None,
-        plan_options: plan_options.clone(),
-    };
+    let base_request =
+        |candidates: Vec<SinglePointCandidate>, other_ms: f64| SinglePointBudgetRequest {
+            total_latency_budget_ms: request.total_latency_budget_ms,
+            other_stages_delay_ms: other_ms,
+            candidates,
+            pre_ringing_threshold_db: -40.0,
+            joint_rounds: None,
+            plan_options: plan_options.clone(),
+        };
     let mut fallback_attempted = false;
     let mut fallback_notes: Vec<String> = Vec::new();
-    let outcome = design_single_point_budget(
-        &plants,
-        &cfg,
-        &xover,
-        &target,
-        &weights,
-        &base_request(default_candidates()),
-    )
-    .map_err(|e| invalid("budget_design", format!("默认候选设计失败：{e}")))?;
-    let mut outcome = outcome;
-    if outcome.status == SinglePointStatus::BudgetInsufficient {
-        fallback_attempted = true;
-        fallback_notes.push(format!(
-            "默认候选预算不足（最小所需总延迟 {:?} ms / {:?} samples），尝试更小 taps 网格 [1024,512,256]",
-            outcome.budget.minimum_required_total_delay_ms,
-            outcome.budget.minimum_required_total_delay_samples
-        ));
-        match design_single_point_budget(
+    let fs = f64::from(request.sample_rate_hz);
+    let total_budget_samples_floor = (request.total_latency_budget_ms / 1000.0 * fs).floor() as u64;
+    // 设计库的 actual_total_delay 是名义 D_sys 口径；导出 Plan 后由 host admission 复核真实
+    // 图延迟（crossover + matrix 峰 + protection）。若真实图延迟超过用户预算，把差额作为
+    // 额外 other_stages 预留再设计，直到预算内可用或结构化报最小所需总延迟。
+    let mut reserved_other_ms = request.other_stages_delay_ms;
+    let mut accepted_outcome = None;
+    let mut accepted_plan = None;
+    let mut accepted_bytes = None;
+    let mut last_insufficient = None;
+    let mut last_host_latency_samples = None;
+    for attempt in 0..4 {
+        let mut current = design_single_point_budget(
             &plants,
             &cfg,
             &xover,
             &target,
             &weights,
-            &base_request(smaller_tap_candidates()),
-        ) {
-            Ok(retry) => {
-                if retry.status != SinglePointStatus::BudgetInsufficient {
-                    fallback_notes.push("小 taps 回退网格在预算内产出候选".to_string());
-                } else {
-                    fallback_notes.push(format!(
-                        "小 taps 回退网格仍预算不足（最小所需总延迟 {:?} ms / {:?} samples）",
-                        retry.budget.minimum_required_total_delay_ms,
-                        retry.budget.minimum_required_total_delay_samples
-                    ));
+            &base_request(default_candidates(), reserved_other_ms),
+        )
+        .map_err(|e| invalid("budget_design", format!("默认候选设计失败：{e}")))?;
+        if current.status == SinglePointStatus::BudgetInsufficient {
+            fallback_attempted = true;
+            fallback_notes.push(format!(
+                "attempt {attempt}: 默认候选预算不足（other_stages 预留 {reserved_other_ms:.6} ms，最小所需总延迟 {:?} ms / {:?} samples），尝试更小 taps 网格 [1024,512,256]",
+                current.budget.minimum_required_total_delay_ms,
+                current.budget.minimum_required_total_delay_samples
+            ));
+            match design_single_point_budget(
+                &plants,
+                &cfg,
+                &xover,
+                &target,
+                &weights,
+                &base_request(smaller_tap_candidates(), reserved_other_ms),
+            ) {
+                Ok(retry) => {
+                    if retry.status != SinglePointStatus::BudgetInsufficient {
+                        fallback_notes.push("小 taps 回退网格在预算内产出候选".to_string());
+                    } else {
+                        fallback_notes.push(format!(
+                            "小 taps 回退网格仍预算不足（最小所需总延迟 {:?} ms / {:?} samples）",
+                            retry.budget.minimum_required_total_delay_ms,
+                            retry.budget.minimum_required_total_delay_samples
+                        ));
+                    }
+                    current = retry;
                 }
-                outcome = retry;
-            }
-            Err(e) => {
-                fallback_notes.push(format!("小 taps 回退网格设计调用失败：{e}"));
+                Err(e) => {
+                    fallback_notes.push(format!("小 taps 回退网格设计调用失败：{e}"));
+                }
             }
         }
+        if current.status == SinglePointStatus::BudgetInsufficient {
+            last_insufficient = Some(current);
+            break;
+        }
+        let bytes = current.plan_bytes.clone().ok_or_else(|| {
+            invalid(
+                "plan_bytes",
+                "预算设计返回非 BudgetInsufficient 但没有方案字节".to_string(),
+            )
+        })?;
+        let plan = Plan::decode(&bytes)
+            .map_err(|e| invalid("plan_bytes", format!("预算设计产出的方案字节无法解码：{e}")))?;
+        let host_admission =
+            khaen_host::admission::admit(&plan, &khaen_host::admission::AdmissionLimits::default());
+        let host_samples = host_admission.budget.latency_samples;
+        last_host_latency_samples = Some(host_samples);
+        if host_samples <= total_budget_samples_floor {
+            accepted_outcome = Some(current);
+            accepted_plan = Some(plan);
+            accepted_bytes = Some(bytes);
+            break;
+        }
+        let deficit_samples = host_samples - total_budget_samples_floor;
+        let extra_ms = deficit_samples as f64 / fs * 1000.0 + 1e-6;
+        fallback_notes.push(format!(
+            "attempt {attempt}: host admission plan latency {host_samples} samples 超过用户预算 {total_budget_samples_floor} samples；增加 other_stages 预留 +{extra_ms:.6} ms 后重设计"
+        ));
+        reserved_other_ms += extra_ms;
     }
-    if outcome.status == SinglePointStatus::BudgetInsufficient {
+    let (Some(mut outcome), Some(plan), Some(bytes)) =
+        (accepted_outcome, accepted_plan, accepted_bytes)
+    else {
+        let minimum_required_total_delay_samples = last_insufficient
+            .as_ref()
+            .and_then(|outcome| outcome.budget.minimum_required_total_delay_samples)
+            .into_iter()
+            .chain(last_host_latency_samples.map(|samples| samples as usize))
+            .max();
+        let minimum_required_total_delay_ms =
+            minimum_required_total_delay_samples.map(|samples| samples as f64 / fs * 1000.0);
+        let message = if let Some(insufficient) = last_insufficient {
+            fallback_notes.join("；")
+                + &format!(
+                    "；最小所需总延迟 {:?} ms / {:?} samples，预算 {} ms 无法容纳",
+                    insufficient
+                        .budget
+                        .minimum_required_total_delay_ms
+                        .or(minimum_required_total_delay_ms),
+                    insufficient
+                        .budget
+                        .minimum_required_total_delay_samples
+                        .or(minimum_required_total_delay_samples),
+                    request.total_latency_budget_ms
+                )
+        } else {
+            let host_ms = last_host_latency_samples
+                .map(|samples| samples as f64 / fs * 1000.0)
+                .unwrap_or(f64::NAN);
+            fallback_notes.join("；")
+                + &format!(
+                    "；导出方案 host admission 延迟 {host_ms:.6} ms 超过用户预算 {} ms，预留重试后仍无法在预算内产出方案",
+                    request.total_latency_budget_ms
+                )
+        };
         return Err(BudgetHybridError::BudgetInsufficient {
-            message: fallback_notes.join("；"),
-            minimum_required_total_delay_ms: outcome.budget.minimum_required_total_delay_ms,
-            minimum_required_total_delay_samples: outcome
-                .budget
-                .minimum_required_total_delay_samples,
-            available_for_fir_samples: outcome.budget.available_for_fir_samples,
+            message,
+            minimum_required_total_delay_ms,
+            minimum_required_total_delay_samples,
+            available_for_fir_samples: total_budget_samples_floor as usize,
         });
-    }
-    let bytes = outcome.plan_bytes.clone().ok_or_else(|| {
-        invalid(
-            "plan_bytes",
-            "预算设计返回非 BudgetInsufficient 但没有方案字节".to_string(),
-        )
-    })?;
-    let plan = Plan::decode(&bytes)
-        .map_err(|e| invalid("plan_bytes", format!("预算设计产出的方案字节无法解码：{e}")))?;
+    };
+    let host_latency_samples =
+        last_host_latency_samples.expect("accepted plan has host admission latency");
+    // 把 design 账本的“实际总延迟”改为 host admission 复核的真实图延迟，并如实记录预留。
+    outcome.budget.actual_total_delay_samples = Some(host_latency_samples as usize);
+    outcome.budget.actual_total_delay_ms = Some(host_latency_samples as f64 / fs * 1000.0);
+    outcome.budget.remaining_budget_samples =
+        Some((total_budget_samples_floor as usize).saturating_sub(host_latency_samples as usize));
     let sha256 = sha256_hex(&bytes);
     let graph_id = plan.graph_id_hex();
     let selected_report = outcome
@@ -261,7 +333,12 @@ pub(crate) fn design_budget_hybrid(
     };
     let disclosure = vec![
         "延迟账本为显式预算预测，不是设备实测".to_string(),
-        "other_stages_delay_ms=0：ABI v3 dualrate 导出已含 crossover+matrix(2S)+resampler；外部 host 阶段账本 NOT_WIRED（暂记 0）".to_string(),
+        format!(
+            "计划数字延迟由导出方案经 host admission 复核：{host_latency_samples} samples = {:.6} ms（crossover+matrix 峰+protection），并在预算内；本轮设计传给 dualrate 的 other_stages 预留 {} ms（初始 {} ms + 超预算差额回补）。运行时 ASRC/抖动环/设备缓冲仍未入账（NOT_WIRED），不是设备实测。",
+            host_latency_samples as f64 / fs * 1000.0,
+            reserved_other_ms,
+            request.other_stages_delay_ms
+        ),
         format!("通道映射假设：{mapping_assumption}"),
         format!(
             "目标曲线为全频单一目标（来源：{target_source}）；项目按组目标未逐组映射，属于已知局限"
@@ -290,8 +367,12 @@ pub(crate) fn design_budget_hybrid(
         "dac_routes": channels,
         "input_channels": n_speakers,
         "fold_src": (0..n_speakers).collect::<Vec<usize>>(),
-        "other_stages_delay_ms": request.other_stages_delay_ms,
-        "other_stages_source": "external host stages ledger NOT_WIRED; built-in crossover/matrix/resampler included by khaen-dualrate-cal",
+        "other_stages_delay_ms": reserved_other_ms,
+        "other_stages_delay_ms_requested": request.other_stages_delay_ms,
+        "other_stages_source": "plan host admission latency verified; reserved other_stages = requested + deficit feedback; runtime ASRC/jitter/device buffers NOT_WIRED",
+        "plan_host_latency_samples": host_latency_samples,
+        "plan_host_latency_ms": host_latency_samples as f64 / fs * 1000.0,
+        "plan_host_latency_source": "khaen_host::admission::admit on exported ABI v3 plan (crossover+matrix peaks+protection); not a device measurement",
         "fallback_attempted": fallback_attempted,
         "fallback_notes": fallback_notes,
         "system_metrics": outcome.system_metrics,

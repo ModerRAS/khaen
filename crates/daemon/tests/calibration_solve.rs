@@ -5832,6 +5832,28 @@ fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
     let actual_ms = design["budget_ledger"]["actual_total_delay_ms"]
         .as_f64()
         .expect("budget_ledger.actual_total_delay_ms");
+    let host_admission = khaen_host::admission::admit(
+        &plan,
+        &khaen_host::admission::AdmissionLimits {
+            max_latency_samples: 5760,
+            ..Default::default()
+        },
+    );
+    let host_latency_samples = host_admission.budget.latency_samples;
+    assert!(
+        host_latency_samples <= 5760,
+        "导出方案经 host admission 的真实图延迟 {host_latency_samples} samples 必须 ≤ 用户 120 ms 预算 5760 samples"
+    );
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"].as_u64(),
+        Some(host_latency_samples),
+        "design.budget_ledger.actual_total_delay_samples 必须报告 host admission 复核的真实图延迟，而不是名义 D_sys"
+    );
+    assert_eq!(
+        design["plan_host_latency_samples"].as_u64(),
+        Some(host_latency_samples),
+        "design.plan_host_latency_samples 必须与 host admission 一致"
+    );
     assert!(
         actual_ms <= 120.0 + 1e-9,
         "实际总延迟 {actual_ms} ms 不得超过用户预算 120 ms"
