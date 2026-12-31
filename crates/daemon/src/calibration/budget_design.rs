@@ -10,17 +10,20 @@
 //! 位置仅 post-hoc holdout 评估、不参与优化，逐位置指标不是实测、不是 Dirac 合格结论。
 //! 调用 `design_single_point_budget_with_hf_refine` 产出 ABI v3 方案字节与结构化诊断；
 //! 外层 HF/LF 迭代由库内复合判据（Full 不劣化 + 分带守卫 + 内部质量门不降级）决定是否采用。
-//! 延迟账本只包含：用户总延迟预算、调用方给出（当前为 0）的其他阶段延迟、
-//! 以及库内已计入的 LR4 分频 / 矩阵 / 重采样阶段；**不是设备实测**。
+//! 延迟账本 = 用户总延迟预算 + 导出方案经 host admission 复核的 plan 图延迟 + 调用方显式
+//! 提供的运行时阶段（`solve_inputs.runtime_stage_delays_ms`，配置值非实测；未提供时如实披露
+//! NOT_WIRED，不伪造自动采集）+ 库内已计入的 LR4 分频 / 矩阵 / 重采样阶段；**不是设备实测**。
 //! 内部质量门未过时返回 best-effort 方案并透传 `met_gate=false`（D-62）。
 //! 本模块只是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不写设备。
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use khaen_calibration::job::sha256_hex;
 use khaen_calibration::plan_compile::CompiledPlan;
+use khaen_core::latency::{DelaySource, LatencyLedger, StageDelay, StageKind};
 use khaen_core::plan::Plan;
 use khaen_designer::mixed_phase_budget::ChannelRole;
 use khaen_dualrate_cal::crossover::Crossover;
@@ -69,6 +72,8 @@ pub(crate) struct BudgetHybridRequest<'a> {
     pub total_latency_budget_ms: f64,
     /// 其他数字阶段延迟账本（当前固定 0.0，来源在 design 诊断里披露）。
     pub other_stages_delay_ms: f64,
+    /// 调用方显式提供的运行时数字阶段延迟（ms；配置值，非实测）。None = 未提供（NOT_WIRED）。
+    pub runtime_stage_delays: Option<&'a RuntimeStageDelaysInput>,
     /// 旧单测点每声道原始 f32 冲激响应（键=实测 DAC 通道号）；`positions` 非空时忽略。
     pub irs_f32: &'a BTreeMap<u16, Vec<f32>>,
     /// 多点位置列表；为空表示旧单测点路径，非空时按 role/weight 构造优化 PlantSet。
@@ -84,6 +89,237 @@ pub(crate) struct BudgetHybridRequest<'a> {
     pub subwoofer_dac: Option<u16>,
     /// 低音炮来源/回退标签（写进诊断）。
     pub subwoofer_source: &'a str,
+}
+
+/// 调用方显式提供的运行时数字阶段延迟输入（solve inputs 的 `runtime_stage_delays_ms`；毫秒）。
+///
+/// 四个键均可选（`input_jitter_buffer` / `asrc` / `block_scheduling` / `device_buffer`）；
+/// 至少给出一个键才算「已提供」，全部缺省（或空对象）= 未提供（NOT_WIRED）。未知键由
+/// `deny_unknown_fields` 拒绝；负值 / 非有限值由 `validate` 拒绝；null 不接受。
+/// 这些是调用方配置值，不是设备实测，也不是自动采集。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeStageDelaysInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_jitter_buffer: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asrc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_scheduling: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_buffer: Option<f64>,
+}
+
+/// 运行时阶段固定顺序（输入键），不按字典序重排。
+pub(crate) const RUNTIME_STAGE_KEYS: [&str; 4] = [
+    "input_jitter_buffer",
+    "asrc",
+    "block_scheduling",
+    "device_buffer",
+];
+/// 与 `RUNTIME_STAGE_KEYS` 一一对应的账本阶段类别。
+pub(crate) const RUNTIME_STAGE_KINDS: [StageKind; 4] = [
+    StageKind::JitterBuffer,
+    StageKind::Asrc,
+    StageKind::BlockSchedule,
+    StageKind::DeviceBuffer,
+];
+
+impl RuntimeStageDelaysInput {
+    fn values(&self) -> [Option<f64>; 4] {
+        [
+            self.input_jitter_buffer,
+            self.asrc,
+            self.block_scheduling,
+            self.device_buffer,
+        ]
+    }
+
+    /// 至少一个阶段键被显式给出才算已提供（空对象 = 未提供）。
+    pub fn is_provided(&self) -> bool {
+        self.values().iter().any(Option::is_some)
+    }
+
+    /// 强类型校验：每个给出的值必须是有限非负数，且四个值之和有限。
+    pub fn validate(&self, prefix: &str) -> Result<(), (String, String)> {
+        let values = self.values();
+        let mut sum = 0.0f64;
+        for (key, value) in RUNTIME_STAGE_KEYS.iter().zip(values) {
+            if let Some(ms) = value {
+                if !ms.is_finite() || ms < 0.0 {
+                    return Err((
+                        format!("{prefix}.{key}"),
+                        format!(
+                            "{prefix}.{key} must be a finite non-negative number of milliseconds, got {ms}"
+                        ),
+                    ));
+                }
+                sum += ms;
+            }
+        }
+        if !sum.is_finite() {
+            return Err((
+                prefix.to_string(),
+                format!("{prefix}: the sum of the runtime stage delays must stay finite"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 校验 `runtime_stage_delays_ms` 的原始 JSON 形状（对象；只允许四个已知键；值为有限非负数；
+/// null / 非对象 / 未知键 / 负值 / 非有限值都拒绝）。REST 与冻结快照恢复共用同一口径。
+pub fn validate_runtime_stage_delays_json(
+    prefix: &str,
+    value: &Value,
+) -> Result<(), (String, String)> {
+    let Some(object) = value.as_object() else {
+        return Err((
+            prefix.to_string(),
+            format!(
+                "{prefix} must be an object with optional keys {RUNTIME_STAGE_KEYS:?} (milliseconds, finite >= 0); null/non-object is not accepted, got {value}"
+            ),
+        ));
+    };
+    for (key, raw) in object {
+        if !RUNTIME_STAGE_KEYS.contains(&key.as_str()) {
+            return Err((
+                format!("{prefix}.{key}"),
+                format!("unknown key {key:?} in {prefix}; allowed keys are {RUNTIME_STAGE_KEYS:?}"),
+            ));
+        }
+        let milliseconds = if raw.is_number() { raw.as_f64() } else { None };
+        match milliseconds {
+            Some(ms) if ms.is_finite() && ms >= 0.0 => {}
+            _ => {
+                return Err((
+                    format!("{prefix}.{key}"),
+                    format!(
+                        "{prefix}.{key} must be a finite non-negative number of milliseconds, got {raw}"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 运行时阶段的预算/账本口径（设计期冻结；配置输入，不是实测）。
+#[derive(Clone, Debug)]
+struct RuntimeStageAccounting {
+    provided: bool,
+    /// 每个阶段是否被调用方显式给出（用于 chain_latency_ledger 只追加已提供的阶段）。
+    given: [bool; 4],
+    /// 输入毫秒（未提供的键记 0.0）。
+    ms: [f64; 4],
+    /// 逐阶段 ceil(ms/1000*fs) 的样本数（未提供记 0）。
+    samples: [u64; 4],
+    total_samples: u64,
+    total_ms: f64,
+}
+
+/// 样本口径：**逐阶段 ceil(ms / 1000 * sample_rate_hz) 后相加**（保守：每个阶段独立向上取整），
+/// total_ms 是输入毫秒的算术和；total_samples 换算回毫秒仅用于披露/预算预留。
+fn runtime_stage_accounting(
+    input: Option<&RuntimeStageDelaysInput>,
+    sample_rate_hz: u32,
+) -> RuntimeStageAccounting {
+    let provided = input.is_some_and(RuntimeStageDelaysInput::is_provided);
+    let mut given = [false; 4];
+    let mut ms = [0.0f64; 4];
+    if let Some(input) = input {
+        let values = input.values();
+        for index in 0..4 {
+            if let Some(value) = values[index] {
+                given[index] = true;
+                ms[index] = value.max(0.0);
+            }
+        }
+    }
+    let fs = f64::from(sample_rate_hz);
+    let mut samples = [0u64; 4];
+    let mut total_samples = 0u64;
+    for index in 0..4 {
+        samples[index] = (ms[index] / 1000.0 * fs).ceil() as u64;
+        total_samples = total_samples.saturating_add(samples[index]);
+    }
+    let total_ms: f64 = ms.iter().sum();
+    RuntimeStageAccounting {
+        provided,
+        given,
+        ms,
+        samples,
+        total_samples,
+        total_ms,
+    }
+}
+
+impl RuntimeStageAccounting {
+    fn to_json(&self, sample_rate_hz: u32) -> Value {
+        let accounting = if self.provided {
+            "included_in_budget_and_ledger"
+        } else {
+            "NOT_WIRED: runtime input jitter buffer / ASRC / block scheduling / device buffer are not collected automatically; they are not included in the budget or ledger (solve_inputs.runtime_stage_delays_ms is absent; configured, not measured values may be supplied explicitly)"
+        };
+        json!({
+            "provided": self.provided,
+            "source": if self.provided {
+                "solve_inputs.runtime_stage_delays_ms (configured, not measured)"
+            } else {
+                "not_provided"
+            },
+            "stages": {
+                "input_jitter_buffer_ms": self.ms[0],
+                "asrc_ms": self.ms[1],
+                "block_scheduling_ms": self.ms[2],
+                "device_buffer_ms": self.ms[3],
+            },
+            "stage_samples": {
+                "input_jitter_buffer": self.samples[0],
+                "asrc": self.samples[1],
+                "block_scheduling": self.samples[2],
+                "device_buffer": self.samples[3],
+            },
+            "total_samples": self.total_samples,
+            "total_ms": self.total_ms,
+            "sample_rate_hz": sample_rate_hz,
+            "sample_conversion": "per-stage ceil(ms / 1000 * sample_rate_hz), then summed (conservative: each stage rounded up independently)",
+            "accounting": accounting,
+            "disclosure": if self.provided {
+                "caller-supplied configured runtime stage delays (milliseconds), NOT device-measured and NOT automatically collected; included in the budget and the chain latency ledger; still not a Dirac qualification"
+            } else {
+                "runtime input jitter buffer / ASRC / block scheduling / device buffer are NOT_WIRED: not collected from rt-host and not included in the budget or ledger; not device measurements"
+            },
+        })
+    }
+
+    /// 追加到整链账本的运行时阶段（仅已显式提供的键；DelaySource::Configured；带 label 与采样率）。
+    fn ledger_stages(&self, sample_rate_hz: u32) -> Vec<StageDelay> {
+        let labels = [
+            "runtime:input_jitter_buffer (configured input, not measured; runtime buffer instance)",
+            "runtime:asrc (configured input, not measured; runtime ASRC instance, distinct from plan matrix/resampler_side stages)",
+            "runtime:block_scheduling (configured input, not measured)",
+            "runtime:device_buffer (configured input, not measured; DAC/AES67/USB device buffer)",
+        ];
+        let mut stages = Vec::new();
+        if !self.provided {
+            return stages;
+        }
+        for index in 0..4 {
+            if self.given[index] {
+                stages.push(
+                    StageDelay::new(
+                        RUNTIME_STAGE_KINDS[index],
+                        self.samples[index],
+                        DelaySource::Configured,
+                    )
+                    .with_sample_rate(sample_rate_hz)
+                    .with_label(labels[index]),
+                );
+            }
+        }
+        stages
+    }
 }
 
 /// 预算混合相位设计结果。
@@ -503,7 +739,13 @@ pub(crate) fn design_budget_hybrid(
     // 设计库的 actual_total_delay 是名义 D_sys 口径；导出 Plan 后由 host admission 复核真实
     // 图延迟（crossover + matrix 峰 + protection）。若真实图延迟超过用户预算，把差额作为
     // 额外 other_stages 预留再设计，直到预算内可用或结构化报最小所需总延迟。
-    let mut reserved_other_ms = request.other_stages_delay_ms;
+    let runtime_stages =
+        runtime_stage_accounting(request.runtime_stage_delays, request.sample_rate_hz);
+    let runtime_stage_samples = runtime_stages.total_samples;
+    // 预留口径：把运行时阶段按 per-stage ceil 得到的样本数换算回毫秒，初始即并入 other_stages，
+    // 使双速率库的 D_sys 为 plan 图内延迟留出足够余量（避免运行时阶段挤占 FIR 预算）。
+    let runtime_reserved_ms = runtime_stage_samples as f64 / fs * 1000.0;
+    let mut reserved_other_ms = request.other_stages_delay_ms + runtime_reserved_ms;
     let mut accepted_outcome = None;
     let mut accepted_plan = None;
     let mut accepted_bytes = None;
@@ -568,20 +810,23 @@ pub(crate) fn design_budget_hybrid(
             khaen_host::admission::admit(&plan, &khaen_host::admission::AdmissionLimits::default());
         let host_samples = host_admission.budget.latency_samples;
         last_host_latency_samples = Some(host_samples);
-        if host_samples <= total_budget_samples_floor {
+        let chain_samples = host_samples.saturating_add(runtime_stage_samples);
+        if chain_samples <= total_budget_samples_floor {
             accepted_breakdown = Some(*host_admission.budget.latency_breakdown);
             accepted_outcome = Some(current);
             accepted_plan = Some(plan);
             accepted_bytes = Some(bytes);
             break;
         }
-        let deficit_samples = host_samples - total_budget_samples_floor;
+        let deficit_samples = chain_samples - total_budget_samples_floor;
         let extra_ms = deficit_samples as f64 / fs * 1000.0 + 1e-6;
         fallback_notes.push(format!(
-            "attempt {attempt}: host admission plan latency {host_samples} samples 超过用户预算 {total_budget_samples_floor} samples；增加 other_stages 预留 +{extra_ms:.6} ms 后重设计"
+            "attempt {attempt}: host admission plan latency {host_samples} samples + 运行时阶段 {runtime_stage_samples} samples = {chain_samples} samples 超过用户预算 {total_budget_samples_floor} samples；增加 other_stages 预留 +{extra_ms:.6} ms 后重设计"
         ));
         reserved_other_ms += extra_ms;
     }
+    let host_plus_runtime =
+        last_host_latency_samples.map(|samples| samples.saturating_add(runtime_stage_samples));
     let (Some(mut outcome), Some(plan), Some(bytes), Some(breakdown)) = (
         accepted_outcome,
         accepted_plan,
@@ -592,7 +837,7 @@ pub(crate) fn design_budget_hybrid(
             .as_ref()
             .and_then(|outcome| outcome.budget.minimum_required_total_delay_samples)
             .into_iter()
-            .chain(last_host_latency_samples.map(|samples| samples as usize))
+            .chain(host_plus_runtime.map(|samples| samples as usize))
             .max();
         let minimum_required_total_delay_ms =
             minimum_required_total_delay_samples.map(|samples| samples as f64 / fs * 1000.0);
@@ -612,7 +857,7 @@ pub(crate) fn design_budget_hybrid(
                 )
         } else {
             let host_ms = last_host_latency_samples
-                .map(|samples| samples as f64 / fs * 1000.0)
+                .map(|samples| samples.saturating_add(runtime_stage_samples) as f64 / fs * 1000.0)
                 .unwrap_or(f64::NAN);
             fallback_notes.join("；")
                 + &format!(
@@ -624,16 +869,20 @@ pub(crate) fn design_budget_hybrid(
             message,
             minimum_required_total_delay_ms,
             minimum_required_total_delay_samples,
-            available_for_fir_samples: total_budget_samples_floor as usize,
+            available_for_fir_samples: total_budget_samples_floor
+                .saturating_sub(runtime_stage_samples)
+                as usize,
         });
     };
     let host_latency_samples =
         last_host_latency_samples.expect("accepted plan has host admission latency");
-    // 把 design 账本的“实际总延迟”改为 host admission 复核的真实图延迟，并如实记录预留。
-    outcome.budget.actual_total_delay_samples = Some(host_latency_samples as usize);
-    outcome.budget.actual_total_delay_ms = Some(host_latency_samples as f64 / fs * 1000.0);
+    // 把 design 账本的“实际总延迟”改为**整链** = host admission 复核的 plan 图延迟 + 已提供的
+    // 运行时阶段样本；plan-only 的 host 延迟仍单独披露在 plan_host_latency_samples（不混用）。
+    let chain_latency_samples = host_latency_samples.saturating_add(runtime_stage_samples);
+    outcome.budget.actual_total_delay_samples = Some(chain_latency_samples as usize);
+    outcome.budget.actual_total_delay_ms = Some(chain_latency_samples as f64 / fs * 1000.0);
     outcome.budget.remaining_budget_samples =
-        Some((total_budget_samples_floor as usize).saturating_sub(host_latency_samples as usize));
+        Some((total_budget_samples_floor as usize).saturating_sub(chain_latency_samples as usize));
     // 逐座位响应报告：同一最终 FilterPackage 对每个输入测点逐一做模型预测（非实测）。
     let mut position_reports: Vec<Value> = Vec::new();
     let mut position_report_errors: Vec<String> = Vec::new();
@@ -704,14 +953,82 @@ pub(crate) fn design_budget_hybrid(
     let design_full_rms_complex_err_db = design_worst_full_rms_db.map_or(Value::Null, finite_json);
     let sha256 = sha256_hex(&bytes);
     let graph_id = plan.graph_id_hex();
+    let plan_ledger = breakdown.to_ledger(request.sample_rate_hz);
     let plan_latency_ledger =
-        serde_json::from_str::<Value>(&breakdown.to_ledger(request.sample_rate_hz).to_json())
-            .map_err(|e| {
-                invalid(
-                    "plan_latency_ledger",
-                    format!("延迟账本 JSON 解析失败：{e}"),
-                )
-            })?;
+        serde_json::from_str::<Value>(&plan_ledger.to_json()).map_err(|e| {
+            invalid(
+                "plan_latency_ledger",
+                format!("延迟账本 JSON 解析失败：{e}"),
+            )
+        })?;
+    // 整链账本：plan 图内阶段（host admission 复核）+ 已提供的运行时阶段（Configured）。
+    // plan 的 matrix/resampler_side 与运行时 ASRC 是不同实例，各自计入、label 区分，不重复扣。
+    let mut chain_ledger: LatencyLedger = plan_ledger;
+    for stage in runtime_stages.ledger_stages(request.sample_rate_hz) {
+        chain_ledger.push_stage_delay(stage);
+    }
+    if chain_ledger.sample_rate_hz != request.sample_rate_hz {
+        return Err(invalid(
+            "chain_latency_ledger",
+            format!(
+                "chain ledger sample rate {} != request sample rate {}",
+                chain_ledger.sample_rate_hz, request.sample_rate_hz
+            ),
+        ));
+    }
+    let chain_ledger_known_samples = chain_ledger
+        .total_known_samples()
+        .map_err(|e| invalid("chain_latency_ledger", format!("整链账本结算失败：{e}")))?;
+    if chain_ledger_known_samples != chain_latency_samples {
+        return Err(invalid(
+            "chain_latency_ledger",
+            format!(
+                "chain ledger stage sum {chain_ledger_known_samples} samples != chain total {chain_latency_samples} samples (plan host {host_latency_samples} + runtime {runtime_stage_samples})"
+            ),
+        ));
+    }
+    let chain_latency_ledger =
+        serde_json::from_str::<Value>(&chain_ledger.to_json()).map_err(|e| {
+            invalid(
+                "chain_latency_ledger",
+                format!("整链延迟账本 JSON 解析失败：{e}"),
+            )
+        })?;
+    let runtime_stage_delays_json = runtime_stages.to_json(request.sample_rate_hz);
+    let runtime_stage_summary = if runtime_stages.provided {
+        format!(
+            "调用方经 solve_inputs.runtime_stage_delays_ms 显式提供的运行时阶段 {} samples = {:.6} ms（配置输入，非设备实测、非自动采集；逐阶段 ceil(ms/1000*fs) 后相加），已计入预算约束与整链账本（chain_latency_ledger 追加 Configured 阶段，带 label 与 sample_rate_hz；运行时 ASRC 与 plan matrix/resampler_side 是不同实例，各自计入不重复扣）；仍不是 Dirac 合格结论",
+            runtime_stage_samples,
+            runtime_stage_samples as f64 / fs * 1000.0,
+        )
+    } else {
+        "运行时阶段未提供（input_jitter_buffer/asrc/block_scheduling/device_buffer 共 0 samples）：运行时 ASRC/抖动环/设备缓冲仍未入账（NOT_WIRED，未从 rt-host 自动采集），本轮不伪造自动采集；plan 图内延迟仍在用户预算内，不是设备实测".to_string()
+    };
+    let mut budget_ledger_json = json!(outcome.budget);
+    if let Some(object) = budget_ledger_json.as_object_mut() {
+        object.insert(
+            "plan_host_latency_samples".to_string(),
+            json!(host_latency_samples),
+        );
+        object.insert(
+            "runtime_stage_samples".to_string(),
+            json!(runtime_stage_samples),
+        );
+        object.insert(
+            "total_chain_latency_samples".to_string(),
+            json!(chain_latency_samples),
+        );
+        object.insert(
+            "total_chain_latency_ms".to_string(),
+            json!(chain_latency_samples as f64 / fs * 1000.0),
+        );
+        object.insert(
+            "actual_total_delay_source".to_string(),
+            json!(
+                "host admission plan graph latency + caller-supplied configured runtime stage delays (solve_inputs.runtime_stage_delays_ms); plan-only host latency stays in plan_host_latency_samples; not a device measurement"
+            ),
+        );
+    }
     let plan_latency_breakdown = json!({
         "crossover_samples": breakdown.crossover_samples,
         "matrix_samples": breakdown.matrix_samples,
@@ -734,11 +1051,13 @@ pub(crate) fn design_budget_hybrid(
     let disclosure = vec![
         "延迟账本为显式预算预测，不是设备实测".to_string(),
         format!(
-            "计划数字延迟由导出方案经 host admission 复核：total {host_latency_samples} samples = {:.6} ms = max(四项建模和 {modeled} samples [crossover {co} + matrix {ma} + post_fir {pf} + protection {pr}], 整图脉冲峰 {:?})，其中脉冲超额单列 impulse_excess={excess} samples（不摊入任何单项），并在用户预算内；本轮设计传给 dualrate 的 other_stages 预留 {} ms（初始 {} ms + 超预算差额回补）。运行时 ASRC/抖动环/设备缓冲仍未入账（NOT_WIRED），不是设备实测。",
+            "计划数字延迟由导出方案经 host admission 复核：plan-only total {host_latency_samples} samples = {:.6} ms = max(四项建模和 {modeled} samples [crossover {co} + matrix {ma} + post_fir {pf} + protection {pr}], 整图脉冲峰 {:?})，其中脉冲超额单列 impulse_excess={excess} samples（不摊入任何单项）；整链数字延迟 = plan host {host_latency_samples} + 运行时阶段 {runtime_stage_samples} = {chain_latency_samples} samples = {:.6} ms，在用户预算内。本轮设计传给 dualrate 的 other_stages 预留 {} ms（初始 {} ms + 运行时预留 {:.6} ms + 超预算差额回补）。{runtime_stage_summary}。",
             host_latency_samples as f64 / fs * 1000.0,
             breakdown.whole_graph_impulse_peak_samples,
+            chain_latency_samples as f64 / fs * 1000.0,
             reserved_other_ms,
             request.other_stages_delay_ms,
+            runtime_reserved_ms,
             modeled = breakdown.modeled_samples(),
             co = breakdown.crossover_samples,
             ma = breakdown.matrix_samples,
@@ -798,7 +1117,11 @@ pub(crate) fn design_budget_hybrid(
             _ => Value::Null,
         },
         "candidates": outcome.candidates,
-        "budget_ledger": outcome.budget,
+        "budget_ledger": budget_ledger_json,
+        "total_chain_latency_samples": chain_latency_samples,
+        "total_chain_latency_ms": chain_latency_samples as f64 / fs * 1000.0,
+        "chain_latency_source": "host admission plan graph latency + caller-supplied configured runtime stage delays (solve_inputs.runtime_stage_delays_ms); not a device measurement",
+        "runtime_stage_delays": runtime_stage_delays_json,
         "gate": outcome.gate,
         "target_source": target_source,
         "n_hf_speakers": n_hf_speakers,
@@ -827,12 +1150,17 @@ pub(crate) fn design_budget_hybrid(
         "fold_src": (0..n_speakers).collect::<Vec<usize>>(),
         "other_stages_delay_ms": reserved_other_ms,
         "other_stages_delay_ms_requested": request.other_stages_delay_ms,
-        "other_stages_source": "plan host admission latency verified via LatencyBreakdown (modeled four sections + measured whole-graph impulse excess); reserved other_stages = requested + deficit feedback; runtime ASRC/jitter/device buffers NOT_WIRED",
+        "other_stages_source": if runtime_stages.provided {
+            "plan host admission latency verified via LatencyBreakdown (modeled four sections + measured whole-graph impulse excess); reserved other_stages = requested + configured runtime stages + deficit feedback; runtime stages included from solve_inputs.runtime_stage_delays_ms (configured, not measured)"
+        } else {
+            "plan host admission latency verified via LatencyBreakdown (modeled four sections + measured whole-graph impulse excess); reserved other_stages = requested + deficit feedback; runtime ASRC/jitter/device buffers NOT_WIRED"
+        },
         "plan_host_latency_samples": host_latency_samples,
         "plan_host_latency_ms": host_latency_samples as f64 / fs * 1000.0,
         "plan_host_latency_source": "khaen_host::admission::admit on exported ABI v3 plan via khaen_core::latency LatencyBreakdown; not a device measurement",
         "plan_latency_breakdown": plan_latency_breakdown,
         "plan_latency_ledger": plan_latency_ledger,
+        "chain_latency_ledger": chain_latency_ledger,
         "fallback_attempted": fallback_attempted,
         "fallback_notes": fallback_notes,
         "system_metrics": outcome.system_metrics,

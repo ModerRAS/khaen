@@ -623,6 +623,7 @@ fn request(project: &str, group_curves: BTreeMap<String, String>) -> SolveReques
         channels: None,
         fir: None,
         total_latency_budget_ms: None,
+        runtime_stage_delays_ms: None,
         mic_calibration: None,
     }
 }
@@ -1005,6 +1006,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         channels: None,
         fir: None,
         total_latency_budget_ms: None,
+        runtime_stage_delays_ms: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad curve id");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -1019,6 +1021,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         channels: None,
         fir: None,
         total_latency_budget_ms: None,
+        runtime_stage_delays_ms: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad block size");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -1033,6 +1036,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         channels: Some(0),
         fir: None,
         total_latency_budget_ms: None,
+        runtime_stage_delays_ms: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("zero channels");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -2546,6 +2550,7 @@ fn solve_input_validation_covers_fir_shape() {
         channels: None,
         fir: Some(post_fir_request()),
         total_latency_budget_ms: None,
+        runtime_stage_delays_ms: None,
     };
     validate_solve_inputs(&base()).expect("the test FIR request is valid");
     let mut empty = base();
@@ -2738,6 +2743,7 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
             limits: None,
         }),
         total_latency_budget_ms: None,
+        runtime_stage_delays_ms: None,
     };
     let request = resolve_solve_request(&inputs, project).expect("resolve real solve request");
     let request =
@@ -6961,4 +6967,379 @@ fn budget_hybrid_two_subwoofers_map_all_subs_last_and_lf_only() {
     );
     // 6ch 双 sub 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
     assert_single_point_position_reports(design);
+}
+
+// ---------------------------------------------------------------------------
+// 1c) 运行时阶段显式输入（solve_inputs.runtime_stage_delays_ms）：
+//     冻结回显 → 设计期预留 → host admission 预算复核 → 整链账本/chain_latency_ledger。
+//     值是调用方配置输入（非实测、非自动采集）；未提供时 NOT_WIRED 如实披露。
+// ---------------------------------------------------------------------------
+
+/// 以 120 ms 预算求解一次 demo/front，可选附带 runtime_stage_delays_ms；
+/// 返回 (solution.json, 终态 job body)。
+async fn solve_demo_with_120ms_budget(
+    server: &support::TestServer,
+    state_dir: &Path,
+    runtime: Option<Value>,
+) -> (Value, Value) {
+    let group = derivation();
+    let layout = group.layout.clone().expect("2.0 layout");
+    let curve = default_curve_group(&state_dir.join("projects/demo"), "front", &layout);
+    let mut body = solve_body("demo", "front", &curve);
+    body["inputs"]["total_latency_budget_ms"] = json!(120.0);
+    if let Some(runtime) = runtime {
+        body["inputs"]["runtime_stage_delays_ms"] = runtime;
+    }
+    let created = create_solve_job(server, &body).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    let terminal = wait_solve_terminal(server, &job_id).await;
+    assert_eq!(terminal["job"]["status"], json!("succeeded"), "{terminal}");
+    let solution = download(server, &job_id, "solution.json").await;
+    assert_eq!(solution.status, 200, "{}", solution.body_text());
+    let solution_json = serde_json::from_slice::<Value>(&solution.body).expect("solution json");
+    (solution_json, terminal)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_runtime_stage_delays_are_frozen_budgeted_and_in_the_chain_ledger() {
+    let state = support::TempStateDir::new("solve-job-runtime-stage-delays");
+    prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+
+    // ---------- 对照：未提供 runtime_stage_delays_ms（行为不变，NOT_WIRED） ----------
+    let (baseline_solution, baseline_terminal) =
+        solve_demo_with_120ms_budget(&server, state.path(), None).await;
+    assert!(
+        baseline_solution["inputs"]
+            .get("runtime_stage_delays_ms")
+            .is_none(),
+        "未提供时 solution.inputs 不写该字段（旧快照/旧回显不变）：{baseline_solution}"
+    );
+    assert!(
+        baseline_terminal["inputs_solve"]
+            .get("runtime_stage_delays_ms")
+            .is_none(),
+        "未提供时 job inputs_solve 不写该字段：{baseline_terminal}"
+    );
+    let baseline_design = &baseline_solution["design"];
+    assert_eq!(baseline_design["mode"], json!("budget_hybrid"));
+    assert!(baseline_design["met_gate"].is_boolean());
+    let baseline_runtime = &baseline_design["runtime_stage_delays"];
+    assert_eq!(
+        baseline_runtime["provided"],
+        json!(false),
+        "{baseline_design}"
+    );
+    assert_eq!(baseline_runtime["source"], json!("not_provided"));
+    let baseline_accounting = baseline_runtime["accounting"].as_str().unwrap_or("");
+    assert!(
+        baseline_accounting.contains("NOT_WIRED"),
+        "未提供时 accounting 必须如实披露 NOT_WIRED：{baseline_accounting}"
+    );
+    let baseline_host = baseline_design["plan_host_latency_samples"]
+        .as_u64()
+        .expect("design.plan_host_latency_samples");
+    assert_eq!(
+        baseline_design["budget_ledger"]["actual_total_delay_samples"],
+        json!(baseline_host),
+        "未提供运行时阶段时 actual_total == plan host latency（旧语义不变）"
+    );
+    assert_eq!(
+        baseline_design["budget_ledger"]["total_chain_latency_samples"],
+        json!(baseline_host)
+    );
+    assert_eq!(
+        baseline_design["chain_latency_ledger"], baseline_design["plan_latency_ledger"],
+        "未提供运行时阶段时整链账本与 plan 账本相同"
+    );
+    let baseline_reserved = baseline_design["other_stages_delay_ms"]
+        .as_f64()
+        .expect("design.other_stages_delay_ms");
+
+    // ---------- 提供运行时阶段：6.75 ms，@48 kHz 逐阶段 ceil 后相加 = 324 samples ----------
+    let runtime_input = json!({
+        "input_jitter_buffer": 4.0,
+        "asrc": 0.5,
+        "block_scheduling": 0.25,
+        "device_buffer": 2.0
+    });
+    let (solution, terminal) =
+        solve_demo_with_120ms_budget(&server, state.path(), Some(runtime_input.clone())).await;
+
+    // 1) 冻结回显：job inputs_solve 与 solution.inputs 都原样回显输入对象。
+    assert_eq!(
+        terminal["inputs_solve"]["runtime_stage_delays_ms"], runtime_input,
+        "job inputs_solve 必须回显冻结的运行时阶段输入：{terminal}"
+    );
+    assert_eq!(
+        solution["inputs"]["runtime_stage_delays_ms"], runtime_input,
+        "solution.inputs 必须回显冻结的运行时阶段输入：{solution}"
+    );
+
+    let design = &solution["design"];
+    assert_eq!(design["mode"], json!("budget_hybrid"));
+    assert!(
+        design["met_gate"].is_boolean(),
+        "met_gate 必须如实存在（布尔）"
+    );
+    // ABI v3：预算路径不产生 post_fir（字段缺失或 null）。
+    assert!(
+        solution["plan"]["post_fir"].is_null(),
+        "预算混合相位方案保持 ABI v3、不产生 post_fir：{}",
+        solution["plan"]
+    );
+
+    // 2) design.runtime_stage_delays：provided/stages/stage_samples/total/accounting。
+    let runtime = &design["runtime_stage_delays"];
+    assert_eq!(runtime["provided"], json!(true), "{runtime}");
+    assert_eq!(
+        runtime["source"],
+        json!("solve_inputs.runtime_stage_delays_ms (configured, not measured)")
+    );
+    assert_eq!(
+        runtime["stages"],
+        json!({
+            "input_jitter_buffer_ms": 4.0,
+            "asrc_ms": 0.5,
+            "block_scheduling_ms": 0.25,
+            "device_buffer_ms": 2.0,
+        })
+    );
+    // 4.0→192、0.5→24、0.25→12、2.0→96 samples（48 kHz，逐阶段 ceil 后相加）。
+    assert_eq!(
+        runtime["stage_samples"],
+        json!({
+            "input_jitter_buffer": 192,
+            "asrc": 24,
+            "block_scheduling": 12,
+            "device_buffer": 96,
+        })
+    );
+    assert_eq!(runtime["total_samples"], json!(324));
+    assert!(
+        (runtime["total_ms"].as_f64().expect("total_ms") - 6.75).abs() < 1e-9,
+        "total_ms 必须等于配置输入之和 6.75：{runtime}"
+    );
+    assert_eq!(
+        runtime["accounting"],
+        json!("included_in_budget_and_ledger")
+    );
+    let disclosure = design["disclosure"].to_string();
+    assert!(
+        disclosure.contains("configured") || disclosure.contains("非设备实测"),
+        "disclosure 必须说明运行时阶段是调用方配置输入、非设备实测：{disclosure}"
+    );
+
+    // 3) 预算约束与账本：整链 = plan host latency + 324 samples <= 5760。
+    let host = design["plan_host_latency_samples"]
+        .as_u64()
+        .expect("design.plan_host_latency_samples 必须存在");
+    assert_eq!(
+        design["budget_ledger"]["plan_host_latency_samples"],
+        json!(host),
+        "plan_host_latency_samples 仍为 plan-only 口径"
+    );
+    assert_eq!(design["budget_ledger"]["runtime_stage_samples"], json!(324));
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host + 324),
+        "budget_ledger.actual_total_delay_samples 必须是整链 = plan host {host} + runtime 324"
+    );
+    assert!(
+        host + 324 <= 5760,
+        "整链数字延迟 {} samples 必须 <= 120 ms @48k = 5760 samples",
+        host + 324
+    );
+    assert_eq!(
+        design["budget_ledger"]["total_chain_latency_samples"],
+        json!(host + 324)
+    );
+    assert_eq!(design["total_chain_latency_samples"], json!(host + 324));
+    let expected_ms = (host + 324) as f64 / 48_000.0 * 1000.0;
+    assert!(
+        (design["budget_ledger"]["actual_total_delay_ms"]
+            .as_f64()
+            .expect("actual_total_delay_ms")
+            - expected_ms)
+            .abs()
+            < 1e-9,
+        "budget_ledger.actual_total_delay_ms 必须按整链 samples 换算"
+    );
+    assert!(
+        (design["total_chain_latency_ms"]
+            .as_f64()
+            .expect("total_chain_latency_ms")
+            - expected_ms)
+            .abs()
+            < 1e-9
+    );
+    // plan-only 字段不破坏：plan_latency_breakdown / plan_latency_ledger 仍是 plan 图延迟。
+    assert_eq!(
+        design["plan_latency_breakdown"]["total_samples"],
+        json!(host),
+        "plan_latency_breakdown 仍只描述 plan 图：{design}"
+    );
+
+    // 4) chain_latency_ledger = plan_latency_ledger + 4 个 Configured 运行时阶段；
+    //    阶段合计 == 整链 actual_total。
+    let plan_stages = design["plan_latency_ledger"]["stages"]
+        .as_array()
+        .expect("plan_latency_ledger.stages");
+    let chain_stages = design["chain_latency_ledger"]["stages"]
+        .as_array()
+        .expect("chain_latency_ledger.stages");
+    assert_eq!(
+        design["chain_latency_ledger"]["sample_rate_hz"],
+        json!(48_000)
+    );
+    assert_eq!(
+        chain_stages.len(),
+        plan_stages.len() + 4,
+        "整链账本必须 = plan 阶段 + 4 个运行时阶段：{}",
+        design["chain_latency_ledger"]
+    );
+    for (index, plan_stage) in plan_stages.iter().enumerate() {
+        assert_eq!(
+            &chain_stages[index], plan_stage,
+            "chain_latency_ledger 前段必须保留 plan_latency_ledger 的阶段（index {index}）"
+        );
+    }
+    let stage_sum = |stages: &[Value]| -> u64 {
+        stages
+            .iter()
+            .map(|stage| stage["samples"].as_u64().expect("stage samples"))
+            .sum()
+    };
+    assert_eq!(
+        stage_sum(plan_stages),
+        host,
+        "plan 账本合计 == plan host latency"
+    );
+    assert_eq!(
+        stage_sum(chain_stages),
+        host + 324,
+        "整链账本阶段合计必须 == budget_ledger.actual_total_delay_samples"
+    );
+    let runtime_stages: Vec<&Value> = chain_stages
+        .iter()
+        .filter(|stage| stage["source"] == json!("configured"))
+        .collect();
+    assert_eq!(runtime_stages.len(), 4);
+    for (kind, samples, label_fragment) in [
+        ("jitter_buffer", 192u64, "input_jitter_buffer"),
+        ("asrc", 24, "runtime:asrc"),
+        ("block_schedule", 12, "block_scheduling"),
+        ("device_buffer", 96, "device_buffer"),
+    ] {
+        let stage = runtime_stages
+            .iter()
+            .find(|stage| stage["kind"] == json!(kind))
+            .unwrap_or_else(|| {
+                panic!("chain_latency_ledger 缺少运行时阶段 {kind}：{chain_stages:?}")
+            });
+        assert_eq!(stage["samples"], json!(samples), "运行时阶段 {kind} 样本数");
+        assert_eq!(
+            stage["sample_rate_hz"],
+            json!(48_000),
+            "运行时阶段 {kind} 采样率"
+        );
+        assert_eq!(stage["source"], json!("configured"));
+        let label = stage["label"].as_str().unwrap_or("");
+        assert!(
+            label.contains(label_fragment),
+            "运行时阶段 {kind} label 必须可辨识：{label}"
+        );
+    }
+
+    // 5) 与未提供该字段的同一夹具对照：设计期 other_stages 预留增加 >= 6.75 ms，
+    //    plan host latency 不增；整链账本必然不同（+324 samples）。
+    let reserved = design["other_stages_delay_ms"]
+        .as_f64()
+        .expect("design.other_stages_delay_ms");
+    assert!(
+        reserved >= baseline_reserved + 6.75 - 1e-9,
+        "设计期 other_stages 预留必须包含运行时阶段 6.75 ms：runtime {reserved} vs baseline {baseline_reserved}"
+    );
+    assert!(
+        host <= baseline_host,
+        "运行时阶段占用预算后 plan host latency 不应增加：runtime {host} vs baseline {baseline_host}"
+    );
+    assert_ne!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        baseline_design["budget_ledger"]["actual_total_delay_samples"],
+        "整链账本必须体现运行时阶段（baseline plan-only {baseline_host} vs runtime chain {}）",
+        host + 324
+    );
+    assert_eq!(
+        baseline_design["budget_ledger"]["actual_total_delay_samples"],
+        json!(baseline_host),
+        "对照侧 actual_total 保持 plan-only"
+    );
+    eprintln!(
+        "runtime-stage solve numbers: baseline_plan_host={baseline_host} baseline_reserved_ms={baseline_reserved:.6} runtime_plan_host={host} runtime_chain={} runtime_reserved_ms={reserved:.6} chain_ms={expected_ms:.6}",
+        host + 324
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_runtime_stage_delays_input_validation_rejects_malformed_inputs() {
+    let state = support::TempStateDir::new("solve-job-runtime-stage-delays-validation");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+
+    let bodies = [
+        (
+            json!({ "asrc": -0.5 }),
+            "inputs.runtime_stage_delays_ms.asrc",
+            "负数必须拒绝",
+        ),
+        (
+            json!({ "input_jitter_buffer": "NaN" }),
+            "inputs.runtime_stage_delays_ms.input_jitter_buffer",
+            "非数值（非有限）必须拒绝",
+        ),
+        (
+            json!({ "device_buffer": null }),
+            "inputs.runtime_stage_delays_ms.device_buffer",
+            "null 不允许冒充数值",
+        ),
+        (
+            json!({ "asrc": 0.5, "bogus": 1.0 }),
+            "inputs.runtime_stage_delays_ms.bogus",
+            "未知键必须拒绝",
+        ),
+    ];
+    for (runtime, field, why) in bodies {
+        let mut body = solve_body("demo", "front", &curve);
+        body["inputs"]["total_latency_budget_ms"] = json!(120.0);
+        body["inputs"]["runtime_stage_delays_ms"] = runtime.clone();
+        let response = create_solve_job(&server, &body).await;
+        assert_eq!(
+            response.status,
+            400,
+            "{why}：必须 400（不排队假 job），实际 {} {}",
+            response.status,
+            response.body_text()
+        );
+        assert_eq!(
+            response.json()["error"]["details"]["field"],
+            json!(field),
+            "{why}：字段必须指向 {field}：{}",
+            response.body_text()
+        );
+    }
+    // 非对象（数组）同样拒绝。
+    let mut body = solve_body("demo", "front", &curve);
+    body["inputs"]["total_latency_budget_ms"] = json!(120.0);
+    body["inputs"]["runtime_stage_delays_ms"] = json!([4.0, 0.5]);
+    let response = create_solve_job(&server, &body).await;
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    assert_eq!(
+        response.json()["error"]["details"]["field"],
+        json!("inputs.runtime_stage_delays_ms")
+    );
 }

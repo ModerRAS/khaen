@@ -44,6 +44,7 @@ use serde_json::{json, Map, Value};
 use khaen_core::sha256::sha256_hex;
 
 use super::{StagedControlKind, StagedControlOp};
+use crate::calibration::budget_design::validate_runtime_stage_delays_json;
 use crate::calibration::measure_job::{
     MeasureChannelBand, MeasureChannelLevel, MeasureJobInputs, MeasureProbeSpec,
 };
@@ -672,6 +673,7 @@ pub(crate) async fn create_job(
                     "channels",
                     "fir",
                     "total_latency_budget_ms",
+                    "runtime_stage_delays_ms",
                 ],
                 "inputs",
             ) {
@@ -712,6 +714,10 @@ fn parse_solve_inputs(object: &Map<String, Value>) -> Result<SolveJobInputs, Cal
                 ))
             }
         }
+    }
+    if let Some(value) = object.get("runtime_stage_delays_ms") {
+        validate_runtime_stage_delays_json("inputs.runtime_stage_delays_ms", value)
+            .map_err(|(field, reason)| CalibrationError::invalid_request(&field, reason))?;
     }
     let inputs: SolveJobInputs =
         serde_json::from_value(Value::Object(object.clone())).map_err(|error| {
@@ -2180,7 +2186,7 @@ fn step_json(step: &JobStep) -> Value {
 /// 求解 job 的 inputs 回显（T28；原始请求形状：project/group_curves/stimulus/block_size/channels/fir，
 /// 不补默认值——缺省由求解器按 StimulusSpec::default / DEFAULT_BLOCK_SIZE 解释）。
 fn solve_inputs_json(inputs: &SolveJobInputs) -> Value {
-    json!({
+    let mut value = json!({
         "project": inputs.project,
         "group_curves": inputs.group_curves,
         "stimulus": inputs
@@ -2192,7 +2198,15 @@ fn solve_inputs_json(inputs: &SolveJobInputs) -> Value {
         "channels": inputs.channels,
         "fir": inputs.fir,
         "total_latency_budget_ms": inputs.total_latency_budget_ms,
-    })
+    });
+    if let Some(delays) = inputs
+        .runtime_stage_delays_ms
+        .as_ref()
+        .filter(|delays| delays.is_provided())
+    {
+        value["runtime_stage_delays_ms"] = serde_json::to_value(delays).unwrap_or(Value::Null);
+    }
+    value
 }
 
 fn inputs_json(inputs: &JobInputs) -> Value {

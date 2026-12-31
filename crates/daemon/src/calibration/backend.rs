@@ -3329,6 +3329,7 @@ mod tests {
             channels,
             fir: None,
             total_latency_budget_ms: None,
+            runtime_stage_delays_ms: None,
         }
     }
 

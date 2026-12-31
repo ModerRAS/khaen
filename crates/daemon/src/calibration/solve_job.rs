@@ -126,7 +126,8 @@ use crate::calibration::analysis::{
     analyze_project_with_calibration, AnalysisRequest, IrArtifact, QualityThresholds, StimulusSpec,
 };
 use crate::calibration::budget_design::{
-    design_budget_hybrid, BudgetHybridError, BudgetHybridRequest, BudgetPositionInput,
+    design_budget_hybrid, validate_runtime_stage_delays_json, BudgetHybridError,
+    BudgetHybridRequest, BudgetPositionInput, RuntimeStageDelaysInput,
 };
 use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
@@ -1242,6 +1243,9 @@ pub struct SolveJobInputs {
     /// 用户可配置总延迟预算（ms；整条链路数字延迟合计）。None = host 默认上限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_latency_budget_ms: Option<f64>,
+    /// 调用方显式提供的运行时数字阶段延迟（ms；配置值非实测）。None = 未提供（继续披露 NOT_WIRED）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_stage_delays_ms: Option<RuntimeStageDelaysInput>,
 }
 
 /// 解析后的求解请求（组 id 之外的全部参数都已落成强类型值）。
@@ -1261,6 +1265,8 @@ pub struct SolveRequest {
     pub fir: Option<SolveFirInputs>,
     /// 可选总延迟预算（ms；求解准入按它收紧，None = host 默认上限）。
     pub total_latency_budget_ms: Option<f64>,
+    /// 调用方显式提供的运行时数字阶段延迟（已校验；None = 未提供）。
+    pub runtime_stage_delays_ms: Option<RuntimeStageDelaysInput>,
     /// 受理时冻结的麦克风/接口标定与频响修正曲线（旧快照缺省 None = 未标定 legacy）。
     pub mic_calibration: Option<FrozenMicCalibration>,
 }
@@ -1560,6 +1566,9 @@ pub fn validate_solve_inputs(inputs: &SolveJobInputs) -> Result<(), (String, Str
         .and_then(|stimulus| stimulus.sample_rate_hz)
         .unwrap_or(48_000);
     budget_samples_from_ms(inputs.total_latency_budget_ms, sample_rate_hz)?;
+    if let Some(delays) = &inputs.runtime_stage_delays_ms {
+        delays.validate("inputs.runtime_stage_delays_ms")?;
+    }
     Ok(())
 }
 
@@ -1647,6 +1656,10 @@ pub fn resolve_solve_request(
         channels: inputs.channels,
         fir: inputs.fir.clone(),
         total_latency_budget_ms: inputs.total_latency_budget_ms,
+        runtime_stage_delays_ms: inputs
+            .runtime_stage_delays_ms
+            .clone()
+            .filter(|delays| delays.is_provided()),
         mic_calibration: None,
     })
 }
@@ -3552,6 +3565,7 @@ pub fn solve_project_with_stimulus(
             plan_channels,
             total_latency_budget_ms: request.total_latency_budget_ms.unwrap_or(0.0),
             other_stages_delay_ms: 0.0,
+            runtime_stage_delays: request.runtime_stage_delays_ms.as_ref(),
             irs_f32: &ir_samples_f32,
             positions: budget_positions,
             target_points: target_points_owned.as_deref(),
@@ -3908,6 +3922,16 @@ pub fn solve_project_with_stimulus(
                 "design_mode".to_string(),
                 Value::String("budget_hybrid".to_string()),
             );
+            if let Some(delays) = request
+                .runtime_stage_delays_ms
+                .as_ref()
+                .filter(|delays| delays.is_provided())
+            {
+                inputs.insert(
+                    "runtime_stage_delays_ms".to_string(),
+                    serde_json::to_value(delays).unwrap_or(Value::Null),
+                );
+            }
         }
     }
     if let Some(fir) = &fir_plan {
@@ -4500,7 +4524,7 @@ pub fn prepare_solve_inputs(
         }
         // 缺省 stimulus 字段从受理时的回执推导并冻结；求解不再读 live 回执。
         let stimulus = resolve_stimulus(inputs.stimulus.as_ref(), &project_dir);
-        let request_json = json!({
+        let mut request_json = json!({
             "project": request.project,
             "group_curves": request.group_curves,
             "stimulus": stimulus_json(&stimulus.spec),
@@ -4515,6 +4539,14 @@ pub fn prepare_solve_inputs(
                 "project_present": project_present,
             },
         });
+        if let Some(delays) = request
+            .runtime_stage_delays_ms
+            .as_ref()
+            .filter(|delays| delays.is_provided())
+        {
+            request_json["runtime_stage_delays_ms"] =
+                serde_json::to_value(delays).unwrap_or(Value::Null);
+        }
         let snapshot = SnapshotDocument {
             schema: solution_bundle::SNAPSHOT_SCHEMA.to_string(),
             job_id: String::new(),
@@ -4632,6 +4664,26 @@ fn request_from_snapshot(
             invalid("frozen snapshot request.total_latency_budget_ms is invalid".to_string())
         })?),
     };
+    let runtime_stage_delays_ms = match request.get("runtime_stage_delays_ms") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            validate_runtime_stage_delays_json(
+                "frozen snapshot request.runtime_stage_delays_ms",
+                value,
+            )
+            .map_err(|(field, reason)| invalid(format!("{field}: {reason}")))?;
+            let delays: RuntimeStageDelaysInput =
+                serde_json::from_value(value.clone()).map_err(|error| {
+                    invalid(format!(
+                        "frozen snapshot request.runtime_stage_delays_ms is invalid: {error}"
+                    ))
+                })?;
+            delays
+                .validate("frozen snapshot request.runtime_stage_delays_ms")
+                .map_err(|(field, reason)| invalid(format!("{field}: {reason}")))?;
+            Some(delays).filter(RuntimeStageDelaysInput::is_provided)
+        }
+    };
     let mic_calibration = match request.get("mic_calibration") {
         None | Some(Value::Null) => None,
         Some(value) => Some(FrozenMicCalibration::from_snapshot_json(value)?),
@@ -4645,6 +4697,7 @@ fn request_from_snapshot(
             channels,
             fir,
             total_latency_budget_ms,
+            runtime_stage_delays_ms,
             mic_calibration,
         },
         stimulus,
@@ -4944,6 +4997,7 @@ mod tests {
             channels: None,
             fir: None,
             total_latency_budget_ms: None,
+            runtime_stage_delays_ms: None,
         };
         validate_solve_inputs(&inputs).expect("budget None is valid");
         let old_json = serde_json::to_value(&inputs).unwrap();
