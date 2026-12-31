@@ -1,9 +1,9 @@
-//! M4 声道/计划映射后端（T55）+ rt-host 热重配接线（T61）。
+//! 声道/计划映射后端 + rt-host 热重配接线。
 //!
 //! # GET /api/channels（恒 200，拿不到就 null + reasons）
 //!
 //! target=rt-host 时优先级：
-//! 1. rt-host channels_status（M3b 热重配的现取状态）：current（channels/sample_rate/
+//! 1. rt-host channels_status（热重配的现取状态）：current（channels/sample_rate/
 //!    aes67_*/jitter/device）、device.probe、generation、busy、pending、last_gap_ms、
 //!    last_result。这是数据面唯一权威来源，拿不到时逐字段 null + reasons；
 //! 2. 当前已生效方案的 routing 作为 mapping / output.dac_map 的来源：优先用 rt-host 控制
@@ -111,7 +111,7 @@ pub fn routes() -> Router<Arc<DaemonState>> {
 /// $role$/$name$/$polarity$/$delay_ms$/$level_db$/$hpf_hz$/$hpf_type$/$lpf_hz$/$lpf_type$/$taps$/$mode$，
 /// 外加 $request_id$ 与 $expected_version$。缺省的字段保持不变。
 ///
-/// T330：写成功后把模型角色写回已保存的 audio-profile（$profile_sync$ 段如实报结果），
+/// 写成功后把模型角色写回已保存的 audio-profile（$profile_sync$ 段如实报结果），
 /// 否则下一次 GET /api/audio-profile 会继续报 $reasons.profile_model_drift$（save 路径与
 /// channels 路径各写各的，是用户「保存不了」的另一半）。写回失败不回滚模型：模型已经编译
 /// 下发，回滚会让 model.json 与正在运行的图分叉（正是要消灭的那类 bug）；失败在回执里点名，
@@ -121,7 +121,7 @@ pub(crate) async fn put_channel(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(payload): Json<Value>,
 ) -> Response {
-    // T471：单通道属性写入会改 model；与校准 apply/rollback 共用流程锁，避免并发读旧版本互相覆盖。
+    // 单通道属性写入会改 model；与校准 apply/rollback 共用流程锁，避免并发读旧版本互相覆盖。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || put_channel_sync(&worker, &id, payload)).await {
@@ -380,7 +380,7 @@ fn put_channel_sync(
     let _ = Hot::default();
     candidate.normalize();
     let applied = crate::model::apply_model(state, candidate)?;
-    // T330：模型角色写回已保存的 audio-profile（channels -> profile 方向）。失败不回滚模型
+    // 模型角色写回已保存的 audio-profile（channels -> profile 方向）。失败不回滚模型
     // （图已经换过，回滚 model.json 会造出「文件与运行图不一致」的另一种分叉），只如实上报。
     let profile_sync = crate::audio_profile::sync::reconcile_saved_profile(
         state.audio_profile(),
@@ -418,7 +418,7 @@ fn put_channel_sync(
 /// channels_status 的探测结果。
 #[derive(Debug)]
 enum ChannelsReply {
-    /// rt-host 应答 ok=true（M3b 已接通）。
+    /// rt-host 应答 ok=true（热重配已接通）。
     Ok(Value),
     /// rt-host 应答 ok=false（例如旧版 rt-host 的 unsupported/unknown_op）。
     Failure {
@@ -757,7 +757,7 @@ fn degraded_channels_body(reason: &str) -> Value {
         "last_result": Value::Null,
         "applied": Value::Null,
         "hot_reconfigure": { "wired": Value::Null, "reason": reason },
-        // T71 加法字段：profile 不可用时如实空数组 + 原因（不编角色）。
+        // 加法字段：profile 不可用时如实空数组 + 原因（不编角色）。
         "speaker_roles": [],
         "input_roles": [],
         // 新契约加法字段：模型不可用时如实空数组 + null（不编属性/版本）。
@@ -1109,7 +1109,7 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
         Vec::new()
     };
     let routing_known = mapping_trusted && routing.is_some();
-    // T71 加法字段：profile 的物理输出角色 / 已启用输入通道角色（给 routing/channels 页显示角色名）。
+    // 加法字段：profile 的物理输出角色 / 已启用输入通道角色（给 routing/channels 页显示角色名）。
     let (speaker_roles, input_roles) = profile_role_fields(state, &mut reasons);
     // 新契约加法字段：每通道 attr（热参数 + 分频设计，来自 model.json）+ config_version。
     // 采样率取**同一份**响应里 format 的值（不另取一次快照，避免两个数对不上）。
@@ -1212,7 +1212,7 @@ fn reasons_json(reasons: &BTreeMap<String, String>) -> Value {
     Value::Object(object)
 }
 
-/// /api/channels 的加法字段（T71）：profile 的 22 行输出角色 + 已启用输入源的角色通道。
+/// /api/channels 的加法字段：profile 的 22 行输出角色 + 已启用输入源的角色通道。
 ///
 /// 只读自 audio-profile store（首次运行默认 2.0）；profile 文件不可读时如实空数组 + 原因，
 /// 不编角色。既有 channels 形状不变（纯加法）。
@@ -1223,7 +1223,7 @@ fn profile_role_fields(
     let current = state.audio_profile().current();
     let profile = match current {
         // 没存过 profile 时**按当前通道模型派生**，不再吐 2.0 默认。
-        // 同 T314 的 `/api/audio-profile`：模型里明明是 Ls/Rs/Tfl/Tfr/Sub，
+        // 同 `/api/audio-profile`：模型里明明是 Ls/Rs/Tfl/Tfr/Sub，
         // 回读却给 L/R，用户会以为角色丢了。派生不出来的字段由 from_model_with_reasons
         // 逐项给出原因（进 reasons），不静默。
         CurrentProfile::Default { .. } => {
@@ -1462,10 +1462,10 @@ pub(crate) async fn put_channels(State(state): State<Arc<DaemonState>>, body: Bo
         )
         .into_response();
     }
-    // T475：热重配三阶段（prepare/commit/abort）会读写 rt-host 运行期与通道草稿；与校准
+    // 热重配三阶段（prepare/commit/abort）会读写 rt-host 运行期与通道草稿；与校准
     // merged apply/rollback 及其他 model 写入口共用 FLOW_LOCK，避免合并持锁窗口里
     // channels_commit 改了运行期格式/通道而方案仍按旧格式提交，或并发 prepare 基于将被合并
-    // 替换的镜像签发 token。锁覆盖整个三阶段处理，参数校验也在锁内（与 T473 的 handler 一致）。
+    // 替换的镜像签发 token。锁覆盖整个三阶段处理，参数校验也在锁内（与总音量/静音写入的 handler 一致）。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let object = object.clone();
     let worker = Arc::clone(&state);
@@ -2472,7 +2472,7 @@ mod tests {
     /// 测试用临时目录（Drop 时递归删除）。
     ///
     /// 名字里带 pid + 纳秒时间戳 + 进程内计数器：Windows 会复用 PID，只靠 pid+计数器
-    /// 会撞上上一次运行留下的同名目录（T41：channels 测试读到上一轮的 model.json，
+    /// 会撞上上一次运行留下的同名目录（channels 测试读到上一轮的 model.json，
     /// `config_version` 已经是 2 → 偶发红）。所以这里**绝不能** `std::mem::forget`
     /// 或其它方式跳过 Drop：泄漏的目录迟早会在 PID 复用时被下一次运行读到。
     struct ContractTempDir(std::path::PathBuf);
@@ -2668,7 +2668,7 @@ mod tests {
             crate::auth::AuthConfig::for_tests(&dir.0),
         )
         .expect("daemon state");
-        // T41：这里曾经 `std::mem::forget(dir)`，目录永久留在 %TEMP%，PID 复用时
+        // 这里曾经 `std::mem::forget(dir)`，目录永久留在 %TEMP%，PID 复用时
         // 下一次运行读到上一轮的 model.json（config_version 已是 2）。
         let state = state.with_host_link(crate::host_link::HostLink::process());
 
@@ -2705,14 +2705,14 @@ mod tests {
         assert_eq!(bad_taps.code(), "invalid_range");
         assert_eq!(state.model().version(), 1);
 
-        // T41：目录随 Drop 递归删除，不再留在 %TEMP% 等下一次 PID 复用。
+        // 目录随 Drop 递归删除，不再留在 %TEMP% 等下一次 PID 复用。
         let temp = dir.0.clone();
         drop(state);
         drop(dir);
         assert_temp_dir_gone(&temp);
     }
 
-    /// 回归（T41）：上一次运行留在 %TEMP% 的目录不能让下一次运行读到它的数据。
+    /// 回归：上一次运行留在 %TEMP% 的目录不能让下一次运行读到它的数据。
     ///
     /// 旧实现用 `pid + 计数器` 命名、且测试结束 `mem::forget` 不删目录：Windows 复用 PID
     /// 后新进程开到同一路径，读到上一轮的 model.json（config_version 已是 2），
@@ -3082,7 +3082,7 @@ mod tests {
             .is_some_and(|reason| reason.contains("plan graph")));
     }
 
-    /// T475：PUT /api/channels 的 prepare/commit/abort 共用一个 handler；FLOW_LOCK 被合并
+    /// PUT /api/channels 的 prepare/commit/abort 共用一个 handler；FLOW_LOCK 被合并
     /// apply/回滚持有时，prepare 必须等锁释放后才能向 rt-host channels_prepare 签发草稿 token。
     #[derive(Debug)]
     struct CountingChannelsHost {

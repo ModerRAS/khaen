@@ -1,4 +1,4 @@
-//! T403b：T403 设计核输出 → 每 lane 质量门/回退决策 → `FirLaneDesign`（求解/离线产出方 → 拼装桥）。
+//! 设计核输出 → 每 lane 质量门/回退决策 → `FirLaneDesign`（求解/离线产出方 → 拼装桥）。
 //!
 //! 背景：daemon 的消费侧已经闭环——校准产物可选 `fir_lanes`（`57c87d8`）、合并 apply/重放/
 //! GET 延迟（`57c87d8`）、产物拼装桥 `attach_fir_lanes_to_artifact`（`230ee86`）。本模块补上
@@ -6,7 +6,7 @@
 //! 变成 `FirLaneDesign`，没过门的 lane 明确省略（由拼装桥写 δ@D 占位）。
 //!
 //! 为什么这样切：
-//! - 设计核（designer）不知道 lane/ABI；拼装桥（model_artifact）不知道 T403 质量门。
+//! - 设计核（designer）不知道 lane/ABI；拼装桥（model_artifact）不知道质量门。
 //!   本模块是两者之间唯一的口径转换点：`accepted && passed` + taps 对齐 + f32 有限才出 FIR；
 //!   其余省略并保留诊断（门失败项/设计错误码），由拼装桥统一补 δ@D——**不在这里再写一份 δ**。
 //! - 被否掉的备选：①「任一路门失败 → 整 plan 拒收」会让一个临界通道（1/3 oct 的 ch1/ch3/ch4）
@@ -15,9 +15,9 @@
 //! - 参数/目标错误（`E_T403_SPEC`/`E_T403_TARGET`）是配置错误，直接 `Err`（fail-closed）；
 //!   单 lane 的 IR 为空/非有限、设计报 `E_FIR_*`、门失败都是该 lane 的 `Fallback*`，不阻断其它 lane。
 //! - **本模块不做文件 I/O、不读工程、不写产物、不触发 apply、不碰设备**；求解 job 仍没有调用它
-//!   （T403 语义路线/分辨率/最低频率/延迟仍待用户拍板，见 `HANDOFF/20261216-khaen-t403-decision/DECISION-BRIEF.md`）。
+//!   （语义路线/分辨率/最低频率/延迟仍待用户拍板，见 `HANDOFF/20261216-khaen-t403-decision/DECISION-BRIEF.md`）。
 //!   生产默认仍 v3；接求解 job/离线 CLI 是下一步。
-//! - 哪些 lane 作为输入由调用方决定：T403a-5 建议 **sub（lane 7）不进 FIR**（平直目标失配，45–200 Hz 长
+//! - 哪些 lane 作为输入由调用方决定：建议 **sub（lane 7）不进 FIR**（平直目标失配，45–200 Hz 长
 //!   taps 不可行）；调用方不传 lane7 时，拼装桥自动写 δ@D 占位。本模块不会擅自过滤/增删 lane。
 //!
 //! 违背信号：任何 lane 在 `accepted/passed=false` 时仍出现在 `fir` 里；失败 lane 被编造成通过；
@@ -39,7 +39,7 @@ pub struct PostFirLaneInput<'a> {
     pub ir: &'a [f32],
     /// 该 lane 的幅度目标点（Hz、dB；1 kHz 归零由设计核完成）。
     pub target: &'a [TargetPoint],
-    /// T403 设计参数（taps/band/D/平滑/boost/cut/phase policy/limits）。
+    /// 设计参数（taps/band/D/平滑/boost/cut/phase policy/limits）。
     pub spec: &'a MixedPhaseSpec,
 }
 
@@ -99,7 +99,7 @@ pub struct PostFirLaneOutcome {
 pub enum PostFirError {
     /// 同一 lane 在输入中出现多次（配置错误，无法知道用哪条）。
     DuplicateLane(u16),
-    /// T403 参数/目标点本身非法（`E_T403_SPEC` / `E_T403_TARGET` / 目标导入失败）。
+    /// 参数/目标点本身非法（`E_T403_SPEC` / `E_T403_TARGET` / 目标导入失败）。
     InvalidConfig {
         /// 出错的 lane（便于定位是哪个输入）。
         lane: u16,
@@ -155,7 +155,7 @@ pub fn post_fir_phase_family(policy: PhasePolicy) -> u8 {
     }
 }
 
-/// 跑一条 lane 的 T403 设计并按门决策；配置错误返回 `Err`，其余问题按 lane 回退。
+/// 跑一条 lane 的设计并按门决策；配置错误返回 `Err`，其余问题按 lane 回退。
 pub fn design_post_fir_lane(
     input: &PostFirLaneInput<'_>,
 ) -> Result<PostFirLaneOutcome, PostFirError> {
@@ -317,7 +317,7 @@ pub fn design_post_fir_lanes(
 /// `attach_fir_lanes_to_artifact` 的 δ 形状逐字节一致（同一 D / 同一 f32 字节序）。
 ///
 /// `outcomes` 只包含本次要求设计的 lane；未出现的 lane（没要求设计/未校准/按策略排除的 sub 等）
-/// 同样填 δ@D。`lanes` 是方案的矩阵/输出 lane 数（真实 T403 基线是 22，不是 7）。
+/// 同样填 δ@D。`lanes` 是方案的矩阵/输出 lane 数（真实基线是 22，不是 7）。
 pub fn post_fir_section_from_outcomes(
     lanes: u16,
     latency_samples: u32,
@@ -662,8 +662,8 @@ mod tests {
             .filter(|outcome| outcome.status == PostFirLaneStatus::Applied)
             .map(|outcome| outcome.lane)
             .collect();
-        // T403a-6 gate table (flat target, 1/3 oct 500-16k, D=480): main channels 0/2/5 pass,
-        // 1/3/4 fail; ch7 passes the flat-target gate too (4/7 strict pass), but T403a-5
+        // Gate table (flat target, 1/3 oct 500-16k, D=480): main channels 0/2/5 pass,
+        // 1/3/4 fail; ch7 passes the flat-target gate too (4/7 strict pass), but the policy
         // recommends keeping the sub out of FIR — the caller decides whether lane 7 is given
         // as an input at all (omitted lanes are filled with delta@D by the attach bridge).
         assert_eq!(

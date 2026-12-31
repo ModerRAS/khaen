@@ -63,7 +63,7 @@ pub const INPUT_BUFFERS_SCHEMA: &str = "khaen-aes67-input-buffers/v1";
 /// PUT 回执里缓冲设置那一块的 schema。
 pub const INPUT_BUFFER_SETTINGS_SCHEMA: &str = "khaen-aes67-input-buffer-settings/v1";
 
-/// 设置文件没写 `mode` 时 rt-host 采用的**缺省**缓冲模式（T311e：默认开自适应）。
+/// 设置文件没写 `mode` 时 rt-host 采用的**缺省**缓冲模式（默认开自适应）。
 ///
 /// 单一事实来源是 rt-host 的 `app::DEFAULT_BUFFER_MODE`（crates/rt-host/src/main.rs）；
 /// daemon 与它不在同一 crate，只能按同一契约各留一份常量，两边都有测试锁住。
@@ -88,7 +88,7 @@ const INPUT_MODE_ABSENT_REASON: &str = "the rt-host status file (khaen-rt-status
 const INPUT_ALIGNMENT_ABSENT_REASON: &str = "cross-stream alignment needs per-stream SDP ts-refclk/mediaclk plus a locked PTP clock; this build reports neither, so no alignment group is invented";
 /// `adjustments[].cause` 为 null 的原因（旧 rt-host / 部分记录没落这个字段）。
 ///
-/// T311d 之后 rt-host 会写 `cause`；这句话只描述「字段不在」的诚实情况（升级前写入的
+/// rt-host 会写 `cause`；这句话只描述「字段不在」的诚实情况（升级前写入的
 /// 状态文件、或一条被截断的记录），不是当前数据面的常态。
 pub const INPUT_ADJUSTMENT_CAUSE_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's cause (underrun_raise|deficit_raise|drain_after_stable|floor_guard): the running rt-host predates the T311d adjustment-record fields (or wrote a partial record), so cause is null instead of being inferred from reason";
 /// `adjustments[].deficit_frames` 为 null 的原因（同上：字段缺失，不是当前常态）。
@@ -412,9 +412,9 @@ pub(crate) async fn put_input(State(state): State<Arc<DaemonState>>, body: Bytes
     // 设置文件已经落盘：控制面的“有哪些输入”立刻按新配置对齐（并随整份模型落盘）。
     // 数据面要重启 rt-host 才换流，但矩阵里的输入通道不该等重启才出现；运行期格式/流表
     // 拿不到或模型不可用时只如实说明原因，绝不编造通道（见 ContentSync::skipped 的各条原因）。
-    // T472：与合并 apply/回滚/其他 model 写入共用 FLOW_LOCK——sync 读快照→探测运行期→落盘
+    // 与合并 apply/回滚/其他 model 写入共用 FLOW_LOCK——sync 读快照→探测运行期→落盘
     // 的“读-改-写”若不在锁内，可能与合并 apply 交叉并把新通道对齐结果覆盖丢失。
-    // T477：guard 留在 handler 作用域，覆盖同步之后的 apply=true `restart_rt_host`；
+    // guard 留在 handler 作用域，覆盖同步之后的 apply=true `restart_rt_host`；
     // 之前把它 move 进同步闭包，闭包返回即释放，重启会落在合并流程的窗口里。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let sync_state = Arc::clone(&state);
@@ -490,7 +490,7 @@ pub(crate) async fn put_input(State(state): State<Arc<DaemonState>>, body: Bytes
     (StatusCode::OK, Json(body)).into_response()
 }
 
-// ===== 输入缓冲 / 自适应快照（T311/T311b 的状态出口） =====
+// ===== 输入缓冲 / 自适应快照（状态出口） =====
 //
 // 数据来源只有一处：rt-host 状态文件的 input_buffers[]。控制通道的
 // channels_status.input_streams[].mode 是启动配置推导值（reconfigure.rs 由 config.adaptive
@@ -760,7 +760,7 @@ fn take_adjustment_frames(
 
 /// 一次自适应调整 -> JSON。
 ///
-/// cause / deficit_frames / floor_frames 由 rt-host 的 write_status_file 落盘（T311d）：
+/// cause / deficit_frames / floor_frames 由 rt-host 的 write_status_file 落盘：
 /// 有真值原样透传；旧 rt-host（或部分记录）没有这三项时仍给 null + 具体原因，
 /// **不从 reason 反推 cause、不把缺口/下限算出来**。
 fn adjustment_json(
@@ -804,7 +804,7 @@ fn adjustment_json(
     );
     let reason = take_string(object, "reason", &format!("{root}.reason"), reasons);
     let at_ns = take_u64(object, "at_ns", &format!("{root}.at_ns"), reasons);
-    // 「为什么调」三列（T311d）：rt-host 现在会落盘，读到真值就原样透传。
+    // 「为什么调」三列：rt-host 现在会落盘，读到真值就原样透传。
     let (cause, cause_reason) = take_adjustment_cause(object, &format!("{root}.cause"), reasons);
     let (deficit_frames, deficit_frames_reason) = take_adjustment_frames(
         object,
@@ -1265,7 +1265,7 @@ fn buffer_settings_receipt(
         .enumerate()
         .map(|(index, stream)| {
             let old = previous.and_then(|old| old.streams.get(index));
-            // 缺省 mode 的语义由 rt-host 的设置映射定：没写 mode ⇒ adaptive（T311e）。
+            // 缺省 mode 的语义由 rt-host 的设置映射定：没写 mode ⇒ adaptive。
             // 回执必须与 rt-host 同口径，否则"保存成了什么"会骗人（旧口径 fixed 已作废）。
             let mode = stream.mode.as_deref().unwrap_or(INPUT_BUFFER_DEFAULT_MODE);
             let mode_source = if stream.mode.is_some() {
@@ -1587,7 +1587,7 @@ mod tests {
         assert_eq!(adaptive["probe"]["max_ms"], json!(1.25));
         assert_eq!(adaptive["probe"]["samples"], json!(42));
         assert!(adaptive["probe_reason"].is_null());
-        // 调整记录：before/after/reason/cause/deficit/floor/at_ns 全是真值（T311d 起
+        // 调整记录：before/after/reason/cause/deficit/floor/at_ns 全是真值（
         // rt-host 落盘这三列），有值的地方 *_reason 必须是 null（有值就没有「为什么没有值」）。
         assert_eq!(adaptive["adjustments_count"], json!(2));
         assert!(adaptive["adjustments_reason"].is_null());
@@ -1641,7 +1641,7 @@ mod tests {
         assert!(fixed["reasons"].is_object());
     }
 
-    /// 旧 rt-host（T311d 之前）只落 before/after/reason/at_ns：三列必须是 null + 稳定原因，
+    /// 旧 rt-host 只落 before/after/reason/at_ns：三列必须是 null + 稳定原因，
     /// 不许从 reason 反推 cause，也不许把 deficit/floor 算成 0。
     #[test]
     fn adjustments_without_cause_fields_are_null_with_reason() {
@@ -1846,7 +1846,7 @@ mod tests {
         assert_eq!(unknown["streams"][0]["changed"]["mode"], Value::Null);
     }
 
-    /// T311e：没写 mode 的流，回执必须说 adaptive + default（旧的"缺省 fixed"作废）；
+    /// 没写 mode 的流，回执必须说 adaptive + default（旧的"缺省 fixed"作废）；
     /// 同时显式 `mode:"fixed"` 仍然能回退，回执如实说 fixed + config。
     #[test]
     fn buffer_settings_receipt_defaults_to_adaptive_and_still_allows_explicit_fixed() {

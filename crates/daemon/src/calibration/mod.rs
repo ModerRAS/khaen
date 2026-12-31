@@ -1,4 +1,4 @@
-//! 校准 REST 层（T36）：jobs / uploads / artifacts / wizard。
+//! 校准 REST 层：jobs / uploads / artifacts / wizard。
 //!
 //! # 范围
 //!
@@ -19,10 +19,10 @@
 //!   （target_source = UserCurve）出每通道系数，过 plan 编译与准入预算，落
 //!   `projects/<id>/solution/solution.json` + `projects/<id>/plan/plan.bin`（并追加
 //!   `manifest.sha256`）；**不 apply、不碰设备**；
-//! - [`solve_backend`]：T28 把上面的流水线接进 JobManager——`JobKind::CalibrationSolve` 的
+//! - [`solve_backend`]：把上面的流水线接进 JobManager——`JobKind::CalibrationSolve` 的
 //!   stage backend（计划 validate -> solve_g -> bundle，**不测量**）；job 侧证据是
 //!   `report.json`，`solution.json`/`plan.bin` 仍只有工程目录那一份（下载是只读视图）；
-//! - [`solve_apply`]：T38 的第 4 步"应用"——求解 job 的 plan 在工程目录，apply 前先与
+//! - [`solve_apply`]：第 4 步"应用"——求解 job 的 plan 在工程目录，apply 前先与
 //!   `solution.json` / 工程 `manifest.sha256` / job 报告四方对账（sha256 + 字节数 + graph_id），
 //!   全部一致才复用**既有**两阶段控制面 apply（prepare -> commit）；不符即 409
 //!   `E_SOLVE_PLAN_MISMATCH`，同一 job 重复 apply 返回 409 + 既有回执（不重复下发）；
@@ -259,7 +259,7 @@ pub struct StagedControlOp {
     pub target_version: Option<u64>,
     /// prepare 时的运行版本（apply 的回滚目标 / rollback 的快照）。
     pub previous_version: Option<u64>,
-    /// T462：这是 merged apply 的 rollback 草稿；commit 时先按合并前快照恢复 model/产物。
+    /// 这是 merged apply 的 rollback 草稿；commit 时先按合并前快照恢复 model/产物。
     pub merged_rollback: bool,
     /// 签发时刻（RFC3339 UTC）。
     pub created_at: String,
