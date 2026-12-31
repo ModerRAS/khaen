@@ -13,7 +13,7 @@
 //!   daemon 侧的用户设置，不参与方案编译（不改 graph_id / config_version）；
 //! - 恢复：rt-host 重启后输出级回到 0 dB，daemon 的恢复看门狗按持久值重新下发（op 幂等）；
 //!   daemon 重启后同理，所以“重启 rt-host / daemon 都回到上次的值”。
-//!   静音开关（`{muted}`）从 T42 起把**用户意图**也写进 `model.json` 的
+//!   静音开关（`{muted}`）把**用户意图**也写进 `model.json` 的
 //!   `desired_mute` 加法字段，但恢复由 [`crate::mute_restore`] 负责：它要等方案重推完成
 //!   （`plan_watch.in_sync`）并过安全门才解除静音。rt-host 的 `KHAEN_START_MUTED` 启动静音
 //!   仍是 fail-closed 基线——不能把“上次没静音”当成重启后的安全策略。
@@ -415,7 +415,7 @@ pub fn read_volume(state: &DaemonState) -> Value {
 /// - `{db}`：校验范围 [−60, 0] dB → 控制通道 `master_volume` op → 成功后写 model.json →
 ///   回读 rt-host 状态并一起返回（receipt + 回读值）；
 /// - `{muted}`：复用既有 `mute` op（= program_mute，不另造静音状态）→ 回读；
-/// - 越界/字段问题 400（M1 错误体，点名字段与范围）；链路不可用 503；process 目标 503，不假成功。
+/// - 越界/字段问题 400（错误体，点名字段与范围）；链路不可用 503；process 目标 503，不假成功。
 pub(crate) async fn put_volume(
     State(state): State<Arc<DaemonState>>,
     body: axum::body::Body,
@@ -484,7 +484,7 @@ pub(crate) async fn put_volume(
         .into_response();
     }
 
-    // T473：总音量/静音意图写入 model.json（不涨 version），与校准 apply/rollback 及其他
+    // 总音量/静音意图写入 model.json（不涨 version），与校准 apply/rollback 及其他
     // 直接写 model 的入口共用流程锁；否则合并的读-改-写会把这个字段覆盖回旧值。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
@@ -600,7 +600,7 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
             (StatusCode::OK, Json(body)).into_response()
         }
         VolumeRequest::SetMuted(muted) => {
-            // T47：与 POST /api/mute 走**同一条**处理（设备健康门 + 陈旧锁存清理 + 审计 + 落盘），
+            // 与 POST /api/mute 走**同一条**处理（设备健康门 + 陈旧锁存清理 + 审计 + 落盘），
             // 只是 source 用本端点的真实入口。解除静音而设备不健康时返回
             // 409 E_MUTE_BLOCKED_BY_DEVICE 且**不发任何 mute 请求**。
             let outcome = match crate::send_user_mute(state, muted, "user:/api/volume") {
@@ -631,7 +631,7 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
                 "persisted": persisted,
                 "persist_reason": persist_reason,
                 "persisted_db": readback["persisted_db"],
-                // T47（加法字段）：解除静音顺带清掉的陈旧安全锁存（null = 没清）。
+                // 加法字段：解除静音顺带清掉的陈旧安全锁存（null = 没清）。
                 "latch_cleared": latch_note,
                 "reasons": readback["reasons"].clone(),
             });

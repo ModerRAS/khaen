@@ -155,7 +155,7 @@ pub mod code {
     pub const BAD_REQUEST: &str = "bad_request";
     /// 这个 job 不是求解 job（没有 solution.json 可读）。
     pub const JOB_NOT_SOLVE: &str = "calibration_job_not_solve";
-    /// T403b：`attach_fir_lanes_to_artifact` 的 FIR 输入非法（lane 越界/重复、taps/D/phase 超限、非有限系数）。
+    /// `attach_fir_lanes_to_artifact` 的 FIR 输入非法（lane 越界/重复、taps/D/phase 超限、非有限系数）。
     pub const INVALID_FIR_LANES: &str = "invalid_fir_lanes";
 }
 
@@ -922,7 +922,7 @@ pub fn prepare_from_solution(
 }
 
 // ---------------------------------------------------------------------------
-// M1-07：最终合并编译前的预算 / 模型设置 / 引擎硬上限复核
+// 最终合并编译前的预算 / 模型设置 / 引擎硬上限复核
 // ---------------------------------------------------------------------------
 
 /// 最终合并图的编译预检结果：只编译与准入，不写盘、不调用引擎 prepare。
@@ -959,7 +959,7 @@ impl FinalGraphCheck {
     }
 }
 
-/// M1-07：在合并回执里同时记录求解原始 plan 身份与最终编译图身份，并把两者写进
+/// 在合并回执里同时记录求解原始 plan 身份与最终编译图身份，并把两者写进
 /// `source` 追溯块。`graph_id` 的语义仍是实际提交的最终图，不被原始 plan 身份替换。
 pub fn record_solve_plan_identity(
     response: &mut Value,
@@ -1174,10 +1174,10 @@ pub fn check_final_merge(
 }
 
 // ---------------------------------------------------------------------------
-// T403b：给既有产物附加 fir_lanes（求解侧 FIR 设计 → daemon apply 的桥）
+// 给既有产物附加 fir_lanes（求解侧 FIR 设计 → daemon apply 的桥）
 // ---------------------------------------------------------------------------
 
-/// 一条已设计的每 lane FIR（T403 设计核的输出，f32 量化后的系数）。
+/// 一条已设计的每 lane FIR（设计核的输出，f32 量化后的系数）。
 ///
 /// 没出现在 `designs` 里的 lane 由 [`attach_fir_lanes_to_artifact`] 写成纯延迟 δ@D
 /// （`taps = D+1, coeff[D] = 1.0`）；哪些 lane 通过质量门由产出方决定，本层不重跑门。
@@ -1191,11 +1191,11 @@ pub struct FirLaneDesign {
     pub coeffs: Vec<f32>,
 }
 
-/// 给一份已有的 `khaen-delay-proposal/v1` 产物附加 `fir_lanes` 段（T403b）。
+/// 给一份已有的 `khaen-delay-proposal/v1` 产物附加 `fir_lanes` 段。
 ///
 /// 这是 **FIR 产出方（求解/离线设计）与 daemon 消费侧之间的唯一拼装点**：
 /// - 产物其余字段（`modal_eq`/`delay`/指纹/采样率/notes）原样保留，只加 `fir_lanes`；
-/// - `lanes` 必须等于矩阵 lane 数（真实 T403 基线是 22，不是已校准通道数 7）；
+/// - `lanes` 必须等于矩阵 lane 数（真实基线是 22，不是已校准通道数 7）；
 /// - 给 `designs` 的 lane 用其 f32 系数与 `phase_family`；其余 lane 写纯延迟
 ///   δ@D（`taps = D+1, coeff[D] = 1.0`，`phase_family = 0`），保证覆盖每条 lane；
 /// - 每 lane 都写 `coeff_sha256`（ABI 顺序 f32 little-endian 字节的 SHA-256）；
@@ -1203,7 +1203,7 @@ pub struct FirLaneDesign {
 ///   问题都在这里暴露（fail-closed），不会产出 daemon 读不懂的半成品；
 /// - 已有 `fir_lanes` 的产物拒绝覆盖（避免静默换掉上一次设计的 FIR）。
 ///
-/// 为什么需要它：`artifact_from_solution` 只把 PEQ 解转成产物（T403 之前）；T403 设计核
+/// 为什么需要它：`artifact_from_solution` 只把 PEQ 解转成产物（此前）；设计核
 /// 产出的是 f32 系数，直接手写 JSON 很容易把 lane 数（7 vs 22）或 δ@D 形状写错。
 pub fn attach_fir_lanes_to_artifact(
     artifact_bytes: &[u8],
@@ -1385,7 +1385,7 @@ pub(crate) async fn model_calibration(
             .into_response()
         }
     };
-    // T470：与 apply/rollback 共用流程锁；合并 apply 的“读-改-写”必须串行。
+    // 与 apply/rollback 共用流程锁；合并 apply 的“读-改-写”必须串行。
     let _flow = super::merged_rollback::lock_flow().await;
     match tokio::task::spawn_blocking(move || merged_calibration_sync(&state, &bytes)).await {
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
@@ -1628,7 +1628,7 @@ fn merged_from_job(
     }
     let session_id = session_id_for(&project);
     let prepared = prepare_from_solution(state, &solution_bytes, Some(&project), &session_id)?;
-    // M1-09：请求携带 intent_id 时，先持久化 prepared，再做任何生效写入；同 intent 返回同一操作。
+    // 请求携带 intent_id 时，先持久化 prepared，再做任何生效写入；同 intent 返回同一操作。
     let mut tracked_operation: Option<super::operations::Operation> = None;
     if let Some(intent) = intent_id {
         let current_version = state.model().snapshot().version();
@@ -1679,7 +1679,7 @@ fn merged_from_job(
             }
         }
     }
-    // M1-07：求解请求显式预算从本 job 冻结快照读取；缺失/旧 job 为 None 时仍由模型预算与硬上限约束。
+    // 求解请求显式预算从本 job 冻结快照读取；缺失/旧 job 为 None 时仍由模型预算与硬上限约束。
     let snapshot_path = state
         .state_dir()
         .join("projects")
@@ -1695,7 +1695,7 @@ fn merged_from_job(
                 .pointer("/request/total_latency_budget_ms")
                 .and_then(Value::as_f64)
         });
-    // T461：在写 model/产物前保存合并前快照；legacy rollback 在 service.rollback 拒绝后用它恢复。
+    // 在写 model/产物前保存合并前快照；legacy rollback 在 service.rollback 拒绝后用它恢复。
     let rollback_backup = match super::merged_rollback::prepare(state, job_id) {
         Ok(backup) => backup,
         Err(error) => {
@@ -1903,7 +1903,7 @@ fn merged_apply(
             Some(runtime.sample_rate),
         )?,
     };
-    // M1-07：写盘 / 引擎 prepare 之前，按实际运行期采样率、用户总延迟预算、当前模型设置
+    // 写盘 / 引擎 prepare 之前，按实际运行期采样率、用户总延迟预算、当前模型设置
     // 重新编译最终图并过 admission 硬上限。求解 job 校验的是它自己的纯 PEQ 夹具 plan，
     // 不能替最终合并图作保。
     let artifact = CalibrationArtifact::parse(bytes).map_err(|problem| {
@@ -2781,7 +2781,7 @@ mod tests {
             graph_id.chars().all(|c| c.is_ascii_hexdigit()),
             "{graph_id}"
         );
-        // M1-07 双身份：原始求解 plan 摘要/图身份与最终编译图身份分别记录，互不冒充。
+        // 双身份：原始求解 plan 摘要/图身份与最终编译图身份分别记录，互不冒充。
         assert_eq!(body["raw_plan_sha256"], json!("1".repeat(64)), "{body}");
         assert_eq!(body["solve_plan_graph_id"], json!("graph-solved"), "{body}");
         assert_eq!(
@@ -3487,7 +3487,7 @@ mod tests {
         assert_eq!(committed.map(|applied| applied.version), Some(8));
     }
 
-    // ---- ⑦ T403b：FIR 产出方拼装 fir_lanes（不影响 modal_eq / delay） --------
+    // ---- ⑦ FIR 产出方拼装 fir_lanes（不影响 modal_eq / delay） --------
 
     #[test]
     fn attaching_fir_lanes_keeps_modal_eq_and_fills_the_remaining_lanes_with_delta_at_d() {
@@ -3663,7 +3663,7 @@ mod tests {
         );
     }
 
-    // ---- M1-07: final merged compile must re-check engine admission before write/prepare ----
+    // ---- final merged compile must re-check engine admission before write/prepare ----
 
     #[tokio::test(flavor = "current_thread")]
     async fn final_merged_graph_above_engine_protection_limit_is_rejected_before_prepare_or_write()

@@ -1,4 +1,4 @@
-//! 用户静音意图持久化 + rt-host（重新）启动后的恢复（T42）。
+//! 用户静音意图持久化 + rt-host（重新）启动后的恢复。
 //!
 //! # 为什么需要（现场痛点，2026-12-13）
 //!
@@ -6,7 +6,7 @@
 //! 方案看门狗（crate::plan_watch）已经在 1 s 内把方案重推回去，但**没人恢复静音开关**：
 //! 用户装完新版 / systemctl restart khaen-rt-host 之后听到的是静音，得自己去网页点“取消静音”。
 //!
-//! T47（2026-12-13 现场）按用户原话改成**最简单的一层**：
+//! 2026-12-13 现场按用户原话改成**最简单的一层**：
 //!
 //! > 「直接把是否静音写到配置里，到下一次启动的时候直接读」
 //!
@@ -290,7 +290,7 @@ impl RestoreState {
     }
 }
 
-/// 这一轮恢复的**依据**（T47；让用户一眼看出“为什么现在有声音/没声音”）。
+/// 这一轮恢复的**依据**（让用户一眼看出“为什么现在有声音/没声音”）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreBasis {
     /// `model.json` 里真的存着开关值（用户写过）。
@@ -480,7 +480,7 @@ impl RestoreLoop {
             );
             return None;
         }
-        // T47：配置里就一个开关（`desired_mute`，只由用户入口写）。缺失 = 老版本升级上来从没写过
+        // 配置里就一个开关（`desired_mute`，只由用户入口写）。缺失 = 老版本升级上来从没写过
         // → 产品默认“有声音”（basis=default），并且**不**把默认值写回配置（不伪造用户意图）。
         let config_switch = state.model().desired_mute();
         let basis = match config_switch {

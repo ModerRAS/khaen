@@ -1,7 +1,7 @@
-//! T461：合并 apply 的可回滚快照。
+//! 合并 apply 的可回滚快照。
 //!
 //! `/api/model/calibration {"job": ...}`（merged apply）只返回合并回执，不把 job 标成 applied
-//! （T454 约定：raw 排障入口仍可用）。因此控制面 `service.rollback` 会以 `rollback_unavailable`
+//! （约定：raw 排障入口仍可用）。因此控制面 `service.rollback` 会以 `rollback_unavailable`
 //! 拒绝它。本模块只在合并 apply 成功前保存旧 `model.json` 与旧校准产物，并在 legacy
 //! `POST /api/calibration/jobs/{job_id}/rollback {}` 时由 REST 层调用：先按旧控制面版本回滚引擎，
 //! 再恢复旧模型/旧产物；任何一步失败都回退到合并后的快照，避免半回滚。
@@ -258,7 +258,7 @@ pub(crate) fn load(state: &DaemonState, job_id: &str) -> MergedRollbackLookup {
             snapshot.model.version, record.model_after_version
         ));
     }
-    // T472：版本号不涨的写入（AES67 内容对齐 / mute 等）也会改 model.json；用字节 hash 兜底，
+    // 版本号不涨的写入（AES67 内容对齐 / mute 等）也会改 model.json；用字节 hash 兜底，
     // 任何合并后的模型改动都必须让旧快照失效，绝不能回滚时把后续写入一起抹掉。
     if let Some(expected_sha256) = &record.model_after_sha256 {
         let current_bytes = match std::fs::read(state.model().path()) {
@@ -388,22 +388,22 @@ pub(crate) fn discard(state: &DaemonState, job_id: &str) {
     }
 }
 
-/// T470：串行化会改 `model.json` / 回滚快照的校准 apply 与 rollback 流程。
+/// 串行化会改 `model.json` / 回滚快照的校准 apply 与 rollback 流程。
 ///
 /// 合并 apply 是“读当前 model → 合并 → 写新版本”，两个并发请求在没有串行化时会读到同一个旧版本
 /// 并各自写出 version+1（实测两个 200 都报 version=4，最后一层覆盖另一层）。rollback 也需要与新的
 /// apply 互斥，否则可能在恢复旧 model 后又有人基于旧快照合并。路由 handler 在进入流程前持有此锁；
 /// 同步的 `merged_calibration_sync` 只从已持锁的 handler 的 blocking 任务里调用（测试可直接调用）。
-/// T471：直接改 model 的四个 HTTP 写入口（`PUT /api/channels/{id}`、`PUT /api/routing`、
+/// 直接改 model 的四个 HTTP 写入口（`PUT /api/channels/{id}`、`PUT /api/routing`、
 /// `POST /api/routing:preset`、`PUT /api/bass`）也持有同一把锁，避免这些编辑插进合并 apply 的
 /// 读-改-写窗口造成 version 覆盖；之后才到达的编辑仍会让旧快照因 model 版本不符而被 409 拒绝。
-/// T472：AES67 内容对齐与合并回滚的 `model_after_sha256` 也在这把锁内；T473：volume/mute/
-/// audio-profile 三段写路径的提交分支同样持锁。T474：启动下发与 plan_watch 的后台重编译/重推
+/// AES67 内容对齐与合并回滚的 `model_after_sha256` 也在这把锁内；volume/mute/
+/// audio-profile 三段写路径的提交分支同样持锁。启动下发与 plan_watch 的后台重编译/重推
 /// 用 [`lock_flow_blocking`] 等待此锁，避免在 HTTP prepare 与 commit 之间抢草稿或绕过 CAS 窗口。
-/// T477：系统页 `POST /api/system/engine`（start/stop）与 `POST /api/system/restart` 也持此锁，
+/// 系统页 `POST /api/system/engine`（start/stop）与 `POST /api/system/restart` 也持此锁，
 /// 避免在合并流程的读-改-写/引擎下发窗口内通过 systemctl 启停或重启 rt-host。
 /// 同轮把 `PUT /api/aes67/input`（apply=true）的 FLOW_LOCK guard 生命周期修正为覆盖同步后的重启。
-/// T478：`POST /api/speaker-test` 起测试音也持此锁到转发回执返回（`/stop` 不取锁、保持即时）。
+/// `POST /api/speaker-test` 起测试音也持此锁到转发回执返回（`/stop` 不取锁、保持即时）。
 /// 边界：仍不经此锁的只有一次性初始化/迁移/测试写入；任何新的 HTTP/后台 model 写入口都必须
 /// 先持此锁，并补并发测试。
 static FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -412,7 +412,7 @@ pub(crate) async fn lock_flow() -> tokio::sync::MutexGuard<'static, ()> {
     FLOW_LOCK.lock().await
 }
 
-/// T474：给 **同步 std::thread 后台路径**（启动下发、plan_watch tick/重推）使用的阻塞版锁。
+/// 给 **同步 std::thread 后台路径**（启动下发、plan_watch tick/重推）使用的阻塞版锁。
 /// 调用方必须不在 tokio runtime 线程中（生产里是 main / `std::thread::spawn`，单测是 `#[test]`）；
 /// `blocking_lock` 会等待 HTTP handler 持有的 async guard 释放，再读 model 快照并编译下发。
 pub(crate) fn lock_flow_blocking() -> tokio::sync::MutexGuard<'static, ()> {
