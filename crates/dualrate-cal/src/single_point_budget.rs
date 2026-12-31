@@ -244,6 +244,11 @@ pub struct SinglePointBudgetOutcome {
     pub candidates: Vec<SinglePointCandidateReport>,
     /// 选中候选在 `candidates` 中的下标（若产出方案）。
     pub selected_candidate: Option<usize>,
+    /// 逐 lane HF 绝对增益（robust_hf_target_points 返回的 1 kHz |W_t|）。
+    /// 已乘到导出 HF FIR 系数与 lane 元数据；空表示未产出方案。
+    pub hf_lane_scales: Vec<f64>,
+    /// 最终 LF 解确定后，是否用最终残差目标重跑 1 次 HF 候选设计（0/1）。
+    pub hf_refine_iterations: usize,
     /// `khaen-hf-budget-report/v1` 结构化诊断。
     pub hf_budget_report: Option<serde_json::Value>,
     /// 本次设计始终使用联合校准 + LF MIMO。
@@ -401,9 +406,9 @@ fn derive_hf_lane_targets(
     lf: &LfSolution,
     target: &TargetCurve,
     weights: &Weights,
-) -> Result<Vec<Vec<TargetPoint>>> {
+) -> Result<(Vec<Vec<TargetPoint>>, Vec<f64>)> {
     let position = reference_position(plants);
-    let (lane_targets, _lane_scales) = robust_hf_target_points(
+    let (lane_targets, lane_scales) = robust_hf_target_points(
         plants,
         cfg,
         xover,
@@ -414,7 +419,42 @@ fn derive_hf_lane_targets(
         [20.0, 20_000.0],
     )
     .context("由 LF 解推导稳健 HF 残差目标失败")?;
-    Ok(lane_targets)
+    if lane_scales.len() != lane_targets.len() {
+        bail!(
+            "HF 逐 lane 增益数 {} 必须等于 HF 逐 lane 目标数 {}",
+            lane_scales.len(),
+            lane_targets.len()
+        );
+    }
+    if lane_scales.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+        bail!("HF 逐 lane 增益必须全为有限正数");
+    }
+    Ok((lane_targets, lane_scales))
+}
+
+/// 把逐 lane 绝对增益（线性幅度）乘到混合相位设计上。
+/// 只做标量缩放：系数、峰值、绝对幅度残差随幅度变化；相位/相对旁瓣/峰值位置不变。
+fn scale_mixed_phase_design(
+    scale: f64,
+    design: &mut khaen_designer::mixed_phase::MixedPhaseDesign,
+) {
+    if (scale - 1.0).abs() <= f64::EPSILON {
+        return;
+    }
+    for c in &mut design.coeffs {
+        *c *= scale;
+    }
+    design.peak_abs *= scale;
+    design.ringing.peak_abs *= scale;
+    design.sum_coeffs *= scale;
+    let db = 20.0 * scale.log10();
+    design.max_mag_error_db += db;
+    design.rms_error_db += db;
+    design.predicted.band_mag_rms_db += db;
+    design.predicted.band_mag_max_abs_db += db;
+    for row in &mut design.predicted.rows {
+        row.mag_err_db += db;
+    }
 }
 
 fn lane_met_gate(l: &khaen_designer::mixed_phase_budget::CommonDelayLaneCandidate) -> bool {
@@ -557,6 +597,8 @@ pub fn design_single_point_budget(
                 },
                 candidates: Vec::new(),
                 selected_candidate: None,
+                hf_lane_scales: Vec::new(),
+                hf_refine_iterations: 0,
                 hf_budget_report: None,
                 lf_mimo_enabled: true,
                 notes,
@@ -590,22 +632,8 @@ pub fn design_single_point_budget(
     }
     let seed_joint = run_joint_calibration(plants, cfg, xover, target, weights, &seed_opts)
         .context("HF 目标推导前的 LF MIMO 种子校准失败")?;
-    let lane_targets = derive_hf_lane_targets(plants, cfg, xover, &seed_joint.lf, target, weights)?;
-    if cfg.fs > 0.0 {
-        for (s, pts) in lane_targets.iter().enumerate() {
-            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for p in pts {
-                lo = lo.min(p.mag_db);
-                hi = hi.max(p.mag_db);
-            }
-            eprintln!(
-                "TARGET lane {s}: n={} lo={lo:.2} hi={hi:.2} first={:?} last={:?}",
-                pts.len(),
-                pts.first(),
-                pts.last()
-            );
-        }
-    }
+    let (lane_targets, lane_scales) =
+        derive_hf_lane_targets(plants, cfg, xover, &seed_joint.lf, target, weights)?;
     let mut evals: Vec<StrategyEval> = Vec::with_capacity(candidates.len());
     for (idx, c) in candidates.iter().enumerate() {
         evals.push(search_strategy(
@@ -831,7 +859,10 @@ pub fn design_single_point_budget(
     let mut lane_gates: Vec<SinglePointLaneGate> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     for (s, lane_candidate) in selected.lanes.iter().enumerate() {
-        let design = lane_candidate.design.clone();
+        let mut design = lane_candidate.design.clone();
+        // 混合相位设计器只匹配相对形状（1 kHz 归零）；逐 lane 绝对增益由
+        // robust_hf_target_points 的 lane_scales（1 kHz |W_t|）给出，必须乘到 FIR。
+        scale_mixed_phase_design(lane_scales[s], &mut design);
         if design.coeffs.len() != lane_candidate.taps {
             bail!(
                 "HF 预算 lane {s} 返回 {} taps，期望 {}",
@@ -890,6 +921,18 @@ pub fn design_single_point_budget(
             failures: design.failures.clone(),
         });
         lanes_out.push(HfMixedPhaseLane { speaker: s, design });
+    }
+    for lane_candidate in &mut solution.selected.lanes {
+        if let Some(scale) = lane_scales.get(lane_candidate.lane) {
+            scale_mixed_phase_design(*scale, &mut lane_candidate.design);
+        }
+    }
+    if let Some(sel) = solution.candidates.get_mut(chosen_candidate_idx) {
+        for lane_candidate in &mut sel.lanes {
+            if let Some(scale) = lane_scales.get(lane_candidate.lane) {
+                scale_mixed_phase_design(*scale, &mut lane_candidate.design);
+            }
+        }
     }
     let hf_solution = HfSolution {
         mode: HfMode::Fir,
@@ -1009,6 +1052,14 @@ pub fn design_single_point_budget(
     ledger.remaining_budget_samples = Some(total_budget_samples.saturating_sub(actual_samples));
 
     let mut all_notes = notes;
+    all_notes.push(format!(
+        "已应用逐 lane HF 绝对增益 lane_scales（1 kHz |W_t|，线性幅度）：{:?}；HF FIR 系数与 lane 元数据已按此乘算，system_metrics 用 evaluate_system 重算。",
+        lane_scales
+    ));
+    all_notes.push(
+        "最终 D_sys/LF 确定后未再迭代 HF 残差目标（hf_refine_iterations=0），以控制单次设计耗时。"
+            .to_string(),
+    );
     all_notes.push(
         "best-effort 时内部质量门未过仍返回方案：调用方必须向用户如实披露 met_gate=false 与未达标指标。"
             .to_string(),
@@ -1035,6 +1086,8 @@ pub fn design_single_point_budget(
         gate,
         candidates: reports,
         selected_candidate: Some(chosen_flat),
+        hf_lane_scales: lane_scales,
+        hf_refine_iterations: 0,
         hf_budget_report,
         lf_mimo_enabled: true,
         notes: all_notes,
@@ -1081,6 +1134,97 @@ mod tests {
     }
 
     #[test]
+    fn lane_scales_are_recorded_and_applied_to_hf_fir() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let req = request_with(120.0, -40.0);
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("合法单测点预算设计必须有结果");
+        let hf = out.hf.as_ref().expect("HF 结果");
+        let n_hf = plants.n_hf_speakers;
+        assert_eq!(out.hf_lane_scales.len(), n_hf, "逐 lane 增益必须完整记录");
+        assert_eq!(hf.lanes.len(), n_hf);
+        assert!(
+            out.hf_lane_scales.iter().all(|s| s.is_finite() && *s > 0.0),
+            "lane_scales 必须全为有限正数：{:?}",
+            out.hf_lane_scales
+        );
+        assert!(
+            out.hf_lane_scales.iter().any(|s| (*s - 1.0).abs() > 1e-6),
+            "夹具下 lane_scales 不应全为 1：{:?}",
+            out.hf_lane_scales
+        );
+        assert!(
+            out.notes.iter().any(|n| n.contains("lane_scales")),
+            "notes 必须注明已应用 lane_scales"
+        );
+        assert_eq!(out.hf_refine_iterations, 0);
+        for (s, (lane, &scale)) in hf.lanes.iter().zip(&out.hf_lane_scales).enumerate() {
+            let design = &lane.design;
+            let coeffs = &design.coeffs;
+            let peak = coeffs.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
+            assert!(
+                (peak - design.peak_abs).abs() <= 1e-9 * peak.max(1.0),
+                "lane {s} peak_abs 未与缩放后的系数同步：{} vs {peak}",
+                design.peak_abs
+            );
+            assert!(
+                (peak - design.ringing.peak_abs).abs() <= 1e-9 * peak.max(1.0),
+                "lane {s} ringing.peak_abs 未同步"
+            );
+            // 缩放等价于把未缩放设计的所有系数乘同一标量：除以 scale 得到未缩放基线。
+            let w = 2.0 * std::f64::consts::PI * 1_000.0 / out.config.fs;
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (n, c) in coeffs.iter().enumerate() {
+                let phase = w * n as f64;
+                re += c * phase.cos();
+                im -= c * phase.sin();
+            }
+            let mag_scaled = (re * re + im * im).sqrt();
+            let db_scaled = 20.0 * mag_scaled.max(1e-30).log10();
+            let db_expected = 20.0 * scale.log10();
+            let db_unscaled = db_scaled - db_expected;
+            println!(
+                "lane {s}: scale={scale:.6} ({db_expected:.3} dB) FIR@1k={db_scaled:.3} dB unscaled_baseline={db_unscaled:.3} dB"
+            );
+            assert!(
+                (db_unscaled).abs() < 6.0,
+                "未缩放基线应在 1 kHz 附近 0 dB（lane {s}: {db_unscaled:.3} dB）"
+            );
+            assert!(
+                (db_scaled - (db_unscaled + db_expected)).abs() < 1e-9,
+                "缩放后 1 kHz 绝对幅度必须正好变化 scale"
+            );
+        }
+        // 同夹具对比：把已缩放 FIR 逐 lane 除以 scale 得到未缩放基线，用同一最终 LF 评估。
+        let mut unscaled_hf = hf.solution.clone();
+        for (s, coeffs) in unscaled_hf.fir.iter_mut().enumerate() {
+            for c in coeffs.iter_mut() {
+                *c /= out.hf_lane_scales[s];
+            }
+        }
+        let lf = out.lf.as_ref().expect("最终 LF 解");
+        let unscaled_total =
+            crate::model::total_response(&plants, lf, &unscaled_hf, &xover, &out.config).unwrap();
+        let unscaled_metrics = evaluate_system(&out.config, &plants, &unscaled_total, &target);
+        for (label, idx) in [("HF 250-16k", 2usize), ("Full 25-16k", 3usize)] {
+            println!(
+                "{label}: unscaled rms_complex={:.4} dB -> scaled={:.4} dB (delta {:+.4} dB)",
+                unscaled_metrics[idx].rms_complex_err_db,
+                out.system_metrics[idx].rms_complex_err_db,
+                out.system_metrics[idx].rms_complex_err_db
+                    - unscaled_metrics[idx].rms_complex_err_db
+            );
+            assert!(
+                (out.system_metrics[idx].rms_complex_err_db
+                    - unscaled_metrics[idx].rms_complex_err_db)
+                    .abs()
+                    > 1e-4,
+                "应用 lane_scales 必须改变 {label} 系统误差"
+            );
+        }
+    }
+
+    #[test]
     fn user_target_drives_hf_residual_targets_and_design() {
         let (cfg, xover, plants, target, weights) = fixture();
         let mut tilted = target.clone();
@@ -1096,10 +1240,15 @@ mod tests {
         let seed_opts = JointOptions::from_config(&cfg);
         let seed = run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &seed_opts)
             .expect("seed joint");
-        let flat_targets =
+        let (flat_targets, flat_scales) =
             derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &target, &weights).unwrap();
-        let tilted_targets =
+        let (tilted_targets, _tilted_scales) =
             derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &tilted, &weights).unwrap();
+        assert_eq!(flat_scales.len(), plants.n_hf_speakers);
+        assert!(
+            flat_scales.iter().all(|s| s.is_finite() && *s > 0.0),
+            "lane_scales 必须全为有限正数：{flat_scales:?}"
+        );
         // 覆盖全可听频段 20 Hz–20 kHz，而不是旧的 500 Hz–20 kHz。
         let pts = &flat_targets[0];
         assert!(pts.first().unwrap().freq_hz <= 25.0, "目标应从 ~20 Hz 起");
