@@ -840,6 +840,8 @@ fn peq_fit_is_deterministic_and_artifacts_bind_report_hash() {
     assert_eq!(artifacts.entries.len(), 3);
     let report_json = output_a.report_json();
     assert_eq!(artifacts.report_sha256, sha256_hex(report_json.as_bytes()));
+    assert!(report_json.contains("\"require_position_minimums\":false"));
+    assert!(!report_json.contains("require_t6_minimums"));
     let modal_peq = artifacts
         .entries
         .iter()

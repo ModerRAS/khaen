@@ -1612,8 +1612,8 @@ impl PeqFitReport {
                         J::Bool(self.options.require_design_quality),
                     ),
                     (
-                        // wire schema 键保持 `require_t6_minimums` 兼容，待专项评审后再统一改名。
-                        "require_t6_minimums",
+                        // 报告 JSON 输出统一改为功能命名；仓库内无旧键读取方（wire 评审 2026-12-31）。
+                        "require_position_minimums",
                         J::Bool(self.options.require_position_minimums),
                     ),
                 ]),
