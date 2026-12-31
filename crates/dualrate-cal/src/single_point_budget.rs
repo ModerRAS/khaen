@@ -623,6 +623,52 @@ fn full_band_rms_complex_err_db(metrics: &[BandMetrics]) -> f64 {
     full.rms_complex_err_db
 }
 
+/// 分带误差底限（dB）：误差已低于此值的频带视为相对全带不显著，允许在 Full 不劣化时小幅交换。
+const BAND_SIGNIFICANT_ERR_FLOOR_DB: f64 = -20.0;
+/// 仍高于底限的频带允许的最大劣化（dB）；超过即拒绝采用新解。
+const BAND_SIGNIFICANT_WORSEN_DB: f64 = 0.25;
+
+/// 外层迭代的复合分带守卫：LF / Xover / HF 三带中，
+/// - 任何频带不得从底限内（<= -20 dB）劣化越过底限；
+/// - 原本已高于底限的频带不得劣化超过 0.25 dB；
+/// - 指标非有限时拒绝。
+///
+/// 仅用于同一输入下原解/新解的比较与披露，不是 Dirac 合格标准。
+fn band_tradeoff_acceptable(
+    old_metrics: &[BandMetrics],
+    new_metrics: &[BandMetrics],
+) -> std::result::Result<(), String> {
+    for (name, idx) in [("LF", 0usize), ("Xover", 1), ("HF", 2)] {
+        let (Some(old), Some(new)) = (old_metrics.get(idx), new_metrics.get(idx)) else {
+            continue;
+        };
+        band_pair_acceptable(name, old.rms_complex_err_db, new.rms_complex_err_db)?;
+    }
+    Ok(())
+}
+
+/// 单个频带的复合守卫判断（抽出来便于直接单测）：底限内的频带不得越限，
+/// 高于底限的频带不得劣化超过 0.25 dB，非有限值一律拒绝。
+fn band_pair_acceptable(name: &str, old_db: f64, new_db: f64) -> std::result::Result<(), String> {
+    if !old_db.is_finite() || !new_db.is_finite() {
+        return Err(format!(
+            "{name} 频带 rms_complex_err_db 非有限：原 {old_db} → 新 {new_db}"
+        ));
+    }
+    if old_db <= BAND_SIGNIFICANT_ERR_FLOOR_DB && new_db > BAND_SIGNIFICANT_ERR_FLOOR_DB {
+        return Err(format!(
+            "{name} 频带从 {old_db:.4} dB 越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限到 {new_db:.4} dB"
+        ));
+    }
+    if old_db > BAND_SIGNIFICANT_ERR_FLOOR_DB && new_db - old_db > BAND_SIGNIFICANT_WORSEN_DB {
+        return Err(format!(
+            "{name} 频带劣化 {:.4} dB（{old_db:.4} → {new_db:.4} dB）超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB",
+            new_db - old_db
+        ));
+    }
+    Ok(())
+}
+
 /// 主入口（默认不启用外层迭代）：单测点 + 总数字延迟预算 → 可用 ABI v3 分叉支路 FIR 方案 + 诊断。
 ///
 /// 只对非法输入返回 `Err`；预算不足/内部质量门未过都以结构化结果返回（见
@@ -1204,13 +1250,22 @@ fn design_single_point_budget_impl(
                                                         let new_err = full_band_rms_complex_err_db(
                                                             &new_metrics,
                                                         );
-                                                        if new_err.is_finite()
+                                                        let full_ok = new_err.is_finite()
                                                             && old_err.is_finite()
-                                                            && new_err <= old_err + 1e-9
+                                                            && new_err <= old_err + 1e-9;
+                                                        let band_guard = band_tradeoff_acceptable(
+                                                            &system_metrics,
+                                                            &new_metrics,
+                                                        );
+                                                        let gate_guard_ok =
+                                                            !met_gate || new_assembled.met_gate;
+                                                        if full_ok
+                                                            && band_guard.is_ok()
+                                                            && gate_guard_ok
                                                         {
                                                             hf_refine_iterations = 1;
                                                             hf_refine_note = format!(
-                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；Full 25-16 kHz 加权 RMS 复误差 {old_err:.6} -> {new_err:.6} dB（不劣化）；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB（采用判据只看系统级 Full 频带）。",
+                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。",
                                                                 chosen_spec.taps,
                                                                 chosen_spec.phase_budget_fraction,
                                                                 old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
@@ -1236,8 +1291,20 @@ fn design_single_point_budget_impl(
                                                             lf = refined2.lf;
                                                             system_metrics = new_metrics;
                                                         } else {
+                                                            let reason = if !full_ok {
+                                                                format!(
+                                                                    "Full 25-16 kHz 加权 RMS 复误差原解 {old_err:.6} dB -> 新解 {new_err:.6} dB（劣化或非有限）"
+                                                                )
+                                                            } else if let Err(guard_err) =
+                                                                &band_guard
+                                                            {
+                                                                format!("分带守卫拒绝：{guard_err}")
+                                                            } else {
+                                                                "内部质量门由通过降为未通过（met_gate=true -> false）"
+                                                                    .to_string()
+                                                            };
                                                             hf_refine_note = format!(
-                                                                "已尝试 1 次外层 HF/LF 迭代但未采用：Full 25-16 kHz 加权 RMS 复误差原解 {old_err:.6} dB -> 新解 {new_err:.6} dB（劣化）；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB；保留原解（hf_refine_iterations=0）。",
+                                                                "已尝试 1 次外层 HF/LF 迭代但未采用：{reason}；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB；保留原解（hf_refine_iterations=0）。",
                                                                 old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
                                                                 new_lf = new_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
                                                                 old_xo = system_metrics.get(1).map_or(f64::NAN, |m| m.rms_complex_err_db),
@@ -1751,14 +1818,21 @@ mod tests {
             &plants, &cfg, &xover, &target, &weights, &req,
         )
         .expect("启用外层迭代的合法设计必须有结果");
-        assert!(
-            out.hf_refine_iterations <= 1,
-            "外层迭代最多 1 次，实际 {}",
-            out.hf_refine_iterations
+        assert_eq!(
+            out.hf_refine_iterations, 1,
+            "该合成夹具在复合判据下应执行并采用 1 次外层迭代，实际 {}；notes={:?}",
+            out.hf_refine_iterations, out.notes
         );
         assert!(
             out.notes.iter().any(|n| n.contains("外层 HF/LF 迭代")),
             "notes 必须说明是否执行/采用外层迭代及原因：{:?}",
+            out.notes
+        );
+        assert!(
+            out.notes
+                .iter()
+                .any(|n| n.contains("采用条件") || n.contains("未采用")),
+            "notes 必须披露复合采纳判据（采用条件/未采用原因）：{:?}",
             out.notes
         );
         let hf = out.hf.as_ref().expect("HF 结果");
@@ -1814,5 +1888,22 @@ mod tests {
         assert!(decoded.crossover.is_some());
         assert!(decoded.matrix.is_some());
         assert!(decoded.post_fir.is_none());
+    }
+
+    #[test]
+    fn composite_band_guard_rejects_floor_crossing_and_significant_worsening() {
+        // 底限内的频带允许小幅劣化（绝对误差仍远低于全带）。
+        assert!(band_pair_acceptable("LF", -31.5937, -29.3482).is_ok());
+        // 从底限内越到底限外必须拒绝。
+        let crossing = band_pair_acceptable("LF", -20.1, -19.9).expect_err("越过底限应拒绝");
+        assert!(crossing.contains("越过"), "{crossing}");
+        // 高于底限的频带劣化超过 0.25 dB 必须拒绝。
+        let worsen = band_pair_acceptable("HF", 2.9205, 3.1706).expect_err("显著劣化应拒绝");
+        assert!(worsen.contains("超过 0.25 dB"), "{worsen}");
+        // 小幅劣化（<= 0.25 dB）与非有限值边界。
+        assert!(band_pair_acceptable("HF", 2.9205, 3.1705).is_ok());
+        assert!(band_pair_acceptable("HF", 3.0, f64::NAN)
+            .expect_err("NaN 应拒绝")
+            .contains("非有限"));
     }
 }
