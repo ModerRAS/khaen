@@ -1,4 +1,4 @@
-//! 校准 REST 的存储层（T36）：上传文件存储、原子写、产物白名单与媒体类型。
+//! 校准 REST 的存储层：上传文件存储、原子写、产物白名单与媒体类型。
 //!
 //! # 上传
 //!
@@ -47,10 +47,10 @@ pub const ARTIFACT_WHITELIST: [&str; 15] = [
     // C3b2b：rt-host 真实测量 job 的 compile 产物（plan 字节由 daemon 校验后复制进 job 目录；
     // 编译报告记录它的 sha256/graph_id/verdict=PREDICTED_ONLY）。
     "compile-report.json",
-    // T97/D-038：measure-only job 的采集索引（采集 WAV 本身在工程目录，由工程根
+    // D-038：measure-only job 的采集索引（采集 WAV 本身在工程目录，由工程根
     // manifest.sha256 封存；这里只暴露 job 目录里的索引拷贝）。
     "capture-index.json",
-    // T28：求解 job 的求解结果。文件本体在**工程目录**（projects/<id>/solution/solution.json），
+    // 求解 job 的求解结果。文件本体在**工程目录**（projects/<id>/solution/solution.json），
     // backend 以只读视图直接读它并重算 sha256；不复制第二份进 job 目录。
     // plan.bin 已在白名单内（上面的离线/rt-host 制品同名，语义同源）。
     "solution.json",
@@ -349,9 +349,9 @@ mod tests {
             artifact_content_type("compile-report.json"),
             "application/json"
         );
-        // T97/D-038：measure-only job 的采集索引可下载（采集 WAV 在工程目录，不在 REST 白名单）。
+        // D-038：measure-only job 的采集索引可下载（采集 WAV 在工程目录，不在 REST 白名单）。
         assert!(is_whitelisted_artifact("capture-index.json"));
-        // T28：求解 job 的求解结果可下载（文件本体在工程目录，backend 做只读视图）。
+        // 求解 job 的求解结果可下载（文件本体在工程目录，backend 做只读视图）。
         assert!(is_whitelisted_artifact("solution.json"));
         assert_eq!(artifact_content_type("solution.json"), "application/json");
         assert!(is_whitelisted_artifact("plan.bin"));

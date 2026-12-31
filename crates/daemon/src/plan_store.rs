@@ -1,4 +1,4 @@
-//! 方案库（T55，M4 后端）：内容寻址上传存储 + 已 prepare/commit 方案元数据 + 生效历史。
+//! 方案库（M4 后端）：内容寻址上传存储 + 已 prepare/commit 方案元数据 + 生效历史。
 //!
 //! 用途：
 //! - POST /api/plan/upload 把原始 ABI v3 字节解码、校验、内容寻址存到
@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 pub const SCHEMA_PLAN: &str = "khaen-plan/v1";
 /// /api/plan/history 响应的 schema。
 pub const SCHEMA_HISTORY: &str = "khaen-plan-history/v1";
-/// 方案文件大小上限（4 MiB，任务 T55 契约）。
+/// 方案文件大小上限（4 MiB）。
 pub const MAX_PLAN_BYTES: usize = 4 * 1024 * 1024;
 /// 内存里保留的生效历史 / 上传记录条数上限。
 pub const MAX_RECORDS: usize = 32;
@@ -603,7 +603,7 @@ impl DecodedMeta {
 
 /// 原子写：先写同目录唯一 tmp，再 rename（读方永远看不到半截文件）。
 ///
-/// T71 起 audio-profile 的 profile 文件与生成的方案文件复用同一套原子写语义。
+/// audio-profile 的 profile 文件与生成的方案文件复用同一套原子写语义。
 pub(crate) fn write_atomic(dir: &Path, destination: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;

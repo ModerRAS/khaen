@@ -1,4 +1,4 @@
-//! 校准向导配置与状态（T36 / PLAN §10.4）。
+//! 校准向导配置与状态（PLAN §10.4）。
 //!
 //! # 配置（GET/PUT /api/calibration/wizard）
 //!
@@ -925,7 +925,7 @@ pub(crate) fn derive_state(inputs: WizardStateInputs<'_>) -> Value {
     );
     steps.push(device_step);
 
-    // 2. 布局与声道：/api/channels 已实现（T55/T58/T61），本步只读展示 /api/status 的
+    // 2. 布局与声道：/api/channels 已实现，本步只读展示 /api/status 的
     //    format/channels 事实；可读即 passed，不可读则 blocked（fail-closed，不写死 milestone）。
     let output_channels = inputs.status["format"]["channels"].as_u64();
     let channels_step = match output_channels {
@@ -1012,8 +1012,8 @@ pub(crate) fn derive_state(inputs: WizardStateInputs<'_>) -> Value {
                     .as_deref()
                     .map(|reason| json!(reason))
                     .unwrap_or_else(|| json!(format!("{label} is not wired"))),
-                // 生产 backend 已交付（T70h-b）：这里只是被配置关闭/初始化失败的降级，
-                // 不是“缺少后续任务”，因此不再给任务号。
+                // 生产 backend 已交付：这里只是被配置关闭/初始化失败的降级，
+                // 不是“缺少后续功能”，因此不再标注任务编号。
                 Value::Null,
             ));
         }
@@ -1021,7 +1021,7 @@ pub(crate) fn derive_state(inputs: WizardStateInputs<'_>) -> Value {
         let last = inputs.last_job;
         steps.push(measurement_step(last, inputs.measurement));
         if last.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_MEASURE) {
-            // T97/D-038：measure-only job 只录测量（WAV + sha256 落工程目录），不求解、不编译、
+            // D-038：measure-only job 只录测量（WAV + sha256 落工程目录），不求解、不编译、
             // 不产 plan/design；第 6-8 步如实 not_available（不阻塞向导，也不假装有分析/方案）。
             steps.push(measure_only_step(6, "analysis", last));
             steps.push(measure_only_step(7, "design", last));

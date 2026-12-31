@@ -65,7 +65,7 @@ use super::{Model, MAX_DELAY_MS};
 
 /// 校准产物的 schema（算法侧定稿的权威 JSON schema）。
 pub const SCHEMA: &str = "khaen-delay-proposal/v1";
-/// 产物内可选 `fir_lanes` 段的 schema（T403b：每 lane 混合相位 FIR）。
+/// 产物内可选 `fir_lanes` 段的 schema（每 lane 混合相位 FIR）。
 pub const FIR_LANES_SCHEMA: &str = "khaen-fir-lanes/v1";
 /// 校准产物在状态目录下的子目录。
 pub const DIR_NAME: &str = "calibration";
@@ -256,7 +256,7 @@ pub struct CalibrationArtifact {
     pub notes: Vec<String>,
     /// 可选诊断。
     pub diagnostics: Option<Diagnostics>,
-    /// T403b：可选的每 lane FIR（`fir_lanes` 段）。旧产物/无 FIR 为 None，编译仍 ABI v3。
+    /// 可选的每 lane FIR（`fir_lanes` 段）。旧产物/无 FIR 为 None，编译仍 ABI v3。
     pub fir_lanes: Option<PostFirSection>,
 }
 
@@ -510,7 +510,7 @@ fn validate_band(index: u16, position: usize, band: &BandJson) -> Result<(), Art
     Ok(())
 }
 // ---------------------------------------------------------------------------
-// T403b：产物可选 `fir_lanes` 段的校验（每 lane 混合相位 FIR -> PostFirSection）
+// 产物可选 `fir_lanes` 段的校验（每 lane 混合相位 FIR -> PostFirSection）
 // ---------------------------------------------------------------------------
 
 /// 每条 lane 系数的 SHA-256（hex）：把 f32 系数按 ABI 系数顺序编码为 little-endian 字节。
@@ -1452,7 +1452,7 @@ pub fn resolve_for_compile(
     resolve(&store.load(), model, lanes, runtime_sample_rate)
 }
 
-/// T403b：从内存产物取可用的 `post_fir`。指纹/采样率/lane 数不匹配 -> None（不套旧 FIR）。
+/// 从内存产物取可用的 `post_fir`。指纹/采样率/lane 数不匹配 -> None（不套旧 FIR）。
 ///
 /// 与模态 EQ 的取舍规则同向：读不到/配置变了/采样率不符时**关闭**，不静默套用旧系数；
 /// 区别是 FIR 关闭后编译仍产出合法的 ABI v3 方案（不是报错）。
@@ -1479,7 +1479,7 @@ pub fn resolve_post_fir_artifact(
     Some(section.clone())
 }
 
-/// T403b：读状态目录里的已安装产物并取可用的 `post_fir`（编译/GET 一行调用）。
+/// 读状态目录里的已安装产物并取可用的 `post_fir`（编译/GET 一行调用）。
 pub fn resolve_post_fir_for_compile(
     store: &CalibrationStore,
     model: &Model,

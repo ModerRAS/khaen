@@ -1,4 +1,4 @@
-//! 校准驱动电平的闭环搜索（T372a，D-050）：**只做决策，不碰设备**。
+//! 校准驱动电平的闭环搜索（D-050）：**只做决策，不碰设备**。
 //!
 //! # 为什么不能"预测"声压（D-050）
 //!
@@ -55,7 +55,7 @@
 //! [`LevelSearchConfig::start_offset_db`] 是**探针的绝对起始驱动电平（dBFS）**：默认
 //! -20 dBFS 即"满量程以下 20 dB"，夹到 [min_level_dbfs, max_level_dbfs]（D-050 的"且不低于
 //! -60 dBFS"就是 min_level_dbfs 的默认值）。它**不是对声压的预测**：真机上 -24 dBFS 已经
-//! 93–107.9 dB SPL。接线（T372b）可以、也应该按现场选一个足够低的起始电平（例如 -50 dBFS），
+//! 93–107.9 dB SPL。接线可以、也应该按现场选一个足够低的起始电平（例如 -50 dBFS），
 //! 再交给本模块从实测往上逼近——[`next_round`] 的输入本来就是调用方给的每通道电平，不依赖
 //! [`LevelSearchConfig::initial_levels`]。
 //!
@@ -72,10 +72,10 @@
 //! # 范围
 //!
 //! 本模块**只做决策**：不打开设备、不出声、不采集、不读写文件、不预测声压。实测值由调用方
-//! （T372b 的 measure job）填进 [`LevelProbe`]；本模块只回答"下一轮每个通道打多少 dBFS、
+//! （measure job）填进 [`LevelProbe`]；本模块只回答"下一轮每个通道打多少 dBFS、
 //! 这一轮算不算收敛/不可能"。纯 CPU + 少量 Vec 分配，不在 RT 路径上调用。
 
-// T372b 已接线（`measure_job::run_level_search` 用它做每轮决策），所以不再需要 crate 级
+// measure job 已接线（`measure_job::run_level_search` 用它做每轮决策），所以不再需要 crate 级
 // `#![allow(dead_code)]`。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -808,7 +808,7 @@ mod tests {
     /// 可注入的模拟链路：电平 dBFS -> 实测峰值声压 dB SPL。
     type Chain<'a> = &'a dyn Fn(u32, f64) -> f64;
 
-    /// 测试侧驱动器：按模块的决策逐轮推进到终态（生产的驱动器由 T372b 接线）。
+    /// 测试侧驱动器：按模块的决策逐轮推进到终态（生产的驱动器由 measure job 接线）。
     fn drive(
         config: &LevelSearchConfig,
         channels: &[u32],
