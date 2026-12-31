@@ -405,6 +405,65 @@ fn evaluate_position_bands(
     Ok(evaluate_system(&pkg.config, &plants, &total, &pkg.target))
 }
 
+/// holdout 风险披露阈值（dB，内部工程口径，仅用于风险报告，不改变优化/内部质量门，
+/// 也不是 Dirac 合格标准）。`delta = holdout_full_rms - design_full_rms`，正值表示
+/// holdout 比参与优化的 design 测点更差。
+const HOLDOUT_RISK_LOW_MAX_DB: f64 = 0.5;
+const HOLDOUT_RISK_ELEVATED_MAX_DB: f64 = 1.5;
+
+/// 由 design/validation 的 Full 25–16k 最差 rms 复误差（dB）生成 `holdout_risk` 披露对象。
+/// 任一值缺失或非有限时不伪造结论：`evaluated=false`、`delta_db=null`、`level=null`。
+fn holdout_risk_json(design_worst_db: Option<f64>, holdout_worst_db: Option<f64>) -> Value {
+    let thresholds = json!({
+        "low_max": HOLDOUT_RISK_LOW_MAX_DB,
+        "elevated_max": HOLDOUT_RISK_ELEVATED_MAX_DB,
+    });
+    let definition = "internal engineering risk-reporting thresholds only; does not change optimization or gate and is not a Dirac qualification";
+    let (Some(design_db), Some(holdout_db)) = (design_worst_db, holdout_worst_db) else {
+        let reason = if holdout_worst_db.is_none() {
+            "no validation holdout position (or holdout Full 25-16k rms unavailable)"
+        } else {
+            "design Full 25-16k rms unavailable"
+        };
+        return json!({
+            "evaluated": false,
+            "reason": reason,
+            "delta_db": Value::Null,
+            "level": Value::Null,
+            "delta_definition": "holdout_full_rms_complex_err_db - design_full_rms_complex_err_db; positive = holdout worse",
+            "thresholds_db": thresholds,
+            "definition": definition,
+        });
+    };
+    if !design_db.is_finite() || !holdout_db.is_finite() {
+        return json!({
+            "evaluated": false,
+            "reason": "non-finite Full 25-16k rms value; refusing to classify",
+            "delta_db": Value::Null,
+            "level": Value::Null,
+            "delta_definition": "holdout_full_rms_complex_err_db - design_full_rms_complex_err_db; positive = holdout worse",
+            "thresholds_db": thresholds,
+            "definition": definition,
+        });
+    }
+    let delta = holdout_db - design_db;
+    let level = if delta <= HOLDOUT_RISK_LOW_MAX_DB {
+        "low"
+    } else if delta <= HOLDOUT_RISK_ELEVATED_MAX_DB {
+        "elevated"
+    } else {
+        "high"
+    };
+    json!({
+        "evaluated": true,
+        "delta_db": finite_json(delta),
+        "level": level,
+        "delta_definition": "holdout_full_rms_complex_err_db - design_full_rms_complex_err_db; positive = holdout worse",
+        "thresholds_db": thresholds,
+        "definition": definition,
+    })
+}
+
 /// 主入口：单测点 + 总延迟预算 → ABI v3 方案字节 + design 诊断。
 pub(crate) fn design_budget_hybrid(
     request: &BudgetHybridRequest<'_>,
@@ -951,6 +1010,7 @@ pub(crate) fn design_budget_hybrid(
     let holdout_full_rms_complex_err_db =
         holdout_worst_full_rms_db.map_or(Value::Null, finite_json);
     let design_full_rms_complex_err_db = design_worst_full_rms_db.map_or(Value::Null, finite_json);
+    let holdout_risk = holdout_risk_json(design_worst_full_rms_db, holdout_worst_full_rms_db);
     let sha256 = sha256_hex(&bytes);
     let graph_id = plan.graph_id_hex();
     let plan_ledger = breakdown.to_ledger(request.sample_rate_hz);
@@ -1098,6 +1158,21 @@ pub(crate) fn design_budget_hybrid(
         } else {
             format!("逐座位报告存在 {} 个评估失败：{}", position_report_errors.len(), position_report_errors.join("；"))
         },
+        if holdout_risk["evaluated"].as_bool() == Some(true) {
+            format!(
+                "holdout_risk：delta_db={}（holdout_full_rms_complex_err_db - design_full_rms_complex_err_db；正=holdout 更差），level={}；阈值 low<={} / elevated<={} / high>{} dB 仅为内部风险披露口径，不改变优化/内部质量门，也不是 Dirac 合格标准",
+                holdout_risk["delta_db"],
+                holdout_risk["level"],
+                HOLDOUT_RISK_LOW_MAX_DB,
+                HOLDOUT_RISK_ELEVATED_MAX_DB,
+                HOLDOUT_RISK_ELEVATED_MAX_DB
+            )
+        } else {
+            format!(
+                "holdout_risk 未评估（evaluated=false）：{}；不伪造风险等级",
+                holdout_risk["reason"]
+            )
+        },
     ];
     let design = json!({
         "mode": "budget_hybrid",
@@ -1140,6 +1215,7 @@ pub(crate) fn design_budget_hybrid(
         },
         "holdout_full_rms_complex_err_db": holdout_full_rms_complex_err_db,
         "design_full_rms_complex_err_db": design_full_rms_complex_err_db,
+        "holdout_risk": holdout_risk,
         "channel_mapping_assumption": mapping_assumption,
         "subwoofer_dac": subwoofer_dac,
         "subwoofer_dacs": subwoofers,
@@ -1177,4 +1253,61 @@ pub(crate) fn design_budget_hybrid(
         },
         design,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{holdout_risk_json, HOLDOUT_RISK_ELEVATED_MAX_DB, HOLDOUT_RISK_LOW_MAX_DB};
+
+    #[test]
+    fn holdout_risk_classifies_delta_and_missing_values() {
+        let low = holdout_risk_json(Some(2.0), Some(2.2));
+        assert_eq!(low["evaluated"], serde_json::json!(true));
+        assert!((low["delta_db"].as_f64().expect("delta") - 0.2).abs() < 1e-12);
+        assert_eq!(low["level"], serde_json::json!("low"));
+        assert_eq!(
+            low["thresholds_db"]["low_max"],
+            serde_json::json!(HOLDOUT_RISK_LOW_MAX_DB)
+        );
+        assert_eq!(
+            low["thresholds_db"]["elevated_max"],
+            serde_json::json!(HOLDOUT_RISK_ELEVATED_MAX_DB)
+        );
+
+        let edge_low = holdout_risk_json(Some(2.0), Some(2.5));
+        assert_eq!(edge_low["level"], serde_json::json!("low"));
+        let elevated = holdout_risk_json(Some(2.0), Some(3.0));
+        assert_eq!(elevated["level"], serde_json::json!("elevated"));
+        let edge_elevated = holdout_risk_json(Some(2.0), Some(3.5));
+        assert_eq!(edge_elevated["level"], serde_json::json!("elevated"));
+        let high = holdout_risk_json(Some(2.0), Some(4.0));
+        assert_eq!(high["level"], serde_json::json!("high"));
+        let improved = holdout_risk_json(Some(2.0), Some(1.0));
+        assert_eq!(improved["level"], serde_json::json!("low"));
+        assert!((improved["delta_db"].as_f64().expect("delta") + 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn holdout_risk_does_not_invent_levels_when_missing_or_non_finite() {
+        let single_point = holdout_risk_json(Some(2.9), None);
+        assert_eq!(single_point["evaluated"], serde_json::json!(false));
+        assert!(single_point["delta_db"].is_null());
+        assert!(single_point["level"].is_null());
+        assert!(single_point["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("no validation holdout"));
+
+        let no_design = holdout_risk_json(None, Some(3.0));
+        assert_eq!(no_design["evaluated"], serde_json::json!(false));
+        assert!(no_design["level"].is_null());
+
+        let non_finite = holdout_risk_json(Some(2.0), Some(f64::NAN));
+        assert_eq!(non_finite["evaluated"], serde_json::json!(false));
+        assert!(non_finite["level"].is_null());
+        assert!(non_finite["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("non-finite"));
+    }
 }

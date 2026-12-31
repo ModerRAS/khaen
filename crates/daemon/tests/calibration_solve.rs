@@ -6160,6 +6160,20 @@ fn assert_single_point_position_reports(design: &Value) {
     assert_eq!(summary["design_positions_reported"], json!(1), "{summary}");
     assert_eq!(summary["holdout_positions_reported"], json!(0), "{summary}");
     assert_eq!(summary["evaluation_errors"], json!([]), "{summary}");
+    let risk = &design["holdout_risk"];
+    assert_eq!(
+        risk["evaluated"],
+        json!(false),
+        "单点路径没有 holdout，holdout_risk 必须 evaluated=false：{design}"
+    );
+    assert!(
+        risk["delta_db"].is_null(),
+        "单点 holdout_risk.delta_db 必须为 null：{risk}"
+    );
+    assert!(
+        risk["level"].is_null(),
+        "单点 holdout_risk.level 必须为 null：{risk}"
+    );
     // 输出可审计：--nocapture 时逐测点逐频带打印模型预测值。
     println!("{}", position_reports_audit_line(reports));
     let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
@@ -6169,6 +6183,10 @@ fn assert_single_point_position_reports(design: &Value) {
             && disclosure.contains("holdout")
             && disclosure.contains("position_reports"),
         "disclosure 必须说明逐座位指标是最终滤波包的模型预测（非实测），并交代单点无 holdout：{design}"
+    );
+    assert!(
+        disclosure.contains("holdout_risk"),
+        "disclosure 必须交代 holdout_risk 未评估：{design}"
     );
 }
 
@@ -6241,6 +6259,40 @@ fn assert_multipoint_position_reports(design: &Value) {
     assert_eq!(summary["design_positions_reported"], json!(2), "{summary}");
     assert_eq!(summary["holdout_positions_reported"], json!(1), "{summary}");
     assert_eq!(summary["evaluation_errors"], json!([]), "{summary}");
+    let risk = &design["holdout_risk"];
+    assert_eq!(
+        risk["evaluated"],
+        json!(true),
+        "多点路径有 validation holdout，holdout_risk 必须 evaluated=true：{design}"
+    );
+    let risk_delta = risk["delta_db"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("holdout_risk.delta_db 必须是有限数：{risk}"));
+    assert_close(
+        &risk["delta_db"],
+        holdout_full - main_full.max(second_full),
+        "holdout_risk.delta_db 必须等于 holdout Full rms - design 最差 Full rms",
+    );
+    assert!(
+        (risk_delta).is_finite(),
+        "holdout_risk.delta_db 必须有限：{risk}"
+    );
+    let risk_level = risk["level"]
+        .as_str()
+        .unwrap_or_else(|| panic!("holdout_risk.level 必须是字符串：{risk}"));
+    assert!(
+        matches!(risk_level, "low" | "elevated" | "high"),
+        "holdout_risk.level 必须是 low/elevated/high：{risk}"
+    );
+    assert_eq!(risk["thresholds_db"]["low_max"], json!(0.5), "{risk}");
+    assert_eq!(risk["thresholds_db"]["elevated_max"], json!(1.5), "{risk}");
+    assert!(
+        risk["definition"]
+            .as_str()
+            .expect("risk definition")
+            .contains("not a Dirac qualification"),
+        "holdout_risk 必须声明阈值只是内部风险披露而非 Dirac 合格标准：{risk}"
+    );
     // 输出可审计：--nocapture 时逐测点逐频带打印模型预测值。
     println!("{}", position_reports_audit_line(reports));
     let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
@@ -6252,6 +6304,10 @@ fn assert_multipoint_position_reports(design: &Value) {
             && disclosure.contains("二次优化")
             && disclosure.contains("position_reports"),
         "disclosure 必须说明逐座位指标是最终滤波包模型预测、validation 仅 post-hoc holdout 且不参与优化/二次优化：{design}"
+    );
+    assert!(
+        disclosure.contains("holdout_risk") && disclosure.contains("不是 Dirac 合格标准"),
+        "disclosure 必须交代 holdout_risk 与内部阈值口径（非 Dirac 合格标准）：{design}"
     );
 }
 
