@@ -14,7 +14,7 @@
 //! 时间来源可注入（SpeakerTestRuntime::with_clock）；窗口判断是纯函数（SoundWindow），
 //! 离线测试不依赖真实时钟。跨午夜窗口（start > end）按"环绕"处理：m >= start 或 m < end。
 //!
-//! ## 出声门禁为什么走 `khaen dev sound gate`（T387，2026-12-14）
+//! ## 出声门禁为什么走 `khaen dev sound gate`（2026-12-14）
 //!
 //! D-040 之后发布件只出三个可执行：`khaen` / `khaen-daemon` / `khaen-rt-host`。旧实现把出口写死成
 //! `/opt/khaen/current/bin/khaen-sound`，找不到再退回 PATH 的 `khaen-sound`——那是 D-040 之前的形状。
@@ -790,7 +790,7 @@ pub fn routes() -> Router<Arc<DaemonState>> {
 }
 
 // ---------------------------------------------------------------------------
-// 出声门禁：出口按发布件真实形状解析（T387；D-040）
+// 出声门禁：出口按发布件真实形状解析（D-040）
 // ---------------------------------------------------------------------------
 
 /// 发布件里唯一的客户端入口名（D-040：发布件只出 khaen / khaen-daemon / khaen-rt-host）。
@@ -1018,7 +1018,7 @@ impl SoundGate for AlwaysAllowGate {
     }
 }
 
-/// 退出码判定（T387 前后**语义逐字不变**）：
+/// 退出码判定（门禁出口改造前后**语义逐字不变**）：
 /// - 0 → 允许；
 /// - 非 0（3 = 策略拒绝）→ fail-closed，把它 stdout/stderr 原样带回，不改写、不复述；
 /// - 没有输出 → 用带退出码的兜底文案（**不编造**理由）。
@@ -1053,7 +1053,7 @@ pub(crate) async fn speaker_test(State(state): State<Arc<DaemonState>>, body: Bo
     if let Some(error) = gate_error(state.speaker_test().gate_now()) {
         return error.into_response();
     }
-    // 出声门禁（工作区规则；T387）：出口按发布件形状解析（khaen dev sound gate，旧部署才退回
+    // 出声门禁（工作区规则）：出口按发布件形状解析（khaen dev sound gate，旧部署才退回
     // khaen-sound gate）。fail-closed：查不到就拒绝，不许"因为查不到所以放行"。
     let gate = Arc::clone(state.sound_gate());
     let verdict = tokio::task::spawn_blocking(move || gate.check_blocking()).await;
@@ -1084,7 +1084,7 @@ pub(crate) async fn speaker_test(State(state): State<Arc<DaemonState>>, body: Bo
     if state.host_link().target() == Target::Process {
         return ApiError::not_wired("not_wired", PROCESS_TARGET_REASON).into_response();
     }
-    // T478：实际起测试音前取 FLOW_LOCK，并持有到转发回执返回——合并校准 apply/rollback 与
+    // 实际起测试音前取 FLOW_LOCK，并持有到转发回执返回——合并校准 apply/rollback 与
     // 其他 model 写入口不能在测试音求证/播放窗口内改走流程。门禁/忙/Process 校验都在取锁前，
     // 被拒绝的请求不排队；`/api/speaker-test/stop` 不取锁，任何时刻都能即时停。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
@@ -1168,7 +1168,7 @@ fn link_error(error: LinkError) -> ApiError {
     )
 }
 
-/// rt-host 业务错误 -> M1 错误（§12.2/§12.4：bad_request 400、busy 409、not_applied 503、
+/// rt-host 业务错误 -> 统一错误体（§12.2/§12.4：bad_request 400、busy 409、not_applied 503、
 /// 未实现 503 not_wired；其余上游错误 502，不伪装成成功）。
 fn rt_host_error(code: &str, message: &str, body: Value, op: &str) -> ApiError {
     let error = match code {
@@ -1219,7 +1219,7 @@ mod tests {
     use super::*;
 
     // -----------------------------------------------------------------------
-    // 出声门禁出口解析（T387）：候选顺序 / 选中谁 / 退出码映射。
+    // 出声门禁出口解析：候选顺序 / 选中谁 / 退出码映射。
     // 全部离线：resolve 与 runner 都可注入，测试里绝不 spawn 真二进制。
     // -----------------------------------------------------------------------
 

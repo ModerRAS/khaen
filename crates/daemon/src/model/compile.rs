@@ -1,6 +1,6 @@
 //! 通道模型 -> ABI v3/v4 方案（khaen_core::plan::Plan）的编译。
 //!
-//! T403b：`CompileConfig.post_fir = Some(_)` 时在 matrix 后追加 per-lane FIR 并编码为 ABI v4；
+//! `CompileConfig.post_fir = Some(_)` 时在 matrix 后追加 per-lane FIR 并编码为 ABI v4；
 //! `None` 时仍编码 ABI v3（既有字节/graph_id 逐字节不变）。
 //!
 //! # 为什么需要这一层
@@ -88,7 +88,7 @@ pub struct CompileConfig {
     /// 区别只在 notes：前者把“为什么没用模态 EQ”写进编译提示（运营可见），后者是纯编译入口
     /// （测试/工具用它对比“完全没有校准层”的基准）。
     pub calibration: Option<CalibrationEq>,
-    /// T403b：可选 post_fir（matrix 后 per-lane FIR）。Some 时方案编码 ABI v4；None 仍编码 ABI v3。
+    /// 可选 post_fir（matrix 后 per-lane FIR）。Some 时方案编码 ABI v4；None 仍编码 ABI v3。
     /// 由上层从校准产物构造（编译只校验形状并举进 plan，不改 v3 字节）。
     pub post_fir: Option<PostFirSection>,
     /// 用户可配置总延迟预算（ms；整条链路数字延迟合计，不含声传播）。None = 使用 host 默认上限。
@@ -564,7 +564,7 @@ pub fn validate_config(config: &CompileConfig) -> Result<(), CompileError> {
     Ok(())
 }
 
-/// T403b：`post_fir` 形状自检（与 ABI v4 admission 规则一致；`None` 直接通过）。
+/// `post_fir` 形状自检（与 ABI v4 admission 规则一致；`None` 直接通过）。
 ///
 /// 逐项 fail-closed：lane 数必须等于 matrix rows（本编译器的 matrix 是 dac_channels 恒等）、
 /// 每 lane 恰好一条、taps 1..=4096、phase_family 0..=3、系数有限、峰不早于声明的 D。
@@ -1722,7 +1722,7 @@ pub fn latency_of_model(model: &Model, lanes: u16, sample_rate: u32) -> Latency 
     }
 }
 
-/// T403b：与 [`latency_of_model`] 同一公式，但把已解析的 `post_fir` 计入（GET/回执用）。
+/// 与 [`latency_of_model`] 同一公式，但把已解析的 `post_fir` 计入（GET/回执用）。
 ///
 /// `post_fir` 的延迟用与 admission 相同的 [`post_fir_latency_samples`]（max(声明 D, 各 lane 峰)）；
 /// `total = crossover + post_fir + max(用户 delay)`，`admission = crossover + matrix + post_fir + protection`。
@@ -2033,7 +2033,7 @@ mod tests {
         }
     }
 
-    /// T403b：无 post_fir 仍编码 ABI v3、字节不变；有 post_fir 时编码 ABI v4 并保留段/延迟。
+    /// 无 post_fir 仍编码 ABI v3、字节不变；有 post_fir 时编码 ABI v4 并保留段/延迟。
     #[test]
     fn post_fir_compiles_to_abi_v4_and_v3_stays_v3() {
         let model = Model::empty(2);
@@ -2353,7 +2353,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 路由格子滤波（T308）：设计参数 -> FoldFilter 系数
+    // 路由格子滤波：设计参数 -> FoldFilter 系数
     // -----------------------------------------------------------------------
 
     /// 一条格子（c0 -> motu:1，-6 dB）的模型 + 编译配置；`filter` 就是被测对象。

@@ -101,11 +101,11 @@ pub const MAIN_HPF_MAX_HZ: f64 = 200.0;
 pub const SUB_LPF_MAX_HZ: f64 = 300.0;
 /// 幂等键存活时间（24h，契约 §3.3）。
 pub const IDEMPOTENCY_TTL_SECS: u64 = 24 * 60 * 60;
-/// 内容声道 id 的旧编码方案：c<槽位>（槽位派生；T318b 之前写出的 model.json）。
+/// 内容声道 id 的旧编码方案：c<槽位>（槽位派生；稳定 id 方案之前写出的 model.json）。
 ///
 /// 槽位会随前面流的通道数变化而整体平移，所以这种 id 不能作为接线身份。
 pub const CONTENT_ID_SCHEME_LEGACY: &str = "slot-v1";
-/// 内容声道 id 的稳定编码方案：s:<stream_key>/<channel_in_stream>（T318b 起；T318c 把分隔符
+/// 内容声道 id 的稳定编码方案：s:<stream_key>/<channel_in_stream>（稳定 id 方案；分隔符
 /// 从 `:` 收口成 `/`，方案名不变 —— 两者都是稳定身份，没有已发布的旧数据要迁移）。
 pub const CONTENT_ID_SCHEME_STABLE: &str = "stable-v2";
 
@@ -485,7 +485,7 @@ impl Channel {
 ///
 /// 槽位只是**运行期摆放**（由当前流表的 map 决定；某条流变宽/变窄/被删，后面的槽位会整体
 /// 平移）。身份必须跟着流走，否则用户改了前面流的通道数之后，后面流的接线会**静默落到别的
-/// 信号上**（界面看着正常、声音接错），这是本模块最贵的一类 bug（T318b）。
+/// 信号上**（界面看着正常、声音接错），这是本模块最贵的一类 bug。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContentChannel {
     /// 稳定 id：s:<stream_key>/<channel_in_stream>（例 s:239.69.69.1:5004/2）。
@@ -764,7 +764,7 @@ pub struct Model {
     /// 只在重启/引擎重启后用于把值重新下发给输出级；**不参与方案编译**（不改 graph_id / config_version）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_volume_db: Option<f32>,
-    /// 用户期望的静音开关（T42；Some(false) = 用户明确要“不静音”，Some(true) = 要静音，
+    /// 用户期望的静音开关（Some(false) = 用户明确要“不静音”，Some(true) = 要静音，
     /// None = 用户从没表过态）。
     ///
     /// 加法字段：老 model.json 没有它 → None（= 没有用户意图，重启后保持 rt-host 的 fail-closed
@@ -1196,7 +1196,7 @@ pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, Api
     apply_model_inner(state, candidate, None)
 }
 
-/// 启动下发专用（T303）：只有 model 的 `config_version` 仍是 `expected_version` 时才落地。
+/// 启动下发专用：只有 model 的 `config_version` 仍是 `expected_version` 时才落地。
 ///
 /// 启动下发在后台线程里跑，可能与用户写请求并发：候选模型是启动瞬间从磁盘读的快照，
 /// 如果用户在这期间提交了新的编辑（版本已经变了），直接落盘就会把用户刚提交的模型盖掉。
@@ -1560,7 +1560,7 @@ pub struct Repushed {
     pub receipt: Value,
 }
 
-/// 看门狗的“重下发”（T318x）：把**已经编译好**的方案再 prepare + commit 一次。
+/// 看门狗的“重下发”：把**已经编译好**的方案再 prepare + commit 一次。
 ///
 /// 与写路径的区别：不重编译、不写 model.json、不动 `config_version` —— 引擎重启不是配置变更，
 /// 配置版本不该因此跳号。方案字节与 sha256 用方案库记录里那一份（内容寻址），引擎得到的是同一个
@@ -1574,7 +1574,7 @@ pub fn repush_plan(
     state: &DaemonState,
     record: &crate::plan_store::PlanRecord,
 ) -> Result<Repushed, ApiError> {
-    // T474：看门狗重推走控制面 prepare+commit；必须与合并/回滚的 FLOW_LOCK 串行，否则它可能在
+    // 看门狗重推走控制面 prepare+commit；必须与合并/回滚的 FLOW_LOCK 串行，否则它可能在
     // HTTP merged apply 的 prepare 与 commit 之间抢走 engine_token 草稿，或与回滚 commit 交错。
     let _flow = crate::calibration::merged_rollback::lock_flow_blocking();
     let Some(path) = record.path.clone() else {
@@ -2139,7 +2139,7 @@ pub fn stream_key(stream: &StreamInfo) -> String {
 ///
 /// 分隔符是 `/`：`stream_key` 自身含 `:`（`group:port`），用 `:` 分隔时**无法从右侧确定
 /// 哪一段是端口**（`s:239.69.69.1:5004:2` 的切法只能靠约定，不靠语法）；`/` 从右侧切一次
-/// 即可，没有歧义（T318c 裁决：统一成斜杠形式）。
+/// 即可，没有歧义（已裁定统一成斜杠形式）。
 pub fn content_id(stream_key: &str, channel_in_stream: u16) -> String {
     format!("s:{stream_key}/{channel_in_stream}")
 }
@@ -2182,7 +2182,7 @@ pub fn legacy_content_slot(id: &str) -> Option<u16> {
 /// 当前流表下每个内容声道的总线槽位（id -> 槽位）。
 ///
 /// 槽位**只用于运行期摆放与展示**（矩阵行顺序、`inputs[].slot`），**不参与 id**：某条流变宽/
-/// 变窄/被删，后面的槽位会整体平移，接线仍然指向原来那条流的同一路（T318b）。
+/// 变窄/被删，后面的槽位会整体平移，接线仍然指向原来那条流的同一路。
 /// 解析不出槽位（流已删、通道已砍、旧 id）的声道不在表里 = `slot: null`。
 pub fn content_slots(
     content: &[ContentChannel],
@@ -2528,7 +2528,7 @@ pub struct ContentMigration {
     pub skipped: bool,
 }
 
-/// 把旧模型里的 `c<槽位>` id 一次性迁移成稳定 id（T318b；加载/对齐时跑，幂等）。
+/// 把旧模型里的 `c<槽位>` id 一次性迁移成稳定 id（加载/对齐时跑，幂等）。
 ///
 /// 规则：
 /// - `content_id_scheme` 已是 [`CONTENT_ID_SCHEME_STABLE`] -> 什么都不做（`skipped`）；

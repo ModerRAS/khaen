@@ -1,4 +1,4 @@
-//! GET /api/routing（T92）：只读路由矩阵（WebUI 路由页的数据源）。
+//! GET /api/routing：只读路由矩阵（WebUI 路由页的数据源）。
 //!
 //! 响应形状（新加法端点，既有端点不变）：
 //! {ok, schema, rows:[{id,label}], columns:[{id,label}], crosspoints:[{from,to,gain_db,polarity,delay_ms,muted}],
@@ -39,14 +39,14 @@
 //! 字符串）、`cells[{in_channel, out_channel, gain_db, connected, filter}]`、
 //! `pending_draft: null`、`latency{...}`。
 //!
-//! - `inputs[]` 每条是 `{id, source, label, stream_key, channel_in_stream, slot, orphaned}`（T318b）：
+//! - `inputs[]` 每条是 `{id, source, label, stream_key, channel_in_stream, slot, orphaned}`：
 //!   `id` 是**稳定身份** `s:<stream_key>/<channel_in_stream>`（例 `s:239.69.69.1:5004/2`），
 //!   矩阵行列 key 只能用 `id`；`stream_key` 从 `id` 反推（旧 id 为 null），`channel_in_stream`
 //!   是流内通道号；`slot` 是**当前流表**下的输入总线槽位（只用于摆放/展示，**不参与身份**），
 //!   孤儿或拿不到流表时为 null；`orphaned` = 模型标记的孤儿，或“当前没有槽位喂它”。
 //!   `source` 是旧字段（`<流 id>:<流内通道>`），加法保留、不删。
 //!
-//! - `cells[].filter` 是交点滤波（T308）：`null` / 缺键 = 无滤波；对象 =
+//! - `cells[].filter` 是交点滤波：`null` / 缺键 = 无滤波；对象 =
 //!   `{kind: low_cut|high_cut, hz, filter_type, mode: iir|fir, taps}`，是**设计参数**，
 //!   只存在 model.json，编译时才由 daemon 设计成方案里的系数。PUT 只接受契约值
 //!   （`hz` 满足 `0 < hz < 采样率/2`，kind/mode/filter_type 是枚举），否则
@@ -133,7 +133,7 @@ pub(crate) async fn put_routing(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    // T471：与校准 apply/rollback 共用流程锁；直接改 model 的整表写入不能插进合并的读-改-写。
+    // 与校准 apply/rollback 共用流程锁；直接改 model 的整表写入不能插进合并的读-改-写。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     // 编译 + prepare/commit 都是阻塞路径：放到 blocking 线程池。
@@ -405,7 +405,7 @@ fn compose(state: &DaemonState) -> Value {
         .filter(|rate| *rate > 0);
     let latency = match plan_rate {
         Some(plan_rate) => {
-            // T403b：GET 与写路径用同一份已安装产物里的 post_fir；读不到/不匹配则仍 v3（无 post_fir）。
+            // GET 与写路径用同一份已安装产物里的 post_fir；读不到/不匹配则仍 v3（无 post_fir）。
             let store = crate::model::calibration::CalibrationStore::new(state.state_dir());
             let post_fir = crate::model::calibration::resolve_post_fir_for_compile(
                 &store,
@@ -478,7 +478,7 @@ pub(crate) async fn preset_routing(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    // T471：预设最终也走 `put_routing_sync` 改 model，与校准 apply/rollback 串行。
+    // 预设最终也走 `put_routing_sync` 改 model，与校准 apply/rollback 串行。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || preset_routing_sync(&worker, payload)).await {
@@ -1898,7 +1898,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 路由格子滤波（T308）：API 契约
+    // 路由格子滤波：API 契约
     // -----------------------------------------------------------------------
 
     /// ③ `filter: null` 与缺字段等价：两次 PUT 的回执/GET 回显相同，模型里都是 None；
@@ -2112,7 +2112,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // T318b：inputs[] 的稳定身份 + 槽位 / 孤儿（API 契约）
+    // inputs[] 的稳定身份 + 槽位 / 孤儿（API 契约）
     // -----------------------------------------------------------------------
 
     /// 每条 inputs 都带 {id, label, stream_key, channel_in_stream, slot, orphaned}：
@@ -2227,7 +2227,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // T318b：老 model.json 在启动加载时迁移一次（落盘），之后幂等
+    // 老 model.json 在启动加载时迁移一次（落盘），之后幂等
     // -----------------------------------------------------------------------
 
     /// 旧 daemon 写的 model.json（内容声道 id = 槽位 `c<N>`）在启动加载时迁移成稳定 id 并
