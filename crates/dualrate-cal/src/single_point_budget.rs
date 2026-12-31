@@ -1,0 +1,1104 @@
+//! 单测点预算驱动的可控延迟混合相位 FIR 设计入口（库级一次调用）。
+//!
+//! 目标：调用方给出单测点 PlantSet、目标/权重、**用户可配置的总数字延迟预算**以及其他数字阶段
+//! 延迟（显式预算账本，不是设备实测），返回一份可用的 ABI v3 分叉支路 FIR 方案 + 滤波包 +
+//! 结构化诊断。
+//!
+//! 用户硬要求（2026-12-31）：给定合法输入与总延迟预算，**至少要算出一个可用结果**；
+//! 内部质量门（如 -40 dB/2 ms 预响应门）只用于排序与如实披露，不能当硬拒绝。
+//! 因此本模块直接调用设计器预算搜索拿到全部候选（含不可行候选），优先选预算内且过内部门的
+//! 候选；若都在内部门外，仍选预算内得分最优者导出方案并标注 `met_gate=false` 与未达标指标。
+//! 只有非法输入（非有限/负预算、无位置、非单测点、维度错等）才返回 `Err`；预算小到放不下
+//! 任何候选时返回 `SinglePointStatus::BudgetInsufficient` 与所需最小延迟，不产出假方案。
+//!
+//! 复用现有组件：`khaen_designer::mixed_phase_budget::design_with_common_delay_budget`（预算
+//! D_sys/taps/相位比例搜索）、`joint::run_joint_calibration`（LF MIMO + HF 联合校准；单点时
+//! 空间方差退化为 0，但多低音在该测点的匹配/消驻波仍由 LF MIMO 完成）、
+//! `export::build_plan` / `export::build_filter_package`（ABI v3 分叉支路 FIR 导出）。
+//! 这是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不做设备写入。
+
+use anyhow::{bail, Context, Result};
+
+use khaen_designer::mixed_phase::{find_peak, TargetPoint};
+use khaen_designer::mixed_phase_budget::{
+    design_with_common_delay_budget, BudgetMixedPhaseRequest, BudgetOptimizerError, ChannelRole,
+    CommonDelayCandidate, CommonDelayLaneInput, CommonDelaySolution,
+};
+
+use crate::crossover::Crossover;
+use crate::export::{build_filter_package, build_plan, FilterPackage, PlanExportOptions};
+use crate::hf_mixed_phase::{HfMixedPhaseLane, HfMixedPhaseOptions, HfMixedPhaseResult};
+use crate::joint::{run_joint_calibration, JointOptions};
+use crate::linalg::Fft;
+use crate::metrics::{evaluate_system, BandMetrics};
+use crate::model::{
+    total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet,
+    TargetCurve, Weights,
+};
+
+/// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
+pub const DEFAULT_HF_TAPS: usize = 2048;
+/// 默认系统目标延迟占可用预算比例（已验证策略 0.0625）。
+pub const DEFAULT_DELAY_FRACTION: f64 = 0.0625;
+/// 默认相位预算比例（已验证策略 0.75）。
+pub const DEFAULT_PHASE_BUDGET_FRACTION: f64 = 0.75;
+
+/// 单个 HF 支路候选策略。
+#[derive(Clone, Debug)]
+pub struct SinglePointCandidate {
+    /// 报告标签。
+    pub label: String,
+    /// HF 支路 FIR 抽头数（须 > 0 且 <= cfg.nfft）。
+    pub taps: usize,
+    /// 声明系统目标延迟 D_sys = floor(可用 FIR 预算 samples * delay_fraction)。
+    pub delay_fraction: f64,
+    /// 相位预算比例。
+    pub phase_budget_fraction: f64,
+    /// 前振铃门使用的 Dirac 角色时间窗（Main 2 ms / Support 5 ms / Sub 15 ms）。
+    pub role: ChannelRole,
+    /// 可选 LF 抽头覆盖（None = cfg.lf_taps）。
+    pub lf_taps: Option<usize>,
+}
+
+impl SinglePointCandidate {
+    /// 已验证的低延迟策略：taps 2048、延迟 fraction 0.0625、相位预算 0.75、Main。
+    pub fn verified_default() -> Self {
+        Self {
+            label: "taps2048-d0.0625-p0.75".to_string(),
+            taps: DEFAULT_HF_TAPS,
+            delay_fraction: DEFAULT_DELAY_FRACTION,
+            phase_budget_fraction: DEFAULT_PHASE_BUDGET_FRACTION,
+            role: ChannelRole::Main,
+            lf_taps: None,
+        }
+    }
+
+    /// 较大延迟比例的回退策略：预算足够时给预算搜索更多 D_sys 空间。
+    pub fn relaxed_delay() -> Self {
+        Self {
+            label: "taps2048-d0.5-p0.75".to_string(),
+            taps: DEFAULT_HF_TAPS,
+            delay_fraction: 0.5,
+            phase_budget_fraction: DEFAULT_PHASE_BUDGET_FRACTION,
+            role: ChannelRole::Main,
+            lf_taps: None,
+        }
+    }
+}
+
+/// 单测点预算设计请求。
+#[derive(Clone, Debug)]
+pub struct SinglePointBudgetRequest {
+    /// 用户可配置的总数字延迟预算（ms，含 HF FIR、分频器/LF 重采样/保护/缓冲等其他阶段）。
+    pub total_latency_budget_ms: f64,
+    /// 调用方给出的其他数字阶段延迟合计（ms）。**这是预算账本，不是设备实测**；
+    /// 重采样侧延迟由 `DualRateConfig` 自动计入，不要在此重复包含。
+    pub other_stages_delay_ms: f64,
+    /// 候选策略列表；空 = 默认少量网格（见 `default_candidates`）。
+    pub candidates: Vec<SinglePointCandidate>,
+    /// 内部预响应门限（负 dB，相对主峰）。仅用于排序/披露，不阻止返回 best-effort 方案。
+    pub pre_ringing_threshold_db: f64,
+    /// 可选联合校准轮数覆盖（None = JointOptions::from_config 默认值）。
+    pub joint_rounds: Option<usize>,
+    /// ABI v3 方案导出选项（DAC 路由/输入槽位/主带抽头等）。
+    pub plan_options: PlanExportOptions,
+}
+
+impl Default for SinglePointBudgetRequest {
+    fn default() -> Self {
+        Self {
+            total_latency_budget_ms: 200.0,
+            other_stages_delay_ms: 20.0,
+            candidates: Vec::new(),
+            pre_ringing_threshold_db: -40.0,
+            joint_rounds: None,
+            plan_options: PlanExportOptions::default(),
+        }
+    }
+}
+
+/// 默认候选网格（少量、避免默认搜索无限慢）：已验证低延迟策略 + 大延迟回退。
+pub fn default_candidates() -> Vec<SinglePointCandidate> {
+    vec![
+        SinglePointCandidate::verified_default(),
+        SinglePointCandidate::relaxed_delay(),
+    ]
+}
+
+/// 结果状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SinglePointStatus {
+    /// 预算内且内部质量门全部通过。
+    MetGate,
+    /// 预算内已产出可用方案，但内部质量门未全部通过（best-effort，如实披露）。
+    BestEffortGateFailed,
+    /// 预算放不下任何候选 FIR（不产出方案，给出所需最小延迟）。
+    BudgetInsufficient,
+}
+
+/// 预算账本（samples 均为 48 kHz 域，除非注明）。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SinglePointBudgetLedger {
+    pub total_latency_budget_ms: f64,
+    pub total_budget_samples_floor: usize,
+    /// 调用方给出的其他阶段延迟（预算账本，非设备实测）。
+    pub other_stages_delay_ms: f64,
+    pub other_stages_samples_ceil: usize,
+    pub available_for_fir_samples: usize,
+    pub system_target_delay_samples: Option<u32>,
+    pub system_target_delay_ms: Option<f64>,
+    /// 实际总延迟 = other_stages_samples + max_lane(IR 峰 + FIR 实际峰)。
+    pub actual_total_delay_samples: Option<usize>,
+    pub actual_total_delay_ms: Option<f64>,
+    pub remaining_budget_samples: Option<usize>,
+    /// 预算不足时给出的所需最小总延迟（samples/ms）；预算足够时为 None。
+    pub minimum_required_total_delay_samples: Option<usize>,
+    pub minimum_required_total_delay_ms: Option<f64>,
+    pub note: String,
+}
+
+/// 单条 lane 内部质量门明细。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SinglePointLaneGate {
+    pub lane: usize,
+    pub taps: usize,
+    pub fir_delay_samples: u32,
+    pub score: f64,
+    pub feasible: bool,
+    pub accepted: bool,
+    pub passed: bool,
+    pub pre_ringing_passed: bool,
+    pub pre_peak_db: Option<f64>,
+    pub pre_energy_db: Option<f64>,
+    pub failures: Vec<String>,
+}
+
+/// 内部质量门披露。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SinglePointGateReport {
+    pub pre_ringing_threshold_db: f64,
+    pub window_ms: f64,
+    pub worst_pre_peak_db: Option<f64>,
+    pub worst_pre_energy_db: Option<f64>,
+    /// 最差余量 = worst_pre_peak_db - threshold_db（<= 0 表示未超门限）。
+    pub worst_pre_margin_db: Option<f64>,
+    pub lane_gates: Vec<SinglePointLaneGate>,
+    pub failed_lanes: Vec<usize>,
+    pub failed_reasons: Vec<String>,
+    pub met_gate: bool,
+    /// 门未通过时必须如实披露的条项。
+    pub disclosed: Vec<String>,
+}
+
+/// 单个候选（策略 × 声明 D_sys）的评估报告，含不可行/超预算候选，供排序核对。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SinglePointCandidateReport {
+    pub index: usize,
+    pub strategy_index: usize,
+    pub label: String,
+    pub taps: usize,
+    pub delay_fraction: f64,
+    pub phase_budget_fraction: f64,
+    /// 角色标签（main/support/sub）；设计器 ChannelRole 本身不实现 Serialize。
+    pub role: String,
+    pub feasible: bool,
+    pub met_gate: bool,
+    pub within_budget: bool,
+    pub score: f64,
+    pub system_target_delay_samples: Option<u32>,
+    pub actual_total_delay_samples: Option<usize>,
+    pub actual_total_delay_ms: Option<f64>,
+    pub worst_pre_peak_db: Option<f64>,
+    pub worst_pre_energy_db: Option<f64>,
+    pub selected: bool,
+    pub reason: String,
+}
+
+/// 单测点预算设计结果（Clone/Debug，含 plan 字节与摘要所需字段）。
+#[derive(Clone, Debug)]
+pub struct SinglePointBudgetOutcome {
+    pub status: SinglePointStatus,
+    /// 内部质量门（-40 dB/2 ms 等）全部通过；best-effort 时必为 false。
+    pub met_gate: bool,
+    /// 已产出方案但内部质量门未过。
+    pub best_effort: bool,
+    /// 预算账本与真实占用。
+    pub budget: SinglePointBudgetLedger,
+    /// 对齐后的配置（target_delay = 所选 D_sys，hf_taps = 候选 taps）；导出方案用的就是这份。
+    pub config: DualRateConfig,
+    /// 选中的 HF 预算结果（含逐 lane 设计、预算候选、内部质量门）。
+    pub hf: Option<HfMixedPhaseResult>,
+    /// 联合校准的 LF MIMO 解（LF MIMO 始终开启）。
+    pub lf: Option<LfSolution>,
+    /// ABI v3 方案字节（仅预算足够时 Some）。
+    pub plan_bytes: Option<Vec<u8>>,
+    /// 滤波包（JSON 导出用，可不落盘直接序列化）。
+    pub filter_package: Option<FilterPackage>,
+    /// 替换 HF 后重算的四频带指标（模型预测，非实测）。
+    pub system_metrics: Vec<BandMetrics>,
+    /// 内部质量门逐 lane 明细与披露。
+    pub gate: SinglePointGateReport,
+    /// 全部候选评估（含不可行/超预算/未选），供调用方核对排序。
+    pub candidates: Vec<SinglePointCandidateReport>,
+    /// 选中候选在 `candidates` 中的下标（若产出方案）。
+    pub selected_candidate: Option<usize>,
+    /// `khaen-hf-budget-report/v1` 结构化诊断。
+    pub hf_budget_report: Option<serde_json::Value>,
+    /// 本次设计始终使用联合校准 + LF MIMO。
+    pub lf_mimo_enabled: bool,
+    pub notes: Vec<String>,
+}
+
+struct BranchData {
+    ir: Vec<f64>,
+    peak: usize,
+}
+
+fn build_branches(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+) -> Result<Vec<BranchData>> {
+    let freqs = cfg.freqs();
+    let bins = freqs.len();
+    let (_c_lp, c_hp) = xover.responses(&freqs);
+    let fft = Fft::new(cfg.nfft);
+    let n_hf = plants.n_hf_speakers;
+    let mut out = Vec::with_capacity(n_hf);
+    for s in 0..n_hf {
+        let branch: Vec<_> = (0..bins)
+            .map(|k| c_hp[k] * plants.positions[0].h[s][k])
+            .collect();
+        let ir = fft.irfft(&branch);
+        let peak = find_peak(&ir);
+        out.push(BranchData { ir, peak });
+    }
+    Ok(out)
+}
+
+/// 单个策略的评估结果。
+struct StrategyEval {
+    strategy_index: usize,
+    candidate: SinglePointCandidate,
+    solution: Option<CommonDelaySolution>,
+}
+
+fn search_strategy(
+    cfg: &DualRateConfig,
+    branches: &[BranchData],
+    strategy_index: usize,
+    candidate: &SinglePointCandidate,
+    total_ms: f64,
+    other_ms: f64,
+    pre_ringing_threshold_db: f64,
+) -> Result<StrategyEval> {
+    let spec = HfMixedPhaseOptions::default().spec;
+    let mut request =
+        BudgetMixedPhaseRequest::new(total_ms, vec![candidate.taps], spec.band_hz, candidate.role);
+    request.other_stages_delay_ms = other_ms;
+    request.fs = cfg.fs;
+    request.delay_fractions = vec![candidate.delay_fraction];
+    request.phase_budget_fractions = vec![candidate.phase_budget_fraction];
+    request.pre_ringing_threshold_db = pre_ringing_threshold_db;
+    request.boost_db = spec.boost_db;
+    request.cut_db = spec.cut_db;
+    request.smooth_oct = spec.smooth_oct;
+    request.eval_smooth_oct = spec.eval_smooth_oct;
+    let target_pts: Vec<TargetPoint> = HfMixedPhaseOptions::default().target;
+    let lane_inputs: Vec<CommonDelayLaneInput<'_>> = branches
+        .iter()
+        .map(|b| CommonDelayLaneInput {
+            ir: &b.ir,
+            peak: b.peak,
+            target: &target_pts,
+            role: candidate.role,
+        })
+        .collect();
+    let solution = match design_with_common_delay_budget(&lane_inputs, &request) {
+        Ok(s) => Some(s),
+        Err(BudgetOptimizerError::NoDesign(_)) => None,
+        Err(BudgetOptimizerError::InvalidRequest(msg)) => {
+            bail!("候选 {} 预算请求非法：{msg}", candidate.label)
+        }
+    };
+    Ok(StrategyEval {
+        strategy_index,
+        candidate: candidate.clone(),
+        solution,
+    })
+}
+
+fn lane_met_gate(l: &khaen_designer::mixed_phase_budget::CommonDelayLaneCandidate) -> bool {
+    l.feasible && l.design.accepted && l.design.passed && l.pre_ringing.passed
+}
+
+/// 主入口：单测点 + 总数字延迟预算 → 可用 ABI v3 分叉支路 FIR 方案 + 诊断。
+///
+/// 只对非法输入返回 `Err`；预算不足/内部质量门未过都以结构化结果返回（见
+/// `SinglePointStatus`）。`met_gate=true` 也只表示内部指标通过，不是 Dirac 合格结论。
+pub fn design_single_point_budget(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    weights: &Weights,
+    request: &SinglePointBudgetRequest,
+) -> Result<SinglePointBudgetOutcome> {
+    // ---- 输入合法性（只有非法输入才 Err） ----
+    cfg.validate().context("校验双采样率配置")?;
+    plants.validate(cfg).context("校验测量 plant 与配置")?;
+    weights.validate(cfg).context("校验位置权重")?;
+    if target.gain_db.len() != cfg.bins() {
+        bail!(
+            "目标曲线长度 {} != bins {}",
+            target.gain_db.len(),
+            cfg.bins()
+        );
+    }
+    if (xover.fs - cfg.fs).abs() > 1e-9 {
+        bail!("xover.fs={} 与 cfg.fs={} 不一致", xover.fs, cfg.fs);
+    }
+    if plants.positions.is_empty() {
+        bail!("单测点入口要求恰好一个测量位置");
+    }
+    if plants.n_positions() != 1 {
+        bail!(
+            "单测点入口只接受单测量位置 PlantSet，实际 {} 个位置；多点请走系统级预算入口",
+            plants.n_positions()
+        );
+    }
+    if plants.n_hf_speakers == 0 || plants.n_hf_speakers > plants.n_speakers {
+        bail!(
+            "n_hf_speakers={} 必须落在 1..=n_speakers({})",
+            plants.n_hf_speakers,
+            plants.n_speakers
+        );
+    }
+    if !request.total_latency_budget_ms.is_finite() || request.total_latency_budget_ms <= 0.0 {
+        bail!(
+            "total_latency_budget_ms 必须为有限正数，实际 {}",
+            request.total_latency_budget_ms
+        );
+    }
+    if !request.other_stages_delay_ms.is_finite() || request.other_stages_delay_ms < 0.0 {
+        bail!(
+            "other_stages_delay_ms 必须为有限非负数，实际 {}",
+            request.other_stages_delay_ms
+        );
+    }
+    if !request.pre_ringing_threshold_db.is_finite() || request.pre_ringing_threshold_db >= 0.0 {
+        bail!(
+            "pre_ringing_threshold_db 必须为负 dB，实际 {}",
+            request.pre_ringing_threshold_db
+        );
+    }
+    if let Some(rounds) = request.joint_rounds {
+        if rounds == 0 {
+            bail!("joint_rounds 必须 >= 1");
+        }
+    }
+    let candidates: Vec<SinglePointCandidate> = if request.candidates.is_empty() {
+        default_candidates()
+    } else {
+        request.candidates.clone()
+    };
+    for c in &candidates {
+        if c.taps == 0 || c.taps > cfg.nfft {
+            bail!("候选 {} taps={} 必须在 1..={}", c.label, c.taps, cfg.nfft);
+        }
+        if !c.delay_fraction.is_finite() || c.delay_fraction <= 0.0 || c.delay_fraction > 1.0 {
+            bail!("候选 {} delay_fraction 必须在 (0,1]", c.label);
+        }
+        if !c.phase_budget_fraction.is_finite()
+            || c.phase_budget_fraction <= 0.0
+            || c.phase_budget_fraction > 1.0
+        {
+            bail!("候选 {} phase_budget_fraction 必须在 (0,1]", c.label);
+        }
+        if let Some(lf_taps) = c.lf_taps {
+            if lf_taps == 0 || lf_taps > cfg.nfft / cfg.lf_factor {
+                bail!("候选 {} lf_taps={lf_taps} 越界", c.label);
+            }
+        }
+    }
+
+    let total_budget_samples = (request.total_latency_budget_ms / 1000.0 * cfg.fs).floor() as usize;
+    let other_stages_samples = (request.other_stages_delay_ms / 1000.0 * cfg.fs).ceil() as usize;
+    let available_for_fir_samples = total_budget_samples.saturating_sub(other_stages_samples);
+    let mut ledger = SinglePointBudgetLedger {
+        total_latency_budget_ms: request.total_latency_budget_ms,
+        total_budget_samples_floor: total_budget_samples,
+        other_stages_delay_ms: request.other_stages_delay_ms,
+        other_stages_samples_ceil: other_stages_samples,
+        available_for_fir_samples,
+        system_target_delay_samples: None,
+        system_target_delay_ms: None,
+        actual_total_delay_samples: None,
+        actual_total_delay_ms: None,
+        remaining_budget_samples: None,
+        minimum_required_total_delay_samples: None,
+        minimum_required_total_delay_ms: None,
+        note: "other_stages_delay_ms 是调用方给出的预算账本（非设备实测）；重采样侧延迟由 DualRateConfig 自动计入，未在此重复包含。".to_string(),
+    };
+
+    let insufficient_early =
+        |ledger: SinglePointBudgetLedger, reason: String, notes: Vec<String>| {
+            SinglePointBudgetOutcome {
+                status: SinglePointStatus::BudgetInsufficient,
+                met_gate: false,
+                best_effort: false,
+                budget: ledger,
+                config: cfg.clone(),
+                hf: None,
+                lf: None,
+                plan_bytes: None,
+                filter_package: None,
+                system_metrics: Vec::new(),
+                gate: SinglePointGateReport {
+                    pre_ringing_threshold_db: request.pre_ringing_threshold_db,
+                    window_ms: 0.0,
+                    worst_pre_peak_db: None,
+                    worst_pre_energy_db: None,
+                    worst_pre_margin_db: None,
+                    lane_gates: Vec::new(),
+                    failed_lanes: Vec::new(),
+                    failed_reasons: vec![reason],
+                    met_gate: false,
+                    disclosed: vec!["未产出方案：预算内没有可容纳的 FIR 候选".to_string()],
+                },
+                candidates: Vec::new(),
+                selected_candidate: None,
+                hf_budget_report: None,
+                lf_mimo_enabled: true,
+                notes,
+            }
+        };
+
+    // 预算连 other_stages 都覆盖不了：结构化 BudgetInsufficient，不是 Err。
+    if available_for_fir_samples == 0 {
+        ledger.minimum_required_total_delay_samples = Some(other_stages_samples + 1);
+        ledger.minimum_required_total_delay_ms =
+            Some((other_stages_samples + 1) as f64 / cfg.fs * 1000.0);
+        return Ok(insufficient_early(
+            ledger,
+            format!(
+                "预算 {} samples（{:.3} ms）不足以容纳任何 FIR：other_stages 已占 {} samples",
+                total_budget_samples, request.total_latency_budget_ms, other_stages_samples
+            ),
+            vec!["预算不足，未产出方案".to_string()],
+        ));
+    }
+
+    // ---- 逐候选策略预算搜索（直接调设计器，保留全部候选含不可行） ----
+    let branches = build_branches(plants, cfg, xover).context("构建 HF 支路 IR 失败")?;
+    let mut evals: Vec<StrategyEval> = Vec::with_capacity(candidates.len());
+    for (idx, c) in candidates.iter().enumerate() {
+        evals.push(search_strategy(
+            cfg,
+            &branches,
+            idx,
+            c,
+            request.total_latency_budget_ms,
+            request.other_stages_delay_ms,
+            request.pre_ringing_threshold_db,
+        )?);
+    }
+
+    // 扁平化所有 (策略 × 声明 D_sys) 候选，并计算真实占用与内部门状态。
+    struct FlatCandidate {
+        strategy_index: usize,
+        candidate_index_in_solution: usize,
+        candidate: CommonDelayCandidate,
+        actual_samples: usize,
+        within_budget: bool,
+        met_gate: bool,
+        worst_pre_peak: Option<f64>,
+        worst_pre_energy: Option<f64>,
+        score: f64,
+    }
+    let mut flat: Vec<FlatCandidate> = Vec::new();
+    for ev in &evals {
+        let Some(sol) = &ev.solution else { continue };
+        for (ci, cand) in sol.candidates.iter().enumerate() {
+            if cand.lanes.is_empty() {
+                continue;
+            }
+            let max_output = cand
+                .lanes
+                .iter()
+                .map(|l| {
+                    let branch_peak = branches.get(l.lane).map(|b| b.peak).unwrap_or(0);
+                    branch_peak + l.design.ringing.peak_index
+                })
+                .max()
+                .unwrap_or(0);
+            let actual_samples = max_output.saturating_add(other_stages_samples);
+            let within_budget = actual_samples <= total_budget_samples;
+            let met_gate = cand.feasible && cand.lanes.iter().all(lane_met_gate);
+            let worst_pre_peak = cand
+                .lanes
+                .iter()
+                .filter_map(|l| l.pre_ringing.outside_window_peak_db)
+                .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))));
+            let worst_pre_energy = cand
+                .lanes
+                .iter()
+                .filter_map(|l| l.pre_ringing.outside_window_energy_db)
+                .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))));
+            let score = if cand.worst_lane_score.is_finite() {
+                cand.worst_lane_score
+            } else {
+                f64::INFINITY
+            };
+            flat.push(FlatCandidate {
+                strategy_index: ev.strategy_index,
+                candidate_index_in_solution: ci,
+                candidate: cand.clone(),
+                actual_samples,
+                within_budget,
+                met_gate,
+                worst_pre_peak,
+                worst_pre_energy,
+                score,
+            });
+        }
+    }
+
+    // 预算内排序：过门优先，其次最差 lane 得分低，再其次实际延迟低，最后策略靠前。
+    let mut order: Vec<usize> = (0..flat.len()).filter(|&i| flat[i].within_budget).collect();
+    order.sort_by(|&a, &b| {
+        let ka = (
+            !flat[a].met_gate,
+            flat[a].score,
+            flat[a].actual_samples,
+            flat[a].strategy_index,
+        );
+        let kb = (
+            !flat[b].met_gate,
+            flat[b].score,
+            flat[b].actual_samples,
+            flat[b].strategy_index,
+        );
+        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut reports: Vec<SinglePointCandidateReport> = Vec::with_capacity(flat.len());
+    for (i, f) in flat.iter().enumerate() {
+        let ev = &evals[f.strategy_index];
+        let reason = if !f.candidate.lanes.is_empty() && f.within_budget && f.met_gate {
+            "预算内且内部质量门通过".to_string()
+        } else if f.within_budget {
+            format!(
+                "预算内但内部质量门未过（feasible={}，最差预响应峰 {:?} dB，能量 {:?} dB）",
+                f.candidate.feasible, f.worst_pre_peak, f.worst_pre_energy
+            )
+        } else {
+            format!(
+                "超出预算：实际 {} samples > 总预算 {} samples",
+                f.actual_samples, total_budget_samples
+            )
+        };
+        reports.push(SinglePointCandidateReport {
+            index: i,
+            strategy_index: f.strategy_index,
+            label: ev.candidate.label.clone(),
+            taps: ev.candidate.taps,
+            delay_fraction: ev.candidate.delay_fraction,
+            phase_budget_fraction: ev.candidate.phase_budget_fraction,
+            role: match ev.candidate.role {
+                ChannelRole::Main => "main".to_string(),
+                ChannelRole::Support => "support".to_string(),
+                ChannelRole::Sub => "sub".to_string(),
+            },
+            feasible: f.candidate.feasible,
+            met_gate: f.met_gate,
+            within_budget: f.within_budget,
+            score: f.score,
+            system_target_delay_samples: Some(f.candidate.system_target_delay_samples),
+            actual_total_delay_samples: Some(f.actual_samples),
+            actual_total_delay_ms: Some(f.actual_samples as f64 / cfg.fs * 1000.0),
+            worst_pre_peak_db: f.worst_pre_peak,
+            worst_pre_energy_db: f.worst_pre_energy,
+            selected: false,
+            reason,
+        });
+    }
+
+    let Some(&chosen_flat) = order.first() else {
+        // 预算放不下任何候选：返回结构化结果 + 所需最小延迟。
+        let min_design_samples = flat.iter().map(|f| f.actual_samples).min();
+        let min_phase_samples = branches
+            .iter()
+            .map(|b| {
+                b.peak
+                    .saturating_add(1)
+                    .saturating_add(other_stages_samples)
+            })
+            .max();
+        let min_required = match (min_design_samples, min_phase_samples) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        ledger.minimum_required_total_delay_samples = min_required;
+        ledger.minimum_required_total_delay_ms = min_required.map(|s| s as f64 / cfg.fs * 1000.0);
+        let reason = match min_required {
+            Some(m) => format!(
+                "预算 {} samples（{:.3} ms）不足：至少需要 {} samples（{:.3} ms）才能容纳 FIR",
+                total_budget_samples,
+                request.total_latency_budget_ms,
+                m,
+                m as f64 / cfg.fs * 1000.0
+            ),
+            None => "预算内没有可容纳的 FIR 候选".to_string(),
+        };
+        let mut out = insufficient_early(
+            ledger,
+            reason,
+            vec![
+                "预算不足，未产出方案；请增大 total_latency_budget_ms 或减小 other_stages_delay_ms"
+                    .to_string(),
+            ],
+        );
+        out.candidates = reports;
+        return Ok(out);
+    };
+
+    for (rank, &i) in order.iter().enumerate() {
+        reports[i].selected = rank == 0;
+        if rank == 0 {
+            reports[i].reason = format!("选中（排序第 1）：{}", reports[i].reason);
+        } else {
+            reports[i].reason = format!("未选中（排序第 {}）：{}", rank + 1, reports[i].reason);
+        }
+    }
+
+    let chosen_candidate_idx = flat[chosen_flat].candidate_index_in_solution;
+    let chosen = &flat[chosen_flat];
+    let chosen_spec = evals[chosen.strategy_index].candidate.clone();
+    let mut solution = evals[chosen.strategy_index]
+        .solution
+        .clone()
+        .context("内部错误：选中策略缺少预算解")?;
+    solution.selected = solution
+        .candidates
+        .get(chosen_candidate_idx)
+        .cloned()
+        .context("内部错误：选中候选下标越界")?;
+    let selected = solution.selected.clone();
+    let selected_d = selected.system_target_delay_samples as usize;
+    let actual_samples = chosen.actual_samples;
+    let met_gate = chosen.met_gate;
+
+    // 对齐配置：target_delay = D_sys，hf_taps = 候选 taps。
+    let mut adjusted = cfg.clone();
+    adjusted.target_delay = selected_d;
+    adjusted.hf_taps = chosen_spec.taps;
+
+    // 组装预算 HF 结果（lane 峰值必须等于声明延迟，否则如实标记，不静默）。
+    let n_hf = plants.n_hf_speakers;
+    let mut fir: Vec<Vec<f64>> = Vec::with_capacity(n_hf);
+    let mut lanes_out: Vec<HfMixedPhaseLane> = Vec::with_capacity(n_hf);
+    let mut lane_gates: Vec<SinglePointLaneGate> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for (s, lane_candidate) in selected.lanes.iter().enumerate() {
+        let design = lane_candidate.design.clone();
+        if design.coeffs.len() != lane_candidate.taps {
+            bail!(
+                "HF 预算 lane {s} 返回 {} taps，期望 {}",
+                design.coeffs.len(),
+                lane_candidate.taps
+            );
+        }
+        let branch_peak = branches.get(s).map(|b| b.peak).unwrap_or(0);
+        if design.ringing.peak_index != lane_candidate.fir_delay_samples as usize {
+            warnings.push(format!(
+                "lane {s} FIR 实际峰 {} 与声明 D={} 不一致；共同系统延迟可能偏移",
+                design.ringing.peak_index, lane_candidate.fir_delay_samples
+            ));
+        }
+        let actual_peak = branch_peak + design.ringing.peak_index;
+        if actual_peak > selected_d {
+            warnings.push(format!(
+                "lane {s} 实际输出位置 {actual_peak} > 声明 D_sys={selected_d}"
+            ));
+        }
+        fir.push(design.coeffs.clone());
+        let feasible = lane_candidate.feasible;
+        let accepted = design.accepted;
+        let passed = design.passed;
+        let pre_pass = lane_candidate.pre_ringing.passed;
+        let pre_peak = lane_candidate.pre_ringing.outside_window_peak_db;
+        let pre_energy = lane_candidate.pre_ringing.outside_window_energy_db;
+        if !pre_pass {
+            warnings.push(format!(
+                "lane {s} 预响应未过内部 {} dB/{} ms 门：outside_window_peak={:?} dB，energy={:?} dB",
+                request.pre_ringing_threshold_db,
+                lane_candidate.pre_ringing.window_ms,
+                pre_peak,
+                pre_energy
+            ));
+        }
+        if !accepted || !passed {
+            let failures = if design.failures.is_empty() {
+                "accepted=false/passed=false（设计器未给出明细）".to_string()
+            } else {
+                design.failures.join("; ")
+            };
+            warnings.push(format!("lane {s} 混合相位质量门未过：{failures}"));
+        }
+        lane_gates.push(SinglePointLaneGate {
+            lane: s,
+            taps: lane_candidate.taps,
+            fir_delay_samples: lane_candidate.fir_delay_samples,
+            score: lane_candidate.score,
+            feasible,
+            accepted,
+            passed,
+            pre_ringing_passed: pre_pass,
+            pre_peak_db: pre_peak,
+            pre_energy_db: pre_energy,
+            failures: design.failures.clone(),
+        });
+        lanes_out.push(HfMixedPhaseLane { speaker: s, design });
+    }
+    let hf_solution = HfSolution {
+        mode: HfMode::Fir,
+        phase: PhaseMode::Mixed,
+        fir,
+        peq: vec![Vec::new(); n_hf],
+    };
+    let hf_result = HfMixedPhaseResult {
+        solution: hf_solution.clone(),
+        lanes: lanes_out,
+        budget: Some(solution),
+        support_fallback: None,
+    };
+
+    // ---- LF MIMO 联合校准（保持开启），随后替换为预算 HF FIR 并重算 ----
+    let mut joint_opts = JointOptions::from_config(cfg);
+    joint_opts.hf_mode = HfMode::Fir;
+    joint_opts.hf_taps = chosen_spec.taps;
+    if let Some(lf_taps) = chosen_spec.lf_taps {
+        joint_opts.lf_taps = lf_taps;
+    }
+    if let Some(rounds) = request.joint_rounds {
+        joint_opts.joint_rounds = rounds;
+    }
+    let joint = run_joint_calibration(plants, &adjusted, xover, target, weights, &joint_opts)
+        .context("LF MIMO 联合校准失败")?;
+    let lf = joint.lf.clone();
+    let total = total_response(plants, &lf, &hf_solution, xover, &adjusted)
+        .context("构建最终总响应失败")?;
+    let system_metrics = evaluate_system(&adjusted, plants, &total, target);
+
+    // ---- ABI v3 方案与滤波包导出 ----
+    let plan = build_plan(&adjusted, xover, &lf, &hf_solution, &request.plan_options)
+        .context("构建 ABI v3 方案失败")?;
+    let plan_bytes = plan
+        .encode_checked()
+        .map_err(|e| anyhow::anyhow!("编码 ABI v3 方案失败：{e}"))?;
+    let notes = vec![
+        "单测点预算驱动设计：HF 预算搜索 + LF MIMO 联合校准 + ABI v3 分叉支路 FIR".to_string(),
+        format!(
+            "预算账本：总 {:.3} ms（{} samples），其他阶段 {:.3} ms（{} samples），可用 {} samples；所选 D_sys={} samples，实际总延迟 {} samples（{:.3} ms）",
+            request.total_latency_budget_ms,
+            total_budget_samples,
+            request.other_stages_delay_ms,
+            other_stages_samples,
+            available_for_fir_samples,
+            selected_d,
+            actual_samples,
+            actual_samples as f64 / cfg.fs * 1000.0
+        ),
+        format!(
+            "内部质量门：{}（仅用于排序与披露，不是 Dirac 合格结论）",
+            if met_gate { "通过" } else { "未通过（best-effort 方案）" }
+        ),
+    ];
+    let filter_package = build_filter_package(
+        &adjusted,
+        xover,
+        &lf,
+        &hf_solution,
+        target,
+        weights,
+        notes.clone(),
+    )
+    .context("构建滤波包失败")?;
+    let hf_budget_report =
+        crate::budget_report::hf_budget_report(&hf_result).context("生成 HF 预算结构化诊断失败")?;
+
+    let worst_pre_peak = chosen.worst_pre_peak;
+    let worst_pre_energy = chosen.worst_pre_energy;
+    let worst_pre_margin = worst_pre_peak.map(|v| v - request.pre_ringing_threshold_db);
+    let failed_lanes: Vec<usize> = lane_gates
+        .iter()
+        .filter(|l| !l.feasible || !l.accepted || !l.passed || !l.pre_ringing_passed)
+        .map(|l| l.lane)
+        .collect();
+    let mut disclosed: Vec<String> = Vec::new();
+    if !met_gate {
+        disclosed.push(format!(
+            "内部质量门未全部通过：预算内最佳候选 index={chosen_flat}（{}），worst_pre_peak_db={:?}，worst_pre_energy_db={:?}，worst_pre_margin_db={:?}",
+            chosen_spec.label, worst_pre_peak, worst_pre_energy, worst_pre_margin
+        ));
+        disclosed.extend(warnings.clone());
+    }
+    let gate = SinglePointGateReport {
+        pre_ringing_threshold_db: request.pre_ringing_threshold_db,
+        window_ms: selected
+            .lanes
+            .first()
+            .map(|l| l.pre_ringing.window_ms)
+            .unwrap_or_else(|| chosen_spec.role.dirac_pre_ringing_window_ms()),
+        worst_pre_peak_db: worst_pre_peak,
+        worst_pre_energy_db: worst_pre_energy,
+        worst_pre_margin_db: worst_pre_margin,
+        lane_gates,
+        failed_lanes,
+        failed_reasons: warnings.clone(),
+        met_gate,
+        disclosed,
+    };
+
+    ledger.system_target_delay_samples = Some(selected_d as u32);
+    ledger.system_target_delay_ms = Some(selected_d as f64 / cfg.fs * 1000.0);
+    ledger.actual_total_delay_samples = Some(actual_samples);
+    ledger.actual_total_delay_ms = Some(actual_samples as f64 / cfg.fs * 1000.0);
+    ledger.remaining_budget_samples = Some(total_budget_samples.saturating_sub(actual_samples));
+
+    let mut all_notes = notes;
+    all_notes.push(
+        "best-effort 时内部质量门未过仍返回方案：调用方必须向用户如实披露 met_gate=false 与未达标指标。"
+            .to_string(),
+    );
+    if !warnings.is_empty() {
+        all_notes.extend(warnings);
+    }
+
+    Ok(SinglePointBudgetOutcome {
+        status: if met_gate {
+            SinglePointStatus::MetGate
+        } else {
+            SinglePointStatus::BestEffortGateFailed
+        },
+        met_gate,
+        best_effort: !met_gate,
+        budget: ledger,
+        config: adjusted,
+        hf: Some(hf_result),
+        lf: Some(lf),
+        plan_bytes: Some(plan_bytes),
+        filter_package: Some(filter_package),
+        system_metrics,
+        gate,
+        candidates: reports,
+        selected_candidate: Some(chosen_flat),
+        hf_budget_report,
+        lf_mimo_enabled: true,
+        notes: all_notes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{synthetic_plants, synthetic_target, SimSpec};
+    use khaen_core::plan::Plan;
+
+    fn fixture() -> (DualRateConfig, Crossover, PlantSet, TargetCurve, Weights) {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let (mut plants, _) = synthetic_plants(&cfg, &SimSpec::default()).expect("synthetic plant");
+        // 单测点（皇帝位）入口：只保留参考位置，验证确为单点退化而非多点折中。
+        plants.positions.truncate(1);
+        let target = synthetic_target(&cfg);
+        let weights = Weights::default_for(&cfg);
+        (cfg, xover, plants, target, weights)
+    }
+
+    fn candidate() -> SinglePointCandidate {
+        SinglePointCandidate {
+            label: "test-taps1024-d0.5-p0.75".to_string(),
+            taps: 1024,
+            delay_fraction: 0.5,
+            phase_budget_fraction: 0.75,
+            role: ChannelRole::Main,
+            lf_taps: None,
+        }
+    }
+
+    fn request_with(total_ms: f64, threshold_db: f64) -> SinglePointBudgetRequest {
+        SinglePointBudgetRequest {
+            total_latency_budget_ms: total_ms,
+            other_stages_delay_ms: 20.0,
+            candidates: vec![candidate()],
+            pre_ringing_threshold_db: threshold_db,
+            joint_rounds: Some(1),
+            plan_options: PlanExportOptions::default(),
+        }
+    }
+
+    #[test]
+    fn valid_single_point_budget_returns_decodable_plan_within_budget() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let req = request_with(60.0, -40.0);
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("合法单测点预算设计必须有结果");
+        assert!(out.lf_mimo_enabled, "LF MIMO 必须保持开启");
+        assert!(out.lf.is_some());
+        let bytes = out.plan_bytes.as_ref().expect("应产出 ABI v3 方案字节");
+        assert!(!bytes.is_empty());
+        let decoded = Plan::decode(bytes).expect("方案字节必须可解码");
+        assert!(decoded.crossover.is_some(), "方案应含分频段");
+        let matrix = decoded.matrix.as_ref().expect("方案应含矩阵段");
+        assert!(matrix.rows > 0 && matrix.cols > 0, "方案应含非空 lane 矩阵");
+        assert!(
+            decoded.post_fir.is_none(),
+            "生产导出应是 ABI v3 分叉支路 FIR，而非 post_fir"
+        );
+        assert!(out.selected_candidate.is_some());
+        let actual = out.budget.actual_total_delay_samples.expect("实际延迟");
+        let total = out.budget.total_budget_samples_floor;
+        assert!(actual <= total, "实际总延迟 {actual} 应 <= 预算 {total}");
+        assert_eq!(
+            actual,
+            out.budget.other_stages_samples_ceil + out.config.target_delay
+        );
+        assert_eq!(out.config.hf_taps, 1024);
+        assert_eq!(
+            out.config.target_delay,
+            out.budget.system_target_delay_samples.unwrap() as usize
+        );
+        let hf = out.hf.as_ref().expect("HF 结果");
+        assert_eq!(hf.lanes.len(), plants.n_hf_speakers);
+        for l in &hf.lanes {
+            assert_eq!(l.design.coeffs.len(), 1024);
+        }
+        assert!(out.filter_package.is_some());
+        let pkg = out.filter_package.as_ref().unwrap();
+        assert_eq!(pkg.hf.fir.len(), plants.n_hf_speakers);
+        assert!(!out.gate.lane_gates.is_empty());
+    }
+
+    #[test]
+    fn budget_change_redesigns_delay_and_plan() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        // taps=2048 让 60 ms 与 90 ms 两种预算算出的 D_sys（960/1680 samples）都 < taps。
+        let mut req_a = request_with(60.0, -40.0);
+        req_a.candidates[0].taps = 2048;
+        let mut req_b = request_with(90.0, -40.0);
+        req_b.candidates[0].taps = 2048;
+        let out_a = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req_a)
+            .expect("预算 A");
+        let out_b = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req_b)
+            .expect("预算 B");
+        let da = out_a.budget.system_target_delay_samples.expect("A D_sys");
+        let db = out_b.budget.system_target_delay_samples.expect("B D_sys");
+        assert_ne!(da, db, "不同预算应重选系统目标延迟 D_sys");
+        assert!(db > da, "更大预算应允许更大 D_sys：{da} vs {db}");
+        assert_ne!(
+            out_a.budget.actual_total_delay_samples,
+            out_b.budget.actual_total_delay_samples
+        );
+        assert_ne!(out_a.plan_bytes, out_b.plan_bytes, "方案应随预算重设计");
+        assert!(
+            out_a.budget.actual_total_delay_samples.unwrap()
+                <= out_a.budget.total_budget_samples_floor
+        );
+        assert!(
+            out_b.budget.actual_total_delay_samples.unwrap()
+                <= out_b.budget.total_budget_samples_floor
+        );
+    }
+
+    #[test]
+    fn quality_gate_failure_returns_best_effort_plan_not_err() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        // -120 dB 预响应门远严于默认 -40 dB：内部质量门必然拒绝。
+        let req = request_with(60.0, -120.0);
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("内部质量门失败不得 Err，必须返回 best-effort 结果");
+        assert_eq!(out.status, SinglePointStatus::BestEffortGateFailed);
+        assert!(!out.met_gate);
+        assert!(out.best_effort);
+        assert!(out.plan_bytes.is_some(), "best-effort 仍须产出可用方案");
+        assert!(!out.gate.disclosed.is_empty(), "必须如实披露未达标项");
+        assert!(
+            !out.gate.failed_lanes.is_empty() || !out.candidates[0].feasible,
+            "严格预响应门应记录失败 lane 或不可行候选"
+        );
+        assert!(Plan::decode(out.plan_bytes.as_ref().unwrap()).is_ok());
+        if let Some(peak) = out.gate.worst_pre_peak_db {
+            assert!(
+                peak > req.pre_ringing_threshold_db,
+                "应记录未达标的预响应峰 {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn insufficient_budget_returns_structured_budget_insufficient() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let req = request_with(10.0, -40.0);
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("预算不足不是 Err，应结构化返回");
+        assert_eq!(out.status, SinglePointStatus::BudgetInsufficient);
+        assert!(out.plan_bytes.is_none());
+        assert!(
+            out.budget.minimum_required_total_delay_samples.unwrap_or(0)
+                > out.budget.total_budget_samples_floor,
+            "应给出超过当前预算的最小所需延迟"
+        );
+    }
+
+    #[test]
+    fn invalid_inputs_return_err() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let mut bad = request_with(60.0, -40.0);
+        bad.total_latency_budget_ms = -1.0;
+        assert!(
+            design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &bad).is_err()
+        );
+        bad.total_latency_budget_ms = f64::NAN;
+        assert!(
+            design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &bad).is_err()
+        );
+        bad.total_latency_budget_ms = 60.0;
+        bad.other_stages_delay_ms = f64::INFINITY;
+        assert!(
+            design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &bad).is_err()
+        );
+        let mut bad_taps = request_with(60.0, -40.0);
+        bad_taps.candidates[0].taps = 0;
+        assert!(
+            design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &bad_taps)
+                .is_err()
+        );
+        let mut bad_target = target.clone();
+        bad_target.gain_db.pop();
+        assert!(design_single_point_budget(
+            &plants,
+            &cfg,
+            &xover,
+            &bad_target,
+            &weights,
+            &request_with(60.0, -40.0)
+        )
+        .is_err());
+        let mut empty = plants.clone();
+        empty.positions.clear();
+        assert!(design_single_point_budget(
+            &empty,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &request_with(60.0, -40.0)
+        )
+        .is_err());
+    }
+}

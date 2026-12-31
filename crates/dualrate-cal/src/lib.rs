@@ -57,6 +57,7 @@ pub mod multipoint_compromise;
 pub mod plot;
 pub mod selected_plan_time_domain;
 pub mod sim;
+pub mod single_point_budget;
 pub mod system_budget;
 pub mod system_budget_search;
 pub mod verify;
