@@ -4144,7 +4144,7 @@ mod tests {
         }
         // 现场取数用的样例（--nocapture 可见；字段名/类型即契约）。
         println!(
-            "T319 input_streams sample: {}",
+            "input_streams sample: {}",
             serde_json::to_string(probe).expect("json")
         );
     }

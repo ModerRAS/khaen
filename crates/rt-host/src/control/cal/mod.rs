@@ -324,7 +324,7 @@ impl Default for CalibrationConfig {
             capture_channel: Some(DEFAULT_CAPTURE_CHANNEL),
             mic: None,
             mic_missing_reason: Some(
-                "UMIK declaration missing: set KHAEN_UMIK_SERIAL, KHAEN_UMIK_CAL_FILE and KHAEN_UMIK_CAL_SHA256 (legacy cal_umik.rs opened hw:0,0 but the T62 contract requires an explicit mic declaration)"
+                "UMIK declaration missing: set KHAEN_UMIK_SERIAL, KHAEN_UMIK_CAL_FILE and KHAEN_UMIK_CAL_SHA256 (legacy cal_umik.rs opened hw:0,0 but the UMIK declaration contract requires an explicit mic declaration)"
                     .to_string(),
             ),
             layout: DEFAULT_LAYOUT.to_string(),
@@ -513,7 +513,7 @@ impl CalibrationConfig {
             );
             if declared.validate().is_err() {
                 config.mic_missing_reason = Some(format!(
-                    "UMIK declaration rejected by T62: {}",
+                    "UMIK declaration rejected: {}",
                     declared.validate().expect_err("validated as invalid")
                 ));
             } else if let Ok(bytes) = fs::read(cal_file) {
@@ -533,7 +533,7 @@ impl CalibrationConfig {
             }
         } else {
             config.mic_missing_reason = Some(format!(
-                "UMIK declaration missing: set {} (T62 acoustic capture requires model/serial/cal_file/cal_sha256; legacy cal_umik.rs opened hw:0,0 without a declaration)",
+                "UMIK declaration missing: set {} (acoustic capture requires model/serial/cal_file/cal_sha256; legacy cal_umik.rs opened hw:0,0 without a declaration)",
                 missing.join(", ")
             ));
         }
@@ -2082,7 +2082,7 @@ fn parse_mic_override(request: &Map<String, Value>) -> Result<Option<MicOverride
     let declared = UmikDeviceConfig::umik1(device, serial, cal_file, cal_sha256, orientation);
     if let Err(error) = declared.validate() {
         return Err(mic_declaration_invalid(format!(
-            "mic declaration rejected by T62: {error}"
+            "mic declaration rejected: {error}"
         )));
     }
     let bytes = fs::read(path).map_err(|error| {
@@ -2211,7 +2211,7 @@ fn sweep_json() -> Value {
             "seconds": "legacy cal_control.rs SWEEP_SECONDS=5.0",
             "level": "legacy cal_control.rs SWEEP_LEVEL=0.25118864 (=-12 dBFS)",
             "pre_post": "legacy cal_control.rs pre-roll (1.5 s)",
-            "repeats_gap": "T61/T62 acoustic default (3 repeats x 0.5 s gap; clock ppm needs multiple repeats)",
+            "repeats_gap": "acoustic capture default (3 repeats x 0.5 s gap; clock ppm needs multiple repeats)",
         },
     })
 }
@@ -2254,7 +2254,7 @@ fn tax_config_error(failure: StageFailure) -> ControlError {
     ControlError::new(
         code,
         format!(
-            "T67 stage config rejected: {}: {}",
+            "stage config rejected: {}: {}",
             failure.code, failure.message
         ),
     )
@@ -2563,7 +2563,7 @@ fn finish_channel(
         None => {
             let failure = CalFailure::new(
                 "measurement_failed",
-                "T67 acoustic measurement returned no sweep timeline; IR extraction is impossible",
+                "acoustic measurement returned no sweep timeline; IR extraction is impossible",
             );
             let _ = write_error_artifact(session_dir, &failure, Some(&artifacts));
             return Err(failure);
@@ -2799,7 +2799,7 @@ fn finish_measurement(
         "delta_vs_previous": delta,
         "verdict": if simulated { "SIMULATED_MEASURED" } else { "MEASURED" },
         "reasons": {
-            "per_channel_sessions": "each declared channel gets its own sweep/capture session plus its own T62 timebase and quality gates (single-output sessions keep the robust noise floor and onset detection valid); the aggregate uses the worst channel",
+            "per_channel_sessions": "each declared channel gets its own sweep/capture session plus its own capture timebase and quality gates (single-output sessions keep the robust noise floor and onset detection valid); the aggregate uses the worst channel",
             "simulated": if simulated {
                 json!("offline synthetic engine: these numbers verify the wiring/quality gates, they are not room data")
             } else {
@@ -3014,7 +3014,7 @@ fn quality_json(
         "clock_ppm_uncertainty_ppm": json_opt_f64(clock.clock_ppm_uncertainty_ppm),
         "drift_significant": clock.drift_significant,
         "clock_ppm_ok": clock.clock_ppm_ok,
-        "notation": "clock_ppm/uncertainty come from the T62 capture timebase (UMIK independent USB clock; MOTU electrical loopback is a separate measurement)",
+        "notation": "clock_ppm/uncertainty come from the acoustic capture timebase (UMIK independent USB clock; MOTU electrical loopback is a separate measurement)",
     })
 }
 

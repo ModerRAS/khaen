@@ -1670,7 +1670,7 @@ impl ControlCore {
         if version.is_some() {
             reasons.insert(
                 "last_good_version".to_string(),
-                json!("whole-plan switching only: the running graph is the last good version; coefficient-level revisions land with T22"),
+                json!("whole-plan switching only: the running graph is the last good version; coefficient-level revisions are not implemented yet"),
             );
         } else {
             reasons.insert(
@@ -1852,7 +1852,7 @@ impl ControlCore {
             "mode": target.as_str(),
             "changed": changed,
             "applies_to": "control-plane engine (output enable)",
-            "note": "real capture-source switching belongs to the data plane/device supervisor (T70g); toslink/dante are not implemented",
+            "note": "real capture-source switching belongs to the data plane/device supervisor; toslink/dante are not implemented",
         });
         self.pending_mode = Some(ModeDraft {
             token,
@@ -2555,7 +2555,7 @@ fn notes_json() -> Value {
     );
     notes.insert(
         "capture_source".to_string(),
-        json!("mode is an output-enable switch over the currently implemented aes67 input; real capture-source switching (toslink/dante) is T70g and not implemented"),
+        json!("mode is an output-enable switch over the currently implemented aes67 input; real capture-source switching (toslink/dante) is not implemented"),
     );
     Value::Object(notes)
 }
