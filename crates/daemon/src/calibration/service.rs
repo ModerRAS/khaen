@@ -1,9 +1,9 @@
-//! 校准服务抽象（T36）：REST 层与 job 后端之间的唯一接口。
+//! 校准服务抽象：REST 层与 job 后端之间的唯一接口。
 //!
 //! # 为什么是 trait
 //!
 //! daemon 只负责 REST/存储/向导状态，真正的 job 执行（compile → levels → closed_loop →
-//! bundle、设备交接、产物落盘）属于校准后端（T70h-b，crates/calibration 的生产 backend）。
+//! bundle、设备交接、产物落盘）属于校准后端（crates/calibration 的生产 backend）。
 //! 本模块用 [`CalibrationService`] 把两者隔开：
 //!
 //! - 生产默认实现是 [`NotWiredCalibration`]：后端未接线时如实返回 503 `not_wired`，
@@ -379,14 +379,14 @@ pub const JOB_KIND_SINGLE_POINT_OFFLINE: &str = "single_point_offline";
 /// rt-host 真实单点测量 job 种类（C3b1：daemon 驱动 rt-host 的 cal_* op）。
 pub const JOB_KIND_SINGLE_POINT_RT_HOST: &str = "single_point_rt_host";
 
-/// **只录测量** job 种类（T97/D-038：把测量阶段从全链 job 里单独拆出）。
+/// **只录测量** job 种类（D-038：把测量阶段从全链 job 里单独拆出）。
 ///
 /// 测量不经过 rt-host：job 通过测量工具适配器让专用工具独占设备，把采集 WAV + 元数据 +
 /// sha256 写进工程目录（`projects/<id>/measurement/`）；计划只有
 /// validate -> sweep_capture -> bundle，只做索引与校验，**不求解、不编译、不产 plan/design**。
 pub const JOB_KIND_SINGLE_POINT_MEASURE: &str = "single_point_measure";
 
-/// **求解** job 种类（T28：四步链的第 3 步，D-037/D-038）。
+/// **求解** job 种类（四步链的第 3 步，D-037/D-038）。
 ///
 /// 吃工程目录里已落盘的测量 + 分析产物与按组目标曲线，产出求解结果
 /// （`projects/<id>/solution/solution.json`）与编译好的方案（`projects/<id>/plan/plan.bin`）。
@@ -419,7 +419,7 @@ pub const RT_HOST_JOB_STEPS: [&str; 6] = [
 /// 交接设备（D-038：测量工具自己独占设备）。
 pub const MEASURE_JOB_STEPS: [&str; 3] = ["validate", "measure", "bundle"];
 
-/// 求解 job 的步骤顺序（T28，如实映射 khaen_calibration::job::CALIBRATION_SOLVE_PLAN：
+/// 求解 job 的步骤顺序（如实映射 khaen_calibration::job::CALIBRATION_SOLVE_PLAN：
 /// validate -> solve_g -> bundle）。没有 sweep_capture/measure：这个 job **不测量**，它读的是
 /// 工程目录里已经落盘的测量/分析产物；也没有独立的 compile stage——plan 编译与准入属于
 /// solve_g 这次确定性通过的一部分（求解器自己的细粒度步骤名与稳定码进 job error message）。
@@ -766,7 +766,7 @@ pub struct JobError {
     pub code: String,
     /// 人读消息（一句话；排障字段在 `details`，不往这里塞 JSON）。
     pub message: String,
-    /// 机器可读的失败细节（T382，**纯加法**）。
+    /// 机器可读的失败细节（**纯加法**）。
     ///
     /// `None` = 没有细节：REST 序列化时**省略** `details` 键（既不是 `null` 也不是 `{}`），
     /// 旧索引里没有这个字段也照常反序列化（`serde(default)`）。来源是 backend 的
@@ -1067,7 +1067,7 @@ pub trait CalibrationService: Send + Sync {
         ))
     }
 
-    /// 创建 **只录测量** job（T97/D-038，202）。
+    /// 创建 **只录测量** job（D-038，202）。
     ///
     /// 与 start_rt_host_job 的差别：测量不再经过 rt-host，由测量工具适配器独占设备把 WAV
     /// 写进工程目录（`projects/<id>/measurement/`），job 只跑 validate -> sweep_capture ->
@@ -1083,7 +1083,7 @@ pub trait CalibrationService: Send + Sync {
         ))
     }
 
-    /// 创建 **求解** job（T28，202）。
+    /// 创建 **求解** job（202）。
     ///
     /// 与 measure-only job 的差别：这里**不打开设备、不出声**，输入是工程目录里已落盘的测量 /
     /// 分析产物 + 按组目标曲线；计划只有 validate -> solve_g -> bundle，产物是
@@ -1244,7 +1244,7 @@ mod tests {
             job_step_names(JOB_KIND_SINGLE_POINT_OFFLINE),
             OFFLINE_JOB_STEPS
         );
-        // T97：只录测量的 kind 只有 3 步，且不含任何求解/编译步骤（不产 plan）。
+        // 只录测量的 kind 只有 3 步，且不含任何求解/编译步骤（不产 plan）。
         assert_eq!(MEASURE_JOB_STEPS, ["validate", "measure", "bundle"]);
         assert_eq!(
             job_step_names(JOB_KIND_SINGLE_POINT_MEASURE),
@@ -1256,7 +1256,7 @@ mod tests {
                 "measure-only steps must not contain {step}"
             );
         }
-        // T28：求解 job 只有三步，且**不测量**（没有 sweep_capture/measure）。
+        // 求解 job 只有三步，且**不测量**（没有 sweep_capture/measure）。
         assert_eq!(SOLVE_JOB_STEPS, ["validate", "solve_g", "bundle"]);
         assert_eq!(job_step_names(JOB_KIND_CALIBRATION_SOLVE), SOLVE_JOB_STEPS);
         for step in job_step_names(JOB_KIND_CALIBRATION_SOLVE) {
@@ -1426,7 +1426,7 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 code::INTERNAL_ERROR,
             ),
-            // T38：求解方案应用前的对账失败与"已有回执"两条稳定码（前端按 code 映射文案）。
+            // 求解方案应用前的对账失败与"已有回执"两条稳定码（前端按 code 映射文案）。
             (
                 CalibrationError::new(
                     StatusCode::CONFLICT,

@@ -1,11 +1,11 @@
-//! 校准 job 生产后端（T70h-b 接线）：daemon 的 CalibrationService 由
+//! 校准 job 生产后端：daemon 的 CalibrationService 由
 //! khaen_calibration::job::JobManager + khaen_calibration::offline_job::OfflineJobBackend 实现。
 //!
 //! # 结构
 //!
-//! - 执行：JobManager（crates/calibration，T35/T60）持有唯一 active job、stage 状态机、
+//! - 执行：JobManager（crates/calibration）持有唯一 active job、stage 状态机、
 //!   checkpoint、artifact ledger 与 sha256 manifest；离线 job 真正的分析在
-//!   OfflineJobBackend（T70h-b，已随 calibration crate 交付）。
+//!   OfflineJobBackend（已随 calibration crate 交付）。
 //! - daemon 侧索引：JobManager 只保留 active + last_finished；REST 需要完整 job 历史，
 //!   因此本模块在 <state>/calibration/jobs-index.json 持久化一份审计索引（原子写）。
 //!   索引只是缓存：每次访问先 sync() 从 JobManager 快照刷新 active/last job，索引损坏时
@@ -26,7 +26,7 @@
 //!
 //! # NOT_RUN
 //!
-//! 真机 UMIK/MOTU 采集（T70f-c）、rt-host 目标下的真实 apply（会重开 PCM/出声，需设备窗口）。
+//! 真机 UMIK/MOTU 采集、rt-host 目标下的真实 apply（会重开 PCM/出声，需设备窗口）。
 //! C3b2b 的 compile/apply 接线用脚本化 rt-host 回执 + 临时 plan 文件测过；真机 plan 回读与
 //! 真机两阶段 apply 仍是 NOT_RUN（需设备窗口与用户授权），不得当成已实测。
 
@@ -138,7 +138,7 @@ const EXPOSED_ARTIFACTS_RT_HOST: [(&str, &str); 6] = [
     ("report.json", REPORT_ARTIFACT),
 ];
 
-/// 白名单产物：REST 名字 -> measure-only job 相对路径（T97/D-038）。
+/// 白名单产物：REST 名字 -> measure-only job 相对路径（D-038）。
 ///
 /// 只有索引与报告：采集 WAV 本身在工程目录（`projects/<id>/measurement/`）里，由工程根
 /// `manifest.sha256` 封存（sha256sum 格式），不是 job 目录产物。
@@ -147,7 +147,7 @@ const EXPOSED_ARTIFACTS_MEASURE: [(&str, &str); 2] = [
     ("report.json", REPORT_ARTIFACT),
 ];
 
-/// 白名单产物：REST 名字 -> solve job 相对路径（T28）。
+/// 白名单产物：REST 名字 -> solve job 相对路径。
 ///
 /// 只有 job 目录里的 `report.json`：solution/plan 的**唯一副本在工程目录**（solve_job 的
 /// "一个 plan 一条路径"契约），下载由 backend 以只读视图直接读工程目录文件并重算 sha256，
@@ -211,10 +211,10 @@ struct PersistedJob {
     /// rt-host 真实测量 job 的会话输入与真实回执摘要（C3b1；离线 job 为 None）。
     #[serde(default)]
     rt_host: Option<PersistedRtHost>,
-    /// measure-only job（T97/D-038）的工程与工具摘要；其他 kind 为 None。
+    /// measure-only job（D-038）的工程与工具摘要；其他 kind 为 None。
     #[serde(default)]
     measure: Option<PersistedMeasure>,
-    /// solve job（T28）的工程、产物身份与判定摘要；其他 kind 为 None。
+    /// solve job 的工程、产物身份与判定摘要；其他 kind 为 None。
     #[serde(default)]
     solve: Option<PersistedSolve>,
 }
@@ -236,7 +236,7 @@ struct PersistedMeasure {
     frames: Option<u64>,
 }
 
-/// solve job（T28）的持久化元数据：工程、产物身份与判定摘要（缺失即 None，不补值）。
+/// solve job 的持久化元数据：工程、产物身份与判定摘要（缺失即 None，不补值）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedSolve {
     /// 工程 id（创建时解析；从 checkpoint 重建时可能丢失）。
@@ -391,7 +391,7 @@ impl PersistedJob {
         }
     }
 
-    /// 新求解 job（T28，queued；不测量：只吃工程目录里已落盘的测量/分析产物）。
+    /// 新求解 job（queued；不测量：只吃工程目录里已落盘的测量/分析产物）。
     fn solve_queued(
         job_id: String,
         project: String,
@@ -616,7 +616,7 @@ impl MeasureSetup {
     /// 可用于创建 measure job 的配置；不可用时给稳定原因。
     ///
     /// `mic_profile` 由调用方传入 daemon 手里**已有的**那个 [`MicProfileStore`]（与 REST 层
-    /// 同一个实例/状态目录，T366b）：measure job 的采集设备只认它，不从工程根推导状态目录。
+    /// 同一个实例/状态目录）：measure job 的采集设备只认它，不从工程根推导状态目录。
     fn config(&self, mic_profile: &MicProfileStore) -> Result<MeasureJobConfig, String> {
         if let Some(reason) = &self.unavailable {
             return Err(reason.clone());
@@ -1297,7 +1297,7 @@ impl JobManagerCalibration {
             job_id: job.job_id.clone(),
             kind: job.kind.clone(),
             state,
-            // T390：运行中 `active_step` 由 JobManager 快照的 active stage 直接刷新；终态
+            // 运行中 `active_step` 由 JobManager 快照的 active stage 直接刷新；终态
             // JobManager 会清空快照的 stage，这里用「最后一个进入过的阶段」补位（与 steps
             // 同一套冻结阶段名），不再让 REST 的 `step` 在结束时恒为 null。
             active_step: job
@@ -1390,7 +1390,7 @@ impl JobManagerCalibration {
         Ok(bytes)
     }
 
-    /// 求解 job 的产物下载（M1-05）：只读该 job 的不可变 bundle（solves/<job_id>/），
+    /// 求解 job 的产物下载：只读该 job 的不可变 bundle（solves/<job_id>/），
     /// 逐项对账 bundle manifest（job_id / solution_sha256 / raw_plan_sha256 / snapshot_sha256 /
     /// manifest_sha256 / 每个 artifact sha256）后返回字节；**永不回退工程当前文件**。
     ///
@@ -1426,7 +1426,7 @@ impl JobManagerCalibration {
         }
     }
 
-    /// 求解 job 的 apply 第一阶段（T38）：把工程目录里的方案接进既有两阶段控制面。
+    /// 求解 job 的 apply 第一阶段：把工程目录里的方案接进既有两阶段控制面。
     ///
     /// 顺序（前两步是服务侧职责，后两步在 REST 层）：
     /// 1. job 必须 succeeded（调用方已查）；同一 job 已有应用回执 -> 409 `apply_already_applied`
@@ -1468,7 +1468,7 @@ impl JobManagerCalibration {
             solution_sha256: meta.solution_sha256.clone(),
             manifest_sha256: meta.manifest_sha256.clone(),
         };
-        // M1-05/M1-09 接线：新求解的产物只在 solves/<job_id>/ 的已封存 bundle。
+        // 求解产物接线：新求解的产物只在 solves/<job_id>/ 的已封存 bundle。
         // 有该目录即严格走 bundle（缺失/篡改绝不回退读工程当前文件）；仅旧夹具没有 solves 记录时
         // 保留历史 verify_solve_plan 以覆盖旧 raw/rt-host 流程。
         let bundle_dir = solution_bundle::job_bundle_dir(&project_dir, job_id);
@@ -1574,8 +1574,8 @@ impl JobManagerCalibration {
         let failed = JobError {
             code: error.code().to_string(),
             message: error.message().to_string(),
-            // apply 对账失败是 REST 4xx 的同一份错误（details 走 M1 错误体），
-            // job 的 apply.error 保持既有 {code,message} 形状（T382：不加细节，不改变契约）。
+            // apply 对账失败是 REST 4xx 的同一份错误（details 走统一错误体），
+            // job 的 apply.error 保持既有 {code,message} 形状（不加细节，不改变契约）。
             details: None,
         };
         let changed = {
@@ -2048,7 +2048,7 @@ impl CalibrationService for JobManagerCalibration {
     /// 记录一致”三件事；真正的两阶段 prepare/commit 由 REST 层按 host_link.target 路由。
     /// 这里**不做任何 apply 动作**，也不把 PREDICTED_ONLY 设计当成 PASS。
     ///
-    /// T38：kind `calibration_solve` 的方案不在 job 目录而在工程目录，走 [`Self::apply_solve`]
+    /// kind `calibration_solve` 的方案不在 job 目录而在工程目录，走 [`Self::apply_solve`]
     /// （先与 solution.json / 工程 manifest / job 报告四方对账再交出方案路径）。
     fn apply(&self, job_id: &str) -> Result<ApplyPlan, CalibrationError> {
         let id = Self::parse_job_id(job_id)?;
@@ -2297,7 +2297,7 @@ fn map_state(state: CalJobState) -> JobState {
 
 /// backend 的失败细节（`khaen-calibration` 的依赖无关表示）-> job `error.details` 的 JSON。
 ///
-/// T382：`StageFailure.details` 是 `None`（既有 backend 都是）时 job error 就没有 details；
+/// `StageFailure.details` 是 `None`（既有 backend 都是）时 job error 就没有 details；
 /// 空表也归一成 `None`，保证 REST 里**省略**这个键而不是给 `null`/`{}`。
 fn failure_details(
     details: &Option<BTreeMap<String, FailureDetail>>,
@@ -2747,7 +2747,7 @@ fn collect_solve_completion(
         meta.warnings = warnings;
         changed = true;
     }
-    // M1-05：求解产物只登记该 job 的不可变 bundle（solves/<job_id>/manifest.json 已逐项对账），
+    // 求解产物只登记该 job 的不可变 bundle（solves/<job_id>/manifest.json 已逐项对账），
     // 不再读/登记工程当前 solution|plan 文件。job 侧 report.json 由 JobManager 自行登记。
     // 仅在 bundle 尚未成功登记时做全面哈希对账。manifest.json 只会在 read_bundle_manifest
     // 完整校验并登记该 manifest 引用的全部产物之后加入；它已存在说明已验过。否则每次 GET
@@ -2874,7 +2874,7 @@ fn build_result(
     }
 }
 
-/// job 终态时「最后一个进入过的阶段」名（T390：REST `step` 的补位来源，**只加不改**）。
+/// job 终态时「最后一个进入过的阶段」名（REST `step` 的补位来源，**只加不改**）。
 ///
 /// # 为什么需要它
 ///
@@ -2883,7 +2883,7 @@ fn build_result(
 /// `PersistedJob.active_step` 清成 `None`，REST 的 `job.step` 就在 job 结束后恒为 null；
 /// 而同一个 job 的 `steps` 仍由 [`derive_steps`] 按 `stage_index`/`failure_stage_index` 推导，
 /// 于是出现「`step=null` + 三个阶段全 succeeded」的自相矛盾（2026-12-14 真机实测：
-/// 0.2.43 的 measure/solve job，T389 报告 §5 P2）。
+/// 0.2.43 的 measure/solve job，验收报告 §5 P2）。
 ///
 /// # 口径（与 [`derive_steps`] 同一套冻结阶段名，不新造名字）
 ///
@@ -3106,7 +3106,7 @@ fn build_measure_request(
     Ok(request)
 }
 
-/// 构造 solve job 的 JobRequest（T28：**不测量、不出声**）。
+/// 构造 solve job 的 JobRequest（**不测量、不出声**）。
 ///
 /// `audible_sweep_authorized=false` 是诚实标注（这个 job 不播扫频）；`drive_level_dbfs` 取最保守的
 /// -60 dBFS——求解不需要电平，JobRequest 的这个字段只是审计占位，绝不编一个"测量电平"。
@@ -3290,7 +3290,7 @@ mod tests {
         path
     }
 
-    /// T382：`khaen-calibration` 的 `FailureDetail` -> job `error.details` 的 JSON 映射：
+    /// `khaen-calibration` 的 `FailureDetail` -> job `error.details` 的 JSON 映射：
     /// 空表归一成 `None`（REST 里省略 `details` 键），扁平标量逐个翻译，不猜、不丢。
     #[test]
     fn failure_details_map_to_flat_json_and_empty_becomes_none() {
@@ -3317,7 +3317,7 @@ mod tests {
         assert_eq!(mapped.get("holder_pid"), Some(&Value::Null));
     }
 
-    // ---- 方案宽度（T360）：只测一组时方案宽度必须等于运行期通道数，否则第 4 步 apply 必挂 ----
+    // ---- 方案宽度：只测一组时方案宽度必须等于运行期通道数，否则第 4 步 apply 必挂 ----
 
     fn solve_inputs(channels: Option<u16>) -> SolveJobInputs {
         let curve_id = "a".repeat(64);
@@ -3715,7 +3715,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- T390：REST step 与 steps 同口径（终态不再恒 null）----
+    // ---- REST step 与 steps 同口径（终态不再恒 null）----
 
     /// 造一个 measure job 的索引快照（只填 step 相关字段；其余继承 queued 默认值）。
     fn persisted_measure_job(

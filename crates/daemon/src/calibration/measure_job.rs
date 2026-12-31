@@ -1,4 +1,4 @@
-//! measure-only job backend（T97，D-038）：把"测量"从全链 job 里单独拆出来。
+//! measure-only job backend（D-038）：把"测量"从全链 job 里单独拆出来。
 //!
 //! # 为什么
 //!
@@ -27,7 +27,7 @@
 //! 拷贝，登记进 job ledger 与 `artifacts.manifest.json`）和 `report.json`（汇总报告，
 //! 明确写 plan/design/applied = false）。旧 kind 的计划与行为不变（D-029）。
 //!
-//! # 跨批次合并（T365）
+//! # 跨批次合并
 //!
 //! 同一工程可以分批测：先 `channels=[0,1]`、再 `channels=[2,3,4,5,7]`。写 `measurement.json`
 //! 前必须读回**上一份**索引并合并，否则第二份会把第一份整份覆盖——磁盘上的 ch0/ch1.wav 还在，
@@ -49,7 +49,7 @@
 //! 逐份复算，文件被删/被改会在那里如实失败。manifest 仍由 `write_project_manifest` 按
 //! `measurement/` 下真实文件重算，旧 WAV 天然被覆盖。
 //!
-//! # 逐采集测量声明（T371）
+//! # 逐采集测量声明
 //!
 //! 2026-12-14 N150 + MOTU + UMIK-1 真机实测暴露两件事：① 同一 -24 dBFS 扫频下各声道链路增益
 //! 差 **13 dB**（前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），所以电平必须**逐通道**给；
@@ -66,18 +66,18 @@
 //!
 //! **生效口径**：`sweep.pre_seconds` **已经包含设备 settle**——采集文件里扫频起点在
 //! settle + pre（先起录、settle 之后才放扫频），所以这里写的是
-//! `回执 sweep.pre_seconds + 回执 devices.settle_ms/1000`（µs 取整），与 T368（`154ce43`）
+//! `回执 sweep.pre_seconds + 回执 devices.settle_ms/1000`（µs 取整），与 `154ce43` 的口径一致
 //! 在求解侧推导缺省 stimulus 的口径**完全一致**。分析侧因此不需要知道 settle、也不会重复加。
 //!
 //! **缺字段不编**：上游（回执）没给的字段就不写进索引，读侧回落到请求里的 `stimulus`，再否则
 //! `StimulusSpec::default()`。`pre_seconds` 尤其严格：回执有 `sweep.pre_seconds` 但**没有**
-//! `devices.settle_ms` 时不写（只写 pre 会少算整段 settle，正是 T368 那个坑），来源说明里写明原因。
+//! `devices.settle_ms` 时不写（只写 pre 会少算整段 settle，正是已知的那个坑），来源说明里写明原因。
 //!
-//! 取值优先级（回执内部）：逐采集键（T369 的 `captures[].level_dbfs`/`.sweep`）> 回执根键
-//! （T370b 的 `levels[channel].level_dbfs`、根 `sweep`）> 不写。**合并（T365）时这些字段跟着
+//! 取值优先级（回执内部）：逐采集键（`captures[].level_dbfs`/`.sweep`）> 回执根键
+//! （`levels[channel].level_dbfs`、根 `sweep`）> 不写。**合并时这些字段跟着
 //! 每条 capture 走**：两个不同电平/频段的 job 合并后，每个 capture 保留自己那一份，互不覆盖。
 //!
-//! # 按目标声压的闭环逐通道配平（T372b，D-050）
+//! # 按目标声压的闭环逐通道配平（D-050）
 //!
 //! 2026-12-14 真机依据（同一 -24 dBFS 扫频）：前置峰值 93 dB SPL、顶置 98–101 dB SPL、
 //! 低音炮 **107.9 dB SPL**——同一个数字电平在不同声道差 13 dB 以上，而且大信号还有 6–8 dB
@@ -99,7 +99,7 @@
 //!    [`next_round`] 决定下一轮电平。
 //! 3. **收敛后**才用**收敛后的逐通道电平**跑正式测量（`--sweep-seconds`/`--repeats` 都不传 =
 //!    worker 缺省的 5 s × 3 遍），产物进工程索引与 manifest；索引里每个 capture 自带
-//!    `level_dbfs`（T371），所以"这个采集是用多少 dBFS 测的"有唯一答案。
+//!    `level_dbfs`，所以"这个采集是用多少 dBFS 测的"有唯一答案。
 //! 4. **失败语义**：`Exhausted`/`Impossible` → job failed，`error.code` 用
 //!    [`super::level_search`] 的稳定码，`error.message` 带**每一轮**的实测 SPL 与电平；
 //!    `Invalid`（配置非法）→ [`E_LEVEL_SEARCH_INVALID`]。**绝不**拿最后一轮电平当收敛结果继续
@@ -110,7 +110,7 @@
 //!
 //! **显式 `inputs.levels`**（逐通道 dBFS）给了就**完全不跑闭环**：直接用给定电平测一次
 //! （目标声压此时不参与，也不再搜索）。`inputs.bands`（逐通道带限）与闭环相互独立：
-//! 只给 bands 时行为与 T369 相同（带限扫频、电平走 `level_dbfs`/worker 缺省）。
+//! 只给 bands 时行为与未闭环时相同（带限扫频、电平走 `level_dbfs`/worker 缺省）。
 //!
 //! **时长安全**：每轮探针都会出声（默认每通道约 5.2 s：settle 1.2 + pre 1.5 + 1 s 扫频 +
 //! post 1.5 s），所以 [`validate`] 在**碰设备之前**按"通道数 × 轮数 × 每轮估算时长"核对
@@ -121,7 +121,7 @@
 //! [`E_LEVEL_SEARCH_IMPOSSIBLE`] 失败（麦克风/路由/静音断了），绝不把"没测到"当成
 //! "还差 20 dB"去抬电平——那会在真机上把电平推到上限。
 //!
-//! # 失败诊断（T382）
+//! # 失败诊断
 //!
 //! 2026-12-14 真机 job-0065 只剩一行 `E_MEASURE_TOOL` + "exit status: 4"：worker 到底卡在哪个 PCM、
 //! 是不是还在跑、最后几行日志是什么全丢了。现在（[`MeasureError`]）：
@@ -151,9 +151,9 @@ use khaen_calibration::job::{
     sha256_hex, ArtifactKind, CalibrationJobBackend, FailureDetail, JobStage, StageCtx,
     StageFailure,
 };
-// T372b/校准链：dBFS -> dB SPL 只走麦克风/接口标定链（未标定时明确 calibrated=false）。
+// 校准链：dBFS -> dB SPL 只走麦克风/接口标定链（未标定时明确 calibrated=false）。
 use khaen_calibration::mic_calibration::SplCalibration;
-// T372b：探针采集 WAV 只在这里读峰值（不重做 IR/质量门；那是分析侧的活）。
+// 探针采集 WAV 只在这里读峰值（不重做 IR/质量门；那是分析侧的活）。
 use khaen_calibration::wav::parse_wav;
 
 use super::level_search::{
@@ -166,7 +166,7 @@ use super::measure_tool::{
     read_tool_receipt, MeasureError, MeasureRequest, MeasureTool, MeasuredCapture,
     TOOL_RECEIPT_FILE,
 };
-// T366：采集设备以已保存的 MicProfile 为准（与 REST 层同一个状态目录下的 mic.json）。
+// 采集设备以已保存的 MicProfile 为准（与 REST 层同一个状态目录下的 mic.json）。
 use super::mic::{MicProfileLoad, MicProfileStore};
 use super::service::{RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS};
 
@@ -190,7 +190,7 @@ pub const REPORT_ARTIFACT: &str = "report.json";
 pub const CAPTURE_INDEX_SCHEMA: &str = "khaen-calibration-measure-capture-index/v1";
 /// measure-only report schema。
 pub const MEASURE_REPORT_SCHEMA: &str = "khaen-calibration-measure-report/v1";
-/// 测量**失败**时 job 目录里 `report.json` 的 schema（T382：失败也是证据，不是没有报告）。
+/// 测量**失败**时 job 目录里 `report.json` 的 schema（失败也是证据，不是没有报告）。
 pub const FAILURE_REPORT_SCHEMA: &str = "khaen-calibration-measure-failure/v1";
 /// 稳定错误码：job 输入非法（工程 id/通道/电平/采样率；API 层已校验，这里兜底）。
 pub const E_MEASURE_INPUT: &str = "E_MEASURE_INPUT";
@@ -208,7 +208,7 @@ pub const MAX_PROJECT_ID_CHARS: usize = 64;
 pub const DEFAULT_PROJECT: &str = "default";
 /// 环境变量：默认工程 id。
 pub const PROJECT_ENV: &str = "KHAEN_CAL_MEASURE_PROJECT";
-/// 环境变量：daemon 自己的播放设备（T366：编排测量时**显式**传给 worker）。
+/// 环境变量：daemon 自己的播放设备（编排测量时**显式**传给 worker）。
 ///
 /// 未设置/空 = 不传 `--playback-device`（保留 worker 自己的缺省 `default`）。生产上与 rt-host 的
 /// `KHAEN_ALSA_DEVICE` 同名同值，但必须写进 daemon 自己的 `/etc/khaen/daemon.env`——**不靠**
@@ -224,7 +224,7 @@ pub const MAX_TOOL_RECEIPTS: usize = 32;
 pub const MAX_MERGED_JOBS: usize = 32;
 
 // ---------------------------------------------------------------------------
-// T372b：按目标声压的闭环逐通道配平（D-050）
+// 按目标声压的闭环逐通道配平（D-050）
 // ---------------------------------------------------------------------------
 
 /// 稳定错误码（REST 400 侧，写在 `error.message` 首段）：`levels`/`bands` 的通道不是本次
@@ -270,7 +270,7 @@ pub const LEVEL_SEARCH_MAX_ROUNDS: u32 = 6;
 /// 当成"还差多少 dB"去抬电平（麦克风/路由断了会被推到上限）。
 pub const PROBE_SILENCE_PEAK_DBFS: f64 = -70.0;
 
-/// 一条逐通道驱动电平（`inputs.levels[]`，T372b）。
+/// 一条逐通道驱动电平（`inputs.levels[]`）。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeasureChannelLevel {
     /// 输出通道号。
@@ -279,7 +279,7 @@ pub struct MeasureChannelLevel {
     pub level_dbfs: f64,
 }
 
-/// 一条逐通道带限（`inputs.bands[]`，T372b；对应 worker 的 `--channel-band`，T369）。
+/// 一条逐通道带限（`inputs.bands[]`；对应 worker 的 `--channel-band`）。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeasureChannelBand {
     /// 输出通道号。
@@ -290,7 +290,7 @@ pub struct MeasureChannelBand {
     pub end_hz: f64,
 }
 
-/// 探针扫频形状（`inputs.probe`，T372b）。
+/// 探针扫频形状（`inputs.probe`）。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeasureProbeSpec {
@@ -336,7 +336,7 @@ impl MeasureProbeSpec {
     }
 }
 
-/// T372b 的输入集合（目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状）。
+/// 闭环与带限的输入集合（目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状）。
 ///
 /// 生产上它由 [`MeasureJobInputs`] 的同名字段填充；单独成形是为了让"闭环编排 + 执行器注入"
 /// 能脱离 job 运行时单测（不碰设备、不出声）。
@@ -357,7 +357,7 @@ pub struct MeasureLevelInputs {
 }
 
 impl MeasureLevelInputs {
-    /// 四个字段全空 = 与 T371 完全一致的行为（不闭环、不带限、不覆盖扫频形状）。
+    /// 四个字段全空 = 与未闭环时完全一致的行为（不闭环、不带限、不覆盖扫频形状）。
     pub fn is_empty(&self) -> bool {
         self.target_spl_db.is_none()
             && self.levels.is_none()
@@ -416,7 +416,7 @@ pub struct MeasureLevelPlan {
     pub repeats: Option<u32>,
 }
 
-/// 本 job 的驱动计划决定（**纯函数**：显式 `levels` > 目标声压闭环 > T371 行为）。
+/// 本 job 的驱动计划决定（**纯函数**：显式 `levels` > 目标声压闭环 > 不覆盖行为）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum LevelPlanDecision {
     /// 显式逐通道电平：不跑闭环，只跑一次正式测量。
@@ -428,7 +428,7 @@ pub enum LevelPlanDecision {
         /// 要配平的通道。
         channels: Vec<u32>,
     },
-    /// 两个都没给：T371 行为（电平取 `level_dbfs` / worker 缺省，不覆盖扫频形状）。
+    /// 两个都没给：沿用既有行为（电平取 `level_dbfs` / worker 缺省，不覆盖扫频形状）。
     Plain,
 }
 
@@ -867,16 +867,16 @@ pub struct MeasureJobInputs {
     /// 采样率（Hz；None = 工具自己的默认配置）。
     #[serde(default)]
     pub sample_rate_hz: Option<u32>,
-    /// 目标峰值声压（dB SPL；T372b：Some = 走闭环逐通道配平，允许 60..=95）。
+    /// 目标峰值声压（dB SPL；Some = 走闭环逐通道配平，允许 60..=95）。
     #[serde(default)]
     pub target_spl_db: Option<f64>,
-    /// 显式的逐通道驱动电平（T372b：Some = 不再搜索，直接用这些电平测一次）。
+    /// 显式的逐通道驱动电平（Some = 不再搜索，直接用这些电平测一次）。
     #[serde(default)]
     pub levels: Option<Vec<MeasureChannelLevel>>,
-    /// 逐通道带限（T372b：与闭环相互独立；None = 全带宽 20 Hz–20 kHz）。
+    /// 逐通道带限（与闭环相互独立；None = 全带宽 20 Hz–20 kHz）。
     #[serde(default)]
     pub bands: Option<Vec<MeasureChannelBand>>,
-    /// 探针扫频形状（T372b：只在闭环里用；None = 短扫频 1 s × 1 遍）。
+    /// 探针扫频形状（只在闭环里用；None = 短扫频 1 s × 1 遍）。
     #[serde(default)]
     pub probe: Option<MeasureProbeSpec>,
     /// 多测点位置 id（None = 旧版单点采集，索引条目不带任何 position_* 字段）。
@@ -894,9 +894,9 @@ pub struct MeasureJobInputs {
 }
 
 impl MeasureJobInputs {
-    /// T372b 的四个新输入（目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状）。
+    /// 闭环与带限的输入（目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状）。
     ///
-    /// 四个都不给 = 空集合 = 与 T371 **逐字一致**的行为（不闭环、不带限、不覆盖扫频形状）。
+    /// 四个都不给 = 空集合 = 与既有行为**逐字一致**（不闭环、不带限、不覆盖扫频形状）。
     pub fn level_inputs(&self) -> MeasureLevelInputs {
         MeasureLevelInputs {
             target_spl_db: self.target_spl_db,
@@ -916,7 +916,7 @@ pub struct MeasureJobConfig {
     pub default_project: String,
     /// 测量工具适配器。
     pub tool: Arc<dyn MeasureTool>,
-    /// MicProfile 存储（T366b：与 daemon/REST 层**同一个**实例；采集设备只看它）。
+    /// MicProfile 存储（与 daemon/REST 层**同一个**实例；采集设备只看它）。
     ///
     /// 显式注入而不是从 `projects_root` 推导状态目录：推导是隐式约定，布局一变就静默退回
     /// worker 的 `hw:0,0` 缺省（新装机器上采到的往往是 MOTU 自己的输入）。
@@ -941,7 +941,7 @@ impl MeasureJobConfig {
         }
     }
 
-    /// 本 job 显式传给 worker 的采集设备（T366）：**以已保存的 MicProfile.device 为准**。
+    /// 本 job 显式传给 worker 的采集设备：**以已保存的 MicProfile.device 为准**。
     ///
     /// 只从注入的 [`MicProfileStore`] 读（与 REST 层同一个状态目录/实例）；没有可用 profile 时
     /// 给 None——不猜设备，worker 退回自己的缺省 `hw:0,0`（新装机器上那通常是 MOTU 自己的输入，
@@ -967,7 +967,7 @@ fn normalize_device_name(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// daemon 编排测量时显式传给 worker 的播放设备（T366）：只读 daemon 自己的
+/// daemon 编排测量时显式传给 worker 的播放设备：只读 daemon 自己的
 /// `KHAEN_ALSA_DEVICE`（未设置/空 = None = 不传，保留 worker 缺省）。
 ///
 /// 不去猜 MOTU 的名字：设备名按机器而变（N150 上是 `hw:CARD=UltraLitemk5,DEV=0`），猜错比
@@ -977,7 +977,7 @@ fn playback_device_from_env() -> Option<String> {
     normalize_device_name(raw.as_deref())
 }
 
-/// 采集设备（T366）：已保存 `MicProfile.device`（如 `hw:CARD=U18dB,DEV=0`）；读不到 profile 就是
+/// 采集设备：已保存 `MicProfile.device`（如 `hw:CARD=U18dB,DEV=0`）；读不到 profile 就是
 /// None（不编设备名，worker 退回自己的缺省 `hw:0,0`）。
 fn capture_device_from_profile(load: &MicProfileLoad) -> Option<String> {
     load.profile
@@ -1164,7 +1164,7 @@ pub fn validate_measure_inputs(inputs: &MeasureJobInputs) -> Result<(), (String,
             ));
         }
     }
-    // T372b：目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状。
+    // 目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状。
     validate_measure_level_inputs(inputs.channels.as_deref(), &inputs.level_inputs())
 }
 
@@ -1177,7 +1177,7 @@ pub fn probe_budget_seconds(channel_count: usize, rounds: u32, probe: MeasurePro
     per_channel * channel_count as f64 * f64::from(rounds.max(1))
 }
 
-/// 校验 T372b 的四个新输入（`levels`/`bands` 的通道必须是本次 `channels` 的子集）。
+/// 校验闭环与带限的四个新输入（`levels`/`bands` 的通道必须是本次 `channels` 的子集）。
 ///
 /// 返回 `(字段, 稳定码 + 原因)`：稳定码写在 message 首段（`E_MEASURE_CHANNEL` /
 /// `E_LEVEL_SEARCH_INVALID`），`details.field` 由 REST 层带出——见 docs/API.md §7.2.1。
@@ -1336,7 +1336,7 @@ pub fn validate_measure_level_inputs(
 pub struct MeasureJobBackend {
     config: MeasureJobConfig,
     inputs: MeasureJobInputs,
-    /// T372b：目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状（由 `inputs` 派生）。
+    /// 目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状（由 `inputs` 派生）。
     level_inputs: MeasureLevelInputs,
 }
 
@@ -1351,7 +1351,7 @@ impl MeasureJobBackend {
         }
     }
 
-    /// 构造并显式注入 T372b 的输入（测试/嵌入用：不经过 REST 也能跑完整闭环编排）。
+    /// 构造并显式注入闭环与带限输入（测试/嵌入用：不经过 REST 也能跑完整闭环编排）。
     pub fn with_level_inputs(
         config: MeasureJobConfig,
         inputs: MeasureJobInputs,
@@ -1364,7 +1364,7 @@ impl MeasureJobBackend {
         }
     }
 
-    /// 本 job 的 T372b 输入。
+    /// 本 job 的闭环与带限输入。
     pub fn level_inputs(&self) -> &MeasureLevelInputs {
         &self.level_inputs
     }
@@ -1400,7 +1400,7 @@ impl MeasureJobBackend {
         validate_measure_inputs(&self.inputs).map_err(|(field, reason)| {
             StageFailure::failed(E_MEASURE_INPUT, format!("{field}: {reason}"))
         })?;
-        // T372b：闭环探针每一轮都会出声，总时长必须在**碰设备之前**核过预算。
+        // 闭环探针每一轮都会出声，总时长必须在**碰设备之前**核过预算。
         self.validate_probe_budget()?;
         let project = self.project()?;
         let project_dir = self.project_dir(&project);
@@ -1431,7 +1431,7 @@ impl MeasureJobBackend {
     // measure：调用测量工具 -> 校验 WAV -> 写工程索引 + manifest
     // -----------------------------------------------------------------
 
-    /// 本 job 要发给测量 worker 的请求（T366：设备在这里**显式**填好，不靠环境里恰好有）。
+    /// 本 job 要发给测量 worker 的请求（设备在这里**显式**填好，不靠环境里恰好有）。
     ///
     /// - `capture_device`：已保存 MicProfile 的 `device`（读不到 = None，worker 用自己的缺省）；
     /// - `playback_device`：daemon 自己的 `KHAEN_ALSA_DEVICE`（未设置 = None）。
@@ -1478,7 +1478,7 @@ impl MeasureJobBackend {
         }
     }
 
-    /// T372b：探针阶段的总时长必须装进 [`MAX_PROBE_TOTAL_SECONDS`]。
+    /// 探针阶段的总时长必须装进 [`MAX_PROBE_TOTAL_SECONDS`]。
     ///
     /// 在 `validate` 里算：**碰设备之前**失败，不让 job 超时把一轮扫频打断（被打断的扫频既
     /// 不是测量也不是探针，还会在真机上留下一声半截扫频）。
@@ -1503,7 +1503,7 @@ impl MeasureJobBackend {
         Ok(())
     }
 
-    /// 本 job 的闭环搜索配置（T372b，D-050）。
+    /// 本 job 的闭环搜索配置（D-050）。
     ///
     /// 起始电平 = [`LevelSearchConfig::min_level_dbfs`]（默认 -60 dBFS）：**不是**声压预测，
     /// 而是"允许的最低驱动电平"。真机实测链路上第一轮是 57 / 70 / 77.9 dB SPL（前置/顶置/
@@ -1521,7 +1521,7 @@ impl MeasureJobBackend {
         }
     }
 
-    /// 决定本 job 的驱动计划（T372b）：**显式 levels > 闭环搜索 > 不覆盖（T371 行为）**。
+    /// 决定本 job 的驱动计划：**显式 levels > 闭环搜索 > 不覆盖（既有行为）**。
     ///
     /// 闭环的全过程（每轮实测 SPL 与耗时）会先写进 job 目录的 `level-search.json`，
     /// 失败时也写——真机上"没收敛"必须能看到每一轮到底测到多少 dB SPL。
@@ -1532,7 +1532,7 @@ impl MeasureJobBackend {
         mic_profile: &super::mic::MicProfile,
     ) -> Result<MeasureLevelPlan, StageFailure> {
         let bands = self.level_inputs.channel_bands();
-        // 显式 levels > 闭环 > T371 行为（决策是纯函数，单测直接断言；这里只执行）。
+        // 显式 levels > 闭环 > 既有行为（决策是纯函数，单测直接断言；这里只执行）。
         let target_spl_db = match level_plan_decision(
             &self.level_inputs,
             self.inputs.channels.as_deref(),
@@ -1546,7 +1546,7 @@ impl MeasureJobBackend {
                     repeats: None,
                 })
             }
-            // ② 都没给：T371 的行为（不传逐通道电平；带限照传）。
+            // ② 都没给：既有行为（不传逐通道电平；带限照传）。
             LevelPlanDecision::Plain => {
                 return Ok(MeasureLevelPlan {
                     channel_levels: Vec::new(),
@@ -1656,7 +1656,7 @@ impl MeasureJobBackend {
                 ),
             )
         })?;
-        // T372b：先决定驱动计划（显式逐通道电平 / 目标声压闭环 / 都不给 = T371 行为）。
+        // 先决定驱动计划（显式逐通道电平 / 目标声压闭环 / 都不给 = 既有行为）。
         // 闭环的探针会出声，所以计划定完再检查一次取消（预算已在 validate 里核过）。
         let plan = self.level_plan(ctx, &project, &mic_profile)?;
         ctx.cancel_token().check()?;
@@ -1683,11 +1683,11 @@ impl MeasureJobBackend {
                 ),
             )
         })?;
-        // T366：设备显式传给 worker（采集以 MicProfile 为准、播放取 daemon 自己的
+        // 设备显式传给 worker（采集以 MicProfile 为准、播放取 daemon 自己的
         // KHAEN_ALSA_DEVICE），不依赖 daemon 环境里恰好有 worker 需要的那两个缺省变量。
         let request = self.measure_request(&project, &capture_dir, &plan);
         // 工具执行在非实时线程（本 stage）；任何失败都如实进 job error（不伪造测量数据）。
-        // T382：worker 可取消（取消时 kill + wait 回收，不留占设备的进程）；失败时把 worker
+        // worker 可取消（取消时 kill + wait 回收，不留占设备的进程）；失败时把 worker
         // 退出码/pid/是否回收/输出尾部写进 job `error.details` 与失败版 `report.json`。
         let cancel = ctx.cancel_token();
         if let Err(error) = self
@@ -1705,7 +1705,7 @@ impl MeasureJobBackend {
         let receipt = read_tool_receipt(&capture_dir)
             .map_err(|error| StageFailure::failed(error.code, error.message))?;
         let verified = verify_captures(&capture_dir, &receipt)?;
-        // T371：每份采集自己的电平/扫频声明（回执畸形就失败，不把猜出来的声明写进工程索引）。
+        // 每份采集自己的电平/扫频声明（回执畸形就失败，不把猜出来的声明写进工程索引）。
         let declarations = receipt_stimulus_declarations(&receipt)
             .map_err(|reason| StageFailure::failed(E_MEASURE_CAPTURE, reason))?;
         ctx.report_progress(0.8);
@@ -1718,7 +1718,7 @@ impl MeasureJobBackend {
                 ),
             )
         })?;
-        // T365：同一工程分批测量要"累加"——写索引前读回上一份工程索引，把本次没测的声道并进来
+        // 同一工程分批测量要"累加"——写索引前读回上一份工程索引，把本次没测的声道并进来
         // （同声道以本次为准）。上一份读不出来就整份不合并（不猜），原因写进索引供排查。
         let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
         let previous_index = read_previous_index(&index_path, &project);
@@ -1735,7 +1735,7 @@ impl MeasureJobBackend {
             &artifact_prefix,
         );
         if let Some(object) = index.as_object_mut() {
-            // M1-03：不只记录展示字段，还固化可复核的档案身份与版本。
+            // 不只记录展示字段，还固化可复核的档案身份与版本。
             // id 标识“哪份麦克风校准/朝向/序列号”；version 还覆盖本次保存绑定到的采集设备与保存时刻。
             // 两段都不含秘密；保存新的有效档案（哪怕改 device）都会改变 version。
             let identity_material = format!(
@@ -1801,7 +1801,7 @@ impl MeasureJobBackend {
         Ok(())
     }
 
-    /// T382：测量失败时把诊断写进 job 目录的 `report.json`（失败版）。
+    /// 测量失败时把诊断写进 job 目录的 `report.json`（失败版）。
     ///
     /// 现场证据（worker 退出码、pid、是否回收、输出尾部）必须随 job 留得下来；写盘失败
     /// **不掩盖**真实错误（错误码/消息/`error.details` 已经是第一现场，这里只是耐久副本）。
@@ -1903,7 +1903,7 @@ impl MeasureJobBackend {
         }
         ctx.report_progress(0.5);
         let (manifest_text, manifest_sha256) = verify_project_manifest(&project_dir)?;
-        // T372b：measure stage 写下的电平搜索证据（没走闭环时不存在 -> null + 原因）。
+        // measure stage 写下的电平搜索证据（没走闭环时不存在 -> null + 原因）。
         let level_search = read_level_search_artifact(&ctx.artifacts_dir());
         ctx.report_progress(0.7);
         let report = json!({
@@ -1944,7 +1944,7 @@ impl MeasureJobBackend {
                 "reason": "no design/quality artifact exists for this job; IR extraction, quality gates and the FIR design are daemon-offline work that consumes these WAV files",
             },
             "applied": false,
-            // T372b：闭环逐通道配平的全过程（目标声压/容差/起始电平/每轮每通道实测 SPL 与耗时/
+            // 闭环逐通道配平的全过程（目标声压/容差/起始电平/每轮每通道实测 SPL 与耗时/
             // 状态/下一轮电平/收敛电平/是否收敛）。没走闭环时是 null（原因见 level_search_note）。
             "level_search": level_search.clone().unwrap_or(Value::Null),
             "level_search_note": if level_search.is_some() {
@@ -2156,7 +2156,7 @@ fn verify_captures(
     Ok(verified)
 }
 
-/// 测量工具/守卫失败 -> job stage 失败（T382）。
+/// 测量工具/守卫失败 -> job stage 失败。
 ///
 /// 取消保留 `cancelled` 语义（job 终态 = cancelled，不冒充 failed）；机器可读细节走
 /// `StageFailure::details`（= job `error.details`，REST 只在非空时出现），**message 只有人话**。
@@ -2256,7 +2256,7 @@ fn capture_mismatch(capture: &MeasuredCapture, field: &str, actual: u64) -> Stag
 }
 
 // ---------------------------------------------------------------------------
-// T372b：探针（闭环电平搜索的一次测量）——worker 写进 job 目录，daemon 只读峰值
+// 探针（闭环电平搜索的一次测量）——worker 写进 job 目录，daemon 只读峰值
 // ---------------------------------------------------------------------------
 
 /// 一轮探针的执行上下文（真实实现只依赖这些；测试用闭包完全绕过它，不碰设备）。
@@ -2490,12 +2490,12 @@ struct VerifiedCapture {
 }
 
 // ---------------------------------------------------------------------------
-// 逐采集测量声明（T371）：电平 / 扫频形状从回执搬进索引，每条 capture 各带自己的那一份
+// 逐采集测量声明：电平 / 扫频形状从回执搬进索引，每条 capture 各带自己的那一份
 // ---------------------------------------------------------------------------
 
-/// 一层扫频声明（回执根键 `sweep` 与 T369 的逐采集 `captures[].sweep` 同形状）。
+/// 一层扫频声明（回执根键 `sweep` 与逐采集 `captures[].sweep` 同形状）。
 ///
-/// 八个字段全部 `Option`：上游没给就不写进索引，读侧回落（T371：不编、不猜）。
+/// 八个字段全部 `Option`：上游没给就不写进索引，读侧回落（不编、不猜）。
 #[derive(Clone, Debug, Default, PartialEq)]
 struct SweepDeclaration {
     start_hz: Option<f64>,
@@ -2552,7 +2552,7 @@ impl SweepDeclaration {
     }
 }
 
-/// 一份采集的测量声明（T371）：回执为这个通道实际用的电平与扫频形状 + 人读来源。
+/// 一份采集的测量声明：回执为这个通道实际用的电平与扫频形状 + 人读来源。
 #[derive(Clone, Debug, Default, PartialEq)]
 struct CaptureStimulus {
     /// DAC 通道（从回执里按它取声明）。
@@ -2566,14 +2566,14 @@ struct CaptureStimulus {
 }
 
 impl CaptureStimulus {
-    /// 什么都取不到（回执没声明）：索引条目里不加任何 T371 字段。
+    /// 什么都取不到（回执没声明）：索引条目里不加任何逐采集声明字段。
     fn is_empty(&self) -> bool {
         self.level_dbfs.is_none() && self.sweep.is_empty() && self.source.is_empty()
     }
 }
 
 /// 微秒取整：settle 只到 ms 精度，取整不损失真实信息，也避免 `2.7000000000000002`
-/// （与 T368 在 solve_job 里推导 pre_seconds 的写法同口径）。
+/// （与 solve_job 里推导 pre_seconds 的写法同口径）。
 fn round_microseconds(seconds: f64) -> f64 {
     (seconds * 1_000_000.0).round() / 1_000_000.0
 }
@@ -2634,18 +2634,18 @@ fn sweep_from_object(
     })
 }
 
-/// 回执里一条 `levels[]`（T370b）：通道 + 有效电平 + 来源字符串。
+/// 回执里一条 `levels[]`：通道 + 有效电平 + 来源字符串。
 struct ReceiptLevel {
     channel: u32,
     level_dbfs: f64,
     origin: Option<String>,
 }
 
-/// 从回执里取每份采集的生效声明（T371），顺序/通道与 `receipt.captures` 一致。
+/// 从回执里取每份采集的生效声明，顺序/通道与 `receipt.captures` 一致。
 ///
 /// 优先级：逐采集键（`captures[].level_dbfs` / `captures[].sweep`）> 回执根键
 /// （`levels[channel].level_dbfs`、`level_dbfs`、`sweep`）> 不写。`pre_seconds` 最后再加上
-/// `devices.settle_ms`（T368 口径：采集里扫频起点在 settle + pre）。
+/// `devices.settle_ms`（既有口径：采集里扫频起点在 settle + pre）。
 fn receipt_stimulus_declarations(
     receipt: &super::measure_tool::ToolReceipt,
 ) -> Result<Vec<CaptureStimulus>, String> {
@@ -2759,8 +2759,8 @@ fn receipt_stimulus_declarations(
             }
         }
         // pre_seconds：采集里扫频起点 = settle + pre，所以写进索引的值必须把 settle 加进去
-        // （T368 / 154ce43 同口径）。两半缺一半就不写：只写 sweep.pre_seconds 会少算整段
-        // settle，正是 T368 在真机上踩到的坑。
+        // （与 154ce43 同口径）。两半缺一半就不写：只写 sweep.pre_seconds 会少算整段
+        // settle，正是真机上踩到的坑。
         if let Some(pre) = sweep.pre_seconds {
             let sweep_origin = sweep_context.as_deref().unwrap_or(&channel_context);
             match settle_ms {
@@ -2800,7 +2800,7 @@ fn receipt_stimulus_declarations(
     Ok(declarations)
 }
 
-/// 回执的 `levels[]`（T370b 逐通道有效电平与来源）；畸形一律拒绝（不猜）。
+/// 回执的 `levels[]`（逐通道有效电平与来源）；畸形一律拒绝（不猜）。
 fn receipt_levels(
     object: &serde_json::Map<String, Value>,
     context: &str,
@@ -2849,7 +2849,7 @@ fn receipt_levels(
     Ok(levels)
 }
 
-/// 本次 job 校验过的捕获 -> 索引条目（形状与上一份索引里的 captures 完全一致 + T371 加法字段）。
+/// 本次 job 校验过的捕获 -> 索引条目（形状与上一份索引里的 captures 完全一致 + 逐采集声明加法字段）。
 ///
 /// 逐采集声明按**声道**挂到对应条目上：合并时每条 capture 各带自己那一份电平/频段，
 /// 不同 job 之间互不覆盖。
@@ -2872,7 +2872,7 @@ fn captured_entries(
                 "frames": capture.frames,
                 "recorded_unix": capture.recorded_unix,
             });
-            // 回执什么都没声明就不加任何 T371 字段（读侧回落到请求/缺省，绝不编）。
+            // 回执什么都没声明就不加任何逐采集声明字段（读侧回落到请求/缺省，绝不编）。
             if let Some(declaration) = declarations
                 .iter()
                 .find(|declaration| declaration.channel == capture.channel)
@@ -2906,7 +2906,7 @@ fn captured_entries(
         .collect()
 }
 
-/// 上一份工程索引的读取结果（T365 跨批次合并的来源）。
+/// 上一份工程索引的读取结果（跨批次合并的来源）。
 enum PreviousIndex {
     /// 可合并的旧索引内容。
     Usable(MergeSource),
@@ -3073,7 +3073,7 @@ fn normalize_previous_capture(
         "frames": frames,
         "recorded_unix": recorded_unix,
     });
-    // T371：逐采集声明跟着条目走——两个不同电平/频段的 job 合并后，每条 capture 保留
+    // 逐采集声明跟着条目走——两个不同电平/频段的 job 合并后，每条 capture 保留
     // 自己那一份。形状不对就整份不合并（与本函数其余字段同一判据：不猜、不平半份）。
     if let Some(raw) = object.get("level_dbfs") {
         let level = raw
@@ -3253,7 +3253,7 @@ fn previous_jobs(
 
 /// 旧索引的回执历史（按时间序）。
 ///
-/// T365 之前的索引只有单条 `tool_receipt`（`{artifact, sha256, bytes}`）：历史由它与旧
+/// 旧版索引只有单条 `tool_receipt`（`{artifact, sha256, bytes}`）：历史由它与旧
 /// `job_id` 合成一条——旧索引本来就是那样写的，不是猜。
 fn previous_receipts(
     object: &serde_json::Map<String, Value>,
@@ -3428,8 +3428,8 @@ fn merge_previous_index(
 
 /// 采集索引 JSON（daemon 侧；逐字段来自对字节的校验，不从回执里照抄未校验值）。
 ///
-/// T365：`previous` 可用时把旧索引里本次没测的声道并进来（同一工程分批测量 = 累加）。
-/// T371：`declarations` 是回执里逐采集的生效声明（电平/扫频形状），按声道写进 capture 条目。
+/// `previous` 可用时把旧索引里本次没测的声道并进来（同一工程分批测量 = 累加）。
+/// `declarations` 是回执里逐采集的生效声明（电平/扫频形状），按声道写进 capture 条目。
 #[allow(clippy::too_many_arguments)]
 fn capture_index_json(
     job_id: &str,
@@ -3796,7 +3796,7 @@ mod tests {
         path
     }
 
-    /// 默认配置：MicProfile 存储也指向同一个临时状态目录（T366b：显式注入的 store）。
+    /// 默认配置：MicProfile 存储也指向同一个临时状态目录（显式注入的 store）。
     fn config(root: PathBuf) -> MeasureJobConfig {
         let mic_profile = MicProfileStore::new(&root);
         config_with_mic(root, mic_profile)
@@ -3910,7 +3910,7 @@ mod tests {
         }
     }
 
-    /// 往注入的 store 里写一份已保存的 MicProfile（T366b：采集设备只认这个 store）。
+    /// 往注入的 store 里写一份已保存的 MicProfile（采集设备只认这个 store）。
     fn save_profile(store: &MicProfileStore, device: &str) {
         use crate::calibration::mic::{CaptureRoute, MicParsed, MicProfile};
         let cal_sha256 = "a".repeat(64);
@@ -3955,8 +3955,8 @@ mod tests {
         }
     }
 
-    /// T366：发给 worker 的请求里带着已保存 MicProfile 的采集设备（不是 worker 的 hw:0,0 缺省），
-    /// 播放设备只来自 daemon 自己的 `KHAEN_ALSA_DEVICE`（T366b：profile 来自**注入的** store）。
+    /// 发给 worker 的请求里带着已保存 MicProfile 的采集设备（不是 worker 的 hw:0,0 缺省），
+    /// 播放设备只来自 daemon 自己的 `KHAEN_ALSA_DEVICE`（profile 来自**注入的** store）。
     #[test]
     fn measure_request_carries_the_saved_capture_device() {
         let root = temp_project("request-device");
@@ -3986,7 +3986,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T366：没有可用 profile 时**不编**采集设备（None = 不传 --capture-device，worker 用缺省）。
+    /// 没有可用 profile 时**不编**采集设备（None = 不传 --capture-device，worker 用缺省）。
     #[test]
     fn measure_request_omits_devices_when_no_profile_is_saved() {
         let root = temp_project("request-no-profile");
@@ -4014,7 +4014,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T366b：采集设备只来自**注入的** store——工程根旁边有 mic.json 也不会被推导出来
+    /// 采集设备只来自**注入的** store——工程根旁边有 mic.json 也不会被推导出来
     /// （旧实现按 `projects_root.parent()` 推导状态目录，这条用例就是它的回归测试）。
     #[test]
     fn capture_device_comes_only_from_the_injected_store() {
@@ -4047,7 +4047,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T366：设备名规范化（trim；空/缺失 = None）与"不猜"的边界（load 来自注入的 store）。
+    /// 设备名规范化（trim；空/缺失 = None）与"不猜"的边界（load 来自注入的 store）。
     #[test]
     fn device_names_are_normalized_and_never_invented() {
         assert_eq!(PLAYBACK_DEVICE_ENV, "KHAEN_ALSA_DEVICE");
@@ -4096,7 +4096,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // T365：跨批次合并（tmpdir + 直接调用内部函数，不连真 daemon）
+    // 跨批次合并（tmpdir + 直接调用内部函数，不连真 daemon）
     // -----------------------------------------------------------------
 
     fn hex(seed: u8) -> String {
@@ -4190,7 +4190,7 @@ mod tests {
         }
     }
 
-    /// 一次分批测量的后半段：读回旧索引，再用本次捕获生成新索引（回执没有 T371 声明）。
+    /// 一次分批测量的后半段：读回旧索引，再用本次捕获生成新索引（回执没有逐采集声明）。
     fn next_batch(
         measurement_dir: &Path,
         job_id: &str,
@@ -4206,7 +4206,7 @@ mod tests {
         )
     }
 
-    /// 同上，但用给定回执：T371 的逐采集电平/扫频声明从 `receipt.raw` 里取。
+    /// 同上，但用给定回执：逐采集电平/扫频声明从 `receipt.raw` 里取。
     fn next_batch_with_receipt(
         measurement_dir: &Path,
         job_id: &str,
@@ -4253,7 +4253,7 @@ mod tests {
         )
     }
 
-    /// 回执原文换成给定 JSON（T371：回执新增 `levels`/`devices`/`sweep` 与逐采集键）。
+    /// 回执原文换成给定 JSON（回执带 `levels`/`devices`/`sweep` 与逐采集键）。
     ///
     /// `channels` 必须与本次"测到的"通道一致：逐采集声明是按 `receipt.captures` 里的通道
     /// 挂到索引条目上的（生产上这张表就是 worker 回执里校验过的采集）。
@@ -4280,7 +4280,7 @@ mod tests {
         }
     }
 
-    /// T365 验收 1：旧索引有 ch0/ch1、新 job 只测 ch2 -> 合并成 3 条，ch0/ch1 的 sha/bytes 未变。
+    /// 跨批次合并验收 1：旧索引有 ch0/ch1、新 job 只测 ch2 -> 合并成 3 条，ch0/ch1 的 sha/bytes 未变。
     #[test]
     fn merge_keeps_captures_of_channels_the_new_job_did_not_measure() {
         let root = temp_project("merge-keep");
@@ -4360,7 +4360,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T365 验收 2：旧索引有 ch0/ch1、新 job 也测了 ch1（新 sha）-> ch1 只有一条且是新 sha。
+    /// 跨批次合并验收 2：旧索引有 ch0/ch1、新 job 也测了 ch1（新 sha）-> ch1 只有一条且是新 sha。
     #[test]
     fn merge_replaces_a_remeasured_channel_with_the_newest_capture() {
         let root = temp_project("merge-replace");
@@ -4403,7 +4403,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T365 验收 3：旧索引不存在 / JSON 坏掉 -> 与旧行为一致（只有本次捕获），并写
+    /// 跨批次合并验收 3：旧索引不存在 / JSON 坏掉 -> 与旧行为一致（只有本次捕获），并写
     /// merge_skipped_reason。
     #[test]
     fn merge_skips_when_the_previous_index_is_missing_or_corrupt() {
@@ -4449,7 +4449,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T365：旧索引属于别的工程 / 有条目畸形 -> 整份不合并（不跨工程、不半份合并）。
+    /// 跨批次合并：旧索引属于别的工程 / 有条目畸形 -> 整份不合并（不跨工程、不半份合并）。
     #[test]
     fn merge_skips_when_the_previous_index_is_foreign_or_malformed() {
         let root = temp_project("merge-foreign");
@@ -4494,7 +4494,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T365：回执/job 历史按时间序累加、最多 32 条（超出丢最旧）；旧版索引只有单条
+    /// 跨批次合并：回执/job 历史按时间序累加、最多 32 条（超出丢最旧）；旧版索引只有单条
     /// tool_receipt 时用它 + job_id 起一条历史（旧索引本来就那样写，不是猜）。
     #[test]
     fn merge_history_is_chronological_and_capped() {
@@ -4583,7 +4583,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // 逐采集测量声明（T371）：电平 / 扫频形状跟着每条 capture 走
+    // 逐采集测量声明：电平 / 扫频形状跟着每条 capture 走
     // -----------------------------------------------------------------
 
     /// 一份全带宽的根键扫频声明（老 worker 的形状：一批测量共用一份）。
@@ -4600,13 +4600,13 @@ mod tests {
         })
     }
 
-    /// T371 验收 ①：两个 job 用不同电平/不同频段测不同通道，合并后**每个 capture 保留自己
+    /// 逐采集测量声明验收 ①：两个 job 用不同电平/不同频段测不同通道，合并后**每个 capture 保留自己
     /// 那一份** level_dbfs / sweep（互不覆盖）。
     #[test]
     fn merged_captures_keep_their_own_level_and_sweep() {
         let root = temp_project("merge-per-capture-stimulus");
         let measurement_dir = root.join("measurement");
-        // job-0035：全带宽、-24 dBFS、settle 1200 ms（根键声明，T370b 之前的老形状）。
+        // job-0035：全带宽、-24 dBFS、settle 1200 ms（根键声明，旧版回执的老形状）。
         let first = receipt_with_raw(
             json!({
                 "level_dbfs": -24.0,
@@ -4627,11 +4627,11 @@ mod tests {
         assert_eq!(capture["level_dbfs"], json!(-24.0), "{index}");
         assert_eq!(capture["sweep"]["start_hz"], json!(20.0), "{index}");
         assert_eq!(capture["sweep"]["end_hz"], json!(20_000.0), "{index}");
-        // pre = 回执 sweep.pre_seconds 1.5 + devices.settle_ms 1200/1000 = 2.7（T368 口径）。
+        // pre = 回执 sweep.pre_seconds 1.5 + devices.settle_ms 1200/1000 = 2.7（既有口径）。
         assert_eq!(capture["sweep"]["pre_seconds"], json!(2.7), "{index}");
         write_index(&measurement_dir, &index);
 
-        // job-0036：低音炮 8 号通道带限 20–200 Hz、单独给了 -6 dBFS（T369 逐采集键）。
+        // job-0036：低音炮 8 号通道带限 20–200 Hz、单独给了 -6 dBFS（逐采集键）。
         let second = receipt_with_raw(
             json!({
                 "level_dbfs": -24.0,
@@ -4709,7 +4709,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T371：pre_seconds 写进索引时**只加一次**设备 settle；缺 settle 时不写（不猜，写明原因）。
+    /// pre_seconds 写进索引时**只加一次**设备 settle；缺 settle 时不写（不猜，写明原因）。
     #[test]
     fn capture_sweep_pre_seconds_adds_the_device_settle_exactly_once() {
         let root = temp_project("per-capture-pre");
@@ -4768,7 +4768,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T371：回执什么都没声明时索引不加任何新字段（读侧回落请求/缺省，绝不编）。
+    /// 回执什么都没声明时索引不加任何新字段（读侧回落请求/缺省，绝不编）。
     #[test]
     fn capture_stimulus_is_omitted_when_the_receipt_declares_nothing() {
         let root = temp_project("per-capture-none");
@@ -4786,7 +4786,7 @@ mod tests {
                 "回执没声明就不写 {field}: {index}"
             );
         }
-        // 既有字段一个不少（T371 只做加法）。
+        // 既有字段一个不少（逐采集声明只做加法）。
         for field in [
             "channel",
             "artifact",
@@ -4802,8 +4802,8 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T371：旧索引里的逐采集声明畸形 -> 整份不合并（与本模块其余字段同一判据）；
-    /// 旧索引没有这些字段（T371 之前写的）-> 正常合并，新捕获带自己的声明。
+    /// 旧索引里的逐采集声明畸形 -> 整份不合并（与本模块其余字段同一判据）；
+    /// 旧索引没有这些字段（旧版索引写的）-> 正常合并，新捕获带自己的声明。
     #[test]
     fn a_malformed_capture_stimulus_in_the_previous_index_skips_the_merge() {
         let root = temp_project("merge-bad-stimulus");
@@ -4822,7 +4822,7 @@ mod tests {
         assert_eq!(index["points"], json!(1), "{index}");
         let reason = index["merge_skipped_reason"].as_str().unwrap_or("");
         assert!(reason.contains("level_dbfs"), "{index}");
-        // T371 之前写的旧索引（没有逐采集声明）：合并照旧，新捕获带自己的那一份。
+        // 旧版写的旧索引（没有逐采集声明）：合并照旧，新捕获带自己的那一份。
         write_index(
             &measurement_dir,
             &previous_index_json("job-0035", "demo", vec![capture_entry(0, 0xa0, 1_234)]),
@@ -4854,7 +4854,7 @@ mod tests {
     }
 
     // =================================================================
-    // T372b：按目标声压的闭环逐通道配平（D-050）
+    // 按目标声压的闭环逐通道配平（D-050）
     // =================================================================
 
     /// 线性链路：1 dB 电平 = 1 dB SPL，链路增益 128 dB（真机 117–137 dB 的量级）。
@@ -5020,7 +5020,7 @@ mod tests {
             assert!(reason.starts_with(E_LEVEL_SEARCH_INVALID), "{reason}");
         }
 
-        // 一个字段都不给 = 空集合（T371 行为），校验照样过。
+        // 一个字段都不给 = 空集合（既有行为），校验照样过。
         validate_measure_level_inputs(None, &MeasureLevelInputs::default()).expect("空输入合法");
     }
 
@@ -5536,7 +5536,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// 探针用的假 worker（T372b）：不碰设备、不出声；按「电平 + 链路增益 = SPL」造一份峰值已知的
+    /// 探针用的假 worker：不碰设备、不出声；按「电平 + 链路增益 = SPL」造一份峰值已知的
     /// 采集 WAV + 合法回执，并记下 daemon 真的传了什么。
     struct PeakFakeMeasure {
         gain_db: f64,
@@ -5662,7 +5662,7 @@ mod tests {
         )
     }
 
-    /// T382：失败测试用的测量工具（只返回预置的 `MeasureError`，不碰设备、不出声）。
+    /// 失败测试用的测量工具（只返回预置的 `MeasureError`，不碰设备、不出声）。
     struct FailingMeasure {
         error: MeasureError,
     }
@@ -5677,7 +5677,7 @@ mod tests {
         }
     }
 
-    /// T382 ③：工具失败 -> job stage 失败带 `exit_code`/`worker_output` 细节，message 只有人话。
+    /// 失败诊断 ③：工具失败 -> job stage 失败带 `exit_code`/`worker_output` 细节，message 只有人话。
     #[test]
     fn a_measure_tool_failure_carries_the_exit_code_and_the_output_tail() {
         let error = MeasureError::tool(
@@ -5729,7 +5729,7 @@ mod tests {
         }
     }
 
-    /// T382 ①：守卫失败（设备仍被占）经 job 失败路径带设备名与持有者 pid。
+    /// 失败诊断 ①：守卫失败（设备仍被占）经 job 失败路径带设备名与持有者 pid。
     #[test]
     fn a_busy_device_failure_carries_the_device_and_holder_to_the_job_error() {
         let error = MeasureError::new(
@@ -5766,7 +5766,7 @@ mod tests {
         );
     }
 
-    /// T382 ④：取消保留 `cancelled` 语义（job 终态 cancelled），但诊断细节照常带。
+    /// 失败诊断 ④：取消保留 `cancelled` 语义（job 终态 cancelled），但诊断细节照常带。
     #[test]
     fn a_cancelled_measurement_stays_a_cancellation_with_its_details() {
         let mut error = MeasureError::cancelled(
@@ -5792,7 +5792,7 @@ mod tests {
         );
     }
 
-    /// T382：失败版 report.json 如实记 worker pid 与是否回收（不可回收 = `worker_reaped:false`）。
+    /// 失败诊断：失败版 report.json 如实记 worker pid 与是否回收（不可回收 = `worker_reaped:false`）。
     #[test]
     fn the_failure_report_records_worker_reaped_and_the_pid() {
         let error = MeasureError::tool("measurement worker failed")
@@ -5826,7 +5826,7 @@ mod tests {
         assert_eq!(report["applied"], json!(false));
     }
 
-    /// T382：探针轮（闭环）失败同样带 worker 细节（闭环路径不许丢诊断）。
+    /// 失败诊断：探针轮（闭环）失败同样带 worker 细节（闭环路径不许丢诊断）。
     #[test]
     fn a_probe_round_failure_carries_the_worker_details() {
         let root = temp_project("probe-tool-failure");
