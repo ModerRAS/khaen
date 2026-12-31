@@ -2,6 +2,7 @@
 
 pub mod crc32c;
 pub mod kernels;
+pub mod latency;
 pub mod plan;
 pub mod realtime;
 pub mod rt;
