@@ -1,4 +1,4 @@
-//! 校准 REST 的 axum 路由与 handler（T36）。
+//! 校准 REST 的 axum 路由与 handler。
 //!
 //! # 端点与状态码
 //!
@@ -20,9 +20,9 @@
 //! | GET | /api/calibration/mic | 200 | 当前 MicProfile（无 → profile:null + reasons） |
 //! | PUT | /api/calibration/mic | 200 | 部分更新 device/serial/orientation/cal_sha256 |
 //! | GET | /api/calibration/mic/status | 200 | profile + rt_host 实时 UMIK 状态（C3a：经 host link 的 cal_status；失败如实降级） |
-//! | GET | /api/calibration/groups | 200 | 第 2 步：按当前布局派生组（T19；组定义不落盘，见 calib/targets.rs） |
-//! | POST/GET | /api/calibration/target-curves | 201/200 | 第 2 步：按组目标曲线（内容寻址落 projects/<id>/targets/，T19） |
-//! | GET/PUT/DELETE | /api/calibration/target-curves/{id} | 200/204 | 第 2 步：详情 / 新版本（旧条目 superseded_by）/ 删除（T19） |
+//! | GET | /api/calibration/groups | 200 | 第 2 步：按当前布局派生组（组定义不落盘，见 calib/targets.rs） |
+//! | POST/GET | /api/calibration/target-curves | 201/200 | 第 2 步：按组目标曲线（内容寻址落 projects/<id>/targets/） |
+//! | GET/PUT/DELETE | /api/calibration/target-curves/{id} | 200/204 | 第 2 步：详情 / 新版本（旧条目 superseded_by）/ 删除 |
 //! | GET | /api/calibration/compare | 200 | 第 4 步：三条曲线对比（measured / target / predicted）+ 每项稳定原因码（只读，不写盘） |
 //!
 //! 所有 /api 路径都过现有 auth 中间件（登录会话；写方法额外 CSRF），错误体固定
@@ -107,7 +107,7 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
             "/api/calibration/jobs/{job_id}/artifacts/{name}",
             get(download_artifact),
         )
-        // T374：第 4 步 apply 的**合并**入口——把求解结果合并进 model（保留路由/低音管理），
+        // 第 4 步 apply 的**合并**入口——把求解结果合并进 model（保留路由/低音管理），
         // 与 raw 的 /jobs/{id}/apply（推 identity 路由的 plan.bin）是两条独立路径。
         .route(
             "/api/model/calibration",
@@ -126,7 +126,7 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
             post(upload_mic_calibration),
         )
         .route("/api/calibration/mic/status", get(get_mic_status))
-        // T19 / D-034 第 2 步：按组目标曲线（组由布局派生、曲线独立于 job 落工程目录）。
+        // D-034 第 2 步：按组目标曲线（组由布局派生、曲线独立于 job 落工程目录）。
         // 纯加法：不动既有路由/handler；实现在 calib/targets.rs（校验 + 落盘 + 回读核对）。
         .route("/api/calibration/groups", get(super::targets::get_groups))
         .route(
@@ -614,7 +614,7 @@ pub(crate) async fn create_job(
                 Err(error) => error.into_response(),
             }
         }
-        // T97/D-038：只录测量 job。测量不经过 rt-host：服务层通过测量工具适配器让专用工具
+        // D-038：只录测量 job。测量不经过 rt-host：服务层通过测量工具适配器让专用工具
         // 独占设备、把 WAV 写进工程目录；这里只校验 REST 输入形状（P08 可闻授权必须显式 true）。
         JOB_KIND_SINGLE_POINT_MEASURE => {
             let inputs_object = match required_object(&object, "inputs") {
@@ -629,7 +629,7 @@ pub(crate) async fn create_job(
                     "channels",
                     "level_dbfs",
                     "sample_rate_hz",
-                    // T372b/D-050：按目标 SPL 的闭环逐通道配平与逐通道带限。
+                    // D-050：按目标 SPL 的闭环逐通道配平与逐通道带限。
                     // 解析在 parse_measure_inputs 里；白名单漏了它们会让 REST 直接 400，
                     // 而单测只调 parser 不经过这里，所以曾一度全绿但线上必然被拒。
                     "target_spl_db",
@@ -655,7 +655,7 @@ pub(crate) async fn create_job(
                 Err(error) => error.into_response(),
             }
         }
-        // T28：求解 job（四步链的第 3 步）。**不测量、不开设备、不出声**：读工程目录里已落盘的
+        // 求解 job（四步链的第 3 步）。**不测量、不开设备、不出声**：读工程目录里已落盘的
         // 测量/分析产物 + 按组目标曲线，产出 solution/solution.json + plan/plan.bin。
         // 这里只做 REST 形状校验（未知字段 400、字段类型/范围 400），语义与产物由服务/求解器负责。
         JOB_KIND_CALIBRATION_SOLVE => {
@@ -698,7 +698,7 @@ pub(crate) async fn create_job(
     }
 }
 
-/// 解析求解 job 的 inputs（T28；形状校验后交给服务层/求解器再校验一次，不信任调用方）。
+/// 解析求解 job 的 inputs（形状校验后交给服务层/求解器再校验一次，不信任调用方）。
 ///
 /// 复用 `SolveJobInputs` 的 serde 定义（`deny_unknown_fields`）：嵌套对象（stimulus/group_curves）
 /// 的字段类型也在这里被拒收；顶层未知字段已由调用方的 `reject_unknown_fields` 给出字段级错误。
@@ -952,7 +952,7 @@ fn parse_measure_inputs(object: &Map<String, Value>) -> Result<MeasureJobInputs,
             ))
         }
     };
-    // T372b：按目标声压的闭环逐通道配平。这里只校验形状/类型（范围、通道子集、预算由服务层
+    // 按目标声压的闭环逐通道配平。这里只校验形状/类型（范围、通道子集、预算由服务层
     // `validate_measure_inputs` 统一兜底，同一个函数 backend 也会再跑一次）。
     let target_spl_db = optional_number(object, "target_spl_db", "inputs.target_spl_db")?;
     let levels = parse_measure_levels(object)?;
@@ -1076,7 +1076,7 @@ fn nested_u32(
     })
 }
 
-/// 解析 `inputs.levels`：`[{channel, level_dbfs}]`（T372b 的显式逐通道电平）。
+/// 解析 `inputs.levels`：`[{channel, level_dbfs}]`（显式逐通道电平）。
 fn parse_measure_levels(
     object: &Map<String, Value>,
 ) -> Result<Option<Vec<MeasureChannelLevel>>, CalibrationError> {
@@ -1101,7 +1101,7 @@ fn parse_measure_levels(
     Ok(Some(levels))
 }
 
-/// 解析 `inputs.bands`：`[{channel, start_hz, end_hz}]`（T372b 的逐通道带限）。
+/// 解析 `inputs.bands`：`[{channel, start_hz, end_hz}]`（逐通道带限）。
 fn parse_measure_bands(
     object: &Map<String, Value>,
 ) -> Result<Option<Vec<MeasureChannelBand>>, CalibrationError> {
@@ -1127,7 +1127,7 @@ fn parse_measure_bands(
     Ok(Some(bands))
 }
 
-/// 解析 `inputs.probe`：`{seconds?, repeats?}`（T372b 的探针扫频形状；缺省 1 s × 1 遍）。
+/// 解析 `inputs.probe`：`{seconds?, repeats?}`（探针扫频形状；缺省 1 s × 1 遍）。
 fn parse_measure_probe(
     object: &Map<String, Value>,
 ) -> Result<Option<MeasureProbeSpec>, CalibrationError> {
@@ -1971,7 +1971,7 @@ pub(crate) async fn job_detail(
                     });
                 }
             }
-            // T28 加法：求解 job 的输入与结果摘要（不测量；apply 是 T38 的显式两阶段操作，
+            // 加法：求解 job 的输入与结果摘要（不测量；apply 是显式两阶段操作，
             // 判定恒 PREDICTED_ONLY）。
             if record.kind == JOB_KIND_CALIBRATION_SOLVE {
                 if let Some(inputs) = hub.service().solve_inputs(&record.job_id) {
@@ -1996,12 +1996,12 @@ pub(crate) async fn job_detail(
                         "admission_accepted": summary.admission_accepted,
                         "verdict": summary.verdict,
                         "fit_warnings": summary.fit_warnings,
-                        // T38：这里如实反映 apply 段（此前恒 false）。方案身份来自 job 报告，
+                        // 这里如实反映 apply 段（此前恒 false）。方案身份来自 job 报告，
                         // apply 回执来自 job.apply：两者是不同的事实，不互相推断。
                         "applied": record.apply.state == ApplyState::Applied,
                         "note": "the verdict is PREDICTED_ONLY (fit residual + admission budget): no remeasure/holdout was run, so this is not a measured PASS; the job itself never applies the plan (applying is a separate explicit two-phase control-plane operation on projects/<project>/plan/plan.bin, with solution.json / manifest.sha256 / job-report reconciliation first)",
                     });
-                    // M1-13：派生自真实冻结请求/求解配置/产物，显示请求值、有效限额及其来源；
+                    // 派生自真实冻结请求/求解配置/产物，显示请求值、有效限额及其来源；
                     // 不把缺省硬上限说成用户预算，也不把实际消耗冒充限额。
                     let requested_ms = hub
                         .service()
@@ -2056,7 +2056,7 @@ pub(crate) async fn job_detail(
                         "plan_latency_ms": measured_latency_samples.zip(sample_rate_hz).map(|(samples, rate)| samples as f64 * 1000.0 / rate as f64),
                         "basis": "solve job admission: requested explicit budget tightens the host hard limit; omitted means host hard limit. Final merged apply may additionally be constrained by the current model budget; inspect its receipt final_graph.budget_ms/budget_source for that separate operation.",
                     });
-                    // M2-03：同一对象已落盘于本 job 不可变 solution.json；只读透传，不从当前工程/新解猜测。
+                    // 同一对象已落盘于本 job 不可变 solution.json；只读透传，不从当前工程/新解猜测。
                     if let Some(preview) = solution
                         .as_ref()
                         .and_then(|value| value.pointer("/solve/group_mapping_preview"))
@@ -2066,7 +2066,7 @@ pub(crate) async fn job_detail(
                     }
                 }
             }
-            // T97/D-038 加法：measure-only job 的工程与会话输入（不读上传、不碰 rt-host）。
+            // D-038 加法：measure-only job 的工程与会话输入（不读上传、不碰 rt-host）。
             if record.kind == JOB_KIND_SINGLE_POINT_MEASURE {
                 if let Some(inputs) = hub.service().measure_inputs(&record.job_id) {
                     body["inputs_measure"] = json!({
@@ -2166,7 +2166,7 @@ fn job_json(record: &JobRecord) -> Value {
         "reason": record.reasons.get("state").cloned(),
         "apply_state": record.apply.state.as_str(),
         "applied_version": record.apply.applied_version,
-        // T38【加法】：apply 是否已生效的布尔（apply_state 的机器可读简写；GET 详情直接看这一位）。
+        // apply 是否已生效的布尔（apply_state 的机器可读简写；GET 详情直接看这一位）。
         "applied": record.apply.state == ApplyState::Applied,
         "apply": apply_json(&record.apply),
     })
@@ -2183,7 +2183,7 @@ fn step_json(step: &JobStep) -> Value {
     })
 }
 
-/// 求解 job 的 inputs 回显（T28；原始请求形状：project/group_curves/stimulus/block_size/channels/fir，
+/// 求解 job 的 inputs 回显（原始请求形状：project/group_curves/stimulus/block_size/channels/fir，
 /// 不补默认值——缺省由求解器按 StimulusSpec::default / DEFAULT_BLOCK_SIZE 解释）。
 fn solve_inputs_json(inputs: &SolveJobInputs) -> Value {
     let mut value = json!({
@@ -2275,12 +2275,12 @@ fn apply_json(apply: &JobApply) -> Value {
         "previous_version": apply.previous_version,
         "applied_at": apply.applied_at,
         "plan_sha256": apply.plan_sha256,
-        // T38【加法】：最近一次 apply 尝试的结构化失败（稳定码 + 人读）；成功 apply 后为 null。
+        // 最近一次 apply 尝试的结构化失败（稳定码 + 人读）；成功 apply 后为 null。
         "error": apply.error.as_ref().map(job_error_json),
     })
 }
 
-/// job 失败体：`{code, message}`，**只有确实有细节时**才多一个 `details`（T382）。
+/// job 失败体：`{code, message}`，**只有确实有细节时**才多一个 `details`。
 ///
 /// 为什么不无条件写 `"details": null`：REST 契约是"缺字段即可"（前端/脚本按键是否存在判断），
 /// 给所有既有失败路径加一个 null 键等于改变响应形状；空对象也一样省略。
@@ -2452,7 +2452,7 @@ pub(crate) async fn apply_job(
         return error.into_response();
     }
     let parsed = parse_staged_request(body).await;
-    // T470：与合并 apply / rollback 共用同一把流程锁，避免并发读同一旧版本或回滚中插入新合并。
+    // 与合并 apply / rollback 共用同一把流程锁，避免并发读同一旧版本或回滚中插入新合并。
     let _flow = super::merged_rollback::lock_flow().await;
     match parsed {
         Ok(StagedRequest::Legacy) => apply_flow(&state, &job_id).await,
@@ -2557,7 +2557,7 @@ async fn apply_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Respon
     let commit = match control_commit(state, engine_token).await {
         Ok(commit) => commit,
         Err(response) => {
-            // T466：apply 草稿已签发但 commit 被拒绝；best-effort abort 清掉引擎草稿/旧 token。
+            // apply 草稿已签发但 commit 被拒绝；best-effort abort 清掉引擎草稿/旧 token。
             let _ = control_abort(state, engine_token).await;
             return response;
         }
@@ -2584,7 +2584,7 @@ async fn apply_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Respon
             match service.apply_committed(job_id, &applied) {
                 Ok(record) => {
                     reasons.extend(record.reasons.clone());
-                    // T461：raw apply 已取代这个 job 之前的 merged apply，旧快照不再有效。
+                    // raw apply 已取代这个 job 之前的 merged apply，旧快照不再有效。
                     super::merged_rollback::discard(state, job_id);
                     json!({
                         "schema": JOB_SCHEMA,
@@ -2667,7 +2667,7 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
     let target = match service.rollback(&job_id) {
         Ok(target) => target,
         Err(error) => {
-            // T461：merged apply 不把 job 标成 applied（T454），service.rollback 因此返回
+            // merged apply 不把 job 标成 applied，service.rollback 因此返回
             // rollback_unavailable。若该 job 留有合并前快照且当前模型仍是合并后的版本，
             // 走模型/产物级回滚；其它情况保留原来的错误响应。
             if error.code() == crate::calibration::service::code::ROLLBACK_UNAVAILABLE {
@@ -2700,7 +2700,7 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
     let commit = match control_commit(&state, engine_token).await {
         Ok(commit) => commit,
         Err(response) => {
-            // T465：commit 失败后引擎可能仍握着已签发的 rollback 草稿；best-effort abort，
+            // commit 失败后引擎可能仍握着已签发的 rollback 草稿；best-effort abort，
             // 避免旧 token 还能被重放 commit（rt-host 的 rollback_json 会覆盖旧草稿，
             // 下一次 prepare 并不依赖这里；这是清理，不是硬阻塞的唯一修复）。
             let _ = control_abort(&state, engine_token).await;
@@ -2771,7 +2771,7 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
     }))
 }
 
-/// T461：真实 daemon 的 merged apply → legacy rollback。
+/// 真实 daemon 的 merged apply → legacy rollback。
 ///
 /// 顺序：先按合并前的控制面版本 prepare（拿不到 token 时不改磁盘）→ 恢复旧产物/旧 model →
 /// commit 引擎；commit 失败则把 model/产物恢复成合并后的快照。成功后 job 以 rolled_back 记账，
@@ -2953,7 +2953,7 @@ async fn rollback_merged_flow(
             &current.model_bytes,
             current.artifact.as_deref(),
         );
-        // T464/T465：restore 或 commit 失败时引擎可能仍握着刚签发的 rollback 草稿；
+        // restore 或 commit 失败时引擎可能仍握着刚签发的 rollback 草稿；
         // best-effort abort 清掉它（rt-host 的下一次 rollback prepare 会覆盖旧草稿，
         // 但遗留 token 仍可被重放 commit；staged 路径同样需要清理）。
         let _ = control_abort(state, engine_token).await;
@@ -3303,14 +3303,14 @@ async fn apply_commit(
     let commit = match control_commit(state, engine_token).await {
         Ok(commit) => commit,
         Err(response) => {
-            // T466：staged apply 的 daemon token 已在 take() 里消费；commit 被拒时
+            // staged apply 的 daemon token 已在 take() 里消费；commit 被拒时
             // 引擎还握着 apply 草稿，best-effort abort，避免旧 token 可被重放 commit。
             let _ = control_abort(state, engine_token).await;
             return response;
         }
     };
     crate::record_commit(state, &commit);
-    // T461：raw apply 已提交（即使下面的 job 回写失败），旧的 merged 快照不再能代表当前现场。
+    // raw apply 已提交（即使下面的 job 回写失败），旧的 merged 快照不再能代表当前现场。
     super::merged_rollback::discard(state, job_id);
     let version = commit["version"].as_u64();
     let graph_id = commit["graph_id"].as_str().unwrap_or_default().to_string();
@@ -3389,7 +3389,7 @@ async fn apply_abort(
 }
 
 /// rollback 第一阶段：job apply 前的版本 -> 控制面 rollback 草稿 + token。
-/// T462：merged apply 的 legacy 与 staged 共用同一份快照校验；prepare 只签发控制面草稿，不碰磁盘。
+/// merged apply 的 legacy 与 staged 共用同一份快照校验；prepare 只签发控制面草稿，不碰磁盘。
 async fn rollback_prepare(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Response {
     let service = std::sync::Arc::clone(state.calibration().service());
     let before = control_status(state).await;
@@ -3463,7 +3463,7 @@ async fn rollback_commit(
     else {
         return engine_token_invalid(engine_token).into_response();
     };
-    // T462：merged apply 的两阶段回滚。commit 引擎前按快照恢复旧 model/产物；
+    // merged apply 的两阶段回滚。commit 引擎前按快照恢复旧 model/产物；
     // commit 失败则恢复合并后的现场，避免留下“引擎旧、模型新”的半回滚。
     let mut rollback_restore: Option<super::merged_rollback::MergedStateSnapshot> = None;
     if op.merged_rollback {
@@ -3531,7 +3531,7 @@ async fn rollback_commit(
         }
     };
     crate::record_commit(state, &commit);
-    // T461：任何 rollback（raw 或 merged）提交后，这个 job 的旧 merged 快照都不能再被使用。
+    // 任何 rollback（raw 或 merged）提交后，这个 job 的旧 merged 快照都不能再被使用。
     super::merged_rollback::discard(state, job_id);
     let version = commit["version"].as_u64();
     let graph_id = commit["graph_id"].as_str().unwrap_or_default().to_string();
@@ -4126,7 +4126,7 @@ mod tests {
         }
     }
 
-    /// T382：失败 job 的 REST 体（`job_json`）在 backend 给了细节时出现 `error.details`，
+    /// 失败 job 的 REST 体（`job_json`）在 backend 给了细节时出现 `error.details`，
     /// message 保持人话（排障字段不塞进 message）。
     fn failed_record(error: JobError) -> JobRecord {
         let new_job = NewJob {
@@ -4194,7 +4194,7 @@ mod tests {
         assert_eq!(summary_json["details"]["exit_code"], json!(4));
     }
 
-    /// T382 + 需求 5 的既有形状回归：没有细节的失败路径（例：solve 的 `E_SOLVE_QUALITY`）
+    /// 需求 5 的既有形状回归：没有细节的失败路径（例：solve 的 `E_SOLVE_QUALITY`）
     /// 响应里**没有** `details` 键（既不是 null 也不是 {}），code/message 逐字不变。
     #[test]
     fn a_failure_without_details_omits_the_details_key_entirely() {
@@ -4330,7 +4330,7 @@ mod tests {
         assert!(parse_centers(None).is_err());
     }
 
-    /// T372b：`inputs.target_spl_db/levels/bands/probe` 的 REST 形状（类型/未知字段一律 400）。
+    /// `inputs.target_spl_db/levels/bands/probe` 的 REST 形状（类型/未知字段一律 400）。
     ///
     /// 这一层只做形状：范围（60..=95 dB SPL、20..=20000 Hz、0.25..=5 s、1..=8 遍）与通道子集
     /// 由服务层 `validate_measure_inputs` 统一判（同一个函数 backend 也会再跑一次），
@@ -4392,7 +4392,7 @@ mod tests {
             "{inputs:?}"
         );
 
-        // 省略全部新字段 = 与 T371 逐字一致的空集合（位置字段也全为 None）。
+        // 省略全部新字段 = 空集合（位置字段也全为 None）。
         let mut plain = Map::new();
         plain.insert("audible".into(), json!(true));
         let inputs = parse_measure_inputs(&plain).expect("老形状");

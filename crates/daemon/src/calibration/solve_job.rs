@@ -2390,7 +2390,7 @@ fn fit_stat_json(report: &khaen_calibration::peq_fit::ChannelFitReport) -> Value
             "max_after_db": stats.max_after_db,
         })
     });
-    // M2-02：求解器按真实设计测点报告的 role/weight/残差原样进 solution；有效权重不只停在请求里。
+    // 求解器按真实设计测点报告的 role/weight/残差原样进 solution；有效权重不只停在请求里。
     // 只收 design：validation/holdout 是独立评估，它的曲线变化不应改变设计侧统计（既有不变量）。
     let design_position_residuals: Vec<Value> = report
         .modal_residual_per_position
@@ -4027,7 +4027,7 @@ fn relative_to(project_dir: &Path, path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 冻结输入快照 + 每次求解的不可变 bundle（M1-04 / M1-05）
+// 冻结输入快照 + 每次求解的不可变 bundle
 // ---------------------------------------------------------------------------
 
 /// 秒级时间戳（只用于观测字段；不进 solution/plan 的求解结果字节）。
@@ -4740,7 +4740,7 @@ fn fresh_solve_work_dir(job_dir: &Path) -> Result<PathBuf, SolveError> {
     Ok(work)
 }
 
-/// 求解一个已在受理时冻结输入的 job（M1-04/M1-05 唯一 job 求解入口）。
+/// 求解一个已在受理时冻结输入的 job（唯一 job 求解入口）。
 ///
 /// - 等待受理线程把冻结输入绑定到 solves/<job_id>/inputs/（绑定失败标记则立即失败）；
 /// - 逐文件对账冻结输入 sha256，复制到私有 work 目录（求解器只读冻结字节）；
