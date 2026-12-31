@@ -2069,6 +2069,19 @@ impl Aes67Input {
         self.asrc.as_ref().map(|state| state.target_fill_frames)
     }
 
+    /// ASRC 重采样器的**配置型**输出群延迟（输出帧）。
+    ///
+    /// 只在 ASRC 当前有效启用（已构造且未被 bypass）时返回 `Some`；`KHAEN_ASRC=off`、
+    /// 构造失败回退原路径、或运行期失败转 bypass 时返回 `None`。数值来自重采样器
+    /// 构造参数（`Asrc::output_delay`），不是实测值；rt-host status 的 `latency` 对象
+    /// 与 daemon 的延迟预算据此计算，不得当成测量结果。
+    pub fn asrc_output_delay_frames(&self) -> Option<usize> {
+        self.asrc
+            .as_ref()
+            .filter(|state| !state.asrc.is_bypassed())
+            .map(|state| state.asrc.output_delay())
+    }
+
     /// ASRC 的插值方式；未启用 ASRC 时为 None。
     pub fn asrc_interpolation(&self) -> Option<Interpolation> {
         self.asrc.as_ref().map(|state| state.asrc.config().interp)
@@ -3990,6 +4003,53 @@ mod asrc_unit_tests {
         assert!(plain.asrc_status().is_none());
         assert!(plain.stats().asrc.is_none());
         assert_eq!(plain.stats().asrc_bypasses, 0);
+    }
+
+    /// 配置型延迟组成（rt-host `latency`）：ASRC 输出群延迟只在有效启用时给出。
+    #[test]
+    fn asrc_output_delay_frames_only_when_enabled_and_not_bypassed() {
+        // off：没有 ASRC，不报延迟。
+        let plain = Aes67Input::new_with_asrc(config(), None).expect("input");
+        assert_eq!(plain.asrc_output_delay_frames(), None);
+
+        // poly 启用：重采样器群延迟必须为正，且与 asrc_enabled 同口径。
+        let mut input =
+            Aes67Input::new_with_asrc(config(), Some(Interpolation::Poly)).expect("input");
+        let poly_delay = input
+            .asrc_output_delay_frames()
+            .expect("poly ASRC must report a delay");
+        assert!(
+            poly_delay > 0,
+            "poly output delay must be positive: {poly_delay}"
+        );
+        assert!(input.asrc_enabled());
+
+        // sinc 同样走同一个访问器并给出正延迟（两种插值都覆盖）。
+        let sinc = Aes67Input::new_with_asrc(config(), Some(Interpolation::Sinc)).expect("input");
+        assert!(sinc
+            .asrc_output_delay_frames()
+            .is_some_and(|delay| delay > 0));
+
+        // 运行期 ASRC 失败被 bypass 后：不再算启用，延迟也不再上报。
+        let target = input.asrc_target_fill_frames().expect("target");
+        let packet_frames = 128usize;
+        let samples = vec![0i32; packet_frames * input.config().channels];
+        let packets = (target + 256).div_ceil(packet_frames);
+        for index in 0..packets {
+            let timestamp = (index * packet_frames) as u32;
+            let packet = tests_packet(index as u16, timestamp, &samples);
+            input.feed_packet(&packet).expect("feed");
+        }
+        let mut out = vec![0.0f32; input.samples_per_block()];
+        assert_eq!(input.fill_block(&mut out).status, BlockStatus::Filled);
+        input.asrc_fail_next = true;
+        assert_eq!(input.fill_block(&mut out).status, BlockStatus::Filled);
+        assert!(!input.asrc_enabled(), "bypass must clear asrc_enabled");
+        assert_eq!(
+            input.asrc_status().map(|status| status.enabled),
+            Some(false)
+        );
+        assert_eq!(input.asrc_output_delay_frames(), None);
     }
 
     #[test]

@@ -2358,6 +2358,38 @@ impl fmt::Debug for PlanDraft {
 // 状态快照
 // ===========================================================================
 
+/// 运行时链路的**配置型**延迟组成（除 `sample_rate_hz` 外单位均为帧）。
+///
+/// 全部取自运行时已构造的配置/对象：AES67 输入配置（抖动环目标、ASRC 目标水位）、
+/// ASRC 构造参数（重采样器输出群延迟）、引擎块长、输出设备**请求**的缓冲参数。
+/// **不是测量值**，也不含当前方案图/滤波器/自适应控制引入的动态延迟。
+/// rt-host 在 status JSON 顶层 `latency` 对象中原样暴露，供 daemon 计算
+/// `runtime_stage_delays_ms`；字段为 `None` 表示该项不适用或无法取得（原因见 `reasons`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LatencyComposition {
+    /// 媒体采样率（Hz；`engine.sample_rate`，validate 已要求输入/引擎/设备三段一致）。
+    pub sample_rate_hz: u32,
+    /// 参与 `input_jitter_target_frames` 取最大值的 AES67 输入流数（采集模式为 0）。
+    pub input_streams_considered: usize,
+    /// AES67 输入抖动环目标预填（帧）：各输入流 `Aes67InputConfig::jitter_target_frames`
+    /// 的最大值；采集模式或无输入流时为 `None`。
+    pub input_jitter_target_frames: Option<usize>,
+    /// 启用 ASRC 的输入流的目标水位（帧）最大值：`Aes67Input::asrc_target_fill_frames`；
+    /// 没有任何流有效启用 ASRC 时为 `None`。
+    pub asrc_target_fill_frames: Option<usize>,
+    /// 启用 ASRC 的输入流的输出群延迟（帧）最大值：`Aes67Input::asrc_output_delay_frames`
+    /// （来自重采样器构造参数，非实测）；没有任何流有效启用 ASRC 时为 `None`。
+    pub asrc_output_delay_frames: Option<usize>,
+    /// 运行时块长（帧；`engine.block_frames`）。
+    pub block_frames: Option<usize>,
+    /// 输出设备**请求**的缓冲帧数：`requested_buffer_periods() * device.block_frames`。
+    /// 这是配置请求值，不是 ALSA hw_params 回读的实际缓冲（后端只保证实际 `>=` 请求，
+    /// 不通过当前接口暴露实际值）；输出后端未启动（无生效 `DeviceConfig`）时为 `None`。
+    pub device_buffer_frames: Option<usize>,
+    /// 字段说明：`Some` 字段的来源/口径补充，或 `None` 字段缺值的原因（固定顺序）。
+    pub reasons: Vec<(&'static str, String)>,
+}
+
 /// 运行时状态快照（给 daemon status 用；只在非实时路径构造）。
 ///
 /// state 是安全监督器状态（Idle/Running/Muted/Faulted）；device 是设备监督器完整快照；
@@ -2427,6 +2459,8 @@ pub struct RuntimeStatus {
     pub fault_latched: bool,
     /// 自动恢复还差多少个正常块（0 = 不适用：未锁存，或该故障不可自动恢复）。
     pub fault_auto_clear_blocks_left: u32,
+    /// 运行时链路的配置型延迟组成（非实测；供 rt-host `latency` 对象与 daemon 延迟预算）。
+    pub latency: LatencyComposition,
 }
 
 // ===========================================================================
@@ -3551,8 +3585,119 @@ impl<P: PcmOutput> Runtime<P> {
             last_error: self.last_error.or(device_error),
             fault_latched: safety.fault_latched,
             fault_auto_clear_blocks_left: safety.auto_clear_blocks_left,
+            latency: self.latency_composition(),
             device,
         }
+    }
+
+    /// 当前运行时链路的**配置型**延迟组成（非实时路径；不读统计/测量值，不加锁、不分配
+    /// RT 结构）。取自已构造的 `Aes67Input`、`RuntimeConfig` 与输出后端生效配置；
+    /// 多输入流按字段取最大值。只在 `status()` / 控制路径调用。
+    pub fn latency_composition(&self) -> LatencyComposition {
+        let block_frames = self.config.engine.block_frames;
+        let mut out = LatencyComposition {
+            sample_rate_hz: self.config.engine.sample_rate,
+            block_frames: Some(block_frames),
+            ..LatencyComposition::default()
+        };
+        if self.capture.is_some() {
+            // 采集模式下没有 AES67 输入流；不把 (可能是占位/未使用的) Aes67Input 配置当数据。
+            for field in [
+                "input_jitter_target_frames",
+                "asrc_target_fill_frames",
+                "asrc_output_delay_frames",
+            ] {
+                out.reasons.push((
+                    field,
+                    "input_mode is alsa_capture: no AES67 input stream".to_string(),
+                ));
+            }
+        } else {
+            let streams: Vec<&Aes67Input> = (0..self.input.stream_count())
+                .filter_map(|index| self.input.stream_input(index))
+                .collect();
+            out.input_streams_considered = streams.len();
+            if streams.is_empty() {
+                out.reasons.push((
+                    "input_jitter_target_frames",
+                    "no AES67 input stream is constructed".to_string(),
+                ));
+            } else {
+                out.input_jitter_target_frames = streams
+                    .iter()
+                    .map(|stream| stream.config().jitter_target_frames)
+                    .max();
+            }
+            let asrc_streams: Vec<&Aes67Input> = streams
+                .iter()
+                .copied()
+                .filter(|stream| stream.asrc_enabled())
+                .collect();
+            if asrc_streams.is_empty() {
+                let reason = if streams.is_empty() {
+                    "no AES67 input stream is constructed"
+                } else {
+                    "ASRC is not enabled on any AES67 input stream (KHAEN_ASRC=off or bypassed)"
+                };
+                out.reasons
+                    .push(("asrc_target_fill_frames", reason.to_string()));
+                out.reasons
+                    .push(("asrc_output_delay_frames", reason.to_string()));
+            } else {
+                out.asrc_target_fill_frames = asrc_streams
+                    .iter()
+                    .filter_map(|stream| stream.asrc_target_fill_frames())
+                    .max();
+                out.asrc_output_delay_frames = asrc_streams
+                    .iter()
+                    .filter_map(|stream| stream.asrc_output_delay_frames())
+                    .max();
+                if out.asrc_target_fill_frames.is_none() {
+                    out.reasons.push((
+                        "asrc_target_fill_frames",
+                        "enabled ASRC stream reported no target fill frames".to_string(),
+                    ));
+                }
+                if out.asrc_output_delay_frames.is_none() {
+                    out.reasons.push((
+                        "asrc_output_delay_frames",
+                        "enabled ASRC stream reported no output delay frames".to_string(),
+                    ));
+                }
+            }
+        }
+        // 输出设备缓冲：输出后端只保存生效的 DeviceConfig；ALSA 实际 hw_params 缓冲大小
+        // 不回传（后端校验实际 >= 请求），所以这里如实给“请求值”并在 reasons 标注口径。
+        match self.backend.config() {
+            Some(device) => {
+                let periods = crate::alsa_backend::requested_buffer_periods();
+                match device.block_frames.checked_mul(periods) {
+                    Some(frames) => {
+                        out.device_buffer_frames = Some(frames);
+                        out.reasons.push((
+                            "device_buffer_frames",
+                            format!(
+                                "configured request only: {periods} periods x {} block_frames; \
+                                 actual ALSA hw_params buffer size is not exposed (configured, not measured)",
+                                device.block_frames
+                            ),
+                        ));
+                    }
+                    None => out.reasons.push((
+                        "device_buffer_frames",
+                        format!(
+                            "requested buffer frames overflowed usize ({periods} periods x {} block_frames)",
+                            device.block_frames
+                        ),
+                    )),
+                }
+            }
+            None => out.reasons.push((
+                "device_buffer_frames",
+                "output backend is not started (no active device config)".to_string(),
+            )),
+        }
+        out
     }
 
     /// 下一个方案的版本号（还没有任何图生效时为 1）。

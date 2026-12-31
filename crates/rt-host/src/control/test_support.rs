@@ -414,6 +414,7 @@ impl ControlTarget for FakeTarget {
             },
             fault: None,
             blocks: self.engine.stats().blocks,
+            latency: khaen_host::runtime::LatencyComposition::default(),
             input: khaen_host::aes67_input::Aes67InputStats::default(),
             input_streams: vec![khaen_host::aes67_input::Aes67InputStats::default()],
             input_sources: Vec::new(),

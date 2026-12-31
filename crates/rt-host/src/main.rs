@@ -99,6 +99,13 @@
 //! `last_device_error`（最近一次设备错误文本或 `null`）。设备缺失期间 `safe` 恒为 `true`。
 //! M3b 新增：`format`（数据面块长/速率/通道）与 `reconfigure`（`generation`、`last_gap_ms`、
 //! `last_result`、`in_flight`）。
+//! 延迟组成新增：顶层可选 `latency` 对象（`source` / `sample_rate_hz` /
+//! `input_streams_considered` / `input_jitter_target_frames` / `asrc_target_fill_frames` /
+//! `asrc_output_delay_frames` / `block_frames` / `device_buffer_frames` / `reasons`）。
+//! 数值全部来自 rt-host **实际构造的运行时配置**（抖动环目标、ASRC 目标水位与重采样器群延迟、
+//! 块长、输出设备请求的缓冲 period 数），是配置值而非实测延迟；`device_buffer_frames` 是
+//! `requested_buffer_periods() * device.block_frames` 的请求值（ALSA 实际缓冲 `>=` 它，当前
+//! 后端接口不暴露回读值），取不到时给 `null` 并在 `reasons` 说明原因。
 //!
 //! # 退出码
 //!
@@ -2148,6 +2155,29 @@ mod app {
             .to_string(),
             None => "null".to_string(),
         };
+        // 运行期链路配置型延迟组成（非实测；JSON 顶层新增可选对象，旧字段不变）。
+        let latency_json = {
+            let latency = &status.latency;
+            let mut reasons = serde_json::Map::new();
+            for (field, reason) in &latency.reasons {
+                reasons.insert(
+                    (*field).to_string(),
+                    serde_json::Value::String(reason.clone()),
+                );
+            }
+            serde_json::json!({
+                "source": "rt_host_runtime_config (configured, not measured)",
+                "sample_rate_hz": latency.sample_rate_hz,
+                "input_streams_considered": latency.input_streams_considered,
+                "input_jitter_target_frames": latency.input_jitter_target_frames,
+                "asrc_target_fill_frames": latency.asrc_target_fill_frames,
+                "asrc_output_delay_frames": latency.asrc_output_delay_frames,
+                "block_frames": latency.block_frames,
+                "device_buffer_frames": latency.device_buffer_frames,
+                "reasons": reasons,
+            })
+            .to_string()
+        };
         let reconfigure_json = match reconfigure {
             Some(tracker) => tracker.status_json().to_string(),
             None => "null".to_string(),
@@ -2365,7 +2395,7 @@ mod app {
                 "\"receiver\":{},",
                 "\"graph_id\":{},\"last_error\":{},",
                 "\"device_state\":\"{}\",\"absent_since\":{},\"reopen_attempts\":{},\"last_device_error\":{},",
-                "\"format\":{},\"reconfigure\":{},\"input_streams\":{},\"input_buffers\":{},\"input_mode\":\"{}\",\"capture\":{},\"speaker_test\":{}}}\n"
+                "\"format\":{},\"reconfigure\":{},\"input_streams\":{},\"input_buffers\":{},\"input_mode\":\"{}\",\"capture\":{},\"speaker_test\":{},\"latency\":{}}}\n"
             ),
             status.blocks,
             status.state.as_str(),
@@ -2401,7 +2431,8 @@ mod app {
             input_buffers_json,
             status.input_mode,
             capture_json,
-            test_tone_json
+            test_tone_json,
+            latency_json
         );
         let temporary = path.with_extension("tmp");
         std::fs::write(&temporary, json.as_bytes())?;
@@ -3175,6 +3206,16 @@ mod tests {
             state: RuntimeState::Running,
             fault: None,
             blocks: 12,
+            latency: khaen_host::runtime::LatencyComposition {
+                sample_rate_hz: 48_000,
+                input_streams_considered: 1,
+                input_jitter_target_frames: Some(192),
+                asrc_target_fill_frames: Some(256),
+                asrc_output_delay_frames: Some(37),
+                block_frames: Some(128),
+                device_buffer_frames: Some(512),
+                reasons: Vec::new(),
+            },
             input: khaen_host::aes67_input::Aes67InputStats {
                 packets: 34,
                 underruns: 2,
@@ -4336,6 +4377,34 @@ mod tests {
         assert_eq!(doc["input_streams"][0]["packets"], serde_json::json!(34));
         assert_eq!(doc["input_mode"], serde_json::json!("aes67"));
         assert_eq!(doc["capture"], serde_json::Value::Null);
+        // latency：rt-host 实际构造的配置型延迟组成（非实测），与合成夹具一致。
+        assert_eq!(
+            doc["latency"]["source"],
+            serde_json::json!("rt_host_runtime_config (configured, not measured)")
+        );
+        assert_eq!(doc["latency"]["sample_rate_hz"], serde_json::json!(48_000));
+        assert_eq!(
+            doc["latency"]["input_streams_considered"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            doc["latency"]["input_jitter_target_frames"],
+            serde_json::json!(192)
+        );
+        assert_eq!(
+            doc["latency"]["asrc_target_fill_frames"],
+            serde_json::json!(256)
+        );
+        assert_eq!(
+            doc["latency"]["asrc_output_delay_frames"],
+            serde_json::json!(37)
+        );
+        assert_eq!(doc["latency"]["block_frames"], serde_json::json!(128));
+        assert_eq!(
+            doc["latency"]["device_buffer_frames"],
+            serde_json::json!(512)
+        );
+        assert_eq!(doc["latency"]["reasons"], serde_json::json!({}));
         // 未启用 ASRC 时 input.asrc 为 null（纯增量字段）。
         assert_eq!(doc["input"]["asrc"], serde_json::Value::Null);
         assert_eq!(doc["graph_id"], serde_json::Value::Null);
@@ -4347,6 +4416,60 @@ mod tests {
         assert_eq!(doc["last_device_error"], serde_json::Value::Null);
         // 原子替换：临时文件不残留。
         assert!(!path.with_extension("tmp").exists());
+    }
+
+    /// latency 对象：取不到/不适用的字段给 null 并在 reasons 写原因，不编数值。
+    #[test]
+    fn status_file_reports_latency_nulls_with_reasons() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-rt-host-status-latency-{}.json",
+            std::process::id()
+        ));
+        let mut fixture = status();
+        fixture.latency = khaen_host::runtime::LatencyComposition {
+            sample_rate_hz: 48_000,
+            block_frames: Some(128),
+            reasons: vec![
+                (
+                    "input_jitter_target_frames",
+                    "input_mode is alsa_capture: no AES67 input stream".to_string(),
+                ),
+                (
+                    "device_buffer_frames",
+                    "output backend not started".to_string(),
+                ),
+            ],
+            ..Default::default()
+        };
+        app::write_status_file(&path, &fixture, &DeviceLifecycle::new())
+            .expect("write status file");
+        let text = std::fs::read_to_string(&path).expect("read status file");
+        let _ = std::fs::remove_file(&path);
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        let latency = &doc["latency"];
+        assert_eq!(
+            latency["source"],
+            serde_json::json!("rt_host_runtime_config (configured, not measured)")
+        );
+        assert_eq!(latency["sample_rate_hz"], serde_json::json!(48_000));
+        assert_eq!(latency["input_streams_considered"], serde_json::json!(0));
+        assert_eq!(
+            latency["input_jitter_target_frames"],
+            serde_json::Value::Null
+        );
+        assert_eq!(latency["asrc_target_fill_frames"], serde_json::Value::Null);
+        assert_eq!(latency["asrc_output_delay_frames"], serde_json::Value::Null);
+        assert_eq!(latency["block_frames"], serde_json::json!(128));
+        assert_eq!(latency["device_buffer_frames"], serde_json::Value::Null);
+        assert_eq!(
+            latency["reasons"]["input_jitter_target_frames"],
+            serde_json::json!("input_mode is alsa_capture: no AES67 input stream")
+        );
+        assert_eq!(
+            latency["reasons"]["device_buffer_frames"],
+            serde_json::json!("output backend not started")
+        );
     }
 
     /// D-049：`input_streams[]` 每路带收包侧源状态（加法字段）。

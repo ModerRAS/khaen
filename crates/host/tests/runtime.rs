@@ -30,7 +30,8 @@ use khaen_core::plan::{
 use khaen_host::admission::AdmissionLimits;
 use khaen_host::aes67_input::Aes67InputConfig;
 use khaen_host::alsa_backend::{
-    encode_s24_3le_block, AlsaStats, PcmError, PcmFault, PcmOutput, BYTES_PER_SAMPLE,
+    encode_s24_3le_block, requested_buffer_periods, AlsaStats, PcmError, PcmFault, PcmOutput,
+    BYTES_PER_SAMPLE,
 };
 use khaen_host::backend::{BackendError, DeviceConfig};
 use khaen_host::capture::{CaptureConfig, PcmCapture};
@@ -2091,6 +2092,58 @@ fn two_multicast_streams_share_one_udp_port() {
         "second stream must bind the same UDP port"
     );
     // 不需要发包：本测试只锁定“同一端口可共存”，发包分发由 Linux 内核语义保证。
+}
+
+/// `RuntimeStatus.latency` 只报告运行时**已构造配置**（不是实测）：多路 AES67 输入取最大值，
+/// 设备缓冲是请求值 `requested_buffer_periods() * block_frames`（ALSA 实际分配未回读）。
+#[test]
+fn status_latency_composition_reports_configured_values() {
+    let mut config = runtime_config(2, 128);
+    config.input.jitter_target_frames = 256;
+    let mut extra = config.input.clone();
+    extra.multicast_addr = Ipv4Addr::new(239, 69, 0, 2);
+    extra.port = 5006;
+    extra.jitter_target_frames = 384;
+    config.additional_inputs = vec![extra];
+    let (source_a, _handle_a) = fake_source();
+    let (source_b, _handle_b) = fake_source();
+    let runtime =
+        Runtime::<FakePcm>::with_sources(config, vec![Box::new(source_a), Box::new(source_b)])
+            .expect("multi-stream runtime");
+
+    let latency = runtime.status().latency;
+    assert_eq!(latency.sample_rate_hz, SAMPLE_RATE);
+    assert_eq!(latency.input_streams_considered, 2);
+    assert_eq!(latency.input_jitter_target_frames, Some(384));
+    assert_eq!(latency.block_frames, Some(128));
+    assert_eq!(
+        latency.device_buffer_frames,
+        Some(requested_buffer_periods() * 128),
+        "device_buffer_frames is the configured request (periods x block_frames), not a measured ALSA buffer"
+    );
+    // 默认 KHAEN_ASRC=off：ASRC 未启用 → 字段 null + reasons 说明，不编数值。
+    if !khaen_asrc_poly_requested() {
+        assert!(latency.asrc_target_fill_frames.is_none());
+        assert!(latency.asrc_output_delay_frames.is_none());
+        let has_reason = |field: &str| latency.reasons.iter().any(|(name, _)| *name == field);
+        assert!(has_reason("asrc_target_fill_frames"));
+        assert!(has_reason("asrc_output_delay_frames"));
+    }
+    // 即使有值，也必须同时带出“配置请求值，非实测”的来源说明。
+    assert!(latency
+        .reasons
+        .iter()
+        .any(|(field, reason)| *field == "device_buffer_frames"
+            && reason.contains("configured request")));
+    // 同一个 Runtime 的快照可重复读取且稳定。
+    assert_eq!(runtime.status().latency, latency);
+}
+
+/// 测试进程环境里是否要求 ASRC（与生产同一环境变量口径；只用于跳过“未启用”断言）。
+fn khaen_asrc_poly_requested() -> bool {
+    std::env::var("KHAEN_ASRC")
+        .map(|value| !matches!(value.as_str(), "" | "off" | "0" | "false" | "bypass"))
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
