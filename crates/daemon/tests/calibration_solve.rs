@@ -5854,6 +5854,68 @@ fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
         Some(host_latency_samples),
         "design.plan_host_latency_samples 必须与 host admission 一致"
     );
+    let breakdown = &design["plan_latency_breakdown"];
+    let modeled = breakdown["crossover_samples"]
+        .as_u64()
+        .expect("crossover_samples")
+        + breakdown["matrix_samples"]
+            .as_u64()
+            .expect("matrix_samples")
+        + breakdown["post_fir_samples"]
+            .as_u64()
+            .expect("post_fir_samples")
+        + breakdown["protection_samples"]
+            .as_u64()
+            .expect("protection_samples");
+    assert_eq!(
+        breakdown["post_fir_samples"].as_u64(),
+        Some(0),
+        "预算混合相位方案不得含 post_fir 延迟"
+    );
+    assert_eq!(breakdown["modeled_samples"].as_u64(), Some(modeled));
+    assert_eq!(
+        breakdown["total_samples"].as_u64(),
+        Some(host_latency_samples),
+        "plan_latency_breakdown.total_samples 必须等于 host admission 真实图延迟"
+    );
+    assert_eq!(
+        breakdown["whole_graph_impulse_peak_samples"].as_u64(),
+        Some(host_latency_samples),
+        "整图脉冲峰应记录实测峰而非 None"
+    );
+    assert_eq!(
+        breakdown["impulse_excess_samples"].as_u64(),
+        Some(host_latency_samples - modeled),
+        "脉冲超额必须单独列为 total - modeled，不摊进任何单项"
+    );
+    let ledger_stages = design["plan_latency_ledger"]["stages"]
+        .as_array()
+        .expect("plan_latency_ledger.stages");
+    let ledger_sum: u64 = ledger_stages
+        .iter()
+        .map(|stage| stage["samples"].as_u64().expect("ledger stage samples"))
+        .sum();
+    assert_eq!(
+        ledger_sum, host_latency_samples,
+        "khaen-core 延迟账本合计必须等于 host admission 图延迟"
+    );
+    assert!(
+        ledger_stages.iter().any(|stage| {
+            stage["kind"] == json!("crossover") && stage["source"] == json!("plan_derived")
+        }) && ledger_stages
+            .iter()
+            .any(|stage| stage["kind"] == json!("matrix")
+                && stage["source"] == json!("plan_derived")),
+        "账本必须包含 plan_derived 的 crossover/matrix 阶段"
+    );
+    if host_latency_samples > modeled {
+        assert!(
+            ledger_stages.iter().any(|stage| {
+                stage["kind"] == json!("other") && stage["source"] == json!("measured")
+            }),
+            "整图脉冲峰超过建模和时，账本必须含一条 measured 的 other 阶段"
+        );
+    }
     assert!(
         actual_ms <= 120.0 + 1e-9,
         "实际总延迟 {actual_ms} ms 不得超过用户预算 120 ms"

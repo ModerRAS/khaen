@@ -199,6 +199,7 @@ pub(crate) fn design_budget_hybrid(
     let mut accepted_outcome = None;
     let mut accepted_plan = None;
     let mut accepted_bytes = None;
+    let mut accepted_breakdown: Option<khaen_host::admission::LatencyBreakdown> = None;
     let mut last_insufficient = None;
     let mut last_host_latency_samples = None;
     for attempt in 0..4 {
@@ -260,6 +261,7 @@ pub(crate) fn design_budget_hybrid(
         let host_samples = host_admission.budget.latency_samples;
         last_host_latency_samples = Some(host_samples);
         if host_samples <= total_budget_samples_floor {
+            accepted_breakdown = Some(*host_admission.budget.latency_breakdown);
             accepted_outcome = Some(current);
             accepted_plan = Some(plan);
             accepted_bytes = Some(bytes);
@@ -272,9 +274,12 @@ pub(crate) fn design_budget_hybrid(
         ));
         reserved_other_ms += extra_ms;
     }
-    let (Some(mut outcome), Some(plan), Some(bytes)) =
-        (accepted_outcome, accepted_plan, accepted_bytes)
-    else {
+    let (Some(mut outcome), Some(plan), Some(bytes), Some(breakdown)) = (
+        accepted_outcome,
+        accepted_plan,
+        accepted_bytes,
+        accepted_breakdown,
+    ) else {
         let minimum_required_total_delay_samples = last_insufficient
             .as_ref()
             .and_then(|outcome| outcome.budget.minimum_required_total_delay_samples)
@@ -323,6 +328,25 @@ pub(crate) fn design_budget_hybrid(
         Some((total_budget_samples_floor as usize).saturating_sub(host_latency_samples as usize));
     let sha256 = sha256_hex(&bytes);
     let graph_id = plan.graph_id_hex();
+    let plan_latency_ledger =
+        serde_json::from_str::<Value>(&breakdown.to_ledger(request.sample_rate_hz).to_json())
+            .map_err(|e| {
+                invalid(
+                    "plan_latency_ledger",
+                    format!("延迟账本 JSON 解析失败：{e}"),
+                )
+            })?;
+    let plan_latency_breakdown = json!({
+        "crossover_samples": breakdown.crossover_samples,
+        "matrix_samples": breakdown.matrix_samples,
+        "post_fir_samples": breakdown.post_fir_samples,
+        "protection_samples": breakdown.protection_samples,
+        "modeled_samples": breakdown.modeled_samples(),
+        "total_samples": breakdown.total_samples(),
+        "whole_graph_impulse_peak_samples": breakdown.whole_graph_impulse_peak_samples,
+        "impulse_excess_samples": breakdown.impulse_excess_samples(),
+        "source": "khaen_host::admission::admit on exported ABI v3 plan; total = max(modeled crossover+matrix+post_fir+protection, measured whole-graph impulse peak); impulse_excess = measured peak above modeled sum; not a device measurement",
+    });
     let selected_report = outcome
         .selected_candidate
         .and_then(|idx| outcome.candidates.get(idx));
@@ -334,14 +358,21 @@ pub(crate) fn design_budget_hybrid(
     let disclosure = vec![
         "延迟账本为显式预算预测，不是设备实测".to_string(),
         format!(
-            "计划数字延迟由导出方案经 host admission 复核：{host_latency_samples} samples = {:.6} ms（crossover+matrix 峰+protection），并在预算内；本轮设计传给 dualrate 的 other_stages 预留 {} ms（初始 {} ms + 超预算差额回补）。运行时 ASRC/抖动环/设备缓冲仍未入账（NOT_WIRED），不是设备实测。",
+            "计划数字延迟由导出方案经 host admission 复核：total {host_latency_samples} samples = {:.6} ms = max(四项建模和 {modeled} samples [crossover {co} + matrix {ma} + post_fir {pf} + protection {pr}], 整图脉冲峰 {:?})，其中脉冲超额单列 impulse_excess={excess} samples（不摊入任何单项），并在用户预算内；本轮设计传给 dualrate 的 other_stages 预留 {} ms（初始 {} ms + 超预算差额回补）。运行时 ASRC/抖动环/设备缓冲仍未入账（NOT_WIRED），不是设备实测。",
             host_latency_samples as f64 / fs * 1000.0,
+            breakdown.whole_graph_impulse_peak_samples,
             reserved_other_ms,
-            request.other_stages_delay_ms
+            request.other_stages_delay_ms,
+            modeled = breakdown.modeled_samples(),
+            co = breakdown.crossover_samples,
+            ma = breakdown.matrix_samples,
+            pf = breakdown.post_fir_samples,
+            pr = breakdown.protection_samples,
+            excess = breakdown.impulse_excess_samples(),
         ),
         format!("通道映射假设：{mapping_assumption}"),
         format!(
-            "目标曲线为全频单一目标（来源：{target_source}）；项目按组目标未逐组映射，属于已知局限"
+            "目标曲线为项目单一全频目标（来源：{target_source}）；项目按组目标未逐组映射；HF 预算目标由该目标与 LF 种子解残差推导覆盖 20–20k，选中 D_sys 后 LF 重解而 HF 未再迭代，属于已知局限"
         ),
         if outcome.met_gate {
             "内部质量门通过（仅内部指标，不等同 Dirac 合格结论）".to_string()
@@ -369,10 +400,12 @@ pub(crate) fn design_budget_hybrid(
         "fold_src": (0..n_speakers).collect::<Vec<usize>>(),
         "other_stages_delay_ms": reserved_other_ms,
         "other_stages_delay_ms_requested": request.other_stages_delay_ms,
-        "other_stages_source": "plan host admission latency verified; reserved other_stages = requested + deficit feedback; runtime ASRC/jitter/device buffers NOT_WIRED",
+        "other_stages_source": "plan host admission latency verified via LatencyBreakdown (modeled four sections + measured whole-graph impulse excess); reserved other_stages = requested + deficit feedback; runtime ASRC/jitter/device buffers NOT_WIRED",
         "plan_host_latency_samples": host_latency_samples,
         "plan_host_latency_ms": host_latency_samples as f64 / fs * 1000.0,
-        "plan_host_latency_source": "khaen_host::admission::admit on exported ABI v3 plan (crossover+matrix peaks+protection); not a device measurement",
+        "plan_host_latency_source": "khaen_host::admission::admit on exported ABI v3 plan via khaen_core::latency LatencyBreakdown; not a device measurement",
+        "plan_latency_breakdown": plan_latency_breakdown,
+        "plan_latency_ledger": plan_latency_ledger,
         "fallback_attempted": fallback_attempted,
         "fallback_notes": fallback_notes,
         "system_metrics": outcome.system_metrics,
