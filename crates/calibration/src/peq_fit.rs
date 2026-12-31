@@ -1,21 +1,21 @@
-//! [NONRT] PEQ fit 约 10 段 + flat/tilt10 目标 + 目标 FIR + trim（WBS T64）。
+//! [NONRT] PEQ fit 约 10 段 + flat/tilt10 目标 + 目标 FIR + trim。
 //!
 //! 本模块是新 daemon 校准链的 P_post 基线单 owner：
 //! - 每输出约 10 段模态 PEQ（只切、允许 IIR），带宽/模态带由调用者给；
 //! - 宽带 PEQ/shelf 对齐 flat/tilt10 目标（D7 允许 +3 dB boost，producer 硬帽）；
 //! - 输出目标 FIR（线性相位，D 上报，按 4096 常规预算；**唯一延迟定义**：固有群延迟
-//!   GD=(taps-1)/2 只由系数承载，下游 T66 plan role.delay_samples 不得再叠加，见
+//!   GD=(taps-1)/2 只由系数承载，下游 plan role.delay_samples 不得再叠加，见
 //!   `design_target_fir` 与 compile_apply::linear_phase_group_delay_samples）；
 //! - 目标来源二分（D-034 对用户裁决 F-15 的收窄）：内置仍只认 flat/tilt10（自定义 sha256
 //!   一律 E_FIT_TARGET，语义与数值一字不改）；用户手画、经 daemon 校验并落盘的曲线走
 //!   `TargetSource::UserCurve`，内容非法返回 E_TARGET_CURVE_INVALID，不静默降级；
 //! - 每通道 trim 与 D7 削波/headroom 报告（预测峰值 <= -6 dBFS、headroom >= 6 dB）；
 //! - 发布 khaen-modal-peq/v1 系数、目标 FIR 系数与 khaen-peq-fit/v1 报告；
-//! - 模态残差（PEQ 后 / P 后）与给 T50/G 的残余曲线同在报告里，G 不得重复切同一 tone。
+//! - 模态残差（PEQ 后 / P 后）与给 G 的残余曲线同在报告里，G 不得重复切同一 tone。
 //!
-//! 依赖（只读上游实现，不改其文件）：T41 modal_peq（RBJ/检测/原图比对）、T11 targets
-//! （flat/tilt10/target 读取）、T63 positions（多点 plan 与质量门）、T49 timebase（phase basis）、
-//! T60 job（StageCtx artifact 发布）。
+//! 依赖（只读上游实现，不改其文件）：modal_peq（RBJ/检测/原图比对）、targets
+//! （flat/tilt10/target 读取）、positions（多点 plan 与质量门）、timebase（phase basis）、
+//! job（StageCtx artifact 发布）。
 //!
 //! 写域：本文件 + crates/calibration/tests/T64/ + crates/calibration/tests/user_target.rs
 //! + rt-stack/evidence/T64/。未改公共 lib.rs/mod.rs/CLI。
@@ -58,7 +58,7 @@ pub const FIT_TOOL_NAME: &str = "khaen-peq-fit";
 /// 工具版本。
 pub const FIT_TOOL_VERSION: &str = "t64-1";
 
-/// 参考归一化频率（T3/需求 1 AC1：FR 与 target 均 1 kHz 归一）。
+/// 参考归一化频率（需求 1 AC1：FR 与 target 均 1 kHz 归一）。
 pub const REFERENCE_FREQ_HZ: f64 = 1_000.0;
 /// 契约频率下界（CONTRACT/spec 5.2）。
 pub const FIT_FREQ_MIN_HZ: f64 = 20.0;
@@ -151,7 +151,7 @@ pub const RECOVERY_SCHEMA: &str = "khaen-target-aware-recovery/v1";
 pub const RECOVERY_ARTIFACT_PATH: &str = "fit/recovery.json";
 /// 候选频率偏移（相对最大正残差峰，octave；固定顺序保证确定性）。
 const RECOVERY_FREQ_OFFSETS_OCT: [f64; 5] = [0.0, -1.0 / 48.0, 1.0 / 48.0, -1.0 / 24.0, 1.0 / 24.0];
-/// 候选 Q（固定顺序；<=10 保持在 T41 peaking Q 边界内）。
+/// 候选 Q（固定顺序；<=10 保持在 modal peaking Q 边界内）。
 const RECOVERY_Q_ORDER: [f64; 7] = [4.0, 3.0, 5.0, 6.0, 2.0, 8.0, 10.0];
 /// 候选初始 cut（dB）；随后由既有 2a 修复循环在 [−12,0] 内继续调整。
 const RECOVERY_GAIN_STEPS_DB: [f64; 3] = [-0.5, -1.5, -3.0];
@@ -797,7 +797,7 @@ impl TargetShape {
 /// 目标来源：内置（F-15 老门）或用户手画曲线（D-034 收窄后的新门）。
 ///
 /// - [`TargetSource::Builtin`]：sha256 必须反查到内置 flat/tilt10，否则 [`E_FIT_TARGET`]；
-///   错误码、消息与判定顺序与 F-15 原文**一字不改**（T64 冻结用例走这条）。
+///   错误码、消息与判定顺序与 F-15 原文**一字不改**（冻结用例走这条）。
 /// - [`TargetSource::UserCurve`]：接受 daemon 校验并落盘的曲线，内容校验见
 ///   [`validate_user_target_curve_points`]；非法返回 [`E_TARGET_CURVE_INVALID`]。
 ///   该来源**不**降级成 `custom`，也**不**跳过校验。
@@ -825,7 +825,7 @@ pub const USER_CURVE_COVER_HI_HZ: f64 = 20_000.0;
 /// 会把调用方的 cap `clamp` 到 [`MAX_BOOST_CAP_DB`]，而"按 +3 dB 执行"只有一条
 /// 报告字符串，用户看不到。若校验门放行 +5 dB 而 producer 只执行 +3 dB，用户画好的曲线
 /// 就被**静默按 +3 dB 执行**——这正是 F-15/D7 明令禁止的静默修正。因此校验上限必须与
-/// 硬帽同值；将来改硬帽而忘改门，T99 的防漂移断言会立刻红。
+/// 硬帽同值；将来改硬帽而忘改门，防漂移断言会立刻红。
 pub const USER_CURVE_MAX_BOOST_DB: f64 = MAX_BOOST_CAP_DB;
 
 fn user_curve_err(message: impl Into<String>) -> PeqFitError {
@@ -923,7 +923,7 @@ fn identify_builtin_target(target: &TargetCurve, fs: f64) -> Option<&'static str
 
 /// 内置老门入口（F-15 原文口径）：等价于 [`prepare_target_for_source`] + [`TargetSource::Builtin`]。
 ///
-/// 签名与语义冻结（T64 冻结用例直接调用它）；分流见 [`prepare_target_for_source`]。
+/// 签名与语义冻结（冻结用例直接调用它）；分流见 [`prepare_target_for_source`]。
 pub fn prepare_target(
     target: &TargetCurve,
     fs: u32,
@@ -1474,7 +1474,7 @@ pub struct FitOptionsReport {
     pub require_position_minimums: bool,
 }
 
-/// 时轴/公共 D0 报告（T49 口径；P 链延迟信息）。
+/// 时轴/公共 D0 报告（`de_phase_analysis` 口径；P 链延迟信息）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct FitDelayReport {
     pub phase_basis: String,
@@ -1787,7 +1787,7 @@ impl FitArtifacts {
         Ok(written)
     }
 
-    /// 通过 T60 StageCtx 登记 artifact（同 job 重跑幂等；内容变化由 job.rs 拒收）。
+    /// 通过 StageCtx 登记 artifact（同 job 重跑幂等；内容变化由 job.rs 拒收）。
     pub fn write_stage_artifacts(
         &self,
         ctx: &StageCtx<'_>,
@@ -1978,7 +1978,7 @@ fn prepare_context(request: &PeqFitRequest<'_>) -> Result<FitContext, PeqFitErro
         request.target_source,
     )?;
 
-    // 质量门：T63 明确不允许在缺 SNR/clock/phase 时继续。
+    // 质量门：design scope 明确不允许在缺 SNR/clock/phase 时继续。
     if let Some(report) = request.design_quality {
         if report.scope != QualityScope::Design {
             return fit_err(
@@ -2285,7 +2285,7 @@ fn modal_band_for(input: &ChannelInput, options: &PeqFitOptions, grid: &[f64]) -
 }
 
 /// 宽带拟合/残差带：调用者宽带范围 ∩ 工作带 ∩ 网格，并**排除模态带**。
-/// 这样 T41 producer 的“模态 peaking <=10”计数不会被宽带段污染，也不会与 G 双切。
+/// 这样 modal_peq producer 的“模态 peaking <=10”计数不会被宽带段污染，也不会与 G 双切。
 fn wide_band_for(input: &ChannelInput, options: &PeqFitOptions, grid: &[f64]) -> Option<[f64; 2]> {
     let mut band = intersect_band(options.wide_band_hz, input.work_band_hz)?;
     band = intersect_band(band, [grid[0], grid[grid.len() - 1]])?;
@@ -2380,7 +2380,7 @@ fn fit_bands(
                 break;
             }
             // 多测点：取各测点局部突出度的最大值，保证最坏测点也不残留 >+3 dB 峰
-            // （只切；单段仍受 T41 max_cut 12 dB 限制）。
+            // （只切；单段仍受 max_cut 12 dB 限制）。
             let mut effective_prominence = mode.prominence_db;
             if input.design_positions.len() >= 2 {
                 for position in &input.design_positions {
@@ -3026,8 +3026,8 @@ fn design_target_fir(
     }
     // F-16 唯一延迟定义：本 design 为线性相位（h[n]=h[taps-1-n]），系数自身已含固有群延迟
     //   GD = (taps-1)/2 samples（奇 taps 整数、偶 taps 半整数）。
-    // 该延迟**只由系数承载**；下游 T66 plan 的 role.delay_samples(D_i) 是额外整数延迟，
-    // 总延迟 = GD + D_i —— 二者同时非 0 即双扣，T66 compile 一律拒收 E_CA_DOUBLE_COUNT
+    // 该延迟**只由系数承载**；下游 plan 的 role.delay_samples(D_i) 是额外整数延迟，
+    // 总延迟 = GD + D_i —— 二者同时非 0 即双扣，compile 一律拒收 E_CA_DOUBLE_COUNT
     // （见 compile_apply::linear_phase_group_delay_samples / reject_double_count）。
     // 因此带 target FIR 的角色在 plan 侧只能声明 D_i = 0（定义落地前）。
     let delay = (taps as f64 - 1.0) / 2.0;
@@ -3257,7 +3257,7 @@ fn enforce_headroom_and_design(
 }
 
 // ---------------------------------------------------------------------------
-// 规则聚合（T41 原图比对 2a/2b；design 与 validation/holdout 分开统计）
+// 规则聚合（modal_peq 原图比对 2a/2b；design 与 validation/holdout 分开统计）
 // ---------------------------------------------------------------------------
 
 /// 2a/2b 聚合统计。
@@ -4193,9 +4193,9 @@ fn p_digest(outcomes: &[ChannelFitOutcome]) -> String {
     sha256_hex(canonical.as_bytes())
 }
 
-/// T64 生产端限额校验（模态 peaking <=10 按频率归类；shelf 每类 <=1；总段 <=32；
-/// 模态只切；boost 帽 D7）。T41 PeqDesign.validate 的 producer 口径只适用于
-/// modal_only（其 modal_peaking_count 不按频率分类），因此 T64 的 modal_plus_wide
+/// 生产端限额校验（模态 peaking <=10 按频率归类；shelf 每类 <=1；总段 <=32；
+/// 模态只切；boost 帽 D7）。PeqDesign.validate 的 producer 口径只适用于
+/// modal_only（其 modal_peaking_count 不按频率分类），因此生产端的 modal_plus_wide
 /// 产物在这里按 spec 5.2 自校验，并把警告写进 report/design.warnings。
 fn validate_design_limits(
     request: &PeqFitRequest<'_>,

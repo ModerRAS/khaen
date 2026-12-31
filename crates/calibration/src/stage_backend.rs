@@ -1,14 +1,14 @@
-// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/src/stage_backend.rs —— 原样迁入（T67 stage 测量后端）；
+// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/src/stage_backend.rs —— 原样迁入（stage 测量后端）；
 // 仅 import 适配 + 旧 Plan(compile/apply) 路径按任务范围先 stub 成 E_STAGE_NOT_WIRED，算法/阈值/字段语义不改。
-//! [NONRT] 真实校准 stage backend（T60 复合 backend 的设备测量段） ——T67 前置。
+//! [NONRT] 真实校准 stage backend（复合 backend 的设备测量段）。
 //!
-//! 职责：把 T61（逐输出扫频 render）/T62（UMIK 采集 + 时基报告）接到 T60 的
+//! 职责：把扫频（逐输出扫频 render）与采集（UMIK 采集 + 时基报告）接到
 //! CalibrationJobBackend 上，使 JobManager 能真正驱动 MOTU 播放 + UMIK-1（或 MOTU 参考麦
 //! ch0 同源环回）采集，并在 preflight/sweep_capture/quality_check/remeasure/holdout 上执行
 //! 超时/削波/SNR/xrun/电平/采样率保护。**未接线的 stage（fit/solve/compile/prepared/apply）
 //! 一律如实失败**（E_STAGE_NOT_WIRED），不得伪造成功。
 //!
-//! 关键口径（任务卡 T67 前置）：
+//! 关键口径：
 //! - 采样率：声学 UMIK 路径只允许 **48000 Hz**（UMIK-1 仅 48k）；MOTU 电学环回路径允许
 //!   48000/96000；**192000 一律显式拒绝**（E_STAGE_RATE_192K_FORBIDDEN）。
 //! - 电平：默认 **−50 dBFS**（STAGE_DEFAULT_DRIVE_LEVEL_DBFS），可配；> −30 dBFS 视为
@@ -23,12 +23,12 @@
 //! - StageAudioEngine：FakeEngine（离线合成，测试/干跑）、ToolsEngine（板端 smoke：
 //!   ALSA arecord/aplay 子进程，S24_3LE raw；与 calibrate/BOARD-T1-T5-RUNBOOK.md 同一套
 //!   板端既定工具链）。
-//! - 生产实时路径（新 host 内 ALSA 写/读线程 + SPSC）属 T17/T26 接线，本模块**不冒充**；
-//!   板端 smoke 通过后该 seam 由 T26 注入 in-process engine 即可替换（EngineKind）。
+//! - 生产实时路径（新 host 内 ALSA 写/读线程 + SPSC）由 host 侧接线，本模块**不冒充**；
+//!   板端 smoke 通过后该 seam 由 host 注入 in-process engine 即可替换（EngineKind）。
 //!
 //! 边界（NOT_RUN）：本机（Windows）不开真实声卡/不上板；真实 MOTU/UMIK 板上 smoke 标 NOT_RUN，
 //! 待授权板窗（rt-stack/evidence/cursor-fix-stage-backend/README.md 与 board-window-runbook）。
-//! 不碰 RT 图、不抢设备 owner（owner 交接由 T60 JobManager + SafeOutputController 负责）、
+//! 不碰 RT 图、不抢设备 owner（owner 交接由 JobManager + SafeOutputController 负责）、
 //! 不启动 Camilla/旧 C 流程。写域：本文件 + tests/T67。
 
 use std::fmt;
@@ -76,16 +76,16 @@ pub const STAGE_BACKEND_SCHEMA: &str = "khaen-cal-stage-backend/v1";
 /// backend 版本（artifact version 用）。
 pub const STAGE_BACKEND_VERSION: &str = "stage-backend-v1";
 
-/// 默认驱动电平（dBFS）：T67 板窗首次 smoke 的保守默认，−50 dBFS。
+/// 默认驱动电平（dBFS）：板窗首次 smoke 的保守默认，−50 dBFS。
 pub const STAGE_DEFAULT_DRIVE_LEVEL_DBFS: f64 = -50.0;
-/// 允许的最低驱动电平（dBFS；与 T61 JobRequest 的 −60 下限同口径）。
+/// 允许的最低驱动电平（dBFS；与 JobRequest 的 −60 下限同口径）。
 pub const STAGE_MIN_DRIVE_LEVEL_DBFS: f64 = -60.0;
 /// 绝对驱动电平上限（dBFS；再高必破 −1 dBFS 峰值门，显式拒绝）。
 pub const STAGE_MAX_DRIVE_LEVEL_DBFS: f64 = -1.0;
 /// “更大音量”阈值（dBFS）：超过它必须显式 hot_level_authorized（白天授权窗口）。
 pub const STAGE_HOT_LEVEL_THRESHOLD_DBFS: f64 = -30.0;
 
-/// 声学 UMIK 采集唯一允许的采样率（UMIK-1 原生 48k；T62 校验同口径）。
+/// 声学 UMIK 采集唯一允许的采样率（UMIK-1 原生 48k；采集校验同口径）。
 pub const STAGE_UMIK_SAMPLE_RATE_HZ: u32 = 48_000;
 /// MOTU 电学环回允许的采样率（core-v1 §3.1 runtime 集合）。
 pub const STAGE_LOOPBACK_SAMPLE_RATES_HZ: [u32; 2] = [48_000, 96_000];
@@ -94,10 +94,10 @@ pub const STAGE_FORBIDDEN_SAMPLE_RATES_HZ: [u32; 1] = [192_000];
 
 /// 默认采集峰值门（dBFS；ACCEPTANCE §0.5：≤ −1 dBFS 且无数字削波）。
 pub const STAGE_PEAK_CEILING_DBFS: f64 = -1.0;
-/// 默认最低 SNR（dB；ACCEPTANCE T2 带限 200–8k ≥ 25 dB 的保守宽带近似门）。
-/// T3 remeasure 用 `--min-snr-db` 显式冻结门值（`meas-fix` 证据里记录实际值）。
+/// 默认最低 SNR（dB；ACCEPTANCE 带限 200–8k ≥ 25 dB 的保守宽带近似门）。
+/// remeasure 用 `--min-snr-db` 显式冻结门值（`meas-fix` 证据里记录实际值）。
 pub const STAGE_MIN_SNR_DB: f64 = 25.0;
-/// SNR 门实现口径（证据冻结）：稳健宽带估计（T63 带限/相干门仍属未接线，不能冒充）。
+/// SNR 门实现口径（证据冻结）：稳健宽带估计（带限/相干门仍属未接线，不能冒充）。
 pub const SNR_GATE_MODE_ROBUST_BROADBAND: &str = "robust-broadband";
 /// apply-host 退出到 remeasure 采集之间的最小 settle（ms；流切换 pop 的物理隔离）。
 pub const MIN_APPLY_SETTLE_MS: u64 = 500;
@@ -142,9 +142,9 @@ pub const E_REMEASURE_PLAN_MISSING: &str = "E_STAGE_REMEASURE_PLAN_MISSING";
 pub const E_REMEASURE_PLAYBACK_CONFIG: &str = "E_STAGE_REMEASURE_PLAYBACK_CONFIG";
 /// 采集侧失败（arecord 退出/读错）。
 pub const E_CAPTURE_FAILED: &str = "E_STAGE_CAPTURE_FAILED";
-/// T62 采集 finalize/时基失败。
+/// 采集 finalize/时基失败。
 pub const E_CAPTURE_FINALIZE: &str = "E_STAGE_CAPTURE_FINALIZE";
-/// T61 扫频配置/时间轴非法。
+/// 扫频配置/时间轴非法。
 pub const E_SWEEP_CONFIG: &str = "E_STAGE_SWEEP_CONFIG";
 /// stage 尚未接线（如实 NOT_RUN；禁止伪造成功）。
 pub const E_STAGE_NOT_WIRED: &str = "E_STAGE_NOT_WIRED";
@@ -152,7 +152,7 @@ pub const E_STAGE_NOT_WIRED: &str = "E_STAGE_NOT_WIRED";
 pub const E_STAGE_RESUME_PENDING: &str = "E_STAGE_RESUME_PENDING";
 /// 质量门失败（汇总）。
 pub const E_QUALITY_FAILED: &str = "E_STAGE_QUALITY_FAILED";
-/// 协作式取消（映射 T60 cancelled）。
+/// 协作式取消（映射 cancelled）。
 pub const E_CANCELLED: &str = "CANCELLED";
 
 // ---------------------------------------------------------------------------
@@ -301,9 +301,9 @@ fn invalid(field: &str, detail: impl Into<String>) -> StageFailure {
 /// 测量模式：声学 UMIK 或 MOTU 电学环回（同源参考麦 ch0）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageMeasurementMode {
-    /// 声学：MOTU 播放 + UMIK-1 独立 USB ADC 1ch 采集（T2/T4/T6 口径）。
+    /// 声学：MOTU 播放 + UMIK-1 独立 USB ADC 1ch 采集（声学口径）。
     AcousticUmik,
-    /// 电学环回：MOTU 播放 + MOTU 同一设备输入通道（参考麦 ch0 同源；T1 口径）。
+    /// 电学环回：MOTU 播放 + MOTU 同一设备输入通道（参考麦 ch0 同源；电学环路口径）。
     ElectricalLoopback,
 }
 
@@ -514,7 +514,7 @@ impl StageLevelConfig {
     /// 按测量模式解析/校验驱动电平。
     ///
     /// - 声学（可闻扫频）：> hot_threshold_dbfs 必须显式 hot_level_authorized；
-    /// - 电学环回（T1，ACCEPTANCE §0.4 固定 −12 dBFS）：不涉及声学放大，不套用可闻授权门，
+    /// - 电学环回（ACCEPTANCE §0.4 固定 −12 dBFS）：不涉及声学放大，不套用可闻授权门，
     ///   但仍受 [min, max]（−60..=−1 dBFS）硬范围约束。
     pub fn resolve_for(
         &self,
@@ -558,7 +558,7 @@ impl StageLevelConfig {
     }
 }
 
-/// 扫频参数配置（默认值 = ACCEPTANCE T2/T4 口径；板端 smoke 可缩短）。
+/// 扫频参数配置（默认值 = ACCEPTANCE 口径；板端 smoke 可缩短）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StageSweepConfig {
     /// 起始频率（Hz）。
@@ -610,7 +610,7 @@ impl StageSweepConfig {
         }
     }
 
-    /// T1 电学环回口径（gap 0.2 s；电平由 StageLevelConfig 决定）。
+    /// 电学环回口径（gap 0.2 s；电平由 StageLevelConfig 决定）。
     pub fn loopback() -> Self {
         StageSweepConfig {
             seconds: 5.0,
@@ -678,8 +678,8 @@ impl StageProtectionConfig {
 
 /// 二次测量（Remeasure / IndependentHoldout）的播放路径。
 ///
-/// - `Aplay`（默认）：保持既有行为——T61 timeline 经 aplay 管道直放；
-/// - `HostPlan`：把同一 T61 timeline 先渲染成 2ch S24_3LE 48k WAV，再交给
+/// - `Aplay`（默认）：保持既有行为——sweep timeline 经 aplay 管道直放；
+/// - `HostPlan`：把同一 sweep timeline 先渲染成 2ch S24_3LE 48k WAV，再交给
 ///   `khaen-rt-host run --config <plan-arena>` 以 `[capture] source="file"` 播放，
 ///   使测量回放真的经过已 apply 的 plan（stereo 2.0 单点路径）。
 ///
@@ -933,7 +933,7 @@ pub const RT60_ARTIFACT_VERSION: &str = "rt60-rust-v1";
 ///
 /// 数据来源优先级：
 /// 1. config.external_irs 非空 -> 外部真实反卷积 IR（离线证据路径）；
-/// 2. 否则 -> 反卷积本次 job 的采集（T62 samples + T61 timeline）。
+/// 2. 否则 -> 反卷积本次 job 的采集（采集 samples + sweep timeline）。
 pub fn build_rt60_artifacts(
     config: &Rt60StageConfig,
     measurement: &MeasurementOutput,
@@ -1240,7 +1240,7 @@ impl StageBackendConfig {
         match self.mode {
             StageMeasurementMode::AcousticUmik => {
                 // 真实设备适配：UMIK-1 在本机（dsp-host card0）暴露 2ch S24_3LE，
-                // 必须在 hw 层按 2ch 采集、再显式选 1ch dense 给 T62；1ch 设备仍支持。
+                // 必须在 hw 层按 2ch 采集、再显式选 1ch dense 给采集层；1ch 设备仍支持。
                 // 只放开到 1..=2，且 >1 时必须显式声明选哪一路（不猜）。
                 if !(1..=2).contains(&self.devices.capture_channels) {
                     return Err(invalid(
@@ -1374,7 +1374,7 @@ impl StageBackendConfig {
 /// host-plan 播放的一次会话规格（remeasure/holdout 专用；stereo 2.0 单点 2ch plan）。
 ///
 /// 由 `StageBackend::secondary_measure` 在 plan 产物解析（apply bundle / compile artifacts）
-/// 与几何校验之后构造；`ToolsEngine` 在 arecord 采集开始后启动 host，并把 T61 timeline
+/// 与几何校验之后构造；`ToolsEngine` 在 arecord 采集开始后启动 host，并把 sweep timeline
 /// 先渲染成 `wav_path`（file 输入）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostPlanPlayback {
@@ -1384,7 +1384,7 @@ pub struct HostPlanPlayback {
     pub config_path: PathBuf,
     /// rt-host 配置全文（plan-arena + [capture] source="file"）。
     pub config_text: String,
-    /// T61 timeline 渲染出的 2ch S24_3LE 48k WAV（file 输入）。
+    /// sweep timeline 渲染出的 2ch S24_3LE 48k WAV（file 输入）。
     pub wav_path: PathBuf,
     /// host stdout JSON 原样落盘路径（证据）。
     pub report_path: PathBuf,
@@ -1494,7 +1494,7 @@ pub struct StageProbe {
     pub notes: String,
 }
 
-/// 播放流源：由 T61 timeline 逐 block 渲染 planar f32 并给出设备字节。
+/// 播放流源：由 sweep timeline 逐 block 渲染 planar f32 并给出设备字节。
 pub trait PlaybackSource {
     /// 总帧数（= 时间轴 total_frames）。
     fn total_frames(&self) -> u64;
@@ -1839,7 +1839,7 @@ impl StageAudioEngine for FakeEngine {
 ///
 /// 说明：这是**板端 smoke 桥接路径**，与 calibrate/BOARD-T1-T5-RUNBOOK.md 的既定板端工具链
 /// （arecord/aplay + S24_3LE raw）一致；生产实时路径（新 host 内 ALSA 线程 + SPSC）属
-/// T17/T26 接线，由 StageAudioEngine seam 注入替换。不启动 Camilla/旧 C 进程。
+/// host 实时路径接线，由 StageAudioEngine seam 注入替换。不启动 Camilla/旧 C 进程。
 #[derive(Debug, Clone)]
 pub struct ToolsEngine {
     /// arecord 可执行文件（默认 PATH 中 arecord）。
@@ -2273,12 +2273,12 @@ impl StageAudioEngine for ToolsEngine {
 }
 
 impl ToolsEngine {
-    /// 二次测量（Remeasure/Holdout）：T61 timeline → 2ch WAV → plan-arena host 播放，
+    /// 二次测量（Remeasure/Holdout）：sweep timeline → 2ch WAV → plan-arena host 播放，
     /// arecord 采集路径与 aplay 模式完全相同（只换播放侧）。
     ///
     /// 失败语义按既有 E_PLAYBACK_FAILED：host 启动失败/非零退出/超时都如实失败（不降级、
     /// 不伪造采集）。播放侧没有任何合成激励生成：WAV 字节来自 `TimelinePlaybackSource`
-    /// （T61 timeline + T22 S24_3LE 转换），这里只落 WAV 容器与写 rt-host toml。
+    /// （sweep timeline + S24_3LE 转换），这里只落 WAV 容器与写 rt-host toml。
     fn run_session_host_plan(
         &self,
         request: &AudioSessionRequest,
@@ -2305,7 +2305,7 @@ impl ToolsEngine {
                 ),
             ));
         }
-        // 1) 先把整段 T61 timeline 渲染成 WAV（file 输入）；不打开设备。
+        // 1) 先把整段 sweep timeline 渲染成 WAV（file 输入）；不打开设备。
         let wav_bytes = render_host_plan_input_wav(playback, spec, request.sample_rate)?;
         if let Some(parent) = spec.wav_path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -2598,10 +2598,10 @@ impl ToolsEngine {
 }
 
 // ---------------------------------------------------------------------------
-// T61 播放流源（时间轴逐 block render -> planar f32 + 设备字节）
+// sweep 播放流源（时间轴逐 block render -> planar f32 + 设备字节）
 // ---------------------------------------------------------------------------
 
-/// 从 T61 SweepPlayer 逐 block 渲染的播放流（含取消/峰值门检查）。
+/// 从 SweepPlayer 逐 block 渲染的播放流（含取消/峰值门检查）。
 pub struct TimelinePlaybackSource {
     player: SweepPlayer,
     playback_format: FormatConfig,
@@ -2613,7 +2613,7 @@ pub struct TimelinePlaybackSource {
 }
 
 impl TimelinePlaybackSource {
-    /// 构造（校验设备参数并预建 T22 playback 格式配置）。
+    /// 构造（校验设备参数并预建 playback 格式配置）。
     pub fn new(
         player: SweepPlayer,
         devices: &StageDeviceConfig,
@@ -2644,7 +2644,7 @@ impl TimelinePlaybackSource {
     }
 }
 
-/// 构造 playback 侧 T22 FormatConfig（只消费 out 侧；in 侧给 1ch 使 validate 通过）。
+/// 构造 playback 侧 FormatConfig（只消费 out 侧；in 侧给 1ch 使 validate 通过）。
 fn playback_format_config(devices: &StageDeviceConfig) -> Result<FormatConfig, StageFailure> {
     let bytes = devices.bytes_per_sample() as u32;
     let period = devices.block_frames as u32;
@@ -2762,7 +2762,7 @@ impl PlaybackSource for TimelinePlaybackSource {
 }
 
 // ---------------------------------------------------------------------------
-// 二次测量 plan-arena host 播放（stereo 2.0 单点：T61 timeline -> 2ch WAV -> host）
+// 二次测量 plan-arena host 播放（stereo 2.0 单点：sweep timeline -> 2ch WAV -> host）
 // ---------------------------------------------------------------------------
 //
 // 为什么 sweep_capture 不能走 host-plan：首次测量必须测“未加校正”的房间响应，再据此拟合
@@ -2770,7 +2770,7 @@ impl PlaybackSource for TimelinePlaybackSource {
 // 只对 Remeasure / IndependentHoldout 生效。
 //
 // 为什么只做 stereo 2.0 单点（2ch）：rt-host 的 `[capture] source="file"` 目前只接受
-// 2ch(2.0 strict) / 8ch(4.1.2 strict)；且 plan 输入通道（n_in）必须与 T61 timeline 的
+// 2ch(2.0 strict) / 8ch(4.1.2 strict)；且 plan 输入通道（n_in）必须与 sweep timeline 的
 // 播放通道逐通道对应。4.1.2/7ch 路径需要 8 通道 plan 输入适配，本轮 **NOT_IMPLEMENTED**
 // （明确拒绝，不硬塞）。
 
@@ -2897,7 +2897,7 @@ pub fn read_host_plan_geometry(bytes: &[u8]) -> Result<HostPlanGeometry, String>
     })
 }
 
-/// remeasure plan 解析（T76 host_plan_remeasure 路径）——**本次回迁范围外**。
+/// remeasure plan 解析（host_plan_remeasure 路径）——**本次回迁范围外**。
 ///
 /// 原实现依赖 v1 plan ABI（`compile_apply` 的 plan.bin/compile-report artifact 约定、
 /// `host_apply` 的 plan/manifest/host 配置文件名）与 plan header 布局解析。按任务卡
@@ -2914,7 +2914,7 @@ pub fn resolve_remeasure_plan(
     ))
 }
 
-/// stereo 2.0 单点口径校验（T76 host_plan_remeasure 路径）——**本次回迁范围外**。
+/// stereo 2.0 单点口径校验（host_plan_remeasure 路径）——**本次回迁范围外**。
 ///
 /// 原实现校验 plan header 几何 vs 设备播放宽度（stereo 2.0 单点；7ch/4.1.2 = NOT_IMPLEMENTED）。
 /// 依赖旧 Plan ABI；按任务卡先如实失败 E_STAGE_NOT_WIRED（不伪造 host-plan 可行）。
@@ -2979,7 +2979,7 @@ pub fn remeasure_host_config_text(
 
 /// 渲染 host file 输入的 WAV：把 PlaybackSource 整段 block 写成 2ch S24_3LE WAV。
 ///
-/// 不生成任何激励（激励来自既有 T61 timeline + T22 S24_3LE 转换）；只落 WAV 容器。
+/// 不生成任何激励（激励来自既有 sweep timeline + S24_3LE 转换）；只落 WAV 容器。
 fn render_host_plan_input_wav(
     playback: &mut dyn PlaybackSource,
     spec: &HostPlanPlayback,
@@ -3156,7 +3156,7 @@ fn tail_chars(text: &str, limit: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 测量核心（T61 timeline + T62 采集/时基；可离线单测）
+// 测量核心（sweep timeline + 采集/时基；可离线单测）
 // ---------------------------------------------------------------------------
 
 /// 声学 UMIK 采集 raw 的 job artifact 相对路径。
@@ -3288,15 +3288,15 @@ impl MeasurementSummary {
 pub struct MeasurementOutput {
     /// 汇总。
     pub summary: MeasurementSummary,
-    /// T61 时间轴 JSON。
+    /// 扫频时间轴 JSON。
     pub timeline_json: String,
-    /// T62 采集报告 JSON。
+    /// 采集报告 JSON。
     pub capture_report_json: String,
     /// 采集 raw 字节。
     pub raw: Vec<u8>,
     /// 解码后的单通道采集样本（f32；RT60/CSD 反卷积输入；电学环回为空）。
     pub samples: Vec<f32>,
-    /// T61 时间轴（RT60/CSD 反卷积输入）。
+    /// 扫频时间轴（RT60/CSD 反卷积输入）。
     pub timeline: Option<SweepTimeline>,
     /// raw 的 artifact 相对路径。
     pub raw_relative_path: String,
@@ -3574,7 +3574,7 @@ fn capture_failure(error: CaptureError) -> StageFailure {
     StageFailure::failed(E_CAPTURE_FINALIZE, format!("T62 capture: {error:?}"))
 }
 
-/// T61 错误 → StageFailure（稳定码 E_STAGE_SWEEP_CONFIG；取消保留 cancelled 标志）。
+/// 扫频配置错误 → StageFailure（稳定码 E_STAGE_SWEEP_CONFIG；取消保留 cancelled 标志）。
 fn sweep_failure(error: SweepError) -> StageFailure {
     if error.is_cancelled() {
         return StageFailure::cancelled(error.to_string());
@@ -3601,7 +3601,7 @@ fn session_timeout_ms(
         .saturating_add(1_000)
 }
 
-/// 构造 T61 会话（配置严格校验；不触碰设备）。
+/// 构造扫频会话（配置严格校验；不触碰设备）。
 fn build_sweep_session(
     config: &StageBackendConfig,
     session_id: &str,
@@ -3644,7 +3644,7 @@ fn build_sweep_session(
     SweepPlayer::new(sweep).map_err(sweep_failure)
 }
 
-/// SNR 估计 + 冻结门值的证据（T3 remeasure 断崖修复后的口径）。
+/// SNR 估计 + 冻结门值的证据（remeasure 断崖修复后的口径）。
 ///
 /// 修复前 compute_snr_db 的噪声窗是固定的 [0, seed+pre_frames)，apply-host 退出时的
 /// 流切换 pop 落在里面 → SNR 15.99→0.98（g0-g1 snr-cliff.json）。现在：
@@ -3655,7 +3655,7 @@ fn build_sweep_session(
 pub struct SnrGateReport {
     /// 估计器 schema（khaen-robust-snr/v1）。
     pub schema: &'static str,
-    /// 门实现口径（robust-broadband；T63 带限/相干门仍 NOT_WIRED）。
+    /// 门实现口径（robust-broadband；带限/相干门仍 NOT_WIRED）。
     pub mode: &'static str,
     /// 冻结的 SNR 门值（dB）。
     pub gate_min_snr_db: f64,
@@ -3838,7 +3838,7 @@ fn base_audio_request(config: &StageBackendConfig, timeline_frames: u64) -> Audi
 /// 从设备交错字节中抽取单通道 dense 字节（S24_3LE；声学 UMIK 多通道设备适配）。
 ///
 /// 背景：UMIK-1 在部分主机只暴露 2ch 的 hw PCM（dsp-host card0 = 2ch S24_3LE FL/FR），
-/// arecord 只能按设备通道宽度读；T62 UmikCapture 的输入契约是 1ch dense。
+/// arecord 只能按设备通道宽度读；UmikCapture 的输入契约是 1ch dense。
 /// 本函数只做"按声明的 capture_channel 取一路"，不做混音/平均（不得引入不存在的信号）。
 fn extract_channel_dense(
     interleaved: &[u8],
@@ -4092,7 +4092,7 @@ pub fn run_acoustic_warmup(
     Ok(tracker.report(false))
 }
 
-/// 声学 UMIK 测量（T61 timeline + T62 finalize）；返回 raw/报告 + 汇总，并执行保护门。
+/// 声学 UMIK 测量（sweep timeline + 采集 finalize）；返回 raw/报告 + 汇总，并执行保护门。
 ///
 /// 默认播放路径 = aplay（既有一致行为）；需要 remeasure/holdout 经过 plan 时用
 /// `run_acoustic_measurement_with_playback(..., MeasurementPlayback::HostPlan(..))`。
@@ -4117,7 +4117,7 @@ pub fn run_acoustic_measurement(
     )
 }
 
-/// 声学 UMIK 测量（显式播放方式；host-plan 时 T61 timeline 渲染为 2ch WAV 交给 plan-arena host）。
+/// 声学 UMIK 测量（显式播放方式；host-plan 时 sweep timeline 渲染为 2ch WAV 交给 plan-arena host）。
 pub fn run_acoustic_measurement_with_playback(
     config: &StageBackendConfig,
     engine: &mut dyn StageAudioEngine,
@@ -4218,7 +4218,7 @@ pub fn run_acoustic_measurement_with_playback(
     umik_config.capture_start_render_frame = Some(capture.seed_render_frame);
     umik_config.expected_total_frames = None;
     let mut umik = UmikCapture::new(umik_config).map_err(capture_failure)?;
-    // 设备读块通道数 >1（UMIK-1 2ch）时，按 capture_channel 抽 1ch dense 再进 T62。
+    // 设备读块通道数 >1（UMIK-1 2ch）时，按 capture_channel 抽 1ch dense 再进采集层。
     let pick_channel = config.devices.capture_channel.unwrap_or(0);
     let device_channels = config.devices.capture_channels;
     for block in &capture.blocks {
@@ -4254,9 +4254,9 @@ pub fn run_acoustic_measurement_with_playback(
     ) {
         Ok(report) => report,
         Err(error) => {
-            // 噪声压过扫频时 T62 会诚实报 NoOnsets；若 SNR 本身已低于门，SNR 门是更可行动的
+            // 噪声压过扫频时会诚实报 NoOnsets；若 SNR 本身已低于门，SNR 门是更可行动的
             // 判据（且与旧行为一致），优先返回 E_STAGE_SNR_BELOW_MIN，并保留 onset 原因。
-            // T3 实测（snr≈17.5 > 15 dB）时 NoOnsets 仍原样上抛，不会被掩盖。
+            // 实测（snr≈17.5 > 15 dB）时 NoOnsets 仍原样上抛，不会被掩盖。
             let capture_peak_dbfs = dbfs_of(capture_samples.iter().fold(0.0f64, |peak, sample| {
                 peak.max(sample.abs().min(1.0) as f64)
             }))
@@ -4351,7 +4351,7 @@ pub fn run_acoustic_measurement_with_playback(
     })
 }
 
-/// MOTU 电学环回测量（参考麦 ch0 同源；T62 electrical finalize）。
+/// MOTU 电学环回测量（参考麦 ch0 同源；electrical finalize）。
 pub fn run_loopback_measurement(
     config: &StageBackendConfig,
     engine: &mut dyn StageAudioEngine,
@@ -4497,7 +4497,7 @@ pub fn run_loopback_measurement(
     })
 }
 
-/// 构造 MOTU 双工 FormatConfig（T22；in=capture_channels，out=playback_channels）。
+/// 构造 MOTU 双工 FormatConfig（in=capture_channels，out=playback_channels）。
 fn duplex_format_config(devices: &StageDeviceConfig) -> Result<FormatConfig, StageFailure> {
     let bytes = devices.bytes_per_sample() as u32;
     let period = devices.block_frames as u32;
@@ -4598,7 +4598,7 @@ pub fn run_measurement_with_playback(
 // 未接线 stage 的 delegate（如实 NOT_RUN；禁止伪造成功）
 // ---------------------------------------------------------------------------
 
-/// 未接线 stage 的委托接口（T63-T66 复合接线由后续任务注入；默认 NotWiredDelegate）。
+/// 未接线 stage 的委托接口（复合接线由后续任务注入；默认 NotWiredDelegate）。
 pub trait StageDelegate: Send {
     /// 执行一个未在本 backend 内实现的 stage。
     fn run(&mut self, stage: JobStage, ctx: &mut StageCtx<'_>) -> Result<(), StageFailure>;
@@ -4657,7 +4657,7 @@ fn retry_path(path: &str, attempt: u32) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// StageBackend（T60 CalibrationJobBackend 真实测量实现）
+// StageBackend（CalibrationJobBackend 真实测量实现）
 // ---------------------------------------------------------------------------
 
 /// 真实校准 stage backend：preflight/sweep_capture/quality_check/remeasure/holdout 真实测量，
@@ -4701,7 +4701,7 @@ impl StageBackend {
         Self::new(config, engine)
     }
 
-    /// 注入 delegate（T63-T66 接线用；默认 NotWiredDelegate）。
+    /// 注入 delegate（接线用；默认 NotWiredDelegate）。
     pub fn with_delegate(mut self, delegate: Box<dyn StageDelegate>) -> Self {
         self.delegate = delegate;
         self
@@ -5262,7 +5262,7 @@ pub fn run_board_measurement_with_engine(
         ));
     }
     let level = config.level.default_level();
-    // 干跑/短会话默认：板端 smoke 用 smoke 参数；正式 T2/T4 由 CLI --seconds 等覆盖。
+    // 干跑/短会话默认：板端 smoke 用 smoke 参数；正式声学测量由 CLI --seconds 等覆盖。
     let cancel = CancelToken::new();
     let session_id = format!("{}-board", config.session_label);
     let output = run_measurement(config, engine, &session_id, "4.1.2", level, &cancel, false)?;
@@ -5423,5 +5423,5 @@ mod rt60_integration_tests {
 }
 
 // NOT_RUN(port): 原 `#[cfg(test)] mod t76_tests { include!("tests/T76/host_plan_remeasure.rs"); }` 未迁入。
-// T76 测的是 remeasure host-plan 路径（旧 Plan ABI compile/apply 产物解析）；该路径在本 spike 中
+// 本测试测的是 remeasure host-plan 路径（旧 Plan ABI compile/apply 产物解析）；该路径在本 spike 中
 // 按任务卡 stub 成 E_STAGE_NOT_WIRED，测试需在 ABI v3 编译链路落地后随实现一起回迁。

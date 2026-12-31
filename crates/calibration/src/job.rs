@@ -1,11 +1,11 @@
-//! [NONRT] 校准 job 状态/互斥/progress/cancel/checkpoint/artifact（T60） ——WBS T60 写域。
+//! [NONRT] 校准 job 状态/互斥/progress/cancel/checkpoint/artifact ——WBS 写域。
 //!
 //! 本模块实现新校准 daemon 的 **job 执行层**（只属于控制面，禁止在 RT 线程调用）：
 //! 状态机、单 job 互斥、设备独占交接、progress、协作式 cancel、stage 边界 checkpoint 与恢复、
 //! artifact 记录/manifest、失败/取消时只回自研 last-good 或安全 mute。
 //!
 //! 权威输入（只读）：
-//! - WBS T60 行与 §1/§5/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
+//! - WBS 行与 §1/§5/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
 //! - DSP-HOST-DECISION §2（新 daemon 拥有 job/state/progress/cancel/失败恢复）与 §2.6 状态集；
 //! - rt-stack/spec/core-v1.md §5.4（DeviceOwner 唯一 owner）、§9（安全动作）、§12.1（本 crate 无 RT 区）；
 //! - rt-stack/spec/compat-matrix.md R48/P08/P12/Y16/Y24/K14/K33/K56（job 状态集/扫频安全/应用回滚/stale/互斥）；
@@ -41,7 +41,7 @@
 //! 与旧 calibrate 手工流程的区别：本模块不是「跑一次 khaen-calibrate 再把文件拷回去」，而是给 daemon
 //! 用的 job 对象：start/status/cancel/apply/rollback 全生命周期 + 可恢复 checkpoint + 证据 artifact。
 //!
-//! 写域纪律：只由 T60 维护本文件；T42（REST）/T44（mode）/T61–T66（sweep/capture/positions/fit/compile_apply）
+//! 写域纪律：只由本模块维护本文件；REST/mode/sweep/capture/positions/fit/compile_apply
 //! 通过本模块的公开 trait/类型接入，不修改本文件以外的公共注册（lib.rs/Cargo.toml 归 integrator）。
 
 use std::collections::BTreeMap;
@@ -55,11 +55,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// job 快照/checkpoint 的逻辑 schema（REST/T70 消费；字段只增不改，破坏性变更升 v2）。
+/// job 快照/checkpoint 的逻辑 schema（REST 消费；字段只增不改，破坏性变更升 v2）。
 pub const JOB_SCHEMA: &str = "khaen-calibration-job/v1";
 /// checkpoint 文本文件 schema（内部持久化格式；不是 REST 契约）。
 pub const CHECKPOINT_SCHEMA: &str = "khaen-calibration-checkpoint/v1";
-/// artifact manifest JSON schema（T59/T66/证据链消费）。
+/// artifact manifest JSON schema（证据链消费）。
 pub const ARTIFACT_MANIFEST_SCHEMA: &str = "khaen-calibration-artifacts/v1";
 /// 默认 checkpoint 文件名（放在 JobManagerConfig::checkpoint_path 指定目录或直接指定文件）。
 pub const CHECKPOINT_FILE_NAME: &str = "calibration-job.checkpoint";
@@ -98,9 +98,9 @@ impl fmt::Display for JobId {
 ///
 /// - `Full`：完整校准（扫频/拟合/编译/应用/复测/holdout）；
 /// - `Retest`：对已应用系数只做复测+holdout；
-/// - `SinglePointOffline`（T70h-b）：离线闭环证据 job（PLAN §4.7）。输入是已上传的方案 +
+/// - `SinglePointOffline`：离线闭环证据 job（PLAN §4.7）。输入是已上传的方案 +
 ///   两段 WAV（基线/施加），步骤 `validate -> compile -> levels -> closed_loop -> bundle`，
-///   不打开设备、不跑 RT 图（真实测量采集属 T70f-c）。
+///   不打开设备、不跑 RT 图（真实测量采集不在此路径）。
 /// - `SinglePointRtHost`（C3b1 测量 + C3b2a solve + C3b2b compile）：真实单点测量 job。daemon
 ///   经 host link 驱动 rt-host 的 `cal_enter -> cal_measure -> cal_status -> cal_solve ->
 ///   cal_leave`（真实设备/UMIK 采集），步骤
@@ -108,14 +108,14 @@ impl fmt::Display for JobId {
 ///   产出真实单点设计（design.json，verdict 恒 PREDICTED_ONLY），compile 把 rt-host cal_solve
 ///   写出的 plan 字节读回来做 sha256/ABI 校验并落成 `plan/plan.bin` + `compile/compile-report.json`。
 ///   job 自身**不 apply**（应用仍是用户显式两阶段控制面操作），也不报 PASS。
-/// - `SinglePointMeasure`（T97：只录测量数据）：真实测量 job 的**测量阶段单独拆出**的 kind。
+/// - `SinglePointMeasure`（只录测量数据）：真实测量 job 的**测量阶段单独拆出**的 kind。
 ///   步骤 `validate -> sweep_capture -> bundle`：测量成功后把 rt-host 会话目录里的原始
 ///   IR 字节（f32 小端）+ 元数据（采样率/点位数/时间戳/sha256）复制进**本 job 目录**的
 ///   `ir/`（附 `ir/ir-index.json` 索引），bundle 只交还设备并汇总报告。它**不调
 ///   cal_solve、不编译、不产 plan/design/quality 产物、不 apply**；后续的求解 job 直接读
 ///   本 job 目录里的 IR 与索引，"测完再决定"因此有真实数据可用。旧 kind 的计划与行为不变
 ///   （只增不改）。
-/// - `CalibrationSolve`（T28：四步链的第 3 步求解，D-037/D-038）：吃"工程目录里已有的测量 +
+/// - `CalibrationSolve`（四步链的第 3 步求解，D-037/D-038）：吃"工程目录里已有的测量 +
 ///   分析产物 + 按组目标曲线"，产出"求解结果 + 编译好的方案"。步骤
 ///   `validate -> solve_g -> bundle`：**不测量、不开设备、不出声**（测量/分析产物由 measure
 ///   job 与第 2 步写进工程目录），质量门、PEQ 拟合、plan 编译与准入预算都在 `solve_g` 内按
@@ -182,7 +182,7 @@ pub const SINGLE_POINT_RT_HOST_PLAN: [JobStage; 6] = [
     JobStage::Bundle,
 ];
 
-/// SinglePointMeasure 的 stage 顺序（T97/D-038：只录测量数据，不求解/不编译/不产 plan）。
+/// SinglePointMeasure 的 stage 顺序（D-038：只录测量数据，不求解/不编译/不产 plan）。
 ///
 /// `validate`（P08 显式可闻授权 + 工程 id/通道/电平/采样率校验）-> `measure`（调用外部
 /// 测量工具；工具自己独占设备、把采集 WAV + 元数据 + sha256 写进
@@ -193,7 +193,7 @@ pub const SINGLE_POINT_RT_HOST_PLAN: [JobStage; 6] = [
 pub const SINGLE_POINT_MEASURE_PLAN: [JobStage; 3] =
     [JobStage::Validate, JobStage::Measure, JobStage::Bundle];
 
-/// CalibrationSolve 的 stage 顺序（T28：validate -> solve -> bundle，**不测量**）。
+/// CalibrationSolve 的 stage 顺序（validate -> solve -> bundle，**不测量**）。
 ///
 /// - `validate`：输入形状/工程 id/块长/通道校验 + 工程目录与测量索引存在性 + 声明组在当前布局
 ///   里可派生（稳定码 E_SOLVE_*，不静默忽略用户写的组）；
@@ -481,7 +481,7 @@ pub struct RecoveryReport {
     pub at_unix: u64,
 }
 
-/// 自研 host 的安全输出控制面（T20/T21/T26 实现；T60 只调用这四个动作）。
+/// 自研 host 的安全输出控制面（host 侧实现；本模块只调用这四个动作）。
 ///
 /// 硬约束：实现只能操作 self-built host 的 last-good 图/系数与预分配 mute buffer；
 /// **不得**通过 systemd 启停 CamillaDSP、不得 spawn 外部进程、不得回旧 C 流程。
@@ -504,7 +504,7 @@ pub trait SafeOutputController: Send + Sync {
     fn last_good_version(&self) -> Option<String>;
 }
 
-/// 一条失败细节的值（T382：job `error.details` 的来源）。
+/// 一条失败细节的值（job `error.details` 的来源）。
 ///
 /// 为什么不用 `serde_json::Value`：本 crate 的生产代码**刻意不依赖 serde_json**
 /// （见 Cargo.toml；serde_json 只在 dev-dependencies 里供测试解析 JSON）。这里用依赖无关的
@@ -534,7 +534,7 @@ pub struct StageFailure {
     pub message: String,
     /// true=协作式取消（backend 检测到 CancelToken）；false=真实失败。
     pub cancelled: bool,
-    /// 机器可读的失败细节（T382，**纯加法**）。
+    /// 机器可读的失败细节（**纯加法**）。
     ///
     /// `None` = 没有细节（既有 backend 全部保持 `None`；REST 里**省略** `details`，
     /// 不会出现 `"details":null` 或 `"details":{}`）。空表会被规范成 `None`。
@@ -679,7 +679,7 @@ pub struct InputHash {
     pub sha256: String,
 }
 
-/// 启动一个校准 job 的请求（R48 start 的 daemon 侧参数；REST 外形由 T42 冻结）。
+/// 启动一个校准 job 的请求（R48 start 的 daemon 侧参数；REST 外形已冻结）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobRequest {
     /// job 类型。
@@ -807,7 +807,7 @@ pub struct JobFailure {
     pub message: String,
     /// 失败所在 stage（若可定位）。
     pub stage: Option<JobStage>,
-    /// 机器可读的失败细节（T382，纯加法；backend 的 `StageFailure::details` 原样带过来）。
+    /// 机器可读的失败细节（纯加法；backend 的 `StageFailure::details` 原样带过来）。
     ///
     /// `None` = 没有细节（内部错误/ABANDONED/BACKEND_PANIC 都是）；REST 里省略这个键。
     /// checkpoint 只持久化 code/message/stage，重启后 details 会退回 `None`（不伪造）。
@@ -1028,7 +1028,7 @@ impl JobSnapshot {
     }
 }
 
-/// job 控制面错误（manager 方法返回；REST 映射由 T42 决定）。
+/// job 控制面错误（manager 方法返回；REST 映射由 daemon 决定）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobError {
     /// 已有 active job（单 job 互斥失败）。
@@ -1330,7 +1330,7 @@ impl<'a> StageCtx<'a> {
     }
 }
 
-/// 校准 job 的 stage backend（T61–T66 的复合实现 / fake backend 单测实现）。
+/// 校准 job 的 stage backend（真实复合实现 / fake backend 单测实现）。
 ///
 /// 约定：
 /// - 只在本 job 的 worker 线程（NONRT）调用；禁止触碰 RT 图。
@@ -3120,7 +3120,7 @@ enum Termination {
         code: String,
         message: String,
         stage: Option<JobStage>,
-        /// T382：backend 给的机器可读细节（内部错误构造时为 None）。
+        /// backend 给的机器可读细节（内部错误构造时为 None）。
         details: Option<BTreeMap<String, FailureDetail>>,
     },
     Cancelled {
@@ -3300,7 +3300,7 @@ impl Worker {
                             code: failure.code,
                             message: failure.message,
                             stage: Some(stage),
-                            // T382：backend 的机器可读失败细节跟着失败进入 job 快照。
+                            // backend 的机器可读失败细节跟着失败进入 job 快照。
                             details: failure.details,
                         });
                     }
@@ -3790,7 +3790,7 @@ fn do_recover(
     }
 }
 
-// ===== T60 unit tests =====
+// ===== unit tests =====
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4310,7 +4310,7 @@ mod tests {
 
     #[test]
     fn single_point_measure_kind_is_additive_and_never_solves() {
-        // T97：测量阶段单独拆出的 kind。机器名/计划必须稳定，且**不含**任何求解/编译 stage：
+        // 测量阶段单独拆出的 kind。机器名/计划必须稳定，且**不含**任何求解/编译 stage：
         // "测完再决定" 要求这个 job 只录数据（原始 IR + 元数据），不产 design/plan/quality。
         assert_eq!(JobKind::SinglePointMeasure.as_str(), "single_point_measure");
         assert_eq!(
@@ -4374,7 +4374,7 @@ mod tests {
 
     #[test]
     fn calibration_solve_kind_is_additive_and_never_measures() {
-        // T28：四步链的第 3 步（求解）。机器名/计划必须稳定，且**不含**任何测量 stage：
+        // 四步链的第 3 步（求解）。机器名/计划必须稳定，且**不含**任何测量 stage：
         // 它只吃工程目录里已落盘的测量/分析产物，不打开设备、不出声。
         assert_eq!(JobKind::CalibrationSolve.as_str(), "calibration_solve");
         assert_eq!(

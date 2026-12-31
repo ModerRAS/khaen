@@ -1,13 +1,13 @@
-//! [NONRT] delay/polarity 实测估计 + 整数样本契约 + FIR 执行方向（WBS T65）—— 本文件是 WBS T65 写域。
+//! [NONRT] delay/polarity 实测估计 + 整数样本契约 + FIR 执行方向 —— 本文件是 WBS 写域。
 //!
 //! 本模块是新 daemon 校准链中「相对 delay / polarity 单 owner」：从**实测复频响**估计每输出角色的
-//! 相对到达延迟与极性，给出置信度、参考通道/参考测点，并生成可直接交给 T40 的因果整数延迟 FIR 执行
-//! op；未知/有歧义一律拒绝（**不猜**），并同时验证 FIR 执行的相位方向（T49 公共 D0 只扣一次）。
+//! 相对到达延迟与极性，给出置信度、参考通道/参考测点，并生成可直接交给设计层的因果整数延迟 FIR 执行
+//! op；未知/有歧义一律拒绝（**不猜**），并同时验证 FIR 执行的相位方向（公共 D0 只扣一次）。
 //!
-//! # 职责边界（WBS T65 DoD）
+//! # 职责边界（WBS DoD）
 //!
-//! 1. **delay/polarity 实测估计**：T65 不采音、不解卷积（T62/T48 产物），只消费已经是「已去公共 D0」的
-//!    T49 复频响；用幅度加权匹配滤波 + 相位斜率加权最小二乘估计每个 (测点, 角色) 的残余到达延迟，
+//! 1. **delay/polarity 实测估计**：不采音、不解卷积（采集/时基产物），只消费已经是「已去公共 D0」的
+//!    复频响；用幅度加权匹配滤波 + 相位斜率加权最小二乘估计每个 (测点, 角色) 的残余到达延迟，
 //!    再用去延迟后的加权相干和估计极性符号与 margin。
 //! 2. **置信/参考**：每通道给出延迟置信度（相位线性 RMS + 匹配峰突出度）与极性 margin/跨测点一致性；
 //!    参考测点必须显式声明（单一 design 测点时可默认），参考通道 = 到达最晚（CONTRACT：D=0 通道）；
@@ -15,36 +15,36 @@
 //! 3. **相对整样本契约（CONTRACT §3.1）**：`D_i = round(max_j t_j − t_i)`（t=实测到达），施加到通道 i，
 //!    `min(D)==0`，`D=0` 的通道是到达最晚的参考通道；单位采样点、整数、≥0、上限 floor(0.2·fs)；
 //!    超过上限或到达搜索窗边界时**报错不截断**；`reference_index`（若给了 index 映射）指向 D=0 通道。
-//! 4. **FIR 执行 phase 方向正确（T49 CommonD0 只扣一次）**：
-//!    - 测量复响应约定（T49/T62 `fr.csv` 口径）：`X(f) = |X|·e^{+jφ}`，残余到达延迟 τ 贡献
+//! 4. **FIR 执行 phase 方向正确（CommonD0 只扣一次）**：
+//!    - 测量复响应约定（`fr.csv` 口径）：`X(f) = |X|·e^{+jφ}`，残余到达延迟 τ 贡献
 //!      `φ(f) = +2π·f·τ/fs`（正相位斜率 = 更晚到达；对应 CONTRACT 的
 //!      `absolute_phase_deg = phase_deg − 360·f·D0/fs` 与 DSP-HOST-DECISION §2.3「只扣 D0 一次」）。
-//!    - 物理延迟 D 的 FIR（T40）按标准 DTFT 是 `H(ω)=e^{−jωD}`；本模块的测量复响应是其**共轭域**，
+//!    - 物理延迟 D 的 FIR 按标准 DTFT 是 `H(ω)=e^{−jωD}`；本模块的测量复响应是其**共轭域**，
 //!      所以把 FIR 作用到测量响应上必须乘 `conj(H) = e^{+jωD}`（极性 invert 再乘 −1）；**方向写反会
-//!      把相对错位放大而不是抵消**——`execution` 校验用 T40 真实系数响应 `conj` 后作用到参考测点复响应，
+//!      把相对错位放大而不是抵消**——`execution` 校验用真实系数响应 `conj` 后作用到参考测点复响应，
 //!      要求各通道残余到达差 ≤0.5 sample 且补偿后极性 = normal；测试用「错误方向」负向用例证明会失败。
 //!    - 公共 D0：`DePhasedResponse` 只有两个构造入口（aligned_segment 去 D0 一次 / absolute 不再扣），
 //!      类型层面没有二次去相位入口；fit 再校验 plan.phase_ref 与每个响应的 basis、delay_removed 与
 //!      plan.common_d0 完全一致——同一 D0 只扣一次，未知 basis 直接拒绝。
 //! 5. **产物**：确定性 `khaen-phase-fit/v1` report + `khaen-phase-ops/v1` ops（角色→整数 delay/极性，
-//!    供 T66 编译）+ 每通道 T40 `PhaseDesign`（含系数、D、onset、taps、验证结果、系数 sha256）与
+//!    供编译）+ 每通道 `PhaseDesign`（含系数、D、onset、taps、验证结果、系数 sha256）与
 //!    `PhaseFitArtifacts`（job StageCtx / 目录写盘，路径 `phase/design-report.json`、`phase/ops.json`）。
 //!
 //! # 权威输入（只读）
 //!
-//! - WBS T65 行与 §1/§5/§6/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
+//! - WBS 行与 §1/§5/§6/§7（scratch/lead/planner/KHAEN-RT-STACK-WBS.md）；
 //! - DSP-HOST-DECISION §2.3（公共时间轴/clock_ppm、按实际 crop/coarse/frac/slot 恢复、
 //!   不盲套 CSV 标签、不双扣 fractional delay、避免物理极性重复乘）与 §2.4（相对 delay/polarity、
 //!   未知不猜）；
 //! - calibration-spec/CONTRACT.md §2/§3.1（delay_samples 方向与 min=0/reference_index）、§3.2（极性 XOR）、
-//!   §5 校验规则；calibration-spec/ACCEPTANCE.md §3（T1 逐通道延迟/极性精度）、§5（T3 残余延迟 ≤0.5 sample）、
-//!   §6（T4 pair 相位/抵消）、§0.2（相对相位必须同一次采集/公共时间基准）、§0.3（测量时校准层清零）；
+//!   §5 校验规则；calibration-spec/ACCEPTANCE.md §3（逐通道延迟/极性精度）、§5（残余延迟 ≤0.5 sample）、
+//!   §6（pair 相位/抵消）、§0.2（相对相位必须同一次采集/公共时间基准）、§0.3（测量时校准层清零）；
 //! - rt-stack/spec/mimo-t6.md §4.1（只扣声明公共 D0；极性只依据声明字段，不得再次乘极性；未知极性→无效）
 //!   与 §3.5（重复延迟极差/公共 D 残差门）；
 //! - rt-stack/README.md §3 写域纪律；
-//! - 上游实现（只读）：T63 `crate::positions`（MultipointPlan/质量门/design/validation 分组）、
-//!   T49 `khaen_modal_design::timebase`（CommonD0/PhaseBasis 冻结语义）、T40 `khaen_designer::phase`
-//!   （整数延迟/极性 FIR 与解析验证）、T60 `crate::job`（StageCtx/artifact/sha256）。
+//! - 上游实现（只读）：`crate::positions`（MultipointPlan/质量门/design/validation 分组）、
+//!   `khaen_modal_design::timebase`（CommonD0/PhaseBasis 冻结语义）、`khaen_designer::phase`
+//!   （整数延迟/极性 FIR 与解析验证）、`crate::job`（StageCtx/artifact/sha256）。
 //!
 //! # 稳定错误码（REST/log/evidence 引用；未知一律拒收）
 //!
@@ -52,7 +52,7 @@
 //! | --- | --- |
 //! | E_PHF_CONFIG | 选项/字段非法（频带/阈值/`max_delay_ms`/搜索窗等） |
 //! | E_PHF_FS | 采样率不是 P1 的 48k/96k |
-//! | E_PHF_PLAN | 多点 plan 非法（T63 PositionsError 透传） |
+//! | E_PHF_PLAN | 多点 plan 非法（PositionsError 透传） |
 //! | E_PHF_RESPONSE | 响应点非法（空/NaN/非递增/越 fs/2） |
 //! | E_PHF_RESPONSE_UNKNOWN | 响应引用了 plan 之外/未知角色的测点 |
 //! | E_PHF_RESPONSE_MISSING | design 测点×participant 覆盖不全（缺响应） |
@@ -69,16 +69,16 @@
 //! | E_PHF_DELAY_LIMIT | 契约延迟超过 floor(0.2·fs)（CONTRACT 200 ms 上限，不截断） |
 //! | E_PHF_DELAY_LOW_CONFIDENCE | 延迟置信度低于门（相位非线性/峰不突出） |
 //! | E_PHF_POLARITY_UNKNOWN | 极性 margin 不足/跨测点未知（不得猜） |
-//! | E_PHF_POLARITY_CONFLICT | 跨测点极性矛盾 / 与 T63 质量报告极性矛盾 |
+//! | E_PHF_POLARITY_CONFLICT | 跨测点极性矛盾 / 与 design scope 质量报告极性矛盾 |
 //! | E_PHF_POLARITY_LOW_CONFIDENCE | 极性置信度低于门 |
-//! | E_PHF_FIR | T40 FIR 设计/验证失败（预算/数值） |
+//! | E_PHF_FIR | FIR 设计/验证失败（预算/数值） |
 //! | E_PHF_EXECUTION | FIR 执行方向校验失败（残余到达差超容差/补偿后极性非 normal） |
 //! | E_PHF_NUMERIC | 内部数值下溢（零能量响应等） |
 //!
 //! # 未测（NOT_RUN，禁止当已验证）
 //!
 //! - 无真实 UMIK/MOTU/板端数据：测试全部为解析合成复响应夹具；无真实房间噪声/多径/削波/相干性；
-//! - 不采音、不解卷积、不做 holdout 密封/两轮复现（T62/T67/T68/T69）；不判 T3/T4/T6 通过；
+//! - 不采音、不解卷积、不做 holdout 密封/两轮复现；不判应用后复测/成对/整体验证通过；
 //! - 不打开 ALSA/不碰 CueMix/服务/模式/S1；不 git commit；不改 Cargo.toml/lib.rs/public_registration.rs/CLI，
 //!   不新增依赖（只用 std + 既有 crate）。
 //!
@@ -102,7 +102,7 @@ use crate::positions::{MultipointPlan, PositionQualityReport, QualityScope};
 
 /// 报告 artifact schema（确定性 JSON；`phase/design-report.json`）。
 pub const PHASE_FIT_SCHEMA: &str = "khaen-phase-fit/v1";
-/// 执行 ops artifact schema（角色→integer delay/polarity；供 T66 编译）。
+/// 执行 ops artifact schema（角色→integer delay/polarity；供编译）。
 pub const PHASE_OPS_SCHEMA: &str = "khaen-phase-ops/v1";
 /// report artifact 相对路径（job artifacts_dir 语义）。
 pub const PHASE_FIT_ARTIFACT_PATH: &str = "phase/design-report.json";
@@ -135,7 +135,7 @@ pub const DEFAULT_DELAY_CONFIDENCE_MIN: f64 = 0.5;
 pub const DEFAULT_POLARITY_MARGIN_MIN: f64 = 0.30;
 /// 相位线性 RMS 归一门（deg；用于延迟置信度的 c_rms 子分）。
 pub const DEFAULT_DELAY_PHASE_RMS_MAX_DEG: f64 = 30.0;
-/// FIR 执行方向校验容差（sample；T1/T3 级 <=0.5）。
+/// FIR 执行方向校验容差（sample；逐通道延迟/极性精度级 <=0.5）。
 pub const DEFAULT_EXECUTION_TOLERANCE_SAMPLES: f64 = 0.5;
 /// 参考通道歧义阈值（sample；max 与次大差小于该值 -> reference_ambiguous=true）。
 pub const REFERENCE_AMBIGUITY_SAMPLES: f64 = 0.5;
@@ -150,7 +150,7 @@ pub const MAX_DEVICE_CHANNEL_INDEX: u32 = 256;
 pub const PHASE_CONVENTION_STATEMENT: &str = "measured X(f)=|X|*exp(+j*phi)，残余到达延迟 tau 贡献 phi=+2*pi*f*tau/fs（正斜率=更晚到达；T49 de_phase_analysis 已按声明 CommonD0 只扣一次）；物理延迟 D 的 FIR 在标准 DTFT 下 H=e^{-j*w*D}，故作用到本测量复响应必须乘 conj(H)=e^{+j*w*D}，方向写反会把错位放大";
 /// 整数样本契约（report 写入，防止把「相对最早到达」误当 D）。
 pub const DELAY_CONTRACT_STATEMENT: &str = "D_i = round(max_j t_j - t_i)（施加到通道 i 的延迟补偿；t=实测到达）；min(D)=0；D=0 的通道=到达最晚=参考通道；单位 samples@fs 的整数，0<=D<=floor(0.2*fs)；超过上限报错不截断";
-/// 极性基准声明（report 写入；T1 电学环回不覆盖声学绝对极性，C-P1-12）。
+/// 极性基准声明（report 写入；电学环回不覆盖声学绝对极性，C-P1-12）。
 pub const POLARITY_BASIS_STATEMENT: &str = "极性符号按 UMIK-1 手册约定（正压->正样本）解释：invert=该通道实测物理极性与约定相反，应用时乘 -1；ACCEPTANCE T1 只标定 MOTU 播放/采集段，不覆盖声学绝对极性（C-P1-12），本模块只给约定下的 correction，不宣称声学绝对极性已标定";
 
 /// FIR 执行方向说明（report 写入）。
@@ -160,7 +160,7 @@ pub const FIR_EXECUTION_STATEMENT: &str = "每通道执行 op = integer delta de
 // 错误
 // ---------------------------------------------------------------------------
 
-/// T65 [NONRT] 错误：稳定错误码 + 可读消息（未知/歧义一律拒绝，不猜）。
+/// [NONRT] 错误：稳定错误码 + 可读消息（未知/歧义一律拒绝，不猜）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseFitError {
     /// 稳定错误码（见模块文档表）。
@@ -204,7 +204,7 @@ fn plan_error(error: crate::positions::PositionsError) -> PhaseFitError {
 // 复响应（已去公共 D0 一次） / 去相位构造入口
 // ---------------------------------------------------------------------------
 
-/// 单个频率点的复响应（线性幅度域；T49 口径 `X = |X|·e^{+jφ}`）。
+/// 单个频率点的复响应（线性幅度域；`de_phase_analysis` 口径 `X = |X|·e^{+jφ}`）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhaseFitPoint {
     /// 频率（Hz，>0 且 <fs/2）。
@@ -235,11 +235,11 @@ impl PhaseFitPoint {
 /// **已去公共 D0 一次**的实测复响应（构造入口只有两个；类型层面没有二次去相位入口）。
 ///
 /// - [DePhasedResponse::from_aligned_segment]：producer 相位含传播延迟（`aligned_segment`），
-///   本模块按声明 `CommonD0` **只扣一次**（complex *= e^{-j·2π·f·D0/fs}，与 T49 `de_phase_analysis` 同式）；
+///   本模块按声明 `CommonD0` **只扣一次**（complex *= e^{-j·2π·f·D0/fs}，与 `de_phase_analysis` 同式）；
 /// - [DePhasedResponse::from_absolute]：`absolute` 语义（相位已是总相位），**绝不再扣** D0/delay
 ///   （`delay_removed_samples=0`）。
 ///
-/// 与 T49 相同：common D0 是唯一去相位值；T48 `analysis.delay_samples` 只作 provenance，不进入相位扣除。
+/// 与 `de_phase_analysis` 相同：common D0 是唯一去相位值；`analysis.delay_samples` 只作 provenance，不进入相位扣除。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DePhasedResponse {
     position: String,
@@ -252,7 +252,7 @@ pub struct DePhasedResponse {
 impl DePhasedResponse {
     /// 由 `aligned_segment` 原始相位构造：按 [CommonD0] **扣一次**公共整数 D0。
     ///
-    /// 输入原始点相位约定与 T49 一致（延迟贡献 +2π·f·t/fs）；输出点已去 D0，残余到达延迟 τ 仍以
+    /// 输入原始点相位约定与 `de_phase_analysis` 一致（延迟贡献 +2π·f·t/fs）；输出点已去 D0，残余到达延迟 τ 仍以
     /// `+2π·f·τ/fs` 表示。`fs` 必须是 P1 的 48k/96k。
     pub fn from_aligned_segment(
         position: impl Into<String>,
@@ -447,7 +447,7 @@ pub struct PhaseFitOptions {
     pub delay_phase_rms_max_deg: f64,
     /// FIR 执行方向校验容差（sample）。
     pub execution_tolerance_samples: f64,
-    /// 是否要求 T63 design scope 质量门（缺 SNR/clock/phase 不继续）。
+    /// 是否要求 design scope 质量门（缺 SNR/clock/phase 不继续）。
     pub require_design_quality: bool,
 }
 
@@ -598,7 +598,7 @@ pub struct PhaseFitRequest<'a> {
     pub channel_bands: &'a [PhaseChannelBand],
     /// 角色→设备通道号映射（可选；CONTRACT index，未知不猜）。
     pub channel_indices: &'a [PhaseChannelIndex],
-    /// T63 design scope 质量报告（require_design_quality=true 时必需）。
+    /// design scope 质量报告（require_design_quality=true 时必需）。
     pub design_quality: Option<&'a PositionQualityReport>,
     /// 选项。
     pub options: PhaseFitOptions,
@@ -638,7 +638,7 @@ impl<'a> PhaseFitRequest<'a> {
         self
     }
 
-    /// 设置 T63 design scope 质量报告。
+    /// 设置 design scope 质量报告。
     pub fn with_design_quality(mut self, quality: &'a PositionQualityReport) -> Self {
         self.design_quality = Some(quality);
         self
@@ -697,7 +697,7 @@ pub struct PhasePositionReport {
     pub polarity_points_used: usize,
 }
 
-/// 每通道 T40 FIR 执行声明。
+/// 每通道 FIR 执行声明。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhaseFirReport {
     /// 整数延迟 D（samples）。
@@ -710,9 +710,9 @@ pub struct PhaseFirReport {
     pub onset_samples: usize,
     /// delay_ms = D/fs*1000。
     pub delay_ms: f64,
-    /// 系数 canonical sha256（T66/apply 可对拍）。
+    /// 系数 canonical sha256（apply 可对拍）。
     pub coefficients_sha256: String,
-    /// T40 声明频带判据是否通过（design.verify().passed()）。
+    /// FIR 声明频带判据是否通过（design.verify().passed()）。
     pub verification_passed: bool,
     /// 是否 §4.2 全带强制。
     pub spec_band_required: bool,
@@ -766,17 +766,17 @@ pub struct PhaseChannelReport {
     pub polarity_confidence: f64,
     /// 极性 margin 最小值。
     pub polarity_margin_min: f64,
-    /// 与 T63 质量报告极性是否一致（未提供/未知=null）。
+    /// 与 design scope 质量报告极性是否一致（未提供/未知=null）。
     pub producer_polarity_agrees: Option<bool>,
     /// 全部 design 测点估计（应用用参考测点；其余只作一致性/诊断）。
     pub positions: Vec<PhasePositionReport>,
-    /// T40 FIR 执行声明。
+    /// FIR 执行声明。
     pub fir: PhaseFirReport,
     /// FIR 执行方向校验。
     pub execution: PhaseExecutionReport,
 }
 
-/// 全局检查位（all_pass 是 T65 内部可交付判据，不等于 T3/T4/T6 通过）。
+/// 全局检查位（all_pass 是内部可交付判据，不等于应用后复测与整体验证通过）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhaseFitChecks {
     /// 契约整数：raw−round(raw) 在 ±0.5 sample 内。
@@ -791,7 +791,7 @@ pub struct PhaseFitChecks {
     pub fractional_residual_within_half_sample: bool,
     /// 全通道极性已确定（未知已报错，成功路径恒 true）。
     pub polarity_known: bool,
-    /// 全通道 T40 FIR 设计/验证通过。
+    /// 全通道 FIR 设计/验证通过。
     pub fir_design_ok: bool,
     /// 全通道 FIR 执行方向校验通过。
     pub fir_direction_ok: bool,
@@ -849,7 +849,7 @@ pub struct PhaseFitReport {
     pub plan_sha256: String,
     /// 测量输入 canonical hash。
     pub measurement_sha256: String,
-    /// T6 FC-04 声明公共整数 D0。
+    /// FC-04 声明公共整数 D0。
     pub common_d0_samples: i64,
     /// plan 相位基准语义（aligned_segment/absolute）。
     pub phase_basis: String,
@@ -877,7 +877,7 @@ pub struct PhaseFitReport {
     pub warnings: Vec<String>,
 }
 
-/// 单通道执行 op（T66 编译最小输入：角色→整数 delay/极性）。
+/// 单通道执行 op（编译最小输入：角色→整数 delay/极性）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhaseChannelOp {
     /// 角色/通道名。
@@ -892,14 +892,14 @@ pub struct PhaseChannelOp {
     pub polarity: Polarity,
 }
 
-/// 单通道 T40 FIR 产物（系数 + 设计元数据；供 T66 直接使用/复核）。
+/// 单通道 FIR 产物（系数 + 设计元数据；供编译直接使用/复核）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelPhaseFir {
     /// 角色/通道名。
     pub channel: String,
     /// 设备通道号（可选）。
     pub index: Option<u32>,
-    /// T40 设计（含系数/延迟/极性/验证声明）。
+    /// FIR 设计（含系数/延迟/极性/验证声明）。
     pub design: PhaseDesign,
 }
 
@@ -1365,9 +1365,9 @@ fn coefficient_sha256(design: &PhaseDesign) -> String {
     sha256_hex(text.as_bytes())
 }
 
-/// 把 T40 FIR 作用到**测量复响应域**：X_out = X * conj(H_fir)。
+/// 把 FIR 作用到**测量复响应域**：X_out = X * conj(H_fir)。
 ///
-/// T40 FIR 是标准 DTFT 的 H(ω)=Σh[n]e^{-jωn}；本栈测量复响应是 T49 口径（延迟贡献 +jωτ），
+/// FIR 是标准 DTFT 的 H(ω)=Σh[n]e^{-jωn}；本栈测量复响应是 `de_phase_analysis` 口径（延迟贡献 +jωτ），
 /// 即其**共轭域**，所以必须乘 conj(H)。方向写反（乘 H）会把相对错位放大而不是抵消，
 /// 见 `t65_phase_fit_fir_execution_direction_is_correct` 负向用例。
 pub fn apply_measured_domain_fir(
@@ -1392,14 +1392,14 @@ pub fn apply_measured_domain_fir(
 // 拟合入口
 // ---------------------------------------------------------------------------
 
-/// 一次 delay/polarity 拟合的完整产出（report + 执行 ops + T40 FIR + artifact）。
+/// 一次 delay/polarity 拟合的完整产出（report + 执行 ops + FIR + artifact）。
 #[derive(Clone, Debug)]
 pub struct PhaseFitOutput {
     /// 确定性报告（khaen-phase-fit/v1）。
     pub report: PhaseFitReport,
     /// 执行 ops（角色→整数 delay/极性；按 plan.participants 顺序）。
     pub ops: Vec<PhaseChannelOp>,
-    /// T40 FIR（系数 + 设计元数据；按 plan.participants 顺序）。
+    /// FIR（系数 + 设计元数据；按 plan.participants 顺序）。
     pub firs: Vec<ChannelPhaseFir>,
     /// 待发布 artifact（report + ops）。
     pub artifacts: PhaseFitArtifacts,
@@ -1587,7 +1587,7 @@ fn producer_polarity_agreement(
 
 /// 执行 delay/polarity 拟合（纯 [NONRT]；不采音/不写盘/不打开设备）。
 ///
-/// 未知/歧义/超限 -> Err（稳定错误码）；成功 -> 确定性 report + ops + T40 FIR + artifact。
+/// 未知/歧义/超限 -> Err（稳定错误码）；成功 -> 确定性 report + ops + FIR + artifact。
 pub fn fit_phase(request: &PhaseFitRequest<'_>) -> Result<PhaseFitOutput, PhaseFitError> {
     request.plan.validate().map_err(plan_error)?;
     let fs = request.plan.sample_rate_hz;
@@ -1840,7 +1840,7 @@ pub fn fit_phase(request: &PhaseFitRequest<'_>) -> Result<PhaseFitOutput, PhaseF
         polarity_confidences.push(polarity_confidence);
         producer_agreements.push(agreement);
     }
-    // T40 FIR：每通道 h[n]=sign·delta[n−D]（最小因果支撑），并做解析验证。
+    // FIR：每通道 h[n]=sign·delta[n−D]（最小因果支撑），并做解析验证。
     let mut designs: Vec<PhaseDesign> = Vec::with_capacity(channels.len());
     let mut fir_reports: Vec<PhaseFirReport> = Vec::with_capacity(channels.len());
     for channel_index in 0..channels.len() {
@@ -2483,7 +2483,7 @@ fn phase_ops_json(report: &PhaseFitReport, ops: &[PhaseChannelOp]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// artifacts（T60 StageCtx / 目录写盘）
+// artifacts（StageCtx / 目录写盘）
 // ---------------------------------------------------------------------------
 
 /// 一个待发布的 phase-fit artifact。
@@ -2523,7 +2523,7 @@ impl PhaseFitArtifacts {
         Ok(written)
     }
 
-    /// 通过 T60 StageCtx 登记 artifact（同 job 重跑幂等；内容变化由 job.rs 拒收）。
+    /// 通过 StageCtx 登记 artifact（同 job 重跑幂等；内容变化由 job.rs 拒收）。
     pub fn write_stage_artifacts(
         &self,
         ctx: &StageCtx<'_>,

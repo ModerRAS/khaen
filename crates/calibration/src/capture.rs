@@ -1,6 +1,6 @@
-// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/src/capture.rs —— 原样迁入（T62 UMIK 采集）；
+// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/src/capture.rs —— 原样迁入（UMIK 采集）；
 // 仅 import 适配（v1 core/rt-host 类型改走 crate::legacy_* 契约替身）与测试注册路径，算法/阈值/字段语义不改。
-//! [NONRT] UMIK 独立 USB ADC 1ch 采集（WBS T62，deps T61/T19/T22） ——本文件是 WBS T62 写域。
+//! [NONRT] UMIK 独立 USB ADC 1ch 采集（WBS 写域；依赖 sweep/timebase/format 契约） ——本文件是 WBS 写域。
 //!
 //! 职责：把校准 daemon 的 UMIK-1 独立 USB ADC 单通道声学采集做成可离线验证的采集层：
 //! raw 落盘字节（1ch dense）、repeat（每遍扫频起点采集样本）、timebase（render frame 与
@@ -9,7 +9,7 @@
 //! source 与 common phase reference 必须是同一设备时钟域；跨设备组合一律拒收（见设备分离规则）。
 //!
 //! 契约来源：
-//! - WBS T62 行：crates/calibration/src/capture.rs —— UMIK 独立 USB ADC 1ch 采集 raw/repeat/
+//! - WBS 行：crates/calibration/src/capture.rs —— UMIK 独立 USB ADC 1ch 采集 raw/repeat/
 //!   timebase；MOTU 可选电学 reference 另 channel；漂移与公共相位基准不混设备；验收命令
 //!   cargo test -p khaen-calibration umik_capture。
 //! - WBS §1（唯一 P1 完成定义）、§3（校准设备语义：UMIK 是独立 USB ADC 单通道，MOTU 输出扫频；
@@ -32,23 +32,23 @@
 //!   capture sample_index 映射方法声明、clock_ppm + clock_ppm_uncertainty_ppm 的 2 sigma 口径。
 //! - rt-stack/spec/core-v1.md §3.2（48k/96k、B 属于 {64,128}）、§5.4（OwnerCalibration 独占打开
 //!   设备；本模块只处理已采到的数据，不打开 ALSA/不抢 owner）、§11.9（设备格式/hwparams 语义）。
-//! - T61 crates/calibration/src/sweep.rs：SweepTimeline（公共 render frame/slot、
+//! - crates/calibration/src/sweep.rs：SweepTimeline（公共 render frame/slot、
 //!   repeat_render_frames、actual_stimulus）是本模块的时轴输入。
-//! - T19 crates/rt-host/src/clock.rs：ClockObservation/PpmEstimator/PpmEstimate 的 ppm+sigma
-//!   语义；本模块 repeat-interval 主估计之外，还用 T19 PpmEstimator 做交叉复核。
-//! - T22 crates/rt-host/src/format.rs：设备格式解码、nonfinite sanitize 与 |x|>1 clip 计数语义；
+//! - crates/rt-host/src/clock.rs：ClockObservation/PpmEstimator/PpmEstimate 的 ppm+sigma
+//!   语义；本模块 repeat-interval 主估计之外，还用 PpmEstimator 做交叉复核。
+//! - crates/rt-host/src/format.rs：设备格式解码、nonfinite sanitize 与 |x|>1 clip 计数语义；
 //!   MOTU 电学 reference 是双工设备，直接走 format::convert_capture 解码。UMIK 是 capture-only
-//!   设备，不能套用 T22 duplex FormatConfig（其 validate 要求 n_out>0）；UMIK 单通道解码按 T22
+//!   设备，不能套用 duplex FormatConfig（其 validate 要求 n_out>0）；UMIK 单通道解码按
 //!   同一语义实现（见 decode_mono_samples）。
-//! - T48 crates/modal-design/src/ingest.rs：消费者 schema MicInfo/MicClock/CaptureFile/
-//!   SampleFormat/DriftCorrection/TimebaseDiag；本模块直接产出这些类型（T63/T49 不再二次解释）。
+//! - crates/modal-design/src/ingest.rs：消费者 schema MicInfo/MicClock/CaptureFile/
+//!   SampleFormat/DriftCorrection/TimebaseDiag；本模块直接产出这些类型（不再二次解释）。
 //!
-//! 设备分离规则（WBS T62 漂移与公共相位基准不混设备）：
+//! 设备分离规则（WBS 漂移与公共相位基准不混设备）：
 //!
 //! | purpose | drift source | common phase reference | 可选 MOTU 电学 reference |
 //! | --- | --- | --- | --- |
-//! | AcousticRoom（T2/T4/T6） | UMIK repeat grid | UMIK direct onset | 允许，但只能是 auxiliary：独立设备/通道，记录峰值/削波，不参与 UMIK 的 drift 或公共相位基准 |
-//! | ElectricalLoopback（T1） | MOTU electrical loopback | MOTU electrical loopback | 就是主 reference（另 channel），UMIK 不参与 |
+//! | AcousticRoom | UMIK repeat grid | UMIK direct onset | 允许，但只能是 auxiliary：独立设备/通道，记录峰值/削波，不参与 UMIK 的 drift 或公共相位基准 |
+//! | ElectricalLoopback | MOTU electrical loopback | MOTU electrical loopback | 就是主 reference（另 channel），UMIK 不参与 |
 //!
 //! 硬规则（ReferencePlan::validate 实现，负向用例见 tests/T62）：
 //! 1. drift source 与 common phase reference 必须属于同一设备时钟域（同时 UMIK 或同时 MOTU）；
@@ -58,16 +58,16 @@
 //! 5. 分析时 CapturedStream 的 device/session/epoch/graph 必须与 plan/grid 一致，否则拒收。
 //!
 //! 实现边界（NOT_RUN）：
-//! - T67 符号自测（calibration-spec/MICS.md）尚未执行：声学报告 mic_calibration 恒为
-//!   NOT_RUN / INCOMPLETE（accuracy_db=null），禁止声称 ±3 dB；normal/inverted 自测接线属 T67。
-//! - 不打开 ALSA / 不写 /dev/snd / 不启动外部进程 / 不抢 OwnerCalibration（真实读块由 T17
-//!   backend + T26 接入后调用 UmikCapture::push_block / ElectricalReferenceCapture::push_block）。
-//! - 不做 Farina 反卷积、不做绝对传播延迟（T49 公共时轴/相位重建）、不做 SNR 带限统计
-//!   （T63 quality gate）、不做拟合/求解/应用（T63-T66）。
+//! - 符号自测（calibration-spec/MICS.md）尚未执行：声学报告 mic_calibration 恒为
+//!   NOT_RUN / INCOMPLETE（accuracy_db=null），禁止声称 ±3 dB；normal/inverted 自测接线尚未接入。
+//! - 不打开 ALSA / 不写 /dev/snd / 不启动外部进程 / 不抢 OwnerCalibration（真实读块由 host
+//!   backend 接入后调用 UmikCapture::push_block / ElectricalReferenceCapture::push_block）。
+//! - 不做 Farina 反卷积、不做绝对传播延迟（公共时轴/相位重建）、不做 SNR 带限统计
+//!   （quality gate）、不做拟合/求解/应用。
 //! - onset 只用于 repeat drift/relative timing（阈值插值法），不是绝对到达时刻；报告显式记录方法。
 //! - 无真实 UMIK/MOTU 采集、无板端、无 RT deadline 证据（见 evidence/T62/MANIFEST.md 未测项）。
 //!
-//! 测试注册（T06 纪律）：私有测试在 crates/calibration/tests/T62/umik_capture.rs，由本文件末尾
+//! 测试注册：私有测试在 crates/calibration/tests/T62/umik_capture.rs，由本文件末尾
 //! #[cfg(test)] mod t62_tests { include!(...) } 编进 lib 单测；不要再注册进
 //! tests/public_registration.rs（会重复执行）。运行：cargo test -p khaen-calibration umik_capture。
 
@@ -87,7 +87,7 @@ use crate::legacy_format::{FormatConfig, PeriodLayout};
 use crate::sweep::{SweepTimeline, PLACEHOLDER_GRAPH_ID};
 
 // ---------------------------------------------------------------------------
-// 常量（ACCEPTANCE / WBS T62 / core-v1 / T19）
+// 常量（ACCEPTANCE / WBS / core-v1）
 // ---------------------------------------------------------------------------
 
 /// 采集报告 schema（raw/repeat/timebase 证据包）。
@@ -118,15 +118,15 @@ pub const UMIK1_NATIVE_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const UMIK_CLOCK_DOMAIN_USB: &str = "usb";
 /// 多声道/环绕听音位的 UMIK 朝向（90° 校准文件，麦轴垂直朝天花板；ACCEPTANCE §0.1.2）。
 // NOTE(port): 原为 `pub use khaen_cal_dsp::capture::UMIK_ORIENTATION_VERTICAL;`；v2 无
-// khaen-cal-dsp crate，按原定义字面值就地保留（公开路径不变，positions.rs/T63 仍引用此常量）。
+// khaen-cal-dsp crate，按原定义字面值就地保留（公开路径不变，positions.rs 仍引用此常量）。
 pub const UMIK_ORIENTATION_VERTICAL: &str = "90deg";
 /// 单只近场/轴上的 UMIK 朝向（0° 校准文件；ACCEPTANCE §0.1.2）。
 pub const UMIK_ORIENTATION_AXIAL: &str = "0deg";
 
-/// T67 符号自测状态（MICS.md：UMIK/MA1 符号语义在 T67 自测前禁止声称 ±3 dB）。
+/// 符号自测状态（MICS.md：UMIK/MA1 符号语义在自测前禁止声称 ±3 dB）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignSelfTestStatus {
-    /// 未执行（T67 前默认；校准精度声明必须保持 INCOMPLETE）。
+    /// 未执行（默认；校准精度声明必须保持 INCOMPLETE）。
     NotRun,
     /// 已执行且符号约定确认（同一测量 normal/inverted 自测通过）。
     Passed,
@@ -145,26 +145,26 @@ impl SignSelfTestStatus {
     }
 }
 
-/// 符号自测状态字面值：未执行（T67 前默认；禁止声称 ±3 dB）。
+/// 符号自测状态字面值：未执行（默认；禁止声称 ±3 dB）。
 pub const CAL_SIGN_SELF_TEST_NOT_RUN: &str = "NOT_RUN";
 /// 校准精度声明状态：INCOMPLETE（符号自测未完成；禁止声称 ±3 dB）。
 pub const CAL_ACCURACY_INCOMPLETE: &str = "INCOMPLETE";
-/// 校准精度声明状态：READY（只有 T67 符号自测通过后才可出现）。
+/// 校准精度声明状态：READY（只有符号自测通过后才可出现）。
 pub const CAL_ACCURACY_READY: &str = "READY";
 /// 校准精度声明状态：FAIL（符号自测不符）。
 pub const CAL_ACCURACY_FAIL: &str = "FAIL";
 
-/// 麦克风校准精度声明（MICS.md：T67 符号自测前保持 INCOMPLETE，禁止声称 ±3 dB）。
+/// 麦克风校准精度声明（MICS.md：符号自测前保持 INCOMPLETE，禁止声称 ±3 dB）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MicCalibrationVerification {
-    /// T67 符号自测状态。
+    /// 符号自测状态。
     pub sign_self_test: SignSelfTestStatus,
     /// 允许声明的校准精度（dB，正数）；None = INCOMPLETE/FAIL，不得声称精度。
     pub accuracy_db: Option<f64>,
 }
 
 impl MicCalibrationVerification {
-    /// T67 未执行时的如实状态：NOT_RUN + INCOMPLETE（禁止 ±3 dB）。
+    /// 符号自测未执行时的如实状态：NOT_RUN + INCOMPLETE（禁止声称 ±3 dB）。
     pub const fn not_run() -> Self {
         MicCalibrationVerification {
             sign_self_test: SignSelfTestStatus::NotRun,
@@ -184,7 +184,7 @@ impl MicCalibrationVerification {
         }
     }
 
-    /// 允许声称的精度（dB）；T67 符号自测完成前恒为 None（不得声称 ±3 dB）。
+    /// 允许声称的精度（dB）；符号自测完成前恒为 None（不得声称 ±3 dB）。
     pub const fn accuracy_claim_db(&self) -> Option<f64> {
         self.accuracy_db
     }
@@ -194,7 +194,7 @@ impl MicCalibrationVerification {
 pub const DRIFT_SIGNIFICANCE_SIGMA: f64 = 2.0;
 /// |ppm| <= 100 只是 sanity 上界，不是漂移证据（ACCEPTANCE §0.2.2）。
 pub const DRIFT_SANITY_LIMIT_PPM: f64 = 100.0;
-/// ppm 1 sigma 下限（避免干净数据给出物理上不可信的超小 sigma；T19 SIGMA_FLOOR_PPB=50 同量级）。
+/// ppm 1 sigma 下限（避免干净数据给出物理上不可信的超小 sigma；SIGMA_FLOOR_PPB=50 同量级）。
 pub const PPM_SIGMA_FLOOR_PPM: f64 = 0.05;
 /// clock 估计有效性上界：sigma 超过该值即使点估计有限也不可用于重采样决策。
 pub const CLOCK_SIGMA_MAX_PPM: f64 = 50.0;
@@ -210,7 +210,7 @@ pub const MAX_ONSET_SEARCH_HALF_WINDOW_SECONDS: f64 = 2.0;
 /// 默认 onset 前向搜索窗（秒）。
 ///
 /// 历史：20 Hz 起扫 + 房间低频滚降时，带限 LF 包络第一处过阈可能落在 expected 之后约
-/// 0.6 s；只搜 ±half 会把真实起点排除在窗外（T62 NoOnsets 根因），所以前向窗从 0 放开到 1.0 s。
+/// 0.6 s；只搜 ±half 会把真实起点排除在窗外（NoOnsets 根因），所以前向窗从 0 放开到 1.0 s。
 ///
 /// 2026-11-30 真机实测（N150，v0.1.53，−12 dBFS，4.1.2 天空声道）：低频下潜差的小箱在
 /// 扫频开头（20–80 Hz）几乎不发声，带限 LF 包络要到 **+0.995 s** 才过阈；1.0 s 窗下前两遍
@@ -227,7 +227,7 @@ pub const ONSET_REPEAT_GUARD_SECONDS: f64 = 0.1;
 /// 前向搜索窗上限（秒）。
 pub const MAX_ONSET_SEARCH_FORWARD_SECONDS: f64 = 2.0;
 /// 默认 onset 阈值：参考包络（带限 LF）峰值的 10%。20 Hz 起扫 + 房间低频滚降时，起始
-/// 20–50 Hz 段比峰值低 >10 dB；0.3 会把阈值抬到起始段之上（旧 T62 NoOnsets 根因）。
+/// 20–50 Hz 段比峰值低 >10 dB；0.3 会把阈值抬到起始段之上（旧 NoOnsets 根因）。
 pub const DEFAULT_ONSET_THRESHOLD_FRACTION: f64 = 0.1;
 /// onset 阈值下限（低于此比例会被噪声/回响尾触发）。
 pub const MIN_ONSET_THRESHOLD_FRACTION: f64 = 0.01;
@@ -260,7 +260,7 @@ pub const ONSET_INTERVAL_TOLERANCE_FRACTION: f64 = 0.0002;
 /// 相邻 repeat 间隔容差（绝对样本下限）。
 pub const ONSET_INTERVAL_TOLERANCE_SAMPLES: f64 = 8.0;
 
-/// 采集总时长上限（秒）：避免误配置打满内存（真实 T2/T4 一次会话约 10-60 s）。
+/// 采集总时长上限（秒）：避免误配置打满内存（真实声学一次会话约 10-60 s）。
 pub const MAX_CAPTURE_SECONDS: f64 = 600.0;
 /// 单 block/chunk 帧数下限。
 pub const MIN_CHUNK_FRAMES: u32 = 1;
@@ -279,9 +279,9 @@ pub const RESIDUAL_PHASE_SIGMA_MAX_PPM: f64 = 0.4;
 pub const RESIDUAL_PHASE_MIN_REPEATS: u32 = 5;
 /// 残余相位 15 度判定的替代跨度：>=60 s（ACCEPTANCE §0.2.4）。
 pub const RESIDUAL_PHASE_MIN_SPAN_SECONDS: f64 = 60.0;
-/// T19 交叉复核最少点数（PpmEstimator::MIN_FIT_SAMPLES 同为 4）。
+/// 交叉复核最少点数（PpmEstimator::MIN_FIT_SAMPLES 同为 4）。
 pub const T19_CROSS_CHECK_MIN_POINTS: usize = 4;
-/// 一个采集会话最多 repeat 数（与 T61 MAX_REPEATS 对齐）。
+/// 一个采集会话最多 repeat 数（与 MAX_REPEATS 对齐）。
 pub const MAX_REPEATS_PER_SLOT: u32 = 10;
 /// 一个采集会话最多 slot 数（core-v1 §3.3 MAX_OUTPUT_ROLES）。
 pub const MAX_REPEAT_SLOTS: usize = 16;
@@ -309,12 +309,12 @@ impl CaptureStreamRole {
     }
 }
 
-/// 采集会话用途：声学房间测量（T2/T4/T6）或电学环回（T1）。
+/// 采集会话用途：声学房间测量或电学环回。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePurpose {
-    /// T2/T4/T6：UMIK 声学采集；MOTU 电学 reference 只能 auxiliary。
+    /// 声学房间测量：UMIK 声学采集；MOTU 电学 reference 只能 auxiliary。
     AcousticRoom,
-    /// T1：MOTU 电学环回；UMIK 不参与。
+    /// 电学环回：MOTU 电学环回；UMIK 不参与。
     ElectricalLoopback,
 }
 
@@ -333,7 +333,7 @@ impl CapturePurpose {
 pub enum TimebaseDriftSource {
     /// UMIK repeat grid 相对 host render frame（声学会话）。
     UmikRepeatGrid,
-    /// MOTU 电学环回（T1；播放与采集同为 MOTU 时钟域）。
+    /// MOTU 电学环回（播放与采集同为 MOTU 时钟域）。
     MotuElectricalLoopback,
 }
 
@@ -360,7 +360,7 @@ impl TimebaseDriftSource {
 pub enum CommonPhaseReference {
     /// UMIK 直达声 onset 基准（声学会话；同一 UMIK 采集流）。
     UmikDirectOnset,
-    /// MOTU 电学环回 reference 通道（T1；与 drift 同一 MOTU 设备时钟域）。
+    /// MOTU 电学环回 reference 通道（与 drift 同一 MOTU 设备时钟域）。
     MotuElectricalLoopback,
 }
 
@@ -388,7 +388,7 @@ pub enum OnsetMethod {
     /// 局部峰值比例阈值 + 线性插值（电平归一；不是绝对到达时刻）。
     ThresholdFraction,
     /// 带限 LF 包络阈值（40–200 Hz）+ 噪声底双门；宽带包络在同阈值上做起点精化。
-    /// 修复 20 Hz 起扫 + 房间低频滚降时的 T62 NoOnsets（见 DESIGN）。
+    /// 修复 20 Hz 起扫 + 房间低频滚降时的 NoOnsets（见 DESIGN）。
     BandlimitedLfThreshold,
 }
 
@@ -461,7 +461,7 @@ pub enum CaptureError {
         /// 原因。
         detail: String,
     },
-    /// T61 时间轴不满足本模块契约（slot/repeat/render frame）。
+    /// 扫频时间轴不满足本模块契约（slot/repeat/render frame）。
     InvalidTimeline {
         /// 细节。
         detail: String,
@@ -489,7 +489,7 @@ pub enum CaptureError {
         /// 请求后总数。
         requested: u64,
     },
-    /// drift 与公共相位基准试图跨设备组合（WBS T62 禁止）。
+    /// drift 与公共相位基准试图跨设备组合（WBS 设备分离规则禁止）。
     MixedReferenceDevices {
         /// 细节。
         detail: String,
@@ -814,7 +814,7 @@ impl UmikDeviceConfig {
         Ok(())
     }
 
-    /// 转成 T48 ingest MicInfo（报告/消费方共用；T48 schema 不含 cal_file）。
+    /// 转成 ingest MicInfo（报告/消费方共用；ingest schema 不含 cal_file）。
     pub fn mic_info(&self) -> MicInfo {
         MicInfo {
             model: self.model.clone(),
@@ -841,22 +841,22 @@ impl UmikDeviceConfig {
 
 /// 报告用麦克风声明（ACCEPTANCE §0.1.2：报告记录 mic{model, serial, cal_file, sha256, orientation}）。
 ///
-/// T48 ingest 的 MicInfo schema 不含 cal_file，这里组合而不改消费者 schema；
+/// ingest 的 MicInfo schema 不含 cal_file，这里组合而不改消费者 schema；
 /// `info.cal_sha256` 就是 cal_file 字节的 sha256（同一份文件，不重复造哈希字段）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicReport {
-    /// T48 ingest MicInfo（model/serial/cal_sha256/orientation/clock_domain）。
+    /// ingest MicInfo（model/serial/cal_sha256/orientation/clock_domain）。
     pub info: MicInfo,
     /// 校准文件名/相对路径（必填；与 info.cal_sha256 指向同一份文件）。
     pub cal_file: String,
 }
 
-/// UMIK 采集会话配置（一次 T2/T4/T6 采集）。
+/// UMIK 采集会话配置（一次采集）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UmikCaptureConfig {
     /// UMIK 设备声明。
     pub device: UmikDeviceConfig,
-    /// 会话 id（必须与 T61 timeline / T48 session 一致）。
+    /// 会话 id（必须与 sweep timeline / 采集 session 一致）。
     pub session_id: String,
     /// host epoch id（>0；公共 render frame 基准）。
     pub epoch_id: u64,
@@ -875,7 +875,7 @@ pub struct UmikCaptureConfig {
 }
 
 impl UmikCaptureConfig {
-    /// 构造默认声学采集配置（epoch 1、T61 占位 graph id、128 帧块）。
+    /// 构造默认声学采集配置（epoch 1、占位 graph id、128 帧块）。
     pub fn new(session_id: impl Into<String>, device: UmikDeviceConfig) -> Self {
         UmikCaptureConfig {
             device,
@@ -941,7 +941,7 @@ impl UmikCaptureConfig {
     }
 }
 
-/// MOTU 电学 reference 通道声明（WBS T62：MOTU 可选电学 reference 另 channel）。
+/// MOTU 电学 reference 通道声明（WBS 设备分离规则：MOTU 可选电学 reference 另 channel）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElectricalReferenceChannel {
     /// MOTU（双工）设备串；必须与 UMIK 设备不同。
@@ -974,7 +974,7 @@ impl ElectricalReferenceChannel {
     }
 }
 
-/// 映射 T22 hw.sample_format 到 T48 ingest SampleFormat（S16 不在 P1 校准采集口径内）。
+/// 映射 hw.sample_format 到 ingest SampleFormat（S16 不在 P1 校准采集口径内）。
 fn ingest_sample_format_of(hw_format: u16) -> Result<SampleFormat, CaptureError> {
     match hw_format {
         sample_format::S24_3LE_INTERLEAVED => Ok(SampleFormat::S24_3LE),
@@ -987,12 +987,12 @@ fn ingest_sample_format_of(hw_format: u16) -> Result<SampleFormat, CaptureError>
     }
 }
 
-/// MOTU 电学 reference 采集配置（双工设备；T22 FormatConfig 为实际 hwparams）。
+/// MOTU 电学 reference 采集配置（双工设备；FormatConfig 为实际 hwparams）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElectricalReferenceConfig {
     /// reference 通道声明。
     pub channel: ElectricalReferenceChannel,
-    /// T22 实际 hwparams（必须已由 T17/T26 协商并校验）。
+    /// 实际 hwparams（必须已由 host 协商并校验）。
     pub format: FormatConfig,
     /// 会话 id（必须与 UMIK/timeline 一致）。
     pub session_id: String,
@@ -1010,7 +1010,7 @@ pub struct ElectricalReferenceConfig {
 }
 
 impl ElectricalReferenceConfig {
-    /// 由通道声明 + T22 FormatConfig 构造；格式/通道/采样率在此一次性校验。
+    /// 由通道声明 + FormatConfig 构造；格式/通道/采样率在此一次性校验。
     pub fn new(
         channel: ElectricalReferenceChannel,
         format: FormatConfig,
@@ -1052,7 +1052,7 @@ impl ElectricalReferenceConfig {
         })
     }
 
-    /// T22 校验后的 period 布局。
+    /// 校验后的 period 布局。
     pub const fn layout(&self) -> &PeriodLayout {
         &self.layout
     }
@@ -1062,7 +1062,7 @@ impl ElectricalReferenceConfig {
         self.format.hw.sample_rate
     }
 
-    /// 采集块帧数（= actual period；T22 要求 64/128）。
+    /// 采集块帧数（= actual period；格式要求 64/128）。
     pub const fn chunk_frames(&self) -> u32 {
         self.layout.period_frames as u32
     }
@@ -1117,12 +1117,12 @@ impl ElectricalReferenceConfig {
 }
 
 // ---------------------------------------------------------------------------
-// 设备分离计划（WBS T62 硬规则）
+// 设备分离计划（WBS 硬规则）
 // ---------------------------------------------------------------------------
 
 /// 采集/reference 运行计划：显式声明 drift source 与 common phase reference 的设备域。
 ///
-/// 这是 WBS T62 漂移与公共相位基准不混设备的机器可检查形式：plan 一旦构造成功，
+/// 这是 WBS 漂移与公共相位基准不混设备的机器可检查形式：plan 一旦构造成功，
 /// 分析入口还会再校验 CapturedStream 的设备与 plan 一致。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReferencePlan {
@@ -1257,7 +1257,7 @@ impl ReferencePlan {
 }
 
 // ---------------------------------------------------------------------------
-// T61 时间轴 -> repeat grid
+// 扫频时间轴 -> repeat grid
 // ---------------------------------------------------------------------------
 
 /// 一个会话槽位的 repeat 时间轴（render frame 域）。
@@ -1275,7 +1275,7 @@ pub struct RepeatSlot {
     pub repeat_render_frames: Vec<u64>,
 }
 
-/// 从 SweepTimeline 提取的 repeat 网格（T62 时基估计输入）。
+/// 从 SweepTimeline 提取的 repeat 网格（时基估计输入）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepeatGrid {
     /// session id。
@@ -1317,7 +1317,7 @@ pub struct RepeatGrid {
 }
 
 impl RepeatGrid {
-    /// 从 T61 SweepTimeline 提取并校验 repeat 网格。
+    /// 从 SweepTimeline 提取并校验 repeat 网格。
     pub fn from_timeline(timeline: &SweepTimeline) -> Result<Self, CaptureError> {
         if timeline.session_id.trim().is_empty() {
             return Err(CaptureError::InvalidTimeline {
@@ -1694,7 +1694,7 @@ impl CapturedStream {
         dbfs_of(self.peak_abs)
     }
 
-    /// 生成 T48 ingest CaptureFile（sha256 绑定 raw 字节；不写文件系统）。
+    /// 生成 ingest CaptureFile（sha256 绑定 raw 字节；不写文件系统）。
     pub fn capture_file(&self, relative_path: &str) -> Result<CaptureFile, CaptureError> {
         validate_relative_artifact_path(relative_path)?;
         Ok(CaptureFile {
@@ -1765,7 +1765,7 @@ fn sample_format_bytes(format: SampleFormat) -> usize {
     format.bytes_per_sample() as usize
 }
 
-/// 按 T22 语义解码单通道设备样本：nonfinite -> 0 并计数；|x|>1 clamp 并计数。
+/// 按格式语义解码单通道设备样本：nonfinite -> 0 并计数；|x|>1 clamp 并计数。
 fn decode_mono_samples(
     format: SampleFormat,
     bytes: &[u8],
@@ -2023,7 +2023,7 @@ impl StreamBuilder {
 // 采集对象：UMIK / MOTU 电学 reference
 // ---------------------------------------------------------------------------
 
-/// UMIK 独立 USB ADC 1ch 声学采集（离线可测；真实读块由 T26 接入）。
+/// UMIK 独立 USB ADC 1ch 声学采集（离线可测；真实读块由 host 接入）。
 #[derive(Debug, Clone)]
 pub struct UmikCapture {
     config: UmikCaptureConfig,
@@ -2104,7 +2104,7 @@ pub struct ElectricalReferenceCapture {
 }
 
 impl ElectricalReferenceCapture {
-    /// 构造（T22 FormatConfig 严格校验；不打开设备）。
+    /// 构造（FormatConfig 严格校验；不打开设备）。
     pub fn new(config: ElectricalReferenceConfig) -> Result<Self, CaptureError> {
         config.validate()?;
         let builder = StreamBuilder::new(
@@ -2137,7 +2137,7 @@ impl ElectricalReferenceCapture {
 
     /// 推入一个双工设备读块（dense interleaved period x n_in x bytes）。
     ///
-    /// 走 T22 format::convert_capture 解码（nonfinite sanitize / |x|>1 clip 统计），
+    /// 走 format::convert_capture 解码（nonfinite sanitize / |x|>1 clip 统计），
     /// 只保留声明的输入通道为 1ch；raw 产物也存该通道 dense 字节。
     pub fn push_block(
         &mut self,
@@ -2224,7 +2224,7 @@ pub struct RepeatOnset {
     /// 期望 capture sample（seed + render frame）。
     pub expected_capture_sample: f64,
     /// 实测 onset capture sample（阈值插值 + 解析模板偏置扣除；不是绝对到达时刻，
-    /// 房间/麦克风滤波残余偏置归 T49 绝对时轴处理）。
+    /// 房间/麦克风滤波残余偏置归绝对时轴处理）。
     pub onset_capture_sample: f64,
     /// 检测方法。
     pub method: OnsetMethod,
@@ -2238,10 +2238,10 @@ pub struct RepeatOnset {
     pub search_end_sample: u64,
 }
 
-/// 一个会话槽位的捕获 diag（对应 T48 TimebaseDiag 的 producer 侧）。
+/// 一个会话槽位的捕获 diag（对应 TimebaseDiag 的 producer 侧）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlotDiag {
-    /// 会话 slot 下标（0-based，= T48 diag 的 slot）。
+    /// 会话 slot 下标（0-based，= diag 的 slot）。
     pub session_slot: u32,
     /// layout 容器槽位。
     pub container_slot: u32,
@@ -2280,7 +2280,7 @@ pub struct ResidualPhaseClaim {
     pub required_sigma_ppm: f64,
 }
 
-/// clock 估计结果（repeat-interval 主估计 + T19 交叉复核）。
+/// clock 估计结果（repeat-interval 主估计 + PpmEstimator 交叉复核）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClockFit {
     /// 实测 ppm（正 = capture 采样率快于 render 时钟；不可估计为 None）。
@@ -2309,7 +2309,7 @@ pub struct ClockFit {
     pub significance_factor: f64,
     /// 残余相位可用性声明。
     pub residual_phase_claim: ResidualPhaseClaim,
-    /// T19 PpmEstimator 交叉复核（>=4 个有效 onset 且 epoch_start 已知时）。
+    /// PpmEstimator 交叉复核（>=4 个有效 onset 且 epoch_start 已知时）。
     pub t19_cross_check: Option<PpmEstimate>,
 }
 
@@ -2353,7 +2353,7 @@ pub struct CaptureTimebase {
 }
 
 impl CaptureTimebase {
-    /// 转成 T48 MicClock（clock 不可估计为 None；T63 据此拒交付）。
+    /// 转成 MicClock（clock 不可估计为 None；design scope 质量门据此拒交付）。
     pub fn mic_clock(&self) -> Option<MicClock> {
         let ppm = self.clock.clock_ppm?;
         let sigma = self.clock.clock_ppm_uncertainty_ppm?;
@@ -2366,7 +2366,7 @@ impl CaptureTimebase {
         })
     }
 
-    /// 生成 T48 TimebaseDiag（逐 slot；clock 不可估计时返回错误，不伪造 diag）。
+    /// 生成 TimebaseDiag（逐 slot；clock 不可估计时返回错误，不伪造 diag）。
     pub fn timebase_diags(&self, capture_file: &str) -> Result<Vec<TimebaseDiag>, CaptureError> {
         let clock = self.mic_clock().ok_or(CaptureError::ClockNotEstimable {
             intervals: self.clock.intervals,
@@ -2536,7 +2536,7 @@ struct OnsetHit {
 }
 
 // ---------------------------------------------------------------------------
-// onset 包络（T62 onset-fix：带限 LF + 噪声底双门 + 宽带精化）
+// onset 包络（onset-fix：带限 LF + 噪声底双门 + 宽带精化）
 // ---------------------------------------------------------------------------
 
 /// 二阶 RBJ 双二阶（直接形式 I；系数已按 a0 归一化）。
@@ -2604,9 +2604,9 @@ impl Biquad {
 /// onset 检测包络：可选带限（LF）或宽带；整流后一阶平滑。
 ///
 /// - band = Some((low, high))：二阶高通 + 二阶低通（40–200 Hz），避开 20 Hz 极低能量
-///   与 HF 峰值对阈值的影响（T62 NoOnsets 根因）；
+///   与 HF 峰值对阈值的影响（NoOnsets 根因）；
 /// - band = None：宽带包络，用于把带限 LF 的检出点精化到真实起点（绝对时刻仍由
-///   T49 绝对时轴负责，本模块只保证相对 repeat 时基）。
+///   `de_phase_analysis` 绝对时轴负责，本模块只保证相对 repeat 时基）。
 fn onset_envelope(samples: &[f32], sample_rate_hz: f64, band: Option<(f64, f64)>) -> Vec<f32> {
     let filters = band.map(|(low, high)| {
         (
@@ -2745,11 +2745,11 @@ fn first_crossing(envelope: &[f32], start: u64, end: u64, gate: f64, hold: u64) 
     None
 }
 
-/// 解析扫频模板样本（与 T61 sweep.rs 相同的 log-sweep 相位 + raised-cosine fade 公式）。
+/// 解析扫频模板样本（与 sweep.rs 相同的 log-sweep 相位 + raised-cosine fade 公式）。
 ///
 /// 只用于计算阈值法的固定系统偏置：阈值交叉点相对真实起点有一个由波形/阈值决定的常数
 /// 偏移（低频段可高达数百样本），用同参数模板离线算出来后在 onset 中扣掉，使
-/// actual_start 不引入该偏置（房间/麦克风滤波造成的残余偏置由 T49 绝对时轴处理）。
+/// actual_start 不引入该偏置（房间/麦克风滤波造成的残余偏置由绝对时轴处理）。
 fn sweep_template_sample(grid: &RepeatGrid, t: f64) -> f64 {
     let sweep_frames = grid.sweep_frames as f64;
     if !(t >= 0.0) || t >= sweep_frames {
@@ -3287,7 +3287,7 @@ pub fn estimate_capture_timebase(
     }
 
     if onsets.is_empty() {
-        // 失败原因必须可追溯（T62 onset-fix：带限 LF + 双门参数全部写进错误 detail）。
+        // 失败原因必须可追溯（onset-fix：带限 LF + 双门参数全部写进错误 detail）。
         return Err(CaptureError::NoOnsets {
             slots: grid.slots.len(),
             detail: format!(
@@ -3359,17 +3359,17 @@ pub struct AcousticCaptureReport {
     pub timebase: CaptureTimebase,
     /// raw 产物登记（sha256 绑定）。
     pub capture_file: CaptureFile,
-    /// 麦克风校准精度声明（T67 符号自测前为 NOT_RUN + INCOMPLETE；禁止声称 ±3 dB）。
+    /// 麦克风校准精度声明（符号自测前为 NOT_RUN + INCOMPLETE；禁止声称 ±3 dB）。
     pub mic_calibration: MicCalibrationVerification,
 }
 
 impl AcousticCaptureReport {
-    /// 允许声称的麦克风校准精度（dB）；T67 符号自测完成前恒 None（不得声称 ±3 dB）。
+    /// 允许声称的麦克风校准精度（dB）；符号自测完成前恒 None（不得声称 ±3 dB）。
     pub const fn calibration_accuracy_claim_db(&self) -> Option<f64> {
         self.mic_calibration.accuracy_claim_db()
     }
 
-    /// 生成 T48 TimebaseDiag（逐槽）。
+    /// 生成 TimebaseDiag（逐槽）。
     pub fn timebase_diags(&self) -> Result<Vec<TimebaseDiag>, CaptureError> {
         self.timebase
             .timebase_diags(&self.capture_file.relative_path)
@@ -3436,7 +3436,7 @@ pub struct ElectricalLoopbackReport {
 }
 
 impl ElectricalLoopbackReport {
-    /// 生成 T48 TimebaseDiag（逐槽）。
+    /// 生成 TimebaseDiag（逐槽）。
     pub fn timebase_diags(&self) -> Result<Vec<TimebaseDiag>, CaptureError> {
         self.timebase
             .timebase_diags(&self.capture_file.relative_path)
@@ -3711,7 +3711,7 @@ pub fn finalize_acoustic_capture(
         auxiliary_reference,
         timebase,
         capture_file,
-        // T67 符号自测尚未执行：报告必须保持 INCOMPLETE，不得声称 ±3 dB（MICS.md）。
+        // 符号自测尚未执行：报告必须保持 INCOMPLETE，不得声称 ±3 dB（MICS.md）。
         mic_calibration: MicCalibrationVerification::not_run(),
     })
 }
