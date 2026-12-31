@@ -3387,18 +3387,21 @@ pub fn solve_project_with_stimulus(
     let mut fitted_groups: BTreeSet<String> = BTreeSet::new();
     let mut target_blocks: Vec<Value> = Vec::with_capacity(by_group.len());
     let mut all_target_context: Option<(String, Vec<(f64, f64)>)> = None;
+    let mut group_target_context: BTreeMap<String, (String, Vec<(f64, f64)>)> = BTreeMap::new();
     for (group, channels) in &by_group {
         let curve_id = channels[0].curve.clone();
         let loaded = load_group_target(project_dir, group, &curve_id, sample_rate_hz)?;
+        let raw_points: Vec<(f64, f64)> = loaded
+            .target
+            .raw_points()
+            .iter()
+            .map(|point| (point.freq_hz, point.mag_db))
+            .collect();
+        group_target_context.insert(group.clone(), (loaded.curve_id.clone(), raw_points.clone()));
         if group == GROUP_ALL {
             all_target_context = Some((
                 format!("project_target_curve:{group}:{curve_id}"),
-                loaded
-                    .target
-                    .raw_points()
-                    .iter()
-                    .map(|point| (point.freq_hz, point.mag_db))
-                    .collect(),
+                raw_points.clone(),
             ));
         }
         let target_points: Vec<T403TargetPoint> = loaded
@@ -3438,6 +3441,38 @@ pub fn solve_project_with_stimulus(
             "channels": channels.iter().map(|channel| channel.dac).collect::<Vec<u16>>(),
         }));
     }
+    // 预算混合相位设计库目前只有单条系统目标曲线（不支持逐输入/逐组目标）。
+    // 项目只声明了 front/surround/height/sub 等分组曲线而未声明 all 时，不能静默退回
+    // default_flat_0db：按主组优先级选一条项目曲线作为单曲线模型的系统目标，并在
+    // target_source/disclosure 中明确标为 fallback（不代表逐组目标已映射）。
+    const FALLBACK_GROUP_PRIORITY: [&str; 6] = [
+        GROUP_FRONT,
+        GROUP_SURROUND,
+        GROUP_HEIGHT,
+        GROUP_SUB,
+        GROUP_CUSTOM,
+        GROUP_ALL,
+    ];
+    let fallback_target_context: Option<(String, Vec<(f64, f64)>)> = if all_target_context.is_none()
+    {
+        let chosen_group = FALLBACK_GROUP_PRIORITY
+            .iter()
+            .copied()
+            .find(|group| group_target_context.contains_key(*group))
+            .or_else(|| group_target_context.keys().next().map(String::as_str));
+        chosen_group.and_then(|group| {
+            group_target_context.get(group).map(|(curve_id, points)| {
+                (
+                    format!(
+                        "fallback_project_group_curve:{group}:{curve_id} (no all group declared; single-curve budget model uses dominant declared group curve; per-group targets not individually mapped)"
+                    ),
+                    points.clone(),
+                )
+            })
+        })
+    } else {
+        None
+    };
     let Some(design) = design else {
         return Err(SolveError::new(
             E_SOLVE_NO_CHANNELS,
@@ -3509,10 +3544,14 @@ pub fn solve_project_with_stimulus(
     let budget_compiled: Option<khaen_calibration::plan_compile::CompiledPlan> = if budget_hybrid {
         let (target_label, target_points_owned) = match &all_target_context {
             Some((label, points)) => (label.clone(), Some(points.clone())),
-            None => (
-                "default_flat_0db（项目未提供 all 组目标曲线）".to_string(),
-                None,
-            ),
+            None => match &fallback_target_context {
+                Some((label, points)) => (label.clone(), Some(points.clone())),
+                None => (
+                    "default_flat_0db（项目未提供 all 组目标曲线，且没有任何已加载的组目标曲线）"
+                        .to_string(),
+                    None,
+                ),
+            },
         };
         // 低音炮优先取布局 sub 组中全部已实测通道（不假定低音炮在最大通道），按通道升序去重；
         // 多个实测 sub 全部进入预算设计（扬声器顺序末尾、各自 LF-only）；

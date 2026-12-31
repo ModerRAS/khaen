@@ -6340,6 +6340,40 @@ fn solve_budget_fixture(tag: &str, budget_ms: f64) -> (TempProject, SolveOutcome
 }
 
 #[test]
+fn budget_hybrid_without_all_group_uses_declared_group_curve_with_disclosed_fallback() {
+    let (project, solution) = solve_budget_fixture("budget-no-all-group-fallback", 120.0);
+    let on_disk: Value = read_json(&solution.solution_path);
+    let design = &on_disk["design"];
+    let target_source = design["target_source"]
+        .as_str()
+        .unwrap_or_else(|| panic!("design.target_source 必须存在：{design}"));
+    assert!(
+        target_source.starts_with("fallback_project_group_curve:front:"),
+        "项目只声明 front 分组曲线时，预算设计必须使用该曲线并标为 fallback，不能退回 default_flat_0db：{target_source}"
+    );
+    assert!(
+        target_source.contains("no all group declared")
+            && target_source.contains("per-group targets not individually mapped"),
+        "fallback 目标来源必须明确说明单曲线模型与未逐组映射：{target_source}"
+    );
+    assert!(
+        !target_source.contains("default_flat_0db"),
+        "不得静默退回 default_flat_0db：{target_source}"
+    );
+    let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure.contains("项目按组目标未逐组映射"),
+        "disclosure 必须如实说明项目按组目标未逐组映射：{design}"
+    );
+    assert_eq!(on_disk["inputs"]["design_mode"], json!("budget_hybrid"));
+    assert!(
+        design["met_gate"].is_boolean(),
+        "design.met_gate 必须为布尔：{design}"
+    );
+    let _ = project;
+}
+
+#[test]
 fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
     let (project, solution) = solve_budget_fixture("budget-hybrid-120", 120.0);
     let plan = Plan::decode(&solution.plan_bytes).expect("ABI v3 decode");
