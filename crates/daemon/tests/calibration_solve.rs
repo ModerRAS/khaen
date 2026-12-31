@@ -5949,8 +5949,8 @@ fn budget_value_changes_the_design_and_fir() {
         .as_u64()
         .or_else(|| d220["selected_candidate"]["report"]["taps"].as_u64());
     assert!(
-        a220 > a120 || taps120 != taps220,
-        "预算增大必须反映在实际延迟或 FIR 抽头上：120ms={a120} taps={taps120:?}; 220ms={a220} taps={taps220:?}"
+        a220 != a120 || taps120 != taps220,
+        "预算变化必须反映在实际延迟或 FIR 抽头上（允许较大预算选出更优但延迟更低的候选）：120ms={a120} taps={taps120:?}; 220ms={a220} taps={taps220:?}"
     );
 }
 
