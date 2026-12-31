@@ -256,6 +256,24 @@ fn write_seven_channel_measurement(project: &Path) {
     seal_measurement_manifest(project);
 }
 
+/// 4.1 布局、低音炮不在最大通道号的合成测量：DAC 0..=4 中 ch3 为低音炮（延时反相），
+/// 最大通道 ch4 是右环绕；用于验证按布局 sub 组而非“升序最后一只”选择低音炮。
+fn write_five_channel_sub_not_last_measurement(project: &Path) {
+    let stimulus = stimulus();
+    let mut captures = Vec::new();
+    for channel in 0..5u32 {
+        let ir = if channel == 3 {
+            delta_ir(512, 300, -0.5)
+        } else {
+            delta_ir(512, 240, 0.5)
+        };
+        let samples = synthetic_capture(&stimulus, &ir);
+        captures.push(write_capture(project, channel, &samples));
+    }
+    write_measurement_index(project, captures);
+    seal_measurement_manifest(project);
+}
+
 // ---------------------------------------------------------------------------
 // 目标曲线（直接写工程 targets/ 下的落盘形状，等价于 POST /api/calibration/target-curves）
 // ---------------------------------------------------------------------------
@@ -435,6 +453,32 @@ fn derivation_412() -> GroupsDerivation {
         SpeakerRow {
             channel: 6,
             role: SpeakerRole::Lfe,
+        },
+    ])
+}
+
+/// 5 通道 4.1 布局：DAC 0=L, 1=R, 2=Ls, 3=Lfe（低音炮不在最大通道）, 4=Rs。
+fn derivation_41_sub_middle() -> GroupsDerivation {
+    derive_groups(&[
+        SpeakerRow {
+            channel: 0,
+            role: SpeakerRole::L,
+        },
+        SpeakerRow {
+            channel: 1,
+            role: SpeakerRole::R,
+        },
+        SpeakerRow {
+            channel: 2,
+            role: SpeakerRole::Ls,
+        },
+        SpeakerRow {
+            channel: 3,
+            role: SpeakerRole::Lfe,
+        },
+        SpeakerRow {
+            channel: 4,
+            role: SpeakerRole::Rs,
         },
     ])
 }
@@ -5989,6 +6033,11 @@ fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
         "实际总延迟 {actual_ms} ms 不得超过用户预算 120 ms"
     );
     assert_eq!(design["n_hf_speakers"], json!(1));
+    assert_eq!(
+        design["subwoofer_source"],
+        json!("fallback_assumed_last_measured_no_measured_sub"),
+        "2 通道布局无 sub 组时必须如实披露回退假设：{design}"
+    );
     assert!(
         design["channel_mapping_assumption"]
             .as_str()
@@ -6165,6 +6214,16 @@ fn budget_hybrid_seven_channel_single_point_maps_all_channels() {
         "design.dac_routes 必须为 7 个实测通道升序"
     );
     assert_eq!(
+        design["subwoofer_dac"],
+        json!(6),
+        "4.1.2 布局 sub 组低音炮为 DAC 6"
+    );
+    assert_eq!(
+        design["subwoofer_source"],
+        json!("group_sub"),
+        "低音炮必须来自布局 sub 组而非假定：{design}"
+    );
+    assert_eq!(
         design["input_channels"],
         json!(7),
         "design.input_channels 必须为 7"
@@ -6205,5 +6264,60 @@ fn budget_hybrid_seven_channel_single_point_maps_all_channels() {
     assert!(
         !solution.plan_bytes.is_empty() && project.path().join("plan/plan.bin").exists(),
         "7ch 预算求解必须落盘 plan/plan.bin"
+    );
+}
+
+#[test]
+fn budget_hybrid_subwoofer_follows_layout_sub_group_not_max_channel() {
+    let project = TempProject::new("budget-hybrid-sub-middle-120");
+    write_five_channel_sub_not_last_measurement(project.path());
+    let group = derivation_41_sub_middle();
+    let layout = group.layout.clone().expect("4.1 derived layout");
+    let curve = default_curve_group(project.path(), "all", &layout);
+    let mut req = budget_request("demo", curves(&[("all", &curve)]), 120.0);
+    req.channels = Some(5);
+    let solution = solve_project(project.path(), &req, &group).expect("5ch budget solve");
+
+    let plan = Plan::decode(&solution.plan_bytes).expect("5ch ABI v3 decode");
+    assert!(
+        plan.post_fir.is_none(),
+        "预算方案必须保持 ABI v3 无 post_fir"
+    );
+    let crossover = plan.crossover.as_ref().expect("5ch 预算方案必须含分频段");
+    assert_eq!(crossover.lanes, 9, "5 LF + 4 HF = 9 条分频 lane");
+    let matrix = plan.matrix.as_ref().expect("5ch 方案必须含 lane 矩阵段");
+    assert_eq!((matrix.rows, matrix.cols), (5, 9), "矩阵必须为 5 行 × 9 列");
+    let routing = plan.routing.as_ref().expect("5ch 方案必须含 routing 段");
+    assert_eq!(routing.dac_channels, 5);
+    assert_eq!(
+        routing.routes,
+        vec![(0, 0), (1, 1), (2, 2), (3, 4), (4, 3)],
+        "布局低音炮 DAC 3 必须作为最后一只扬声器（lane 4）路由，最大通道 DAC 4 是卫星"
+    );
+
+    let design = &solution.solution["design"];
+    assert_eq!(
+        design["dac_routes"],
+        json!([0, 1, 2, 4, 3]),
+        "低音炮不在最大通道时 dac_routes 必须把 sub 排最后：{design}"
+    );
+    assert_eq!(design["subwoofer_dac"], json!(3));
+    assert_eq!(design["subwoofer_source"], json!("group_sub"));
+    assert_eq!(design["n_hf_speakers"], json!(4));
+    assert_eq!(design["input_channels"], json!(5));
+    assert!(
+        design["channel_mapping_assumption"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("subwoofer_dac=Some(3) last"),
+        "映射假设必须写明 subwoofer_dac=3 排在最后：{design}"
+    );
+    let host_latency_samples = design["plan_host_latency_samples"]
+        .as_u64()
+        .expect("design.plan_host_latency_samples 必须存在");
+    assert!(host_latency_samples <= 5760);
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host_latency_samples)
     );
 }

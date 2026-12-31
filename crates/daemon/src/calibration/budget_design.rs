@@ -52,6 +52,10 @@ pub(crate) struct BudgetHybridRequest<'a> {
     pub target_points: Option<&'a [(f64, f64)]>,
     /// 目标控制点来源标签（写进诊断）。
     pub target_source_label: &'a str,
+    /// 布局 sub 组测得的低音炮 DAC 通道；None = 回退为实测通道升序最后一只。
+    pub subwoofer_dac: Option<u16>,
+    /// 低音炮来源/回退标签（写进诊断）。
+    pub subwoofer_source: &'a str,
 }
 
 /// 预算混合相位设计结果。
@@ -116,6 +120,24 @@ pub(crate) fn design_budget_hybrid(
             return Err(invalid("irs", format!("通道 {ch} 的冲激响应含非有限值")));
         }
     }
+    // 布局可判定低音炮时，把该通道排到扬声器顺序最后（n_hf = n - 1），其余通道保持升序；
+    // 无法判定（无 sub 组或多个 sub 实测）时才回退为“升序最后一只”，并如实披露来源。
+    let mut ordered_channels = channels.clone();
+    let subwoofer_source = match request.subwoofer_dac {
+        Some(sub) => {
+            if !ordered_channels.contains(&sub) {
+                return Err(invalid(
+                    "subwoofer_dac",
+                    format!("布局低音炮通道 {sub} 不在实测通道 {ordered_channels:?} 中"),
+                ));
+            }
+            ordered_channels.retain(|&ch| ch != sub);
+            ordered_channels.push(sub);
+            request.subwoofer_source
+        }
+        None => request.subwoofer_source,
+    };
+    let subwoofer_dac = ordered_channels.last().copied();
     let cfg = DualRateConfig {
         fs: f64::from(request.sample_rate_hz),
         ..DualRateConfig::default()
@@ -132,7 +154,7 @@ pub(crate) fn design_budget_hybrid(
     let n_speakers = channels.len();
     // 单测点逐扬声器顺序 = 实测通道升序；低音炮排在最后（n_hf = n - 1）。
     let n_hf_speakers = if n_speakers > 1 { n_speakers - 1 } else { 1 };
-    let speaker_ir: Vec<Vec<f64>> = channels
+    let speaker_ir: Vec<Vec<f64>> = ordered_channels
         .iter()
         .map(|ch| {
             request.irs_f32[ch]
@@ -171,14 +193,14 @@ pub(crate) fn design_budget_hybrid(
     let plan_options = PlanExportOptions {
         block_size: request.block_size,
         dac_channels: request.plan_channels,
-        dac_routes: channels.clone(),
+        dac_routes: ordered_channels.clone(),
         main_taps: None,
         input_channels: u16::try_from(n_speakers)
             .map_err(|_| invalid("irs", format!("扬声器数 {n_speakers} 超出 u16")))?,
         fold_src: (0..u16::try_from(n_speakers).unwrap_or(0)).collect(),
     };
     let mapping_assumption = format!(
-        "speaker_order=sorted(measured dac channels){channels:?}; sub=last; n_hf_speakers={n_hf_speakers}; dac_routes=channels; input_channels={n_speakers}; fold_src=0..{n_speakers}"
+        "speaker_order={ordered_channels:?} (subwoofer_dac={subwoofer_dac:?} last; subwoofer_source={subwoofer_source}); n_hf_speakers={n_hf_speakers}; dac_routes=speaker_order; input_channels={n_speakers}; fold_src=0..{n_speakers}"
     );
     let base_request =
         |candidates: Vec<SinglePointCandidate>, other_ms: f64| SinglePointBudgetRequest {
@@ -405,7 +427,9 @@ pub(crate) fn design_budget_hybrid(
         "target_source": target_source,
         "n_hf_speakers": n_hf_speakers,
         "channel_mapping_assumption": mapping_assumption,
-        "dac_routes": channels,
+        "subwoofer_dac": subwoofer_dac,
+        "subwoofer_source": subwoofer_source,
+        "dac_routes": ordered_channels,
         "input_channels": n_speakers,
         "fold_src": (0..n_speakers).collect::<Vec<usize>>(),
         "other_stages_delay_ms": reserved_other_ms,

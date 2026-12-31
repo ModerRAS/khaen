@@ -3468,6 +3468,24 @@ pub fn solve_project_with_stimulus(
                     None,
                 ),
             };
+            // 低音炮优先取布局 sub 组中已实测的唯一通道（不假定低音炮在最大通道）；
+            // 无 sub 组或多个 sub 实测时回退为“实测通道升序最后一只”，并在 design 披露来源。
+            let measured_subwoofers: Vec<u16> = derivation
+                .group(GROUP_SUB)
+                .map(|group| {
+                    group
+                        .channels
+                        .iter()
+                        .copied()
+                        .filter(|dac| measured_channels.contains(&u32::from(*dac)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (subwoofer_dac, subwoofer_source) = match measured_subwoofers.as_slice() {
+                [only] => (Some(*only), "group_sub"),
+                [] => (None, "fallback_assumed_last_measured_no_measured_sub"),
+                _ => (None, "fallback_assumed_last_measured_multiple_subs"),
+            };
             let budget_request = BudgetHybridRequest {
                 sample_rate_hz,
                 block_size: request.block_size,
@@ -3477,6 +3495,8 @@ pub fn solve_project_with_stimulus(
                 irs_f32: &ir_samples_f32,
                 target_points: target_points_owned.as_deref(),
                 target_source_label: &target_label,
+                subwoofer_dac,
+                subwoofer_source,
             };
             match design_budget_hybrid(&budget_request) {
                 Ok(outcome) => {
