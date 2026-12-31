@@ -1,4 +1,4 @@
-//! T403b / ABI v4 版本门：daemon 在把方案交给 rt-host `prepare` 之前，先确认 rt-host 能解码该方案的 ABI。
+//! ABI v4 版本门：daemon 在把方案交给 rt-host `prepare` 之前，先确认 rt-host 能解码该方案的 ABI。
 //!
 //! 背景：ABI v4（`post_fir`）只在较新的 rt-host 上可解码；旧 rt-host（≤0.2.54）收到 v4 会
 //! `UnsupportedAbi(4)` fail-closed。为了在转发 prepare 之前就给出稳定错误、并保证“旧 rt-host 上

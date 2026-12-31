@@ -436,7 +436,7 @@ pub fn groups_from_state(state: &DaemonState) -> GroupsDerivation {
     derive_groups_from_sources(state.audio_profile().current(), || state.model().snapshot())
 }
 
-/// 从**状态目录**派生组（T28：给只拿到 state_dir 的 job backend 用）。
+/// 从**状态目录**派生组（给只拿到 state_dir 的 job backend 用）。
 ///
 /// 判据与 [`groups_from_state`] 完全同一份实现（[`derive_groups_from_sources`]），只有
 /// "store 从哪里来"不同：这里现造 `AudioProfileStore` / `ModelStore` 读同一批文件

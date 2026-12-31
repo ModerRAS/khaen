@@ -1,4 +1,4 @@
-//! M4 方案 REST（T55）：POST /api/plan/upload、GET /api/plan/history。
+//! M4 方案 REST：POST /api/plan/upload、GET /api/plan/history。
 //!
 //! - POST /api/plan/upload：原始 ABI v3 字节（Content-Type 不限；上限 4 MiB）。先查
 //!   Content-Length / body 长度，再校验可选 sha256（query 的 sha256 或请求头

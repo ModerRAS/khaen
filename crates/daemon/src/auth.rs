@@ -1,4 +1,4 @@
-//! 认证与会话（M1 / T34，契约见 HANDOFF/20261126-khaen-webui-plan/PLAN.md §4.1/§4.2）。
+//! 认证与会话（契约见 HANDOFF/20261126-khaen-webui-plan/PLAN.md §4.1/§4.2）。
 //!
 //! # 契约
 //!

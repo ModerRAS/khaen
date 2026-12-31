@@ -1,6 +1,6 @@
 //! 校准服务降级实现：后端未接线（NotWired）。
 //!
-//! 生产校准 backend 已实现（T70h-b/T61）。本实现只在 **KHAEN_CAL_BACKEND=off**（显式关闭）
+//! 生产校准 backend 已实现。本实现只在 **KHAEN_CAL_BACKEND=off**（显式关闭）
 //! 或生产 backend 初始化失败时作为诚实降级使用。语义只有一条：**如实报告未接线**——
 //!
 //! - GET /api/calibration/jobs 返回空列表（200），REST 层补 available=false + reason，
