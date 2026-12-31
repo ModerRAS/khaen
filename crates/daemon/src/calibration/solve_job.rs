@@ -3489,9 +3489,10 @@ pub fn solve_project_with_stimulus(
                 None,
             ),
         };
-        // 低音炮优先取布局 sub 组中已实测的唯一通道（不假定低音炮在最大通道）；
-        // 无 sub 组或多个 sub 实测时回退为“实测通道升序最后一只”，并在 design 披露来源。
-        let measured_subwoofers: Vec<u16> = derivation
+        // 低音炮优先取布局 sub 组中全部已实测通道（不假定低音炮在最大通道），按通道升序去重；
+        // 多个实测 sub 全部进入预算设计（扬声器顺序末尾、各自 LF-only）；
+        // 无实测 sub 时回退为“实测通道升序最后一只”，并在 design 披露来源。
+        let mut measured_subwoofers: Vec<u16> = derivation
             .group(GROUP_SUB)
             .map(|group| {
                 group
@@ -3502,10 +3503,17 @@ pub fn solve_project_with_stimulus(
                     .collect()
             })
             .unwrap_or_default();
-        let (subwoofer_dac, subwoofer_source) = match measured_subwoofers.as_slice() {
-            [only] => (Some(*only), "group_sub"),
-            [] => (None, "fallback_assumed_last_measured_no_measured_sub"),
-            _ => (None, "fallback_assumed_last_measured_multiple_subs"),
+        measured_subwoofers.sort_unstable();
+        measured_subwoofers.dedup();
+        let (subwoofer_dac, subwoofer_dacs, subwoofer_source) = match measured_subwoofers.as_slice()
+        {
+            [only] => (Some(*only), measured_subwoofers.clone(), "group_sub"),
+            [] => (
+                None,
+                Vec::new(),
+                "fallback_assumed_last_measured_no_measured_sub",
+            ),
+            _ => (None, measured_subwoofers.clone(), "group_sub_multiple"),
         };
         // 多点时按 (position_id, DAC) 收集每个测点自己的原始 f32 IR；Legacy 保持空列表走旧单点请求。
         let multipoint_budget_inputs: Option<Vec<BudgetPositionInput<'_>>> = match &positioning {
@@ -3548,6 +3556,7 @@ pub fn solve_project_with_stimulus(
             positions: budget_positions,
             target_points: target_points_owned.as_deref(),
             target_source_label: &target_label,
+            subwoofer_dacs,
             subwoofer_dac,
             subwoofer_source,
         };

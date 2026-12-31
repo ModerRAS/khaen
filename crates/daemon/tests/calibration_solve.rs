@@ -40,7 +40,8 @@ use khaen_daemon::calibration::solve_job::{
 };
 use khaen_daemon::calibration::targets::{
     derive_groups, BoostBlock, CoverageBlock, CurveContent, CurvePoint, GroupsDerivation,
-    SpeakerRow, TargetCurveFile, CURVE_SCHEMA, FAMILY_MAGNITUDE_ONLY, SOURCE_USER, TARGETS_DIR,
+    SpeakerRow, TargetCurveFile, CURVE_SCHEMA, FAMILY_MAGNITUDE_ONLY, GROUP_SUB, SOURCE_USER,
+    TARGETS_DIR,
 };
 use khaen_host::sha256_hex;
 
@@ -306,6 +307,25 @@ fn write_five_channel_sub_not_last_measurement(project: &Path) {
     seal_measurement_manifest(project);
 }
 
+/// 6 通道 4.2 双低音炮合成测量：DAC 0..=5 中 ch1、ch5 为两只低音炮（Lfe，延迟与增益
+/// 各不相同），非低音炮通道 0/2/3/4 为卫星；用于验证 budget_hybrid 把全部已实测 sub
+/// 排到扬声器顺序最后、各自独立 LF-only。
+fn write_six_channel_two_sub_measurement(project: &Path) {
+    let stimulus = stimulus();
+    let mut captures = Vec::new();
+    for channel in 0..6u32 {
+        let ir = match channel {
+            1 => delta_ir(512, 300, -0.5),
+            5 => delta_ir(512, 330, 0.6),
+            _ => delta_ir(512, 240, 0.5),
+        };
+        let samples = synthetic_capture(&stimulus, &ir);
+        captures.push(write_capture(project, channel, &samples));
+    }
+    write_measurement_index(project, captures);
+    seal_measurement_manifest(project);
+}
+
 /// 2 通道多点合成测量：2 个 design 测点（主位权重 1.0、第二位置权重 0.5，IR 延迟/增益不同）
 /// + 1 个 validation 测点（holdout，权重 0.6，不参与优化）。
 fn write_multipoint_budget_measurement(project: &Path) {
@@ -558,6 +578,38 @@ fn derivation_41_sub_middle() -> GroupsDerivation {
         SpeakerRow {
             channel: 4,
             role: SpeakerRole::Rs,
+        },
+    ])
+}
+
+/// 6 通道 4.2 布局（低音炮非连续、不在最大通道）：DAC 0=L, 1=Lfe, 2=R, 3=Ls, 4=Rs, 5=Lfe。
+/// 非低音炮通道升序 = [0, 2, 3, 4]，低音炮通道升序 = [1, 5]；
+/// speaker_order = [0, 2, 3, 4, 1, 5]，n_hf_speakers = 6 - 2 = 4。
+fn derivation_42_two_subs() -> GroupsDerivation {
+    derive_groups(&[
+        SpeakerRow {
+            channel: 0,
+            role: SpeakerRole::L,
+        },
+        SpeakerRow {
+            channel: 1,
+            role: SpeakerRole::Lfe,
+        },
+        SpeakerRow {
+            channel: 2,
+            role: SpeakerRole::R,
+        },
+        SpeakerRow {
+            channel: 3,
+            role: SpeakerRole::Ls,
+        },
+        SpeakerRow {
+            channel: 4,
+            role: SpeakerRole::Rs,
+        },
+        SpeakerRow {
+            channel: 5,
+            role: SpeakerRole::Lfe,
         },
     ])
 }
@@ -6779,4 +6831,134 @@ fn budget_hybrid_multipoint_weighted_design_discloses_validation_holdout() {
     // 多点：3 条逐座位报告（main/second 为 design，holdout 为 validation_holdout），
     // 同一最终滤波包对每个位置独立评估；指标有限且与汇总字段一致。
     assert_multipoint_position_reports(&on_disk["design"]);
+}
+
+/// 6 通道 4.2 双低音炮端到端：两只已实测 sub（DAC 1 与 5，均不是升序最大的那只）必须
+/// 全部排到扬声器顺序最后、各自 LF-only；design 暴露双 sub 列表，旧标量字段为 null。
+#[test]
+fn budget_hybrid_two_subwoofers_map_all_subs_last_and_lf_only() {
+    let project = TempProject::new("budget-hybrid-6ch-2sub-120");
+    write_six_channel_two_sub_measurement(project.path());
+    let group = derivation_42_two_subs();
+    let layout = group.layout.clone().expect("4.2 derived layout");
+    assert_eq!(layout, "4.2", "6 通道布局必须派生为 4.2");
+    let sub_channels: Vec<u16> = group
+        .group(GROUP_SUB)
+        .map(|view| view.channels.clone())
+        .expect("4.2 布局必须有 sub 组");
+    assert_eq!(sub_channels, vec![1, 5], "sub 组必须含两只低音炮通道");
+    let curve = default_curve_group(project.path(), "all", &layout);
+    let mut req = budget_request("demo", curves(&[("all", &curve)]), 120.0);
+    req.channels = Some(6);
+    let solution = solve_project(project.path(), &req, &group).expect("6ch 2sub budget solve");
+
+    // 方案 ABI v3：可解码、无 post_fir；分频 lane = 6 LF + 4 HF = 10，矩阵 6 行 × 10 列。
+    let plan = Plan::decode(&solution.plan_bytes).expect("6ch 2sub ABI v3 decode");
+    assert_eq!(plan.sample_rate, RATE, "方案采样率必须等于测量采样率");
+    assert!(
+        plan.post_fir.is_none(),
+        "预算混合相位方案必须保持 ABI v3（不产生 post_fir）"
+    );
+    let crossover = plan.crossover.as_ref().expect("6ch 预算方案必须含分频段");
+    assert_eq!(crossover.lanes, 10, "分频 lane 数必须为 6 LF + 4 HF = 10");
+    let matrix = plan.matrix.as_ref().expect("6ch 方案必须含 lane 矩阵段");
+    assert_eq!(matrix.rows, 6, "矩阵行数（DAC lane）必须为 6");
+    assert_eq!(
+        matrix.cols, 10,
+        "矩阵列数（分频后 lane）必须等于 6 LF + 4 HF = 10"
+    );
+    let routing = plan.routing.as_ref().expect("6ch 方案必须含 routing 段");
+    assert_eq!(routing.dac_channels, 6, "routing.dac_channels 必须为 6");
+    assert_eq!(
+        routing.routes,
+        vec![(0, 0), (1, 2), (2, 3), (3, 4), (4, 1), (5, 5)],
+        "routing 必须按 speaker_order=[0,2,3,4,1,5]（非sub升序+sub升序）把 lane 接到 DAC"
+    );
+
+    assert_eq!(
+        solution.solution["inputs"]["design_mode"],
+        json!("budget_hybrid"),
+        "solution.inputs.design_mode 必须为 budget_hybrid"
+    );
+    let design = &solution.solution["design"];
+    assert_eq!(
+        design["mode"],
+        json!("budget_hybrid"),
+        "design.mode 必须为 budget_hybrid"
+    );
+    assert_eq!(
+        design["n_hf_speakers"],
+        json!(4),
+        "6 通道 2 只低音炮：n_hf_speakers=4"
+    );
+    assert_eq!(
+        design["subwoofer_count"],
+        json!(2),
+        "必须披露 subwoofer_count=2"
+    );
+    assert_eq!(
+        design["subwoofer_dacs"],
+        json!([1, 5]),
+        "subwoofer_dacs 必须为两只低音炮 DAC 升序：{design}"
+    );
+    assert!(
+        design["subwoofer_dac"].is_null(),
+        "多 sub 时旧标量字段必须为 null：{design}"
+    );
+    assert_eq!(
+        design["subwoofer_source"],
+        json!("group_sub_multiple"),
+        "多 sub 来源必须披露为 group_sub_multiple：{design}"
+    );
+    assert_eq!(
+        design["dac_routes"],
+        json!([0, 2, 3, 4, 1, 5]),
+        "dac_routes 必须为非 sub 升序 + sub 升序：{design}"
+    );
+    assert_eq!(
+        design["input_channels"],
+        json!(6),
+        "design.input_channels 必须为 6"
+    );
+    assert_eq!(
+        design["fold_src"],
+        json!([0, 1, 2, 3, 4, 5]),
+        "design.fold_src 必须为 0..6"
+    );
+    assert!(
+        design["met_gate"].is_boolean(),
+        "design.met_gate 必须如实存在（布尔）"
+    );
+    let mapping = design["channel_mapping_assumption"]
+        .as_str()
+        .expect("必须披露通道映射假设");
+    assert!(
+        mapping.contains("subwoofer_dacs=[1, 5] last") && mapping.contains("n_hf_speakers=4"),
+        "映射假设必须写明双 sub 排在最后且 n_hf=4：{mapping}"
+    );
+    let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure.contains("subwoofer_dacs=[1, 5]") && disclosure.contains("LF-only"),
+        "disclosure 必须披露双低音炮独立 LF-only：{disclosure}"
+    );
+
+    // host admission 延迟 ≤ 120 ms = 5760 samples，且账本与 admission 一致。
+    let host_latency_samples = design["plan_host_latency_samples"]
+        .as_u64()
+        .expect("design.plan_host_latency_samples 必须存在");
+    assert!(
+        host_latency_samples <= 5760,
+        "6ch 2sub 方案经 host admission 的真实图延迟 {host_latency_samples} samples 必须 ≤ 120 ms 预算 5760 samples"
+    );
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host_latency_samples),
+        "design.budget_ledger.actual_total_delay_samples 必须等于 host admission 图延迟"
+    );
+    assert!(
+        !solution.plan_bytes.is_empty() && project.path().join("plan/plan.bin").exists(),
+        "6ch 2sub 预算求解必须落盘 plan/plan.bin"
+    );
+    // 6ch 双 sub 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
+    assert_single_point_position_reports(design);
 }

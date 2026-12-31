@@ -77,7 +77,10 @@ pub(crate) struct BudgetHybridRequest<'a> {
     pub target_points: Option<&'a [(f64, f64)]>,
     /// 目标控制点来源标签（写进诊断）。
     pub target_source_label: &'a str,
-    /// 布局 sub 组测得的低音炮 DAC 通道；None = 回退为实测通道升序最后一只。
+    /// 布局 sub 组测得的全部低音炮 DAC 通道（升序、无重复）；非空时优先于 `subwoofer_dac`，
+    /// 所有低音炮排在扬声器顺序最后并各自 LF-only；空时回退旧单值/默认最后一只。
+    pub subwoofer_dacs: Vec<u16>,
+    /// 旧单低音炮 DAC 兼容字段；`subwoofer_dacs` 非空时忽略。
     pub subwoofer_dac: Option<u16>,
     /// 低音炮来源/回退标签（写进诊断）。
     pub subwoofer_source: &'a str,
@@ -294,24 +297,58 @@ pub(crate) fn design_budget_hybrid(
     } else {
         validate_position_irs("single-point", request.irs_f32)?;
     }
-    // 布局可判定低音炮时，把该通道排到扬声器顺序最后（n_hf = n - 1），其余通道保持升序；
-    // 无法判定（无 sub 组或多个 sub 实测）时才回退为“升序最后一只”，并如实披露来源。
-    let mut ordered_channels = channels.clone();
-    let subwoofer_source = match request.subwoofer_dac {
-        Some(sub) => {
-            if !ordered_channels.contains(&sub) {
-                return Err(invalid(
-                    "subwoofer_dac",
-                    format!("布局低音炮通道 {sub} 不在实测通道 {ordered_channels:?} 中"),
-                ));
-            }
-            ordered_channels.retain(|&ch| ch != sub);
-            ordered_channels.push(sub);
-            request.subwoofer_source
+    let n_speakers = channels.len();
+    // 低音炮集合：优先显式 `subwoofer_dacs`（布局 sub 组全部已实测通道，升序、无重复）；
+    // 其次旧单值 `subwoofer_dac`；都缺省（无 sub 组）时回退为“实测通道升序最后一只”，并如实披露来源。
+    let subwoofers: Vec<u16> = if !request.subwoofer_dacs.is_empty() {
+        let mut subs = request.subwoofer_dacs.clone();
+        subs.sort_unstable();
+        let before = subs.len();
+        subs.dedup();
+        if subs.len() != before {
+            return Err(invalid(
+                "subwoofer_dacs",
+                format!("低音炮通道列表包含重复项：{:?}", request.subwoofer_dacs),
+            ));
         }
-        None => request.subwoofer_source,
+        subs
+    } else if let Some(sub) = request.subwoofer_dac {
+        vec![sub]
+    } else {
+        vec![channels[n_speakers - 1]]
     };
-    let subwoofer_dac = ordered_channels.last().copied();
+    for &sub in &subwoofers {
+        if !channels.contains(&sub) {
+            return Err(invalid(
+                "subwoofer_dacs",
+                format!("布局低音炮通道 {sub} 不在实测通道 {channels:?} 中"),
+            ));
+        }
+    }
+    let subwoofer_count = subwoofers.len();
+    // 没有卫星（n_hf = 0）时设计模型无法定义 HF 支路：返回结构化 Invalid，不 panic。
+    if subwoofer_count >= n_speakers {
+        return Err(invalid(
+            "subwoofer_dacs",
+            format!(
+                "全部实测通道都是低音炮（subwoofer_dacs={subwoofers:?}），没有卫星通道承载 HF，n_hf_speakers 必须 >= 1"
+            ),
+        ));
+    }
+    // 扬声器顺序 = 非低音炮通道升序 + 低音炮通道升序（所有低音炮排最后，各自 LF-only）。
+    let mut ordered_channels: Vec<u16> = channels
+        .iter()
+        .copied()
+        .filter(|ch| !subwoofers.contains(ch))
+        .collect();
+    ordered_channels.extend(subwoofers.iter().copied());
+    // 恰有 1 只低音炮时保留旧标量字段 Some(ch)；多只时标量为 None，完整列表看 subwoofer_dacs。
+    let subwoofer_dac = if subwoofer_count == 1 {
+        Some(subwoofers[0])
+    } else {
+        None
+    };
+    let subwoofer_source = request.subwoofer_source;
     let cfg = DualRateConfig {
         fs: f64::from(request.sample_rate_hz),
         ..DualRateConfig::default()
@@ -325,9 +362,8 @@ pub(crate) fn design_budget_hybrid(
             ),
         ));
     }
-    let n_speakers = channels.len();
-    // 所有位置共享同一扬声器顺序：sub 最后、其余升序（n_hf = n - 1）。
-    let n_hf_speakers = if n_speakers > 1 { n_speakers - 1 } else { 1 };
+    // 所有位置共享同一扬声器顺序：非低音炮升序 + 低音炮升序；卫星数 n_hf = n - 低音炮数。
+    let n_hf_speakers = n_speakers - subwoofer_count;
     let speaker_ir_for = |irs: &BTreeMap<u16, Vec<f32>>| -> Vec<Vec<f64>> {
         ordered_channels
             .iter()
@@ -443,8 +479,13 @@ pub(crate) fn design_budget_hybrid(
             .map_err(|_| invalid("irs", format!("扬声器数 {n_speakers} 超出 u16")))?,
         fold_src: (0..u16::try_from(n_speakers).unwrap_or(0)).collect(),
     };
+    let subwoofer_order_note = if subwoofer_count == 1 {
+        format!("subwoofer_dac={subwoofer_dac:?} last")
+    } else {
+        format!("subwoofer_dacs={subwoofers:?} last (subwoofer_dac=None)")
+    };
     let mapping_assumption = format!(
-        "speaker_order={ordered_channels:?} (subwoofer_dac={subwoofer_dac:?} last; subwoofer_source={subwoofer_source}); n_hf_speakers={n_hf_speakers}; dac_routes=speaker_order; input_channels={n_speakers}; fold_src=0..{n_speakers}"
+        "speaker_order={ordered_channels:?} (speaker_order_rule=非低音炮通道升序+低音炮通道升序; {subwoofer_order_note}; subwoofer_dacs={subwoofers:?}; subwoofer_count={subwoofer_count}; subwoofer_source={subwoofer_source}; 低音炮按 Bass Control 独立 LF-only); n_hf_speakers={n_hf_speakers}; dac_routes=speaker_order; input_channels={n_speakers}; fold_src=0..{n_speakers}"
     );
     let base_request =
         |candidates: Vec<SinglePointCandidate>, other_ms: f64| SinglePointBudgetRequest {
@@ -707,6 +748,9 @@ pub(crate) fn design_budget_hybrid(
         ),
         format!("通道映射假设：{mapping_assumption}"),
         format!(
+            "低音炮按 Bass Control 独立 LF-only：subwoofer_dacs={subwoofers:?}（count={subwoofer_count}，source={subwoofer_source}）；speaker_order=非低音炮通道升序+低音炮通道升序（低音炮全部排最后），n_hf_speakers={n_hf_speakers}={n_speakers}-{subwoofer_count}；多个低音炮是各自独立 DAC lane 的 LF-only 扬声器，不做联合/合并假设"
+        ),
+        format!(
             "目标曲线为项目单一全频目标（来源：{target_source}）；项目按组目标未逐组映射；HF 预算目标由该目标与 LF 残差推导覆盖 20–20k；本次外层 HF/LF 迭代 {} 次（由库内 Full 不劣化 + 分带守卫 + 内部质量门不降级复合判据决定是否采用，详见 hf_refine_notes）；该判据仅内部候选比较，不是 Dirac 合格结论",
             outcome.hf_refine_iterations
         ),
@@ -775,6 +819,8 @@ pub(crate) fn design_budget_hybrid(
         "design_full_rms_complex_err_db": design_full_rms_complex_err_db,
         "channel_mapping_assumption": mapping_assumption,
         "subwoofer_dac": subwoofer_dac,
+        "subwoofer_dacs": subwoofers,
+        "subwoofer_count": subwoofer_count,
         "subwoofer_source": subwoofer_source,
         "dac_routes": ordered_channels,
         "input_channels": n_speakers,
