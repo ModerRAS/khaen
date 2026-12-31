@@ -237,6 +237,25 @@ fn write_two_channel_measurement(project: &Path) {
     seal_measurement_manifest(project);
 }
 
+/// 一份 4.1.2 单测点合成测量：7 个实测通道（DAC 0..=6），前 6 只卫星（L/R/Ls/Rs/Tfl/Tfr）
+/// IR 相似，最后一只 ch6 为低音炮（Lfe，比卫星多 60 样本延迟且反相），用于验证
+/// budget_hybrid 在 7 扬声器规模下的通道映射（dac_routes / input_channels / fold_src / n_hf）。
+fn write_seven_channel_measurement(project: &Path) {
+    let stimulus = stimulus();
+    let mut captures = Vec::new();
+    for channel in 0..7u32 {
+        let ir = if channel == 6 {
+            delta_ir(512, 300, -0.5)
+        } else {
+            delta_ir(512, 240, 0.5)
+        };
+        let samples = synthetic_capture(&stimulus, &ir);
+        captures.push(write_capture(project, channel, &samples));
+    }
+    write_measurement_index(project, captures);
+    seal_measurement_manifest(project);
+}
+
 // ---------------------------------------------------------------------------
 // 目标曲线（直接写工程 targets/ 下的落盘形状，等价于 POST /api/calibration/target-curves）
 // ---------------------------------------------------------------------------
@@ -381,6 +400,41 @@ fn derivation() -> GroupsDerivation {
         SpeakerRow {
             channel: 1,
             role: SpeakerRole::R,
+        },
+    ])
+}
+
+/// 7 通道 4.1.2 布局：DAC 0..=5 为卫星（L/R/Ls/Rs/Tfl/Tfr），DAC 6 为低音炮（Lfe）。
+/// 派生 all + custom 等组；通道号即测试构造的实测通道号。
+fn derivation_412() -> GroupsDerivation {
+    derive_groups(&[
+        SpeakerRow {
+            channel: 0,
+            role: SpeakerRole::L,
+        },
+        SpeakerRow {
+            channel: 1,
+            role: SpeakerRole::R,
+        },
+        SpeakerRow {
+            channel: 2,
+            role: SpeakerRole::Ls,
+        },
+        SpeakerRow {
+            channel: 3,
+            role: SpeakerRole::Rs,
+        },
+        SpeakerRow {
+            channel: 4,
+            role: SpeakerRole::Tfl,
+        },
+        SpeakerRow {
+            channel: 5,
+            role: SpeakerRole::Tfr,
+        },
+        SpeakerRow {
+            channel: 6,
+            role: SpeakerRole::Lfe,
         },
     ])
 }
@@ -6039,5 +6093,103 @@ fn budget_too_tight_fails_structurally_with_minimum_required() {
     assert!(
         !project.path().join("plan/plan.bin").exists(),
         "预算不足不得写出假方案"
+    );
+}
+
+#[test]
+fn budget_hybrid_seven_channel_single_point_maps_all_channels() {
+    let project = TempProject::new("budget-hybrid-7ch-120");
+    write_seven_channel_measurement(project.path());
+    let group = derivation_412();
+    let layout = group.layout.clone().expect("4.1.2 derived layout");
+    assert_eq!(layout, "4.1.2", "7 通道布局必须派生为 4.1.2");
+    let curve = default_curve_group(project.path(), "all", &layout);
+    let mut req = budget_request("demo", curves(&[("all", &curve)]), 120.0);
+    req.channels = Some(7);
+    let solution = solve_project(project.path(), &req, &group).expect("7ch budget solve");
+
+    // 方案 ABI v3：可解码、无 post_fir、矩阵宽度 = 7 输入 × 7 DAC、路由 7 路 [0..=6]。
+    let plan = Plan::decode(&solution.plan_bytes).expect("7ch ABI v3 decode");
+    assert_eq!(plan.sample_rate, RATE, "方案采样率必须等于测量采样率");
+    assert!(
+        plan.post_fir.is_none(),
+        "预算混合相位方案必须保持 ABI v3（不产生 post_fir）"
+    );
+    let crossover = plan.crossover.as_ref().expect("7ch 预算方案必须含分频段");
+    // 分频后 lane = 7 只扬声器的 LF 路 + 前 6 只卫星的 HF 路 = 13；矩阵 cols 必须等于分频 lane 数，
+    // rows 必须等于 7 个 DAC 输出 lane。
+    assert_eq!(crossover.lanes, 13, "分频 lane 数必须为 7 LF + 6 HF = 13");
+    let matrix = plan.matrix.as_ref().expect("7ch 方案必须含 lane 矩阵段");
+    assert_eq!(matrix.rows, 7, "矩阵行数（DAC lane）必须为 7");
+    assert_eq!(
+        matrix.cols, 13,
+        "矩阵列数（分频后 lane）必须等于 7 LF + 6 HF = 13"
+    );
+    let routing = plan.routing.as_ref().expect("7ch 方案必须含 routing 段");
+    assert_eq!(routing.dac_channels, 7, "routing.dac_channels 必须为 7");
+    assert_eq!(
+        routing.routes,
+        (0u16..7).map(|lane| (lane, lane)).collect::<Vec<_>>(),
+        "routing 必须把 lane 0..=6 逐路接到 DAC 0..=6"
+    );
+
+    // 求解摘要与 design 诊断。
+    assert_eq!(
+        solution.solution["inputs"]["design_mode"],
+        json!("budget_hybrid"),
+        "solution.inputs.design_mode 必须为 budget_hybrid"
+    );
+    let design = &solution.solution["design"];
+    assert_eq!(
+        design["n_hf_speakers"],
+        json!(6),
+        "7 只中最后一只为低音炮：n_hf_speakers=6"
+    );
+    assert_eq!(
+        design["dac_routes"],
+        json!([0, 1, 2, 3, 4, 5, 6]),
+        "design.dac_routes 必须为 7 个实测通道升序"
+    );
+    assert_eq!(
+        design["input_channels"],
+        json!(7),
+        "design.input_channels 必须为 7"
+    );
+    assert_eq!(
+        design["fold_src"],
+        json!([0, 1, 2, 3, 4, 5, 6]),
+        "design.fold_src 必须为 0..6"
+    );
+    assert_eq!(
+        design["mode"],
+        json!("budget_hybrid"),
+        "design.mode 必须为 budget_hybrid"
+    );
+    assert!(
+        design["met_gate"].is_boolean(),
+        "design.met_gate 必须如实存在（布尔）"
+    );
+    assert_eq!(
+        design["lf_mimo_enabled"],
+        json!(true),
+        "预算设计必须如实披露 LF MIMO 已开启"
+    );
+
+    // host admission 延迟 ≤ 120 ms = 5760 samples，且账本与 admission 一致。
+    let host_latency_samples = design["plan_host_latency_samples"]
+        .as_u64()
+        .expect("design.plan_host_latency_samples 必须存在");
+    assert!(
+        host_latency_samples <= 5760,
+        "7ch 方案经 host admission 的真实图延迟 {host_latency_samples} samples 必须 ≤ 120 ms 预算 5760 samples"
+    );
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host_latency_samples),
+        "design.budget_ledger.actual_total_delay_samples 必须等于 host admission 图延迟"
+    );
+    assert!(
+        !solution.plan_bytes.is_empty() && project.path().join("plan/plan.bin").exists(),
+        "7ch 预算求解必须落盘 plan/plan.bin"
     );
 }

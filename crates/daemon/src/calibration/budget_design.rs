@@ -384,6 +384,7 @@ pub(crate) fn design_budget_hybrid(
         "mode": "budget_hybrid",
         "status": status_label,
         "met_gate": outcome.met_gate,
+        "lf_mimo_enabled": outcome.lf_mimo_enabled,
         "best_effort": outcome.best_effort,
         "selected_candidate": match (&outcome.selected_candidate, selected_report) {
             (Some(idx), Some(report)) => json!({"index": idx, "report": report}),
