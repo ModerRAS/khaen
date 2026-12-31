@@ -5452,6 +5452,30 @@ impl PerturbedPlantAcousticSummary {
     }
 }
 
+/// 对同一折中 FIR 产物在一组扰动 trial PlantSet 上逐个执行声学审计并聚合为跨 trial 最差摘要
+/// （直接复用 \`audit_compromise_hf_fir_acoustically\` 与 \`PerturbedPlantAcousticSummary::from_audits\`）。
+/// 空 trial 集合拒绝；不改变审计内部阈值/产物/守卫/选择，仅汇总供留出稳健报告与产品接入复用。
+/// 合成扰动稳健性不是实测、真实房间或 Dirac 认证。
+pub fn summarize_compromise_artifact_perturbation_robustness(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    plant_sets: &[PlantSet],
+    artifact: &CompromiseHfFirArtifact,
+    acoustic: &AcousticReferenceCheckOptions,
+) -> Result<PerturbedPlantAcousticSummary> {
+    ensure!(
+        !plant_sets.is_empty(),
+        "扰动稳健审计至少需要一个 trial plant"
+    );
+    let mut audits = Vec::with_capacity(plant_sets.len());
+    for perturbed in plant_sets {
+        audits.push(audit_compromise_hf_fir_acoustically(
+            cfg, xover, perturbed, artifact, acoustic,
+        )?);
+    }
+    PerturbedPlantAcousticSummary::from_audits(&audits)
+}
+
 /// 逐座合并名义审计与跨扰动最差摘要的一行风险；只读汇总，不改变 FIR/判定，内部上限不是 Dirac 认证。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SeatPreResponseRiskRow {
@@ -8642,6 +8666,30 @@ mod automatic_pre_response_tests {
         let mut non_finite_position = within.clone();
         non_finite_position.positions[0].max_pre_energy_db = f64::NAN;
         assert!(PerturbedPlantAcousticSummary::from_audits(&[non_finite_position]).is_err());
+    }
+
+    #[test]
+    fn summarize_artifact_perturbation_robustness_rejects_empty_trial_sets() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let acoustic = AcousticReferenceCheckOptions::for_config(&cfg);
+        let fixture = trial(
+            PreResponseTrialStage::Baseline,
+            4.0,
+            audit(&[-50.0, -48.0], &[-44.0, -42.0]),
+        );
+        let artifact = artifact_from_trial(&fixture);
+        let error = summarize_compromise_artifact_perturbation_robustness(
+            &cfg,
+            &xover,
+            &[],
+            &artifact,
+            &acoustic,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("扰动稳健审计至少需要一个 trial plant"));
     }
 
     #[test]

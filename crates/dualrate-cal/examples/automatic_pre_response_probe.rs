@@ -15,11 +15,11 @@ use khaen_dualrate_cal::multipoint_compromise::{
     solve_adaptive_pre_response_compromise_with_perturbation_guided_refinement_hf_fir,
     solve_adaptive_pre_response_compromise_with_training_and_audit_plants_hf_fir,
     solve_automatic_pre_response_compromise_hf_fir, solve_automatic_pre_response_portfolio_hf_fir,
-    worst_seat_pre_response_risk_row, AcousticCompromiseAudit,
-    AdaptiveAllTrialsCommonReferenceSelection, AdaptiveRatioMaskShiftVariant,
-    CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance, CompromiseEmphasis,
-    PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary, PreResponseTrialStage,
-    RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
+    summarize_compromise_artifact_perturbation_robustness, worst_seat_pre_response_risk_row,
+    AcousticCompromiseAudit, AdaptiveAllTrialsCommonReferenceSelection,
+    AdaptiveRatioMaskShiftVariant, CommonReferenceAdmissionPolicy, CommonReferenceGuardTolerance,
+    CompromiseEmphasis, PerturbationGuidedMaskMode, PerturbedPlantAcousticSummary,
+    PreResponseTrialStage, RobustFallbackPolicy, RobustReferenceChoice, RobustResolutionPolicy,
     BALANCED_PHASE_LOG_ABS_WEIGHT, COMPROMISE_FULL_BAND_HZ,
 };
 use khaen_dualrate_cal::selected_plan_time_domain::AcousticReferenceCheckOptions;
@@ -1615,26 +1615,26 @@ fn compute_plant_perturbation_robustness(
                     &holdout_seeds,
                     holdout_trials,
                 )?;
-                let mut holdout_resolved_audits = Vec::with_capacity(holdout_sets.len());
-                let mut holdout_baseline_audits = Vec::with_capacity(holdout_sets.len());
-                for perturbed in &holdout_sets {
-                    holdout_resolved_audits.push(audit_compromise_hf_fir_acoustically(
+                let holdout_resolved_summary =
+                    summarize_compromise_artifact_perturbation_robustness(
                         cfg,
                         xover,
-                        perturbed,
+                        &holdout_sets,
                         &robust.resolved_artifact,
                         acoustic,
-                    )?);
-                    if let Some(baseline_artifact) = &reference_baseline_artifact {
-                        holdout_baseline_audits.push(audit_compromise_hf_fir_acoustically(
+                    )?;
+                let holdout_baseline_summary = match &reference_baseline_artifact {
+                    Some(baseline_artifact) => {
+                        Some(summarize_compromise_artifact_perturbation_robustness(
                             cfg,
                             xover,
-                            perturbed,
+                            &holdout_sets,
                             baseline_artifact,
                             acoustic,
-                        )?);
+                        )?)
                     }
-                }
+                    None => None,
+                };
                 let holdout_all_eligible = match std::env::var("HOLDOUT_ROBUSTNESS_ALL_ELIGIBLE") {
                     Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
                         "1" | "true" | "yes" => true,
@@ -1663,12 +1663,14 @@ fn compute_plant_perturbation_robustness(
                             })
                             .map(|item| &item.artifact)
                             .ok_or_else(|| anyhow::anyhow!("留出审计找不到候选产物"))?;
-                        let mut audits = Vec::with_capacity(holdout_sets.len());
-                        for perturbed in &holdout_sets {
-                            audits.push(audit_compromise_hf_fir_acoustically(
-                                cfg, xover, perturbed, artifact, acoustic,
-                            )?);
-                        }
+                        let holdout_summary =
+                            summarize_compromise_artifact_perturbation_robustness(
+                                cfg,
+                                xover,
+                                &holdout_sets,
+                                artifact,
+                                acoustic,
+                            )?;
                         entries.push(json!({
                             "profile_index": candidate.profile_index,
                             "label": candidate.label,
@@ -1676,7 +1678,7 @@ fn compute_plant_perturbation_robustness(
                             "strength_index": candidate.strength_index,
                             "target_index": candidate.target_index,
                             "weighted_cost_db": candidate.weighted_cost_db,
-                            "holdout": summarize_robustness_audits(&audits)?,
+                            "holdout": serde_json::to_value(&holdout_summary)?,
                         }));
                     }
                     Value::Array(entries)
@@ -1687,11 +1689,10 @@ fn compute_plant_perturbation_robustness(
                     "seeds": holdout_seeds,
                     "trials_per_seed": holdout_trials,
                     "trials": holdout_sets.len(),
-                    "resolved_artifact": summarize_robustness_audits(&holdout_resolved_audits)?,
-                    "reference_baseline_artifact": if holdout_baseline_audits.is_empty() {
-                        Value::Null
-                    } else {
-                        summarize_robustness_audits(&holdout_baseline_audits)?
+                    "resolved_artifact": serde_json::to_value(&holdout_resolved_summary)?,
+                    "reference_baseline_artifact": match &holdout_baseline_summary {
+                        Some(summary) => serde_json::to_value(summary)?,
+                        None => Value::Null,
                     },
                     "eligible_candidates": holdout_eligible_candidates,
                     "holdout_seed_overlaps_training_perturbation": holdout_seeds
