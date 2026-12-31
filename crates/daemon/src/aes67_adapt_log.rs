@@ -1,4 +1,4 @@
-//! AES67 自适应缓冲的“每一条调整” → daemon journal（T49）。
+//! AES67 自适应缓冲的“每一条调整” → daemon journal。
 //!
 //! 背景：rt-host 每 ~10.7 s 才落一次 rt-host-status.json，里面 input_buffers[] 的 adjustments[]
 //! 只剩每路最近 ≤16 条调整（旧 → 新）。这些记录以前只有 WebUI 读得到：页面被迫把整段历史塞进

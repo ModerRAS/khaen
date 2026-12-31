@@ -41,7 +41,7 @@
 //! - 损坏的目标曲线/solution 不静默修复，也不 500：只读视图里给 null + target_unreadable /
 //!   solution_unreadable，并保留磁盘上的原文件不动。
 //!
-//! # 「工程还没测过」为什么是 200 + reasons 而不是 404（2026-12-14，T379）
+//! # 「工程还没测过」为什么是 200 + reasons 而不是 404（2026-12-14）
 //!
 //! 背景：真机只读巡检里 `GET /api/calibration/compare?project=<没测过的工程>&group=front`
 //! 返回 404 E_COMPARE_PROJECT_NOT_FOUND，而同一端点其它「数据还没有」的情况（没有目标曲线、
@@ -111,7 +111,7 @@ use crate::DaemonState;
 pub const COMPARE_SCHEMA: &str = "khaen-calibration-compare/v1";
 /// 历史错误码：工程目录不存在（**不再由本端点返回**）。
 ///
-/// 2026-12-14（T379）起「工程不存在/还没测过」是 200 + [`REASON_PROJECT_MISSING`]（理由见模块
+/// 2026-12-14 起「工程不存在/还没测过」是 200 + [`REASON_PROJECT_MISSING`]（理由见模块
 /// 文档「为什么不是 404」）。常量保留只为让旧客户端/旧日志里的这个码仍有可查的出处，不会有新
 /// 响应用它；不要拿它判断"工程是否存在"，那件事读 `reasons.project`。
 pub const E_COMPARE_PROJECT_NOT_FOUND: &str = "E_COMPARE_PROJECT_NOT_FOUND";
@@ -3128,7 +3128,7 @@ mod tests {
         assert_eq!(COMPARE_SCHEMA, "khaen-calibration-compare/v1");
         assert_ne!(E_COMPARE_PROJECT_NOT_FOUND, E_COMPARE_GROUP_NOT_FOUND);
         assert_eq!(PREDICTED_ANCHOR_HZ, 1_000.0);
-        // T379：「工程没测过」的原因码逐字钉住（daemon / 前端 / docs 三处按字符串对齐）。
+        // 「工程没测过」的原因码逐字钉住（daemon / 前端 / docs 三处按字符串对齐）。
         assert_eq!(REASON_PROJECT_MISSING, "project_missing");
         // 历史 404 错误码与原因码不是同一层的东西：它不该出现在任何 reasons 里。
         assert!(!reasons.contains(&E_COMPARE_PROJECT_NOT_FOUND));
@@ -3147,7 +3147,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 端点行为：「工程还没测过」是 200 + reasons（T379），以及"有数据的老路径"回归
+    // 端点行为：「工程还没测过」是 200 + reasons，以及"有数据的老路径"回归
     // -----------------------------------------------------------------------
 
     /// 测试用临时状态目录（Drop 时递归删除）。

@@ -1,4 +1,4 @@
-//! /api/channels 的 daemon 本地镜像（T61）。
+//! /api/channels 的 daemon 本地镜像。
 //!
 //! rt-host 是通道配置的事实源（`channels_status` 每次现取），本模块只存 **daemon 自己知道、
 //! rt-host 不报**的两类本地状态：

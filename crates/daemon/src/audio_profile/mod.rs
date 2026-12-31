@@ -7,7 +7,7 @@
 //! - plan：profile -> plan ABI v3（复用 khaen-plan-builder）+ 只读 inspect 预览；
 //! - api：GET/PUT /api/audio-profile、POST /api/audio-profile/plan、GET /api/device/inputs、
 //!   GET /api/device/outputs（ALSA playback 设备能力）。
-//! - sync（T330）：commit 阶段把 profile 的声道角色同步进通道模型（model.json），并在
+//! - sync：commit 阶段把 profile 的声道角色同步进通道模型（model.json），并在
 //!   PUT /api/channels/{id} 改角色之后把模型角色写回已存 profile，消灭「两个真相来源」。
 //!
 //! 边界：本模块只做控制面（profile 配置 + 方案生成），保存 profile 不改数据面（不 prepare/commit

@@ -10,7 +10,7 @@
 //!   `NOT_WIRED_OPS` / `NOT_WIRED_SURFACES`，未实现的项如实进 `not_wired` 并带原因（没有假成功）。
 //!   M2 起 `/api/status` 是页面数据源的聚合 schema（`khaen-status/v1`），能力清单只在这里，
 //!   `/api/status` 不再重复。
-//! - `host_link` ← 当前控制通道实况（T70f-b）：`target`（rt-host/daemon-process）、`socket` 路径、
+//! - `host_link` ← 当前控制通道实况：`target`（rt-host/daemon-process）、`socket` 路径、
 //!   `connected`、`mode`（socket/file/none）与不可用原因。每次都现取 probe（socket status 或状态文件），
 //!   不缓存、不编造连通性。
 //!
@@ -30,7 +30,7 @@ use crate::{DaemonState, API_VERSION, WEB_VERSION};
 
 /// 无认证探活：`{ok, version, uptime_s}`（字段集固定，供部署/负载均衡轮询）。
 ///
-/// T46 起 version 是**部署 release 版本**（构建期 `KHAEN_BUILD_VERSION`，如 v0.1.2），
+/// version 是**部署 release 版本**（构建期 `KHAEN_BUILD_VERSION`，如 v0.1.2），
 /// 未注入时如实回退 crate 版本（开发构建）——不再把 crate 版本冒充成发布版本。
 pub(crate) async fn healthz(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
     let version = state.build_info().healthz_version();
@@ -54,7 +54,7 @@ pub(crate) async fn api_meta(State(state): State<Arc<DaemonState>>) -> impl Into
     let worker = Arc::clone(&state);
     let (host_link, speaker_test) = match tokio::task::spawn_blocking(move || {
         let host_link = crate::status::link_capability(&worker, std::time::SystemTime::now());
-        // T71：测试音能力（KHAEN_SPEAKER_TEST 配置 + rt-host status.wired 是否含 test_tone）。
+        // 测试音能力（KHAEN_SPEAKER_TEST 配置 + rt-host status.wired 是否含 test_tone）。
         let speaker_test = crate::speaker_test::meta_capability(&worker);
         (host_link, speaker_test)
     })
@@ -96,7 +96,7 @@ pub(crate) async fn api_meta(State(state): State<Arc<DaemonState>>) -> impl Into
             .unwrap_or_else(|| crate::calibration::NOT_WIRED_REASON.to_string());
         not_wired.push(json!({ "op": "calibration.jobs", "reason": reason }));
     }
-    // T71：测试音能力未接通时如实进 not_wired（关闭 / rt-host 不支持 / 链路不可用）。
+    // 测试音能力未接通时如实进 not_wired（关闭 / rt-host 不支持 / 链路不可用）。
     if speaker_test.get("wired") != Some(&Value::Bool(true)) {
         let reason = speaker_test
             .get("reason")

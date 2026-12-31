@@ -1,4 +1,4 @@
-//! 设备监督器接线（T70c → daemon REST）。
+//! 设备监督器接线到 daemon REST。
 //!
 //! 设计要点：
 //! - 监督器只能有一个 owner：daemon 进程持有它，音频线程通过块路径上的安全检查使用同样的
@@ -7,9 +7,9 @@
 //!   绝不编造 `device_rate`。
 //! - 安全联动 fail-closed：监督器锁存（latch）后 `requires_mute = true`，daemon 在轮询时把
 //!   引擎静音；**自动**解除静音从来不会发生（只有用户显式 `/api/mute false` /
-//!   `PUT /api/volume {muted:false}` 能解除，并且解除前必须先过设备健康门 —— T47）。
+//!   `PUT /api/volume {muted:false}` 能解除，并且解除前必须先过设备健康门）。
 //!
-//!   T47（2026-12-13 现场）修正了这里的语义漏洞：`requires_mute()` 是**锁存**语义，
+//!   2026-12-13 现场修正了这里的语义漏洞：`requires_mute()` 是**锁存**语义，
 //!   `SafetySupervisor::clear_fault()` 只从 `Faulted` 成功，而监督器一旦 `latched`
 //!   就停止推进（`poll()` 提前返回），于是“设备早就恢复了、锁存却永远清不掉”，daemon
 //!   每秒把用户的解除静音压回去（用户实测：解除后 1 s 又变回静音）。
@@ -151,7 +151,7 @@ impl DeviceMonitor {
         cleared
     }
 
-    /// 监督器当前的“设备在不在”结论（T47 健康判据的一部分，不是全部）。
+    /// 监督器当前的“设备在不在”结论（设备健康判据的一部分，不是全部）。
     ///
     /// 刻意**不**把 `requires_mute`/`last_error` 当成“此刻坏着”：它们是锁存语义
     /// （见模块文档），拿它们当判据会让“设备已恢复但锁存清不掉”变成死结。
@@ -194,7 +194,7 @@ impl DeviceMonitor {
     }
 }
 
-/// daemon 设备监督器的一份健康视角（T47）：**只在位/缺席**有意义，锁存单独报出来。
+/// daemon 设备监督器的一份健康视角：**只在位/缺席**有意义，锁存单独报出来。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorHealth {
     wired: bool,
