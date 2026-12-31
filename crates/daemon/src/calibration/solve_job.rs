@@ -126,7 +126,7 @@ use crate::calibration::analysis::{
     analyze_project_with_calibration, AnalysisRequest, IrArtifact, QualityThresholds, StimulusSpec,
 };
 use crate::calibration::budget_design::{
-    design_budget_hybrid, BudgetHybridError, BudgetHybridRequest,
+    design_budget_hybrid, BudgetHybridError, BudgetHybridRequest, BudgetPositionInput,
 };
 use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
@@ -3247,6 +3247,9 @@ pub fn solve_project_with_stimulus(
     let mut measured_by_position: MeasuredByPosition = BTreeMap::new();
     // post-FIR 用原始 f32 IR（design_mixed_phase 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
     let mut ir_samples_f32: BTreeMap<u16, Vec<f32>> = BTreeMap::new();
+    // 多点预算设计需要按 (position_id, DAC) 保留每个测点自己的原始 f32 IR：
+    // 同通道在多个测点各有不同位置的响应，不能像单点那样用 DAC 键互相覆盖。
+    let mut ir_samples_f32_by_position: BTreeMap<String, BTreeMap<u16, Vec<f32>>> = BTreeMap::new();
     let mut ir_entries: Vec<Value> = Vec::with_capacity(analysis.irs.len());
     for ir in &analysis.irs {
         let dac = u16::try_from(ir.channel).map_err(|_| {
@@ -3297,6 +3300,10 @@ pub fn solve_project_with_stimulus(
                 let position_id = ir.position_id.clone().expect(
                     "classify_ir_positions accepts Multipoint only when every IR has position_id",
                 );
+                ir_samples_f32_by_position
+                    .entry(position_id.clone())
+                    .or_default()
+                    .insert(dac, raw_f32.clone());
                 measured_by_position
                     .entry(position_id)
                     .or_default()
@@ -3451,72 +3458,118 @@ pub fn solve_project_with_stimulus(
         })?,
     };
     // post-FIR 只在显式请求 inputs.fir 时设计；未请求时下面的输出与旧路径逐字节相同。
-    // 预算混合相位分支：仅 fir=None + total_latency_budget_ms=Some + 单测点；其余保持旧路径字节不变。
-    let budget_single_point = request.fir.is_none()
-        && request.total_latency_budget_ms.is_some()
-        && match &positioning {
-            IrPositioning::Legacy => true,
-            IrPositioning::Multipoint(positions) => positions.len() == 1,
-        };
+    // 预算混合相位分支：fir=None + total_latency_budget_ms=Some + 旧单测点或
+    // 多点形态（至少一个 role="design" 测点参与优化；validation 只作 holdout 披露）。
+    // 其余（含显式 post-FIR）保持旧路径字节不变。
+    let budget_hybrid = request.fir.is_none() && request.total_latency_budget_ms.is_some();
+    if budget_hybrid {
+        if let IrPositioning::Multipoint(positions) = &positioning {
+            if !positions.iter().any(|position| !position.is_holdout()) {
+                return Err(SolveError::new(
+                    E_SOLVE_INPUT,
+                    STAGE_SOLVE_G,
+                    format!(
+                        "multipoint budget hybrid design requires at least one role=\"design\" measurement position, but the analysis only has validation/holdout positions ({}); validation positions never feed the optimizer",
+                        positions
+                            .iter()
+                            .map(|position| position.position_id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
+        }
+    }
     let mut budget_design_json: Option<Value> = None;
-    let budget_compiled: Option<khaen_calibration::plan_compile::CompiledPlan> =
-        if budget_single_point {
-            let (target_label, target_points_owned) = match &all_target_context {
-                Some((label, points)) => (label.clone(), Some(points.clone())),
-                None => (
-                    "default_flat_0db（项目未提供 all 组目标曲线）".to_string(),
-                    None,
-                ),
-            };
-            // 低音炮优先取布局 sub 组中已实测的唯一通道（不假定低音炮在最大通道）；
-            // 无 sub 组或多个 sub 实测时回退为“实测通道升序最后一只”，并在 design 披露来源。
-            let measured_subwoofers: Vec<u16> = derivation
-                .group(GROUP_SUB)
-                .map(|group| {
-                    group
-                        .channels
-                        .iter()
-                        .copied()
-                        .filter(|dac| measured_channels.contains(&u32::from(*dac)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let (subwoofer_dac, subwoofer_source) = match measured_subwoofers.as_slice() {
-                [only] => (Some(*only), "group_sub"),
-                [] => (None, "fallback_assumed_last_measured_no_measured_sub"),
-                _ => (None, "fallback_assumed_last_measured_multiple_subs"),
-            };
-            let budget_request = BudgetHybridRequest {
-                sample_rate_hz,
-                block_size: request.block_size,
-                plan_channels,
-                total_latency_budget_ms: request.total_latency_budget_ms.unwrap_or(0.0),
-                other_stages_delay_ms: 0.0,
-                irs_f32: &ir_samples_f32,
-                target_points: target_points_owned.as_deref(),
-                target_source_label: &target_label,
-                subwoofer_dac,
-                subwoofer_source,
-            };
-            match design_budget_hybrid(&budget_request) {
-                Ok(outcome) => {
-                    budget_design_json = Some(outcome.design);
-                    Some(outcome.compiled)
+    let budget_compiled: Option<khaen_calibration::plan_compile::CompiledPlan> = if budget_hybrid {
+        let (target_label, target_points_owned) = match &all_target_context {
+            Some((label, points)) => (label.clone(), Some(points.clone())),
+            None => (
+                "default_flat_0db（项目未提供 all 组目标曲线）".to_string(),
+                None,
+            ),
+        };
+        // 低音炮优先取布局 sub 组中已实测的唯一通道（不假定低音炮在最大通道）；
+        // 无 sub 组或多个 sub 实测时回退为“实测通道升序最后一只”，并在 design 披露来源。
+        let measured_subwoofers: Vec<u16> = derivation
+            .group(GROUP_SUB)
+            .map(|group| {
+                group
+                    .channels
+                    .iter()
+                    .copied()
+                    .filter(|dac| measured_channels.contains(&u32::from(*dac)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (subwoofer_dac, subwoofer_source) = match measured_subwoofers.as_slice() {
+            [only] => (Some(*only), "group_sub"),
+            [] => (None, "fallback_assumed_last_measured_no_measured_sub"),
+            _ => (None, "fallback_assumed_last_measured_multiple_subs"),
+        };
+        // 多点时按 (position_id, DAC) 收集每个测点自己的原始 f32 IR；Legacy 保持空列表走旧单点请求。
+        let multipoint_budget_inputs: Option<Vec<BudgetPositionInput<'_>>> = match &positioning {
+            IrPositioning::Multipoint(positions) => {
+                let mut inputs = Vec::with_capacity(positions.len());
+                for position in positions {
+                    let irs = ir_samples_f32_by_position
+                                .get(&position.position_id)
+                                .ok_or_else(|| {
+                                    SolveError::new(
+                                        E_SOLVE_MEASUREMENT,
+                                        STAGE_SOLVE_G,
+                                        format!(
+                                            "multipoint budget design is missing raw f32 IRs for position {:?}",
+                                            position.position_id
+                                        ),
+                                    )
+                                })?;
+                    inputs.push(BudgetPositionInput {
+                        position_id: position.position_id.as_str(),
+                        label: position.label.as_str(),
+                        weight: position.weight,
+                        role: position.role,
+                        irs_f32: irs,
+                    });
                 }
-                Err(BudgetHybridError::Invalid { field, reason }) => {
-                    return Err(SolveError::new(
-                        E_SOLVE_INPUT,
-                        STAGE_COMPILE,
-                        format!("budget hybrid design rejected the input ({field}): {reason}"),
-                    ));
-                }
-                Err(BudgetHybridError::BudgetInsufficient {
-                    message,
-                    minimum_required_total_delay_ms,
-                    minimum_required_total_delay_samples,
-                    available_for_fir_samples,
-                }) => {
-                    return Err(SolveError::new(
+                Some(inputs)
+            }
+            IrPositioning::Legacy => None,
+        };
+        let budget_positions: &[BudgetPositionInput<'_>] =
+            multipoint_budget_inputs.as_deref().unwrap_or(&[]);
+        let budget_request = BudgetHybridRequest {
+            sample_rate_hz,
+            block_size: request.block_size,
+            plan_channels,
+            total_latency_budget_ms: request.total_latency_budget_ms.unwrap_or(0.0),
+            other_stages_delay_ms: 0.0,
+            irs_f32: &ir_samples_f32,
+            positions: budget_positions,
+            target_points: target_points_owned.as_deref(),
+            target_source_label: &target_label,
+            subwoofer_dac,
+            subwoofer_source,
+        };
+        match design_budget_hybrid(&budget_request) {
+            Ok(outcome) => {
+                budget_design_json = Some(outcome.design);
+                Some(outcome.compiled)
+            }
+            Err(BudgetHybridError::Invalid { field, reason }) => {
+                return Err(SolveError::new(
+                    E_SOLVE_INPUT,
+                    STAGE_COMPILE,
+                    format!("budget hybrid design rejected the input ({field}): {reason}"),
+                ));
+            }
+            Err(BudgetHybridError::BudgetInsufficient {
+                message,
+                minimum_required_total_delay_ms,
+                minimum_required_total_delay_samples,
+                available_for_fir_samples,
+            }) => {
+                return Err(SolveError::new(
                     E_SOLVE_ADMISSION,
                     STAGE_COMPILE,
                     format!(
@@ -3525,11 +3578,11 @@ pub fn solve_project_with_stimulus(
                         minimum_required_total_delay_samples,
                     ),
                 ));
-                }
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     let budget_path = budget_compiled.is_some();
     let fir_plan = match &request.fir {
         Some(fir) => Some(solve_post_fir(

@@ -1,13 +1,17 @@
-//! 单点可控延迟混合相位 FIR 预算设计接线。
+//! 单点/多点可控延迟混合相位 FIR 预算设计接线。
 //!
-//! 把 daemon 的单测点逐声道 f32 冲激响应整理为 `khaen-dualrate-cal` 的预算设计输入，
+//! 把 daemon 的逐声道 f32 冲激响应整理为 `khaen-dualrate-cal` 的预算设计输入：
+//! 旧单测点路径保持原语义（name="single-point"、weight=1.0）；多点路径按测点权重把
+//! role="design" 的位置放进优化 PlantSet（加权稳健折中），role="validation" 的位置
+//! **不进入优化**，只在 design JSON 中作为 holdout 如实披露。单点结果不会冒充多点。
 //! 调用 `design_single_point_budget_with_hf_refine` 产出 ABI v3 方案字节与结构化诊断；
 //! 外层 HF/LF 迭代由库内复合判据（Full 不劣化 + 分带守卫 + 内部质量门不降级）决定是否采用。
 //! 延迟账本只包含：用户总延迟预算、调用方给出（当前为 0）的其他阶段延迟、
 //! 以及库内已计入的 LR4 分频 / 矩阵 / 重采样阶段；**不是设备实测**。
 //! 内部质量门未过时返回 best-effort 方案并透传 `met_gate=false`（D-62）。
+//! 本模块只是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不写设备。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
@@ -38,6 +42,20 @@ pub(crate) enum BudgetHybridError {
     },
 }
 
+/// 多点预算设计中的一个测量位置（原始 f32 IR 已由调用方按 (position_id, channel) 收集）。
+pub(crate) struct BudgetPositionInput<'a> {
+    /// 分析产物的测点身份，必须非空白且在本批唯一。
+    pub position_id: &'a str,
+    /// 显示标签；仅用于披露，不参与优化。
+    pub label: &'a str,
+    /// 测点权重（design 位置进入 PlantSet 加权；validation 仅披露）。
+    pub weight: f64,
+    /// "design" 参与优化，或 "validation" 仅作 holdout 披露。
+    pub role: &'a str,
+    /// 该测点逐声道原始 f32 冲激响应（键=实测 DAC 通道号）；所有位置通道集合必须一致。
+    pub irs_f32: &'a BTreeMap<u16, Vec<f32>>,
+}
+
 /// 一次预算混合相位设计请求（daemon 侧整理后的输入）。
 pub(crate) struct BudgetHybridRequest<'a> {
     pub sample_rate_hz: u32,
@@ -46,8 +64,10 @@ pub(crate) struct BudgetHybridRequest<'a> {
     pub total_latency_budget_ms: f64,
     /// 其他数字阶段延迟账本（当前固定 0.0，来源在 design 诊断里披露）。
     pub other_stages_delay_ms: f64,
-    /// 每声道原始 f32 冲激响应（键=实测 DAC 通道号）。
+    /// 旧单测点每声道原始 f32 冲激响应（键=实测 DAC 通道号）；`positions` 非空时忽略。
     pub irs_f32: &'a BTreeMap<u16, Vec<f32>>,
+    /// 多点位置列表；为空表示旧单测点路径，非空时按 role/weight 构造优化 PlantSet。
+    pub positions: &'a [BudgetPositionInput<'a>],
     /// 项目目标曲线控制点 (Hz, dB)；None/不足 2 点时退回显式平坦默认。
     pub target_points: Option<&'a [(f64, f64)]>,
     /// 目标控制点来源标签（写进诊断）。
@@ -97,7 +117,12 @@ pub(crate) fn design_budget_hybrid(
             "方案 DAC 宽度必须 > 0".to_string(),
         ));
     }
-    let mut channels: Vec<u16> = request.irs_f32.keys().copied().collect();
+    let multipoint = !request.positions.is_empty();
+    let mut channels: Vec<u16> = if multipoint {
+        request.positions[0].irs_f32.keys().copied().collect()
+    } else {
+        request.irs_f32.keys().copied().collect()
+    };
     channels.sort_unstable();
     if channels.is_empty() {
         return Err(invalid(
@@ -112,13 +137,96 @@ pub(crate) fn design_budget_hybrid(
                 format!("实测通道 {ch} 超出方案宽度 {}", request.plan_channels),
             ));
         }
-        let ir = &request.irs_f32[&ch];
-        if ir.is_empty() {
-            return Err(invalid("irs", format!("通道 {ch} 的冲激响应为空")));
+    }
+    // 每个位置内的实测通道集合必须一致，且各自的 IR 非空、有限。
+    let validate_position_irs = |id: &str,
+                                 irs: &BTreeMap<u16, Vec<f32>>|
+     -> Result<(), BudgetHybridError> {
+        let mut keys: Vec<u16> = irs.keys().copied().collect();
+        keys.sort_unstable();
+        if keys != channels {
+            return Err(invalid(
+                    "positions",
+                    format!(
+                        "测点 {id:?} 的实测通道集合 {keys:?} 与基准位置 {channels:?} 不一致；所有位置必须共享同一通道集合"
+                    ),
+                ));
         }
-        if ir.iter().any(|v| !v.is_finite()) {
-            return Err(invalid("irs", format!("通道 {ch} 的冲激响应含非有限值")));
+        for &ch in &channels {
+            let ir = &irs[&ch];
+            if ir.is_empty() {
+                return Err(invalid(
+                    "irs",
+                    format!("测点 {id:?} 通道 {ch} 的冲激响应为空"),
+                ));
+            }
+            if ir.iter().any(|v| !v.is_finite()) {
+                return Err(invalid(
+                    "irs",
+                    format!("测点 {id:?} 通道 {ch} 的冲激响应含非有限值"),
+                ));
+            }
         }
+        Ok(())
+    };
+    if multipoint {
+        let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut design_positions = 0usize;
+        let mut design_weight_sum = 0.0_f64;
+        for position in request.positions {
+            if position.position_id.trim().is_empty() {
+                return Err(invalid(
+                    "positions",
+                    "测点 position_id 不能为空白".to_string(),
+                ));
+            }
+            if !seen_ids.insert(position.position_id) {
+                return Err(invalid(
+                    "positions",
+                    format!("测点 position_id {:?} 重复", position.position_id),
+                ));
+            }
+            if !position.weight.is_finite() || position.weight < 0.0 {
+                return Err(invalid(
+                    "positions",
+                    format!(
+                        "测点 {:?} 的权重必须是有限非负数，得到 {}",
+                        position.position_id, position.weight
+                    ),
+                ));
+            }
+            match position.role {
+                "design" => {
+                    design_positions += 1;
+                    design_weight_sum += position.weight;
+                }
+                "validation" => {}
+                other => {
+                    return Err(invalid(
+                        "positions",
+                        format!(
+                            "测点 {:?} 的 role 必须是 \"design\" 或 \"validation\"，得到 {other:?}",
+                            position.position_id
+                        ),
+                    ))
+                }
+            }
+            validate_position_irs(position.position_id, position.irs_f32)?;
+        }
+        if design_positions == 0 {
+            return Err(invalid(
+                "positions",
+                "多点预算设计至少需要 1 个 role=design 测点参与优化；validation 测点只作 holdout，不会用来优化".to_string(),
+            ));
+        }
+        if design_weight_sum <= 0.0 {
+            return Err(invalid(
+                "positions",
+                format!("参与优化的 design 测点权重之和必须 > 0，实际 {design_weight_sum}"),
+            ));
+        }
+    } else {
+        validate_position_irs("single-point", request.irs_f32)?;
     }
     // 布局可判定低音炮时，把该通道排到扬声器顺序最后（n_hf = n - 1），其余通道保持升序；
     // 无法判定（无 sub 组或多个 sub 实测）时才回退为“升序最后一只”，并如实披露来源。
@@ -152,25 +260,70 @@ pub(crate) fn design_budget_hybrid(
         ));
     }
     let n_speakers = channels.len();
-    // 单测点逐扬声器顺序 = 实测通道升序；低音炮排在最后（n_hf = n - 1）。
+    // 所有位置共享同一扬声器顺序：sub 最后、其余升序（n_hf = n - 1）。
     let n_hf_speakers = if n_speakers > 1 { n_speakers - 1 } else { 1 };
-    let speaker_ir: Vec<Vec<f64>> = ordered_channels
-        .iter()
-        .map(|ch| {
-            request.irs_f32[ch]
-                .iter()
-                .map(|&v| f64::from(v))
-                .collect::<Vec<f64>>()
-        })
-        .collect();
-    let position = MeasuredPositionIrs {
-        name: "single-point".to_string(),
-        weight: 1.0,
-        sample_rate_hz: f64::from(request.sample_rate_hz),
-        speaker_ir,
+    let speaker_ir_for = |irs: &BTreeMap<u16, Vec<f32>>| -> Vec<Vec<f64>> {
+        ordered_channels
+            .iter()
+            .map(|ch| irs[ch].iter().map(|&v| f64::from(v)).collect::<Vec<f64>>())
+            .collect()
     };
+    // 只把 role=design 的位置放进优化 PlantSet；validation 仅披露为 holdout。
+    let mut plant_positions: Vec<MeasuredPositionIrs> = Vec::new();
+    let mut optimization_positions: Vec<Value> = Vec::new();
+    let mut validation_positions: Vec<Value> = Vec::new();
+    let position_mode = if multipoint {
+        "multipoint"
+    } else {
+        "single_point"
+    };
+    let position_count = if multipoint {
+        request.positions.len()
+    } else {
+        1
+    };
+    if multipoint {
+        for position in request.positions {
+            if position.role == "design" {
+                plant_positions.push(MeasuredPositionIrs {
+                    name: position.position_id.to_string(),
+                    weight: position.weight,
+                    sample_rate_hz: f64::from(request.sample_rate_hz),
+                    speaker_ir: speaker_ir_for(position.irs_f32),
+                });
+                optimization_positions.push(json!({
+                    "id": position.position_id,
+                    "label": position.label,
+                    "role": position.role,
+                    "weight": position.weight,
+                }));
+            } else {
+                validation_positions.push(json!({
+                    "id": position.position_id,
+                    "label": position.label,
+                    "role": position.role,
+                    "weight": position.weight,
+                    "excluded": "holdout: role=validation 不参与预算优化 PlantSet",
+                }));
+            }
+        }
+    } else {
+        plant_positions.push(MeasuredPositionIrs {
+            name: "single-point".to_string(),
+            weight: 1.0,
+            sample_rate_hz: f64::from(request.sample_rate_hz),
+            speaker_ir: speaker_ir_for(request.irs_f32),
+        });
+        optimization_positions.push(json!({
+            "id": null,
+            "label": null,
+            "role": "design",
+            "weight": 1.0,
+            "note": "legacy single-point: measured IRs carry no position_id/position_label",
+        }));
+    }
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-    let plants = plant_from_measured_irs(&cfg, std::slice::from_ref(&position), n_hf_speakers)
+    let plants = plant_from_measured_irs(&cfg, &plant_positions, n_hf_speakers)
         .map_err(|e| invalid("irs", format!("整理 plant 失败：{e}")))?;
     let freqs = cfg.freqs();
     let (target, target_source): (TargetCurve, String) = match request.target_points {
@@ -403,6 +556,15 @@ pub(crate) fn design_budget_hybrid(
         } else {
             "内部质量门未过：best-effort 交付，未达标项见 gate.failed_reasons / failed_lanes".to_string()
         },
+        if multipoint {
+            format!(
+                "多点预算设计：position_mode=multipoint，共 {position_count} 个测点；role=design 的 {} 个测点按权重进入优化 PlantSet 做加权稳健折中（权重来自分析 IR 的 position_weight），role=validation 的 {} 个测点只作 holdout、不参与优化也不进入 PlantSet；结论是固定架构与离散候选上的预测性折衷，不是 Dirac 合格结论，不是实测",
+                optimization_positions.len(),
+                validation_positions.len()
+            )
+        } else {
+            "单点预算设计：position_mode=single_point，仅由单测点 IR 优化（name=single-point、weight=1.0），不冒充多点，不包含任何验证测点".to_string()
+        },
     ];
     let design = json!({
         "mode": "budget_hybrid",
@@ -426,6 +588,10 @@ pub(crate) fn design_budget_hybrid(
         "gate": outcome.gate,
         "target_source": target_source,
         "n_hf_speakers": n_hf_speakers,
+        "position_mode": position_mode,
+        "position_count": position_count,
+        "optimization_positions": optimization_positions,
+        "validation_positions": validation_positions,
         "channel_mapping_assumption": mapping_assumption,
         "subwoofer_dac": subwoofer_dac,
         "subwoofer_source": subwoofer_source,

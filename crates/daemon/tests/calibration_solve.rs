@@ -172,6 +172,38 @@ fn write_capture(project: &Path, channel: u32, samples: &[f64]) -> Value {
     })
 }
 
+/// 写一份带测点身份的采集 WAV（多点测量；artifact 按位置分目录，避免同通道不同位置互相覆盖）。
+fn write_position_capture(
+    project: &Path,
+    position_id: &str,
+    label: &str,
+    role: &str,
+    weight: f64,
+    channel: u32,
+    samples: &[f64],
+) -> Value {
+    let dir = project.join(PROJECT_MEASUREMENT_DIR);
+    let relative = format!("capture/positions/{position_id}");
+    fs::create_dir_all(dir.join(&relative)).expect("position capture dir");
+    let bytes = wav_pcm24(samples, RATE);
+    let artifact = format!("{relative}/ch{channel}.wav");
+    fs::write(dir.join(&artifact), &bytes).expect("write position capture wav");
+    json!({
+        "channel": channel,
+        "artifact": artifact,
+        "bytes": bytes.len(),
+        "sha256": sha256_hex(&bytes),
+        "sample_rate_hz": RATE,
+        "channels": 1,
+        "frames": samples.len(),
+        "recorded_unix": 1,
+        "position_id": position_id,
+        "position_label": label,
+        "position_role": role,
+        "position_weight": weight,
+    })
+}
+
 fn write_measurement_index(project: &Path, captures: Vec<Value>) {
     let dir = project.join(PROJECT_MEASUREMENT_DIR);
     fs::create_dir_all(&dir).expect("measurement dir");
@@ -269,6 +301,53 @@ fn write_five_channel_sub_not_last_measurement(project: &Path) {
         };
         let samples = synthetic_capture(&stimulus, &ir);
         captures.push(write_capture(project, channel, &samples));
+    }
+    write_measurement_index(project, captures);
+    seal_measurement_manifest(project);
+}
+
+/// 2 通道多点合成测量：2 个 design 测点（主位权重 1.0、第二位置权重 0.5，IR 延迟/增益不同）
+/// + 1 个 validation 测点（holdout，权重 0.6，不参与优化）。
+fn write_multipoint_budget_measurement(project: &Path) {
+    let stimulus = stimulus();
+    let positions = [
+        (
+            "main",
+            "Main seat",
+            "design",
+            1.0,
+            [(240, 0.5), (244, 0.48)],
+        ),
+        (
+            "second",
+            "Second seat",
+            "design",
+            0.5,
+            [(252, 0.42), (258, 0.40)],
+        ),
+        (
+            "holdout",
+            "Holdout seat",
+            "validation",
+            0.6,
+            [(270, 0.35), (276, 0.30)],
+        ),
+    ];
+    let mut captures = Vec::new();
+    for (position_id, label, role, weight, irs) in positions {
+        for (channel, (delay, gain)) in irs.into_iter().enumerate() {
+            let ir = delta_ir(512, delay, gain);
+            let samples = synthetic_capture(&stimulus, &ir);
+            captures.push(write_position_capture(
+                project,
+                position_id,
+                label,
+                role,
+                weight,
+                channel as u32,
+                &samples,
+            ));
+        }
     }
     write_measurement_index(project, captures);
     seal_measurement_manifest(project);
@@ -6319,5 +6398,138 @@ fn budget_hybrid_subwoofer_follows_layout_sub_group_not_max_channel() {
     assert_eq!(
         design["budget_ledger"]["actual_total_delay_samples"],
         json!(host_latency_samples)
+    );
+}
+
+/// 多点预算混合相位端到端：2 个 design 测点（权重 1.0/0.5）加权优化 + 1 个 validation
+/// holdout 只披露不参与；合成夹具上的模型预测，不是实测、不是 Dirac 合格结论。
+#[test]
+fn budget_hybrid_multipoint_weighted_design_discloses_validation_holdout() {
+    let project = TempProject::new("budget-hybrid-multipoint-120");
+    write_multipoint_budget_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let all_curve = default_curve_group(project.path(), "all", &layout);
+    let front_curve = default_curve_group(project.path(), "front", &layout);
+    let req = budget_request(
+        "demo",
+        curves(&[("all", &all_curve), ("front", &front_curve)]),
+        120.0,
+    );
+    let solution = solve_project(project.path(), &req, &group).expect("multipoint budget solve");
+
+    assert_eq!(
+        solution.solution["inputs"]["design_mode"],
+        json!("budget_hybrid"),
+        "多点预算方案必须走 budget_hybrid 分支，而不是旧 PEQ 路径"
+    );
+    let plan = Plan::decode(&solution.plan_bytes).expect("multipoint ABI v3 decode");
+    assert!(
+        plan.post_fir.is_none(),
+        "多点预算方案必须保持 ABI v3（不产生 post_fir）"
+    );
+    assert!(plan.crossover.is_some(), "预算方案必须含分频段");
+    let matrix = plan.matrix.as_ref().expect("预算方案必须含 lane 矩阵段");
+    assert!(matrix.rows > 0 && matrix.cols > 0, "矩阵段必须非空");
+
+    let design = &solution.solution["design"];
+    assert_eq!(design["mode"], json!("budget_hybrid"), "{design}");
+    assert_eq!(
+        design["position_mode"],
+        json!("multipoint"),
+        "多点预算设计不得冒充单点：{design}"
+    );
+    assert_eq!(design["position_count"], json!(3), "{design}");
+    assert!(
+        design["met_gate"].is_boolean(),
+        "design.met_gate 必须如实披露为布尔：{design}"
+    );
+
+    let optimization = design["optimization_positions"]
+        .as_array()
+        .expect("design.optimization_positions 必须是数组");
+    assert_eq!(
+        optimization.len(),
+        2,
+        "优化 PlantSet 只能包含 2 个 design 测点，validation 不得进入优化：{design}"
+    );
+    let opt_summary: Vec<(&str, f64, &str)> = optimization
+        .iter()
+        .map(|position| {
+            (
+                position["id"].as_str().expect("optimization id"),
+                position["weight"].as_f64().expect("optimization weight"),
+                position["role"].as_str().expect("optimization role"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        opt_summary,
+        vec![("main", 1.0, "design"), ("second", 0.5, "design")],
+        "design 测点身份与权重必须原样保留：{design}"
+    );
+    assert!(
+        optimization
+            .iter()
+            .all(|position| position["id"] != json!("holdout")),
+        "validation 测点 holdout 不得出现在 optimization_positions：{design}"
+    );
+
+    let validation = design["validation_positions"]
+        .as_array()
+        .expect("design.validation_positions 必须是数组");
+    assert_eq!(
+        validation.len(),
+        1,
+        "必须恰好披露 1 个 validation holdout：{design}"
+    );
+    assert_eq!(validation[0]["id"], json!("holdout"), "{design}");
+    assert_eq!(validation[0]["role"], json!("validation"), "{design}");
+    assert_eq!(validation[0]["weight"], json!(0.6), "{design}");
+    assert!(
+        validation[0]["excluded"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("holdout")),
+        "validation 必须披露 holdout/不参与优化原因：{design}"
+    );
+    let disclosure_text = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure_text.contains("multipoint")
+            && disclosure_text.contains("holdout")
+            && !disclosure_text.is_empty(),
+        "disclosure 必须说明多点加权折中与 validation 仅 holdout：{design}"
+    );
+
+    let host_latency_samples = design["plan_host_latency_samples"]
+        .as_u64()
+        .expect("design.plan_host_latency_samples 必须存在");
+    assert!(
+        host_latency_samples <= 5760,
+        "导出方案经 host admission 的真实图延迟 {host_latency_samples} samples 必须 ≤ 120 ms 预算 5760 samples"
+    );
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host_latency_samples),
+        "预算账本 actual_total_delay_samples 必须等于 host admission 复核延迟：{design}"
+    );
+
+    // plan/plan.bin 落盘且与返回身份对账一致。
+    assert_eq!(solution.plan_sha256, sha256_hex(&solution.plan_bytes));
+    assert_eq!(solution.plan_graph_id, plan.graph_id_hex());
+    let plan_path = project.path().join("plan").join("plan.bin");
+    let disk = fs::read(&plan_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", plan_path.display()));
+    assert_eq!(
+        disk, solution.plan_bytes,
+        "plan/plan.bin 必须落盘且与返回字节一致"
+    );
+    let solution_path = project.path().join("solution").join("solution.json");
+    let on_disk: Value = serde_json::from_slice(
+        &fs::read(&solution_path).expect("solution/solution.json must be written"),
+    )
+    .expect("solution json");
+    assert_eq!(
+        on_disk, solution.solution,
+        "solution.json 落盘内容必须与返回一致"
     );
 }
