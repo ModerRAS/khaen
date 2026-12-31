@@ -31,7 +31,7 @@
 //!   空间坐标可选；common_d_samples/phase_ref FC-04/FC-06）、§3.2（4.1.2 design >=6、
 //!   holdout >=3、总数推荐 9；5+3 仅 pilot=INCOMPLETE）、§3.5（重复质量/SNR 双门/clock 2σ/
 //!   残余相位 15°/公共 D ±0.5 sample）、§5.1-§5.3（holdout 不参与调参、密封）、§8.4（I-03/I-07）；
-//! - calibration-spec/ACCEPTANCE（只读）：T2 UMIK 重复性/漂移/SNR、§0.2.2 clock ppm+sigma、
+//! - calibration-spec/ACCEPTANCE（只读）：UMIK 重复性/漂移/SNR、§0.2.2 clock ppm+sigma、
 //!   §0.2.4 残余相位跨度、§0.5 峰值门；
 //! - rt-stack/README.md §3 写域纪律；作业上下文 crates/calibration/src/job.rs（artifact/checkpoint）；
 //! - UMIK采集模块 crates/calibration/src/capture.rs（clock/onset/timebase 生产者语义：本模块只消费其
@@ -102,7 +102,7 @@ pub const MAX_PHASE_REF_CHARS: usize = 256;
 /// 权重上界（仅防溢出/坏输入；不归一化，归一化由 权重归一化/权重归一化 负责）。
 pub const MAX_WEIGHT: f64 = 1.0e9;
 
-/// design/off 每测点最少有效重复次数（多点规范 §3.4：design/off >=3，与 B2 T2 对齐）。
+/// design/off 每测点最少有效重复次数（多点规范 §3.4：design/off >=3，与 B2 口径对齐）。
 pub const MIN_DESIGN_REPEATS: u32 = 3;
 /// on 每测点最少有效重复次数（多点规范 §3.4：on >=2）。
 pub const MIN_ON_REPEATS: u32 = 2;
@@ -113,7 +113,7 @@ pub const MAX_REPEATS: u32 = 10;
 pub const DELAY_SPREAD_MAX_SAMPLES: f64 = 0.3;
 /// 重复幅频极差上限（dB；多点规范 §3.5：1/12 oct 平滑后 <=0.4 dB）。
 pub const MAGNITUDE_SPREAD_MAX_DB: f64 = 0.4;
-/// 幅频极差检查频带（Hz；多点规范 §3.5 / B2 T2 100-10k）。
+/// 幅频极差检查频带（Hz；多点规范 §3.5 / B2 口径 100-10k）。
 pub const MAGNITUDE_SPREAD_BAND_HZ: (f64, f64) = (100.0, 10_000.0);
 /// SNR 双门之一：全带 200 Hz-8 kHz（带限用自身通带）>=25 dB（ACCEPTANCE §0.5 / 多点规范 §3.5）。
 pub const SNR_MIN_DB: f64 = 25.0;

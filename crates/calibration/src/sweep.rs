@@ -11,8 +11,8 @@
 //! - DSP-HOST-DECISION §2.1/§2.2（daemon 经新 host 逐输出扫频；UMIK 独立 USB ADC；公共 render frame/slot；
 //!   可闻扫频安全电平/保护）。
 //! - calibration-spec/ACCEPTANCE §0.2（同一次采集内全部通道依次播放、通道间静音、重复间隔）、
-//!   §0.4（T1 电学环回固定 **−12 dBFS**、声学 T2/T4 默认 **−30 dBFS**、记录 kMainTrim）、
-//!   §0.5（削波门：峰值 ≤ **−1 dBFS**，任何通道无数字削波）、§3（T1 partial 逐通道映射）。
+//!   §0.4（电学环回固定 **−12 dBFS**、声学默认 **−30 dBFS**、记录 kMainTrim）、
+//!   §0.5（削波门：峰值 ≤ **−1 dBFS**，任何通道无数字削波）、§3（电学环回 partial 逐通道映射）。
 //! - calibration-spec/CONTRACT §2.2（measurement.sweep：start_hz/end_hz/seconds/level_db/fade_ms、
 //!   pre_seconds/post_seconds/repeats）。
 //! - core-v1 §6.1/§6.2（block 身份/字段/flags：VALID/DRAIN_TAIL/EPOCH_FIRST）、§3.2/§3.3（48k/96k、
@@ -27,7 +27,7 @@
 //! 2. **公共 render frame/slot**：block 序连续 block_seq/frame_index = block_seq × B，
 //!    ring slot 循环 0..3；timeline 记录每个 slot 的扫频起点 render_frame_index 与
 //!    repeat_render_frames（纯 render frame 域，不含 UMIK capture 域）。
-//! 3. **电平/trim**：驱动电平 −12 dBFS（T1 环回）/ −30 dBFS（声学）为默认；kMainTrim 必须
+//! 3. **电平/trim**：驱动电平 −12 dBFS（电学环回）/ −30 dBFS（声学）为默认；kMainTrim 必须
 //!    显式记录，TrimPolicy::RecordOnly 只记录（数字域电平即驱动电平），
 //!    TrimPolicy::Compensate 用 level − trim 补偿模拟/硬件 trim，但**不得突破 −1 dBFS 峰值门**。
 //! 4. **ramp**：扫频起止用 raised-cosine 淡入/淡出，首末样本严格为 0；取消/clip 停止时生成
@@ -60,9 +60,9 @@ use crate::job::{CancelToken, StageFailure};
 /// 扫频 session/timeline schema（本文件产物；激励/诊断契约/公共时基 消费的 stimulus/diag 子集）。
 pub const SWEEP_SCHEMA: &str = "khaen-sweep-timeline/v1";
 
-/// T1 电学环回固定驱动电平（ACCEPTANCE §0.4.1，不得再用 −30 dBFS）。
+/// 电学环回固定驱动电平（ACCEPTANCE §0.4.1，不得再用 −30 dBFS）。
 pub const SWEEP_LOOPBACK_LEVEL_DBFS: f64 = -12.0;
-/// 声学 T2/T4 默认驱动电平（ACCEPTANCE §0.4.1；SNR <25 dB 时提高到 −12 dBFS 重测）。
+/// 声学默认驱动电平（ACCEPTANCE §0.4.1；SNR <25 dB 时提高到 −12 dBFS 重测）。
 pub const ACOUSTIC_LEVEL_DBFS: f64 = -30.0;
 /// 测量峰值门：扫频/节目素材峰值 ≤ −1 dBFS（ACCEPTANCE §0.5.1/§5 削波门）。
 pub const MEASUREMENT_PEAK_CEILING_DBFS: f64 = -1.0;
@@ -109,9 +109,9 @@ pub const PLACEHOLDER_GRAPH_ID: &str =
 /// 会话种类：决定默认电平、最小遍间静音与时长口径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepSessionKind {
-    /// T1 电学环回自检：−12 dBFS、gap ≥0.2 s。
+    /// 电学环回自检：−12 dBFS、gap ≥0.2 s。
     Loopback,
-    /// T2/T4 声学：−30 dBFS（SNR 不足时可提高至 −12 dBFS）、gap ≥0.5 s。
+    /// 声学：−30 dBFS（SNR 不足时可提高至 −12 dBFS）、gap ≥0.5 s。
     Acoustic,
 }
 
@@ -326,7 +326,7 @@ impl SweepStimulus {
             * ((u * log_ratio).exp() - 1.0)
     }
 
-    /// T1 环回默认：20 Hz–20 kHz / 5 s / −12 dBFS / 10 ms fade / 1 遍 / gap 0.2 s。
+    /// 电学环回默认：20 Hz–20 kHz / 5 s / −12 dBFS / 10 ms fade / 1 遍 / gap 0.2 s。
     pub fn loopback_default() -> Self {
         Self::log_sweep(
             20.0,
@@ -339,7 +339,7 @@ impl SweepStimulus {
         )
     }
 
-    /// T2/T4 声学默认：20 Hz–20 kHz / 5 s / −30 dBFS / 10 ms fade / 3 遍 / gap 0.5 s。
+    /// 声学默认：20 Hz–20 kHz / 5 s / −30 dBFS / 10 ms fade / 3 遍 / gap 0.5 s。
     pub fn acoustic_default() -> Self {
         Self::log_sweep(
             20.0,
@@ -378,7 +378,7 @@ impl Default for SweepProtection {
     }
 }
 
-/// 扫频会话配置（一次 T1/T2/T4 测量会话对应一个 config）。
+/// 扫频会话配置（一次电学环回或声学测量会话对应一个 config）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SweepConfig {
     /// session 唯一 id（进入 timeline/激励/诊断契约字段）。
@@ -422,7 +422,7 @@ pub struct SweepConfig {
 }
 
 impl SweepConfig {
-    /// T1 环回会话构造（−12 dBFS、gap 0.2 s、pre/post 1 s、trim 记录为 0）。
+    /// 电学环回会话构造（−12 dBFS、gap 0.2 s、pre/post 1 s、trim 记录为 0）。
     pub fn loopback(session_id: impl Into<String>, outputs: Vec<SweepOutput>) -> Self {
         Self::new(
             SweepSessionKind::Loopback,
