@@ -1,7 +1,8 @@
 //! 单点可控延迟混合相位 FIR 预算设计接线。
 //!
 //! 把 daemon 的单测点逐声道 f32 冲激响应整理为 `khaen-dualrate-cal` 的预算设计输入，
-//! 调用 `design_single_point_budget` 产出 ABI v3 方案字节与结构化诊断。
+//! 调用 `design_single_point_budget_with_hf_refine` 产出 ABI v3 方案字节与结构化诊断；
+//! 外层 HF/LF 迭代由库内复合判据（Full 不劣化 + 分带守卫 + 内部质量门不降级）决定是否采用。
 //! 延迟账本只包含：用户总延迟预算、调用方给出（当前为 0）的其他阶段延迟、
 //! 以及库内已计入的 LR4 分频 / 矩阵 / 重采样阶段；**不是设备实测**。
 //! 内部质量门未过时返回 best-effort 方案并透传 `met_gate=false`（D-62）。
@@ -18,7 +19,7 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::export::PlanExportOptions;
 use khaen_dualrate_cal::measured_plant::{plant_from_measured_irs, MeasuredPositionIrs};
 use khaen_dualrate_cal::model::{DualRateConfig, TargetCurve, Weights};
-use khaen_dualrate_cal::single_point_budget::design_single_point_budget;
+use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
     default_candidates, SinglePointBudgetRequest, SinglePointCandidate, SinglePointStatus,
 };
@@ -203,7 +204,7 @@ pub(crate) fn design_budget_hybrid(
     let mut last_insufficient = None;
     let mut last_host_latency_samples = None;
     for attempt in 0..4 {
-        let mut current = design_single_point_budget(
+        let mut current = design_single_point_budget_with_hf_refine(
             &plants,
             &cfg,
             &xover,
@@ -219,7 +220,7 @@ pub(crate) fn design_budget_hybrid(
                 current.budget.minimum_required_total_delay_ms,
                 current.budget.minimum_required_total_delay_samples
             ));
-            match design_single_point_budget(
+            match design_single_point_budget_with_hf_refine(
                 &plants,
                 &cfg,
                 &xover,
@@ -372,7 +373,8 @@ pub(crate) fn design_budget_hybrid(
         ),
         format!("通道映射假设：{mapping_assumption}"),
         format!(
-            "目标曲线为项目单一全频目标（来源：{target_source}）；项目按组目标未逐组映射；HF 预算目标由该目标与 LF 种子解残差推导覆盖 20–20k，选中 D_sys 后 LF 重解而 HF 未再迭代，属于已知局限"
+            "目标曲线为项目单一全频目标（来源：{target_source}）；项目按组目标未逐组映射；HF 预算目标由该目标与 LF 残差推导覆盖 20–20k；本次外层 HF/LF 迭代 {} 次（由库内 Full 不劣化 + 分带守卫 + 内部质量门不降级复合判据决定是否采用，详见 hf_refine_notes）；该判据仅内部候选比较，不是 Dirac 合格结论",
+            outcome.hf_refine_iterations
         ),
         if outcome.met_gate {
             "内部质量门通过（仅内部指标，不等同 Dirac 合格结论）".to_string()
@@ -386,6 +388,13 @@ pub(crate) fn design_budget_hybrid(
         "met_gate": outcome.met_gate,
         "lf_mimo_enabled": outcome.lf_mimo_enabled,
         "best_effort": outcome.best_effort,
+        "hf_refine_iterations": outcome.hf_refine_iterations,
+        "hf_refine_notes": outcome
+            .notes
+            .iter()
+            .filter(|note| note.contains("外层 HF/LF 迭代"))
+            .cloned()
+            .collect::<Vec<String>>(),
         "selected_candidate": match (&outcome.selected_candidate, selected_report) {
             (Some(idx), Some(report)) => json!({"index": idx, "report": report}),
             _ => Value::Null,
