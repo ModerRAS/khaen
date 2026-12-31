@@ -1,6 +1,6 @@
 //! khaen 主机侧：块引擎、设备所有权、SPSC 传输与后端接口。
 //!
-//! 本 crate 只做"设备和块"这一层，不含控制协议（T25）与 daemon（T30）。
+//! 本 crate 只做"设备和块"这一层，不含控制协议与 daemon。
 //! 实时约束：`BlockEngine::run_block` 与 `AudioBackend::capture/playout` 不得分配、加锁或做 IO。
 
 pub mod admission;

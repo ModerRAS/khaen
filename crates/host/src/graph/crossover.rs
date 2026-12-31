@@ -3,7 +3,7 @@
 //! 两种卷积实现，按每 lane 的抽头数在编译期选择（[PARTITIONED_MIN_TAPS]）：
 //!
 //! 1. **direct 直算**（taps <= PARTITIONED_MIN_TAPS）：复用 khaen_core::kernels::direct
-//!    （T56 起默认走 `dispatch::direct_block_f32_optimized` 的 SIMD 派发，标量入口保留为
+//!    （默认走 `dispatch::direct_block_f32_optimized` 的 SIMD 派发，标量入口保留为
 //!    显式回退）。
 //!    每 lane 用 1 源 / 1 角色 / 1 容器的 [DirectTopology] 表达一条 FIR：a_fir 即该 lane
 //!    的抽头，g = [0.0]、p = [1.0]，内核对每个样本做 y = a * x（x * 1.0 逐位不扰动）。
@@ -19,7 +19,7 @@
 //!
 //! 分区路径有固定成本（每块 2 次 K=256 FFT + 入口校验）与按 taps/B 增长的频谱乘成本，直算
 //! 成本是 B * taps：taps 很小时直算更快。阈值取在本机 release bench 上两条路径的交叉点附近；
-//! 实测数字与扫描表见 T39b 报告，这里记录口径：22 lane、B=128、matrix identity、只跑
+//! 实测数字与扫描表见标定报告，这里记录口径：22 lane、B=128、matrix identity、只跑
 //! crossover 段。阈值只影响性能与内存（plan/state），两条路径的**数值语义**同一套系数、
 //! 同一 causal 卷积（f32 FFT 与直算按容差对拍）。
 //!
@@ -48,7 +48,7 @@
 //!
 //! 22 lane × 4096 taps 常驻约 2.9 MiB（direct 路径 state 约 0.4 MiB）；准入预算
 //! Admission.budget.memory_bytes 只按系数 + 延迟线估算、不含 plan 频谱，所以分区路径的实际
-//! 驻留高于准入估算（T39b 报告给出数字）。准入的上限口径（系数 / 延迟 / lane）不变。
+//! 驻留高于准入估算（标定报告给出数字）。准入的上限口径（系数 / 延迟 / lane）不变。
 //!
 //! 最坏情况有界：taps <= DIRECT_MAX_TAPS (4096)、lanes <= 32（准入默认上限）、B <= 128，
 //! 因此 Q <= 32、K <= 256，单 lane 常驻 <= 134 KiB、32 lane <= 4.3 MiB，不需要额外容量上限。
@@ -59,12 +59,12 @@
 //! 见 PartitionedLayout::build），该 lane 回退到 direct 直算：行为与改动前一致，且
 //! PlanGraph::compile 不会因为一个性能优化而拒绝原本合法的方案。
 //!
-//! # 内核派发（T56）
+//! # 内核派发
 //!
 //! 两条路径的内核入口由 [`KernelPath`](super::KernelPath) 在**编译期**选定，运行期只做一次
 //! 可预测分支：
 //!
-//! - `Scalar`：`direct_block_f32` / `partitioned_block_f32`，与 T56 之前逐位一致
+//! - `Scalar`：`direct_block_f32` / `partitioned_block_f32`，与优化前逐位一致
 //!   （bit-exact 口径，测试 `crossover_partitioned.rs` 的 scalar 用例钉住）；
 //! - `Optimized`（默认 `KernelChoice::Auto` 在本机有 AVX2+FMA / NEON 时解析得到）：核心的
 //!   `*_optimized` 入口，SIMD 内核与本段的 1 源/1 角色/1 容器拓扑一一对应（direct 路径
@@ -90,7 +90,7 @@ use super::{CompileError, KernelPath};
 
 /// taps 超过该值的 lane 改用 UPOLS 分区卷积，其余（含等于）继续走 direct 直算。
 ///
-/// 依据（T39b 本机 release bench，22 lane、B=128、matrix identity、khaen-bench --quick，
+/// 依据（本机 release bench，22 lane、B=128、matrix identity、khaen-bench --quick，
 /// 单块 µs 取 min/p50）：
 ///
 /// ~~~text
@@ -109,9 +109,9 @@ use super::{CompileError, KernelPath};
 /// 时两条路径的成本近似同比例缩小，交叉点量级不变。阈值只决定性能/内存取舍，不改变数值语义
 /// （同一系数、同一 causal 卷积）。
 ///
-/// # T56 备注：上表是**标量内核**的标定，SIMD 默认路径下交叉点已右移
+/// # 备注：上表是**标量内核**的标定，SIMD 默认路径下交叉点已右移
 ///
-/// T56 起 `KernelChoice::Auto` 在 x86_64 AVX2+FMA / aarch64 上走核心优化入口，两个内核的
+/// `KernelChoice::Auto` 在 x86_64 AVX2+FMA / aarch64 上走核心优化入口，两个内核的
 /// 提速比不同：直算 SIMD 相比标量约 6~10x（每 lane 一条 A-FIR 的形态），分区 SIMD 相比标量
 /// 约 1.3~1.4x（FFT 固定成本占比高）。因此 SIMD 口径下的交叉点从 ~96-110 taps 右移到
 /// **约 300-450 taps**。本机 release `khaen-bench --quick`（22 lane、B=128、48 kHz，
@@ -127,7 +127,7 @@ use super::{CompileError, KernelPath};
 ///
 /// （这台机器上 quick 模式噪声较大：128/256 的直算列非单调，只能定位量级。）
 ///
-/// **T56 不修改这个常量**：① 96 是 T39b 已发布的标定，改阈值会让 97..400 taps 的方案改用
+/// **SIMD 派发不修改这个常量**：① 96 是已发布的标定，改阈值会让 97..400 taps 的方案改用
 /// 另一条内核路径（两条路径数值只在容差内一致：partitioned f32 FFT 与直算不同位），属于
 /// 行为变更，应由专门任务连同测试/报告一起做；② 真实 crossover 抽头多在 1024~4096，落在
 /// 阈值两侧的明显区间，96 不会把它们分错；③ 重新标定需要稳定测量（非 quick）、B=64/96 kHz

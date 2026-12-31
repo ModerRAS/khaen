@@ -1,6 +1,6 @@
 //! 生产链自适应延迟控制器（**默认关闭**；配置 mode: "adaptive" 才构造）。
 //!
-//! 决策逻辑住在 host 而不是 khaen-aoip-aes67::latency（T340，**与旧注释相反，理由在此**）：
+//! 决策逻辑住在 host 而不是 khaen-aoip-aes67::latency（**与旧注释相反，理由在此**）：
 //! 本控制器需要的三样证据只有生产环拿得到 —— ① 逐包到达偏差窗口（input_probe）、
 //! ② **真欠载事件**（fill_block_at 的 BlockStatus::Underrun，带真实时刻）、
 //! ③ 「欠载发生时目标是多少」的失败记忆。aoip crate 的控制器只有窗口（p2p），没有欠载反馈，
@@ -8,7 +8,7 @@
 //! 本任务是「修生产环的调整时机与幅度」，写范围限定在 host 侧；aoip crate 的控制器继续服务
 //! 它自己的 jitter 接收器，两边不共享状态。**后续若要合并，应以本文件为准**。
 //!
-//! # 背景：2026-12-12 N150 实测缺陷（T340 的起因）
+//! # 背景：2026-12-12 N150 实测缺陷（本设计的起因）
 //!
 //! 把 AES67 流 0 切成 adaptive 后，控制器约 1 s 一次来回震荡：raise 256->384、
 //! 1.1 s 后 lower 384->256，2 分钟 116 次调整，最终目标仍是 256 帧（5.33 ms），而探针
@@ -24,7 +24,7 @@
 //!
 //! - **A. 只把 aoip 控制器的 cooldown_ns 调到 30 s**：写范围之外，而且它拿不到欠载证据
 //!   （floor 记忆无处落地），下调判据依旧是 p2p 波动 —— 震荡周期会变长，不会消失。
-//! - **B. 欠载后直接把目标顶到 max_frames**：用户明确反对「拿延迟换指标」（T320a 已定稿
+//! - **B. 欠载后直接把目标顶到 max_frames**：用户明确反对「拿延迟换指标」（既定口径：
 //!   目标 = 实测峰峰值 + 余量），顶格会让这条流永久多付 20+ ms。
 //! - **C. 周期性盲探（每 N 分钟降一块试）**：每次失败探测都是一次可听静音；2026-12-11 的
 //!   裁决（证据触发、不做周期盲探）明确否掉。
@@ -100,7 +100,7 @@ pub struct AdaptiveConfig {
     pub min_frames: u64,
     /// 目标上限（帧）：绝对上限另由 [ABSOLUTE_MAX_TARGET_FRAMES] 兜底。
     pub max_frames: u64,
-    /// 余量（帧）。按块向上取整且至少 [MARGIN_BLOCKS] 块（沿用 T292 的语义：块分辨率下
+    /// 余量（帧）。按块向上取整且至少 [MARGIN_BLOCKS] 块（沿用原语义：块分辨率下
     /// 小于一块的余量等于没配）。它只在缺口估计与 floor 里各加一次，不在别处重复加。
     pub deadband_frames: u64,
     /// 两次调整之间的最小驻留（ns）。
@@ -172,7 +172,7 @@ impl Default for AdaptiveConfig {
 /// 与 [Reason] 的分工：Reason 是 aoip crate 的三分类（startup/raise/lower），
 /// rt-host 的状态 JSON 已按它成契约；这里是 host 侧的**四分类**，回答「为什么是这个目标值」。
 /// floor_guard 不会出现在调整记录里（它表示「这次下调被拒绝、目标没变」，
-/// 记录 T292 的「一次调整 = 一次可听事件」不变量，所以只出现在 last_decision 中）。
+/// 记录「一次调整 = 一次可听事件」不变量，所以只出现在 last_decision 中）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdaptiveCause {
     /// 真欠载证据触发的抬升（至少 +1 块；缺口更大时一步到缺口）。
@@ -303,7 +303,7 @@ impl AdaptiveDecision {
 pub struct Adjustment {
     /// 调整前的目标（帧）。
     pub before_frames: u64,
-    /// 调整后的目标（帧）；恒 != before_frames（没变化就不是事件，T292）。
+    /// 调整后的目标（帧）；恒 != before_frames（没变化就不是事件）。
     pub target_frames: u64,
     /// 三分类（rt-host 状态契约用）。
     pub reason: Reason,
@@ -426,7 +426,7 @@ impl Controller {
         matches!(self.phase, Phase::Starting { .. })
     }
 
-    /// 余量（帧）：deadband_frames 按块向上取整、至少 [MARGIN_BLOCKS] 块（T292 语义）。
+    /// 余量（帧）：deadband_frames 按块向上取整、至少 [MARGIN_BLOCKS] 块（沿用原语义）。
     fn margin_frames(&self, block_frames: u64) -> u64 {
         let block = block_frames.max(1);
         self.config
@@ -607,7 +607,7 @@ impl Controller {
             }
             let new_target = self.plan_raise(needed, over_max, block_frames);
             if new_target <= self.target_frames {
-                // 缺口要的更多、但上限已经顶住：不是一次调整（数值没变不是事件，T292），
+                // 缺口要的更多、但上限已经顶住：不是一次调整（数值没变不是事件），
                 // 但状态必须说清是被上限挡住的。
                 self.last_decision = if self.capped {
                     AdaptiveDecision::CappedAtMax

@@ -1,4 +1,4 @@
-//! AES67 输入后端（T70b）：把 RTP/L24 收包接成引擎的定长块输入。
+//! AES67 输入后端：把 RTP/L24 收包接成引擎的定长块输入。
 //!
 //! 承担原第三方 daemon + Merging LKM 中"协议 + 缓冲"的角色：RTP 头解析、L24 解码、
 //! 抖动环形缓冲、SSRC 切换重置、定长帧交错块输出。**不做** socket/组播 join/收包线程/
@@ -30,7 +30,7 @@
 //! 就位、不按到达顺序播放。fill_block 是拉取式接口：块节奏由调用方的音频时钟决定；
 //! 首块输出前按 jitter_target_frames 水位预填（0 = 不预填，凑够一块就出）。
 //!
-//! # 欠载：媒体时间轴与输出时间轴解耦（T343）
+//! # 欠载：媒体时间轴与输出时间轴解耦
 //!
 //! fill_block **永远输出 block_frames 帧**（输出时间轴 = 调用方音频时钟，不会半块、不会少块），
 //! 但**媒体游标只前进"真的到了的帧"**：
@@ -52,11 +52,11 @@
 //! - 欠载块仍然计入 [Aes67InputStats::underruns]（**按块**计数，语义不变），
 //!   [Aes67InputStats::media_credit_frames] 给出"输出时间轴领先媒体时间轴"的净帧数。
 //!
-//! ASRC 路径（T347 起）用**同一套口径**（见下文 ASRC 一节）：它仍按 `input_frames_next()`
+//! ASRC 路径用**同一套口径**（见下文 ASRC 一节）：它仍按 `input_frames_next()`
 //! 固定输入块喂重采样器、仍由 fill 控制器吸收漂移，但这一块输入是**拼**出来的 ——
 //! 真实可用媒体 + 丢包空洞的等长补位静音 + 「真的还没到」的补 0，媒体游标只前进前两者。
 //! 旧的「缺帧补 0 之后照样 `advance_read(need)`」等于把没到达的媒体一起烧掉：ASRC 打开后
-//! underruns 又回到 ~110 次/分钟（T343 只修了原路径，而生产配置是 `KHAEN_ASRC=poly`）。
+//! underruns 又回到 ~110 次/分钟（此前只修了原路径，而生产配置是 `KHAEN_ASRC=poly`）。
 //!
 //! # 丢包补位：PLC（禁止硬跳，2026-12-13）
 //!
@@ -105,7 +105,7 @@
 //! 必须等于 Aes67InputConfig::output_channels（未映射的输出声道恒 0）；块序由调用方音频时钟
 //! 驱动，把 fill_block 写好的切片喂给 BlockEngine::run_block 的 input 即可。
 //!
-//! # ASRC（T41：`KHAEN_ASRC=off|poly|sinc`，默认 off）
+//! # ASRC（`KHAEN_ASRC=off|poly|sinc`，默认 off）
 //!
 //! 可选地在抖动环与引擎块之间插入异步重采样（crate `khaen-asrc`）：抖动环仍以媒体帧
 //! 写入（RTP 时间戳域），但消费端不再"每块硬取 block_frames 帧"，而是按重采样器需要的
@@ -121,7 +121,7 @@
 //! - ASRC 处理失败时本块自动回退到原输入路径并累计 [Aes67InputStats::asrc_bypasses]，
 //!   fail-closed 语义不变（失败时游标/计数一帧都不提交，回退拿到的环状态与失败前一致）；
 //!   换流（SSRC/时间戳跳变）会 reset 重采样器与控制环路并重新尝试启用；
-//! - **T347：输入块拼装（不偷媒体 + 等长补位）**。重采样器每块要 `input_frames_next()` 帧
+//! - **输入块拼装（不偷媒体 + 等长补位）**。重采样器每块要 `input_frames_next()` 帧
 //!   输入，这一块按「真实可用媒体 → 丢包空洞的等长补位（丢多少补多少）→ 剩余补 0」拼成，
 //!   媒体游标只前进前两者。因此 `silence_inserted_frames` / `hole_concealed_frames` /
 //!   `hole_skipped_frames` / `media_credit_frames` 在 ASRC 开启时同样真实更新（按**喂进
@@ -131,7 +131,7 @@
 //! 启用且未 bypass 时 [Aes67InputStats::asrc] 暴露 `input.asrc` 快照（enabled/ratio_ppm/
 //! ppm_estimate/fill_frames/last_error）；rt-host 的 status 写盘函数负责把它序列化。
 //!
-//! # 到达时刻与自适应延迟（T312）
+//! # 到达时刻与自适应延迟
 //!
 //! `feed_packet_at(pkt, now_ns)` 的 `now_ns` 必须是**收包处取的单调钟时刻**（见
 //! `runtime::MonotonicNsClock`，单位 ns），不得用块计数/块时长合成：合成序列会把网络抖动
@@ -163,7 +163,7 @@
 //!   拆成 writer/reader 两半（参考 khaen-aoip-aes67::jitter 的原子游标 + 有效位图），
 //!   或在接线层用无锁环搬运解码后的帧。
 //! - PTP/媒体时钟锚定（首块播放时刻 = origin_ns + latency）：拉取式 fill_block 只负责
-//!   数据；时钟策略与首块延迟由上层（T70c 设备监督器/主机时钟）决定。
+//!   数据；时钟策略与首块延迟由上层（设备监督器/主机时钟）决定。
 //! - 冗余流（AES67 双流热备）与丢包补偿/重传：只做单流，双流选择留待后续。
 //! - 多流混入同一条输入总线：见 [crate::aes67_bus]（I3a 原语；尚未接到 Runtime/rt-host）。
 
@@ -439,7 +439,7 @@ impl Aes67InputConfig {
 
 /// AES67 输入错误（稳定错误名供日志/证据使用；**不是** `Copy`：配置原因携带 `String`）。
 ///
-/// 失去 `Copy` 的连锁影响（T320c）：`aes67_bus::BusError` 持有本类型，它的 `Copy` 也跟着去掉。
+/// 失去 `Copy` 的连锁影响：`aes67_bus::BusError` 持有本类型，它的 `Copy` 也跟着去掉。
 /// 改本类型的 payload 前先扫一遍所有持有它的类型，否则会在别的模块里静默炸掉编译。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputError {
@@ -484,7 +484,7 @@ pub enum InputError {
 impl InputError {
     /// 配置错误（构造期；允许 `format!` 带上具体数字）。
     ///
-    /// 为什么是 `String` 而不是 `&'static str`（T320c，与 `CaptureError` 同一套写法）：
+    /// 为什么是 `String` 而不是 `&'static str`（与 `CaptureError` 同一套写法）：
     /// 用户在界面上需要看到「填的值 / 合法区间」，静态文案只能写常量名
     /// （例如 `channels must be in 1..=MAX_RTP_CHANNELS`），看不出具体数值。
     /// 只有配置改错/构造期才会分配，实时路径不构造 `InputError`。
@@ -641,7 +641,7 @@ pub struct BlockOutcome {
     /// 其余被静音补齐）。
     ///
     /// 口径：`frames + silence_frames = block_frames`（Warmup 除外，它整块静音且不算欠载）。
-    /// **ASRC 路径（T347）例外**：那一块输出恒为 block_frames 帧、输入为 `input_frames_next()`
+    /// **ASRC 路径例外**：那一块输出恒为 block_frames 帧、输入为 `input_frames_next()`
     /// 帧，这三项按**喂进重采样器的媒体帧域**报，所以和是 `input_frames_next()`（与
     /// block_frames 只差重采样比率的 ppm 级）。
     pub frames: usize,
@@ -654,7 +654,7 @@ pub struct BlockOutcome {
     ///
     /// 口径：`concealed_frames <= silence_frames`。丢多少补多少 ⇒ 时间轴对齐、缓冲水位不变；
     /// 累计值见 [Aes67InputStats::hole_concealed_frames]，不改变
-    /// [Aes67InputStats::media_credit_frames]。ASRC 路径（T347）同口径，按喂进重采样器的帧计。
+    /// [Aes67InputStats::media_credit_frames]。ASRC 路径同口径，按喂进重采样器的帧计。
     pub concealed_frames: usize,
     /// 累积统计快照（含 jitter_fill 当前水位；Copy，不分配）。
     pub stats: Aes67InputStats,
@@ -841,7 +841,7 @@ pub struct AdaptiveSnapshot {
     pub capped: bool,
     /// 生效上限（帧）；fixed 模式为 0（无控制器）。
     pub max_frames: u64,
-    /// 输入事件探针快照（T319）：关闭时 enabled == false 且 events 为空（不占体积）。
+    /// 输入事件探针快照：关闭时 enabled == false 且 events 为空（不占体积）。
     pub input_probe: InputProbeSnapshot,
 }
 
@@ -998,7 +998,7 @@ pub struct AdaptiveSnapshotCell {
     capped: AtomicBool,
     /// 生效上限（帧；构造期写入，fixed 模式为 0）。
     max_frames: AtomicU64,
-    /// 输入事件探针环（T319；`KHAEN_INPUT_PROBE=1` 才有，关闭时 None = 零分配）。
+    /// 输入事件探针环（`KHAEN_INPUT_PROBE=1` 才有，关闭时 None = 零分配）。
     ///
     /// 为什么放在这个单元里而不是 `Aes67Input` 里：状态文件由独立写盘线程渲染，拿不到
     /// `&mut Aes67Input`（块线程是唯一 owner）；这里全是原子量，可以在块线程写入的同时
@@ -1268,7 +1268,7 @@ pub struct Aes67InputStats {
     pub reanchors: u64,
     /// 前向时间戳跳变触发的「跟到最新时间」重锚次数（丢弃环内旧数据，不丢后续流）。
     pub future_reanchors: u64,
-    /// 「写游标之前、但仍在环内且未被读消费」的包被接受写入的次数（T322 重排吸收）。
+    /// 「写游标之前、但仍在环内且未被读消费」的包被接受写入的次数（重排吸收）。
     ///
     /// 与 `late` 互斥：这类包的数据还在环里、播放游标也没读过，补写只是填洞，
     /// 不重建时间线、不增加延迟；真正的 late（已被消费）照旧丢弃并计入 `late`。
@@ -1316,7 +1316,7 @@ pub struct Aes67InputStats {
     pub session_started_unix_ms: u64,
     /// 欠载块数（每次 fill_block 环内连续可用帧不足一块即 +1；**按块**计数，语义不变）。
     ///
-    /// T343 之后欠载块不再整块静音：块内先放实际可用媒体、其余静音补齐。ASRC 路径（T347）
+    /// 欠载块不再整块静音：块内先放实际可用媒体、其余静音补齐。ASRC 路径
     /// 同口径：只有「重采样器要的 `input_frames_next()` 帧里真有没到的帧」才计一次。
     pub underruns: u64,
     /// 输出里**没有真实媒体**的帧数（累计；预填暖机块不计）：欠载补齐 + 丢包空洞的等长补位。
@@ -1328,7 +1328,7 @@ pub struct Aes67InputStats {
     /// 口径：`silence_inserted_frames = Σ(块长 − 本块媒体帧)`。它与
     /// [Aes67InputStats::hole_concealed_frames] 的差 = **真的没到**（欠载）造成的静音；
     /// 现场两者一起读就能分开「网络丢包（该补）」与「缓冲不够（该加延迟）」。
-    /// ASRC 路径（T347）按**喂进重采样器的帧**计（块长 = `input_frames_next()`）——输出块恒为
+    /// ASRC 路径按**喂进重采样器的帧**计（块长 = `input_frames_next()`）——输出块恒为
     /// block_frames，两者只差重采样比率的 ppm 级，因此这条差式在两条路径上同一个读法。
     pub silence_inserted_frames: u64,
     /// 已确认丢失空洞的**等长补位**帧数（累计；属于 `silence_inserted_frames` 的一部分）。
@@ -1361,7 +1361,7 @@ pub struct Aes67InputStats {
     ///
     /// 口径：`media_credit_frames = Σ欠载补齐静音 − Σ环满滑动丢掉的帧`（本会话）。
     /// 等长补位（[Aes67InputStats::hole_concealed_frames]）**不**计入：补位让两条时间轴一起走，
-    /// 相对位置不变。ASRC 路径（T347）同口径：只有「补 0 且没推进媒体游标」的帧算欠账。
+    /// 相对位置不变。ASRC 路径同口径：只有「补 0 且没推进媒体游标」的帧算欠账。
     /// - `> 0` = 输出时间轴领先媒体时间轴（缺的媒体后来到了，环里多攒了同样多 = 多出的延迟）；
     /// - `= 0` = 两条时间轴对齐；
     /// - `< 0` = 媒体游标反而领先（丢了还没播的媒体，例如环满滑动）。
@@ -1409,7 +1409,7 @@ impl Aes67InputStats {
     }
 }
 
-/// 到达形态 / 环低水位 / 星期 的可观测快照（T341；Copy，不分配）。
+/// 到达形态 / 环低水位 / 星期 的可观测快照（Copy，不分配）。
 ///
 /// **为什么单独一个类型而不是往 [Aes67InputStats] 里加字段**：`Aes67InputStats` 被
 /// `tests/aes67_input_arrival_probe.rs` 用作「带/不带到达时刻逐位一致」的判据（整结构比较），
@@ -1433,7 +1433,7 @@ pub struct RxGapStats {
     /// 抖动环占用的低水位（帧）：每次 fill_block 入口取**时间轴剩余帧**
     /// （`written_max - read_frame`，含已确认丢失、将由等长静音补上的空洞）的最小值。
     ///
-    /// T343 起不再用「连续可用帧」：丢包留下的洞会被等长静音补上，不影响还能连续产出多少块；
+    /// 不再用「连续可用帧」：丢包留下的洞会被等长静音补上，不影响还能连续产出多少块；
     /// 只有 `written_max == read_frame`（时间轴上什么都没有）才是真的断粮。
     /// 0 = 某次取块时环里一帧都没有；初值 = 环容量（还没有任何采样，不是「一直满」）。
     pub ring_low_water_frames: u64,
@@ -1478,9 +1478,9 @@ struct AsrcState {
     target_fill_frames: usize,
 }
 
-/// 星期（一次空洞 = 环里时间轴上一帧都没有 → 下一个包到达）的累计观测（T341）。
+/// 星期（一次空洞 = 环里时间轴上一帧都没有 → 下一个包到达）的累计观测。
 ///
-/// T343 起判据用 `written_max == read_frame`（见 [Aes67Input::note_ring_occupancy]）：
+/// 判据用 `written_max == read_frame`（见 [Aes67Input::note_ring_occupancy]）：
 /// 一次丢包留下的空洞会被等长静音补上，不是饥饿。
 ///
 /// 为什么要单独记账而不只靠事件环：事件环只有 32 条出口（且被每秒一条的 asrc_state 占掉），
@@ -1619,7 +1619,7 @@ enum PlcFrame {
 /// - **补 0**（改前口径）：空洞进出各一次 |Δx| ≈ 满幅的阶跃。现场 0.55% 丢包 ≈ 2.8 次/秒，
 ///   每次两个边界 ⇒ 可听跳变 ≈ 336 次/分钟 —— 正是「正常播放也滋啦滋啦」；
 /// - **跨过洞口**（跳过缺失帧接着播）：等于白送洞长延迟，5 分钟仿真里 0.129% 丢包就把
-///   环抽干（underruns 0 → 478），已否掉（见 T343）；
+///   环抽干（underruns 0 → 478），已否掉；
 /// - **本方案**：空洞里写「空洞起点样本 × 半汉宁衰减」（不是 0，所以进洞没有台阶），
 ///   洞尾与恢复的媒体做同长度交叉淡化（出洞也没有台阶）。衰减尾巴长度 = [PLC_FADE_MS]。
 ///
@@ -1841,7 +1841,7 @@ pub struct Aes67Input {
     /// `std::env::var` 会分配 `String`，让"首次调用"分配（`tests/aes67_bus.rs` 与
     /// `tests/aes67_input.rs` 的零分配门禁会抓到）。代价：改环境变量要重建输入/重启进程。
     trace: bool,
-    /// 输入事件探针开关（T319，`KHAEN_INPUT_PROBE=1`）：**构造期读一次**存 bool。
+    /// 输入事件探针开关（`KHAEN_INPUT_PROBE=1`）：**构造期读一次**存 bool。
     ///
     /// 关闭时（默认）热路径只多这一次可预测的 bool 判断：零分配、零原子、零格式化。
     /// 开启时记录写进构造期已分配好的环（在 `snapshot` 单元里），不阻塞、不影响音频数据、
@@ -1960,7 +1960,7 @@ impl Aes67Input {
         let plc_mask_words = config.block_frames.div_ceil(64).max(1);
         // 自适应控制器在 `config` 被移进结构体之前构造好（否则借用已移走的值）。
         //
-        // T340：驻留/300 s 下调/缺口一次到位/floor 记忆的判据全在
+        // 驻留/300 s 下调/缺口一次到位/floor 记忆的判据全在
         // `crate::input_latency`（写范围是 host；aoip crate 的控制器不再参与生产环）。
         let adaptive_config = config.adaptive.then(|| {
             let mut adaptive =
@@ -2225,7 +2225,7 @@ impl Aes67Input {
     ///
     /// 与 [Self::jitter_fill] 的区别：`jitter_fill` 是**连续可用媒体**（ASRC 控制器与状态出口
     /// 用它），本函数回答的是「还能按声卡时钟连续产出多少块」——丢包留下的洞不会让它变小，
-    /// 因为洞会被等长静音补上。**现场判断「缓冲还剩多少」应该看这个数**（T343 起
+    /// 因为洞会被等长静音补上。**现场判断「缓冲还剩多少」应该看这个数**（
     /// `ring_low_water_frames` 也用它）。
     pub fn timeline_fill(&self) -> u64 {
         self.written_max
@@ -2256,7 +2256,7 @@ impl Aes67Input {
         stats.reorder_absorbed_ms = self.reorder_absorbed_frames.saturating_mul(1_000) / rate;
         // 序号层丢弃显式命名（`lost` 保留兼容）。
         stats.lost_sequence = stats.lost;
-        // T343：媒体/输出两条时间轴的解耦状态（累计量在 stats 里已经随 fill 累加，这里只需
+        // 媒体/输出两条时间轴的解耦状态（累计量在 stats 里已经随 fill 累加，这里只需
         // 把本会话净欠账填进快照）。
         stats.media_credit_frames = self.media_credit_frames;
         // PLC（丢包补位）：尾巴帧数与恢复淡入次数（累计；改前恒 0 = 补位仍在硬切）。
@@ -2284,7 +2284,7 @@ impl Aes67Input {
         stats
     }
 
-    /// 到达形态 / 环低水位 / 星期的累计快照（T341；`&self`，不分配、不加锁）。
+    /// 到达形态 / 环低水位 / 星期的累计快照（`&self`，不分配、不加锁）。
     ///
     /// 与 [Self::stats] 分开的原因见 [RxGapStats]：这套指标只在给了到达时刻的路径上有值，
     /// 不能混进「带/不带到达时刻逐位一致」的那组统计里。
@@ -2411,7 +2411,7 @@ impl Aes67Input {
                 let deviation = arrival_ns - ideal_ns;
                 let deviation = deviation.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 self.probe.record(deviation);
-                // T341：同一份到达时刻再落一次到达间隔直方图（每包一次原子自增）。
+                // 同一份到达时刻再落一次到达间隔直方图（每包一次原子自增）。
                 self.arrival_gaps
                     .record_gap_ns(now_ns.saturating_sub(last_now));
                 // 同一份样本再镜像到无锁快照单元：状态出口（rt-host）只能读它，
@@ -2458,7 +2458,7 @@ impl Aes67Input {
         // 连续 4 个这样的包后按本包重建时间线并接受它。小范围乱序（lead 不超过 4 块）
         // 仍按原 late 语义丢弃；单个重复/迟到的旧包不会把时间线拉回去。
         //
-        // T322（重排吸收）：**写游标之前、但整包仍在环内且未被播放游标消费**的包不算 late，
+        // 重排吸收：**写游标之前、但整包仍在环内且未被播放游标消费**的包不算 late，
         // 它们是"补洞"的包（见 [Self::is_write_behind]）——这类包不参与重锚连击，
         // 否则一次深度重排就会把还完好、还没被读过的数据连时间线一起扔掉。
         let offset_before = i64::from(header.timestamp.wrapping_sub(self.ts0) as i32);
@@ -2519,7 +2519,7 @@ impl Aes67Input {
                     self.reorder_depth_max_frames = self
                         .reorder_depth_max_frames
                         .max(depth.saturating_mul(frames_u64));
-                    // T341：把「链路真实后退」与「重锚把 last_seq 重新锚定后被放大的后退」分开。
+                    // 把「链路真实后退」与「重锚把 last_seq 重新锚定后被放大的后退」分开。
                     // 重锚后的跟随旧包，深度可以等于重锚位移（42-44 ms 的伪影来源）；
                     // 稳态深度才是抗乱序能力的口径。
                     if self.inside_reanchor_settle(now_ns) {
@@ -2560,7 +2560,7 @@ impl Aes67Input {
         if frame_start < read_frame {
             // 整包过期：不写半包（避免覆盖已消费帧），与 aoip crate 的 late 语义一致。
             //
-            // T322 边界（**解释性决定，需 lead 复核**）：跨播放游标的包（前半段已消费、
+            // 重排吸收边界（**解释性决定，需 lead 复核**）：跨播放游标的包（前半段已消费、
             // 后半段还没读）在这里仍按整包 late 丢弃 —— 只写"未消费尾巴"能多收回 1 个包，
             // 但要把滑环/窗口判定改成按尾巴计算，风险大于收益（1 包 = 48 帧 ≈ 1 ms）。
             // 本任务接受的写回只有一种：整包都落在 [read_frame, read_frame+capacity)。
@@ -2708,7 +2708,7 @@ impl Aes67Input {
             }
         }
 
-        // 重排吸收计数（T322）：整包落在未消费区间、但在写游标之前 —— 只补洞，不重建时间线。
+        // 重排吸收计数：整包落在未消费区间、但在写游标之前 —— 只补洞，不重建时间线。
         // 走到这里的包要么 frame_start ≥ read_frame（未消费），要么已按 late 提前返回；
         // 所以 `frame_start < written_upto` 正好就是"写游标之前但未消费"这一类。
         if frame_start < self.written_upto {
@@ -2742,7 +2742,7 @@ impl Aes67Input {
         self.future_streak = 0;
         self.advance_watermark();
 
-        // T341：包真的进了环（写样本 + 推水位之后）——结束星期 / 推进收尾突发。
+        // 包真的进了环（写样本 + 推水位之后）——结束星期 / 推进收尾突发。
         self.note_packet_accepted(now_ns);
 
         Ok(match restart {
@@ -2759,10 +2759,10 @@ impl Aes67Input {
     /// 样本台阶（见模块文档「丢包补位：PLC」；计数见 plc_concealed_frames / plc_crossfades）。
     ///
     /// 按 channels_map 把 RTP 声道放到输出位置，未映射位置写 0。**输出恒为 block_frames 帧**：
-    /// 欠载时先用实际可用媒体、其余静音补齐（T343：媒体游标只前进实际可用帧，不再因为
+    /// 欠载时先用实际可用媒体、其余静音补齐（媒体游标只前进实际可用帧，不再因为
     /// 「块必须满」烧掉还没到达的媒体，见模块文档「欠载：媒体时间轴与输出时间轴解耦」）。
     ///
-    /// 启用 ASRC 时走重采样路径（固定输出 block_frames 帧、输入帧数随比率变化）；T347 起这条
+    /// 启用 ASRC 时走重采样路径（固定输出 block_frames 帧、输入帧数随比率变化）；这条
     /// 路径的输入块同样按「媒体 + 等长补位 + 补 0」拼装，媒体游标不越过还没到达的媒体。
     /// ASRC 处理失败时本块自动回退原路径并累计 asrc_bypasses（fail-closed 语义不变）。
     ///
@@ -2773,7 +2773,7 @@ impl Aes67Input {
 
     /// 同 [Self::fill_block]，但带上**块时刻**（`now_ns`，单调钟 ns）与**流下标**（`stream`）。
     ///
-    /// 这两个参数只服务输入事件探针（T319）：探针关闭时它们不被读取，路径与
+    /// 这两个参数只服务输入事件探针：探针关闭时它们不被读取，路径与
     /// [Self::fill_block] 等价（只多两次赋值）。`now_ns == 0` = 调用方没有时钟
     /// （事件记 `at_ns = 0`，不伪造时刻）；生产块路径由 `runtime` 在**探针开启时**
     /// 才读一次时钟，关闭时连 `Instant::now()` 都不调用。
@@ -2813,7 +2813,7 @@ impl Aes67Input {
             return self.finish_block(outcome, out);
         }
         let block = self.config.block_frames as u64;
-        // T343：预填阶段如果游标卡在**已确认丢失**的空洞上，先跨过去（丢包不是要等的东西）；
+        // 预填阶段如果游标卡在**已确认丢失**的空洞上，先跨过去（丢包不是要等的东西）；
         // 没有这一步，一次启动期的丢包就会让连续水位冻结、预填门永远等不到干净的一块媒体。
         // 预填完成后不再「跨过」：空洞按**等长静音**补上，媒体时间轴跟着输出一起走
         // （见 fill_block_legacy / fill_block_asrc），这样缓冲水位/延迟都不会被丢包偷走。
@@ -2821,9 +2821,9 @@ impl Aes67Input {
             self.skip_hole_during_prefill();
         }
         let available = self.written_upto.saturating_sub(self.read_frame);
-        // T341：环占用低水位 + 环空判据。
+        // 环占用低水位 + 环空判据。
         //
-        // 口径（T343 更新）：环占用 = **时间轴上还剩多少帧** = written_max − read_frame
+        // 口径：环占用 = **时间轴上还剩多少帧** = written_max − read_frame
         // （含已确认丢失、将由等长静音补上的空洞）。只算连续可用帧会把「一次丢包留下的洞」
         // 报成「环空」，而它根本不影响还能连续产出多少块。
         self.note_ring_occupancy(self.timeline_fill(), now_ns);
@@ -2902,7 +2902,7 @@ impl Aes67Input {
     }
 
     /// ASRC 路径：把 `input_frames_next()` 帧输入**拼**成「真实媒体 + 等长补位 + 补 0」，
-    /// 固定输出一块（T347：与 legacy 同口径，媒体游标不越过还没到达的媒体）。
+    /// 固定输出一块（与 legacy 同口径，媒体游标不越过还没到达的媒体）。
     ///
     /// 拼块顺序就是优先级：
     /// 1. 环里连续可用的媒体（`written_upto − read_frame`）：真的喂给重采样器，游标前进同样的帧数；
@@ -2917,7 +2917,7 @@ impl Aes67Input {
     /// 输入块、固定输出 `block_frames` 帧，本层没有「喂半块」的 API。旧实现把缺的帧补 0 之后
     /// 照样 `advance_read(need)`，等于连同没到达的媒体一起烧掉 —— 随后正常到达的包全被判
     /// `late`、连续 late 触发重锚清环，形成「欠载 → late → 重锚 → 水位更低 → 更多欠载」的
-    /// 自持回路（现场 110 次/分钟；T343 只修了原路径，而生产配置是 `KHAEN_ASRC=poly`）。
+    /// 自持回路（现场 110 次/分钟；此前只修了原路径，而生产配置是 `KHAEN_ASRC=poly`）。
     ///
     /// 比率环与目标水位（[AsrcState::target_fill_frames]、`update_fill`）**一个字都没改**：
     /// 控制器看到的仍是「消费后的连续水位」，变的只是喂进重采样器的样本从哪来。
@@ -3037,7 +3037,7 @@ impl Aes67Input {
             .stats
             .frames_filled
             .saturating_add(u64::try_from(media).unwrap_or(u64::MAX));
-        // T319：ASRC 运行状态（每秒最多一条；没有时钟就不记，不伪造时刻）。
+        // ASRC 运行状态（每秒最多一条；没有时钟就不记，不伪造时刻）。
         if self.input_probe && !state.asrc.is_bypassed() && self.snapshot.probe_asrc_due(now_ns) {
             let status = state.asrc.status(fill);
             self.snapshot.record_probe(ProbeEvent::AsrcState {
@@ -3302,7 +3302,7 @@ impl Aes67Input {
     /// 跳过这 96 帧（= 把延迟白送 2 ms，缓冲会被一点点抽干）。2026-12-01 现场链
     /// （边界包 → 水位冻结 → 连锁溢出 → 重锚清环）与本次 5 分钟仿真都指向这一条。
     ///
-    /// 为什么带 `cursor` 参数：ASRC 路径（T347）拼块时游标是**本地**变量（ASRC 失败要能整块
+    /// 为什么带 `cursor` 参数：ASRC 路径拼块时游标是**本地**变量（ASRC 失败要能整块
     /// 回退，一帧都不提交），判据本身与读写 `self.read_frame` 的原路径完全一致。
     fn hole_len_at(&self, cursor: u64, written_max: u64) -> Option<u64> {
         let block = self.config.block_frames as u64;
@@ -3329,7 +3329,7 @@ impl Aes67Input {
 
     /// [Self::advance_watermark] 的**本地游标**版本：从 `*watermark` 起扫连续有效帧。
     ///
-    /// ASRC 路径（T347）拼块阶段不许改 `self`（ASRC 失败要能整块回退），但跨过空洞之后连续
+    /// ASRC 路径拼块阶段不许改 `self`（ASRC 失败要能整块回退），但跨过空洞之后连续
     /// 水位必须立刻接上：否则下一块会把「游标处有效、水位 == 游标」看成假欠载。
     fn scan_watermark(&self, cursor: u64, watermark: &mut u64) {
         if *watermark < cursor {
@@ -3443,12 +3443,12 @@ impl Aes67Input {
         false
     }
     // -----------------------------------------------------------------------
-    // T341：到达间隔 / 环低水位 / 星期 的 RT 记账（全部纯数字，不分配、不锁、不打日志）
+    // 到达间隔 / 环低水位 / 星期 的 RT 记账（全部纯数字，不分配、不锁、不打日志）
     // -----------------------------------------------------------------------
 
     /// 每次 fill_block 入口：记环占用低水位；环里**时间轴上没有任何帧**且已过预填就打开一个星期。
     ///
-    /// 判据（T343 更新）：占用 = `written_max − read_frame`（见 [Self::timeline_fill]），不是
+    /// 判据：占用 = `written_max − read_frame`（见 [Self::timeline_fill]），不是
     /// 连续可用帧。一次丢包会在连续水位上留一个洞，但洞会被等长静音补上、媒体时间轴照样
     /// 按声卡时钟走完，所以它不是「饥饿」；只有时间轴上**一帧都没有**（包真的没到）才是。
     /// 预填阶段环本来就是空的，不算星期。
@@ -3595,9 +3595,9 @@ impl Aes67Input {
 
     /// 播放游标前进 frames 帧：清有效位、推进游标；连续水位不低于游标（不变量）。
     ///
-    /// T343 之后本函数**不再**承担「欠载把水位拖到游标」的职责：正常消费与欠载只消费
+    /// 本函数**不再**承担「欠载把水位拖到游标」的职责：正常消费与欠载只消费
     /// 已经连续写入的帧，水位不动；只有「声明这段帧永久不再等」时水位才跟上游标：
-    /// 预填阶段跨过的丢包空洞、环满滑动。ASRC 路径（T347）也只前进「真的喂进重采样器的
+    /// 预填阶段跨过的丢包空洞、环满滑动。ASRC 路径也只前进「真的喂进重采样器的
     /// 媒体 + 跨过的空洞」，不再按 `input_frames_next()` 抢跑。
     fn advance_read(&mut self, frames: u64) {
         let end = self.read_frame.saturating_add(frames);
@@ -3608,7 +3608,7 @@ impl Aes67Input {
         }
     }
 
-    /// 记录一次游标前进量（T341 诊断：一次 fill 让读游标前进多少帧）。
+    /// 记录一次游标前进量（诊断：一次 fill 让读游标前进多少帧）。
     ///
     /// 与 [Self::advance_read] 分开：一次 fill 里游标可能分几段前进（媒体 + 等长静音补位），
     /// 诊断要的是**一次 fill 的总量**，不是最后一段。
@@ -3619,7 +3619,7 @@ impl Aes67Input {
         }
     }
 
-    /// 本包能否作为「写游标之前、但仍在环内且未被读消费」的包写回环里（T322 重排吸收）。
+    /// 本包能否作为「写游标之前、但仍在环内且未被读消费」的包写回环里（重排吸收）。
     ///
     /// 三个条件（全成立才算）：
     /// 1. 未被读消费：`frame_start >= read_frame`（包起点还在未消费区；跨游标的半包不算）；
@@ -3922,7 +3922,7 @@ mod asrc_unit_tests {
             parse_asrc_interp(Some("Sinc")),
             Ok(Some(Interpolation::Sinc))
         );
-        // T320c：非法值必须把**实际填的值**回显出来，否则用户不知道是哪个取值被拒。
+        // 非法值必须把**实际填的值**回显出来，否则用户不知道是哪个取值被拒。
         let error = parse_asrc_interp(Some("bogus")).expect_err("bogus is not off|poly|sinc");
         assert_eq!(
             error.to_string(),
@@ -4083,7 +4083,7 @@ mod asrc_unit_tests {
         assert_eq!(input.stats().asrc_bypasses, 1);
     }
 
-    /// T347：ASRC 路径欠载**不再把 read_frame 推前**（旧行为是 advance_read(need)），
+    /// ASRC 路径欠载**不再把 read_frame 推前**（旧行为是 advance_read(need)），
     /// 因此欠载之后接着媒体时间轴喂的包不会被判 late，也不会触发重锚清环。
     ///
     /// 旧测试（asrc_underrun_still_late_reanchors）锁定的是被本任务推翻的语义，

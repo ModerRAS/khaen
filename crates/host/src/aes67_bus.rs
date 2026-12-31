@@ -5,7 +5,7 @@
 //!
 //! - 每路只写自己 `channels_map` 指定的槽位，未映射槽位是 0；
 //! - 多个流写到同一槽位时按样本相加（f64 累加，最后转 f32），**不是** last-wins；
-//! - 断流/欠载的流照常混入**本块已到位的媒体**（块内先放实际可用媒体、其余补零，T343 口径），
+//! - 断流/欠载的流照常混入**本块已到位的媒体**（块内先放实际可用媒体、其余补零），
 //!   并在媒体结束处做 1 ms 淡出（[`FADE_MS`]）；包恢复时做 1 ms 淡入。输入缺数据**不许硬切**
 //!   （D-049：补零就行，但补零不是"咔一下"）；冷启动（从未出过声）不做淡入，保持逐位直通；
 //! - 未锚定/预热（Warmup）的流贡献 0：不 gate 其它流，也不断开总线；
@@ -86,7 +86,7 @@ fn fade_envelopes(fade_frames: usize) -> (Vec<f32>, Vec<f32>) {
 
 /// 多流输入总线错误（稳定名字供证据/日志；不参与 RT 决策）。
 ///
-/// T320c：**不**是 `Copy` —— `InputError::BadConfig` 改成携带 `String`（配置原因要带具体数字），
+/// **不**是 `Copy` —— `InputError::BadConfig` 改成携带 `String`（配置原因要带具体数字），
 /// `Stream { error: InputError }` 因此也不再 `Copy`。改 `InputError` 的 payload 前先看这里。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BusError {
@@ -513,7 +513,7 @@ impl Aes67InputBus {
 
     /// 同 [Self::fill_block]，但带上**块时刻**（`now_ns`，单调钟 ns）。
     ///
-    /// 这个参数只服务输入事件探针（T319）：探针关闭时不读取（各流只多一次赋值），
+    /// 这个参数只服务输入事件探针：探针关闭时不读取（各流只多一次赋值），
     /// 由 `runtime` 在探针开启时才读一次时钟。每路事件带自己的流下标。
     pub fn fill_block_at(
         &mut self,
@@ -549,7 +549,7 @@ impl Aes67InputBus {
                 outcome
             };
             // 块内**已到位的媒体帧数**：Filled = 整块（含 PLC 等长补位尾巴）；
-            // Underrun = 块内先放的实际可用媒体（T343：游标不越过没到的媒体）；Warmup = 0。
+            // Underrun = 块内先放的实际可用媒体（游标不越过没到的媒体）；Warmup = 0。
             let media_frames = match outcome.status {
                 BlockStatus::Filled => block_frames,
                 BlockStatus::Underrun => outcome.frames.min(block_frames),

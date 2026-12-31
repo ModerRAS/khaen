@@ -6,11 +6,11 @@
 //! 1. **content**：容器通道到 lane 的静态映射与折叠增益；运行期不做动态混音。
 //! 2. **crossover**：每 lane 一条全采样率 FIR。taps <= `CROSSOVER_PARTITIONED_MIN_TAPS`（96）
 //!    时复用 `khaen_core::kernels::direct` 直算；taps > 阈值时复用
-//!    `khaen_core::kernels::partitioned` 的 UPOLS 分区卷积（共享 FFT + overlap-save，T39b）。
+//!    `khaen_core::kernels::partitioned` 的 UPOLS 分区卷积（共享 FFT + overlap-save）。
 //!    两条路径同一套系数、同一 causal 卷积，只是数值精度不同（f32 FFT 对直算按容差对拍）。
 //! 3. **matrix**：跨 lane 满矩阵。`decimation == interpolation == 1` 时走全速率直接卷积（identity
 //!    判据下逐位直通）；`decimation == interpolation == F > 1` 时走低速率域：每列抽取到
-//!    `fs / F`、在低速率域做满矩阵 FIR、每行插值回全速率（T22；见 `matrix` 模块）。
+//!    `fs / F`、在低速率域做满矩阵 FIR、每行插值回全速率（见 `matrix` 模块）。
 //!    变比（抽取 ≠ 插值，即 ASRC）在编译期返回 `CompileError::UnsupportedRates`。
 //! 4. **post_fir**（ABI v4 可选）：每 lane 一条完整 FIR（混合相位/零相位/最小相位），复用
 //!    crossover 的 direct/UPOLS 内核；缺省（v3）时整段不存在。`latency_samples` 是声明对齐目标，
@@ -28,7 +28,7 @@
 //! 块内按不超过 `khaen_core::kernels::direct::DIRECT_MAX_BLOCK` 帧的子块推进；direct 内核与
 //! 各段状态都满足块长无关，因此同一图在任意块长切分下输出逐位一致。
 //!
-//! 例外是走 UPOLS 分区内核的 lane（crossover 段，以及 T404b 起复用同一内核的 content
+//! 例外是走 UPOLS 分区内核的 lane（crossover 段，以及复用同一内核的 content
 //! 长 FIR fold）：UPOLS 的 partial 块是**终止性 DRAIN**（内核契约）。生产
 //! 路径（`BlockEngine` 固定块长）与"每次调用帧数是子块帧数整数倍"的调用都只产生 full-B 块；
 //! 若公开的 `PlanGraph::process` 收到非整块末块，分区 lane 的 valid_frames 内输出仍是正确的，
@@ -55,17 +55,17 @@
 //! 不要再用 `(taps - 1) / 2`：那是"系数居中"假设下的线性相位中心，对把 δ 放在容器末尾的
 //! 部署形态（4081 tap、δ@4080、85 ms 前视）会少报一半（2040 vs 实测 4080）。
 //!
-//! # T22 / T39b / T56 边界
+//! # 矩阵 / 分区卷积 / SIMD 派发边界
 //!
-//! 已实现（T22）：矩阵 3 kHz 低速率域（每列抽取 / 每行插值的有理数重采样）与 matrix 段延迟估算。
-//! 已实现（T39b）：crossover 段的分区卷积（UPOLS，按每 lane taps 阈值在编译期选择）。
-//! 已实现（T56）：卷积内核的 SIMD 派发接线。crossover 的两条路径（direct 直算 / partitioned
+//! 已实现：矩阵 3 kHz 低速率域（每列抽取 / 每行插值的有理数重采样）与 matrix 段延迟估算。
+//! 已实现：crossover 段的分区卷积（UPOLS，按每 lane taps 阈值在编译期选择）。
+//! 已实现：卷积内核的 SIMD 派发接线。crossover 的两条路径（direct 直算 / partitioned
 //! 分区卷积，按每 lane taps 阈值划分）都改为调 `khaen_core::kernels::dispatch` 的优化入口；
 //! 内核路径在编译期按 [`KernelChoice`] 一次确定（默认 `Auto`：本机有 SIMD 后端就走优化
 //! 入口），标量参考内核保留为可显式选择的 bit-exact 口径。本机派发后端与实际路径通过
 //! [`PlanGraph::kernel_dispatch`] 暴露（真实探测值，供 status / 日志 / bench 读取）。
 //!
-//! T56 的覆盖范围只到 crossover：matrix 段的成本几乎全在低速率域重采样器（`kernels::resample`
+//! SIMD 派发的覆盖范围只到 crossover：matrix 段的成本几乎全在低速率域重采样器（`kernels::resample`
 //! 没有 optimized 入口），全速率矩阵 FIR 又只出现在非生产形态，实测拆分与"暂不接线"的依据
 //! 见 `graph::matrix` 模块文档；crossover 分区阈值（96）是按标量内核标定的，SIMD 口径下
 //! 交叉点右移约到 300-450 taps，实测与不改的理由见 `graph::crossover` 的
@@ -97,7 +97,7 @@ pub(crate) use matrix::latency_samples as matrix_latency_samples;
 /// post_fir 段的延迟估算（全采样率样本）：`max(声明 latency_samples, 各 lane FIR 冲激峰位置)`。
 ///
 /// **不是** `(taps-1)/2`：ABI v4 的 post_fir 是混合相位/零相位/最小相位 FIR 的容器，抽头居中假设
-/// 不成立。声明值 `latency_samples` 是对齐目标；实际冲激峰可能晚于它（T403 实测：零相位主通道峰=D，
+/// 不成立。声明值 `latency_samples` 是对齐目标；实际冲激峰可能晚于它（实测：零相位主通道峰=D，
 /// budget 峰=D+1..2，个别低频/超低 lane 峰=D+68..123）。延迟预算按最慢 lane 的峰位保守计；
 /// 准入（`crate::admission`）与图（[`PlanGraph::estimated_latency_samples`]）共用本函数，
 /// 与 matrix 延迟一样保持单一来源。
@@ -122,7 +122,7 @@ use routing::RoutingStage;
 /// 每 lane 独立判定：taps 大于 CROSSOVER_PARTITIONED_MIN_TAPS 的 lane 用分区卷积，其余用
 /// direct 直算；identity（taps == [1.0]）继续在编译期折叠为直通。阈值只决定性能/内存取舍，
 /// 不改变数值语义（同一系数、同一 causal 卷积）。取值依据与扫描见 graph::crossover 模块
-/// 文档与 T39b 报告。
+/// 文档与实测记录。
 pub const CROSSOVER_PARTITIONED_MIN_TAPS: usize = crossover::PARTITIONED_MIN_TAPS;
 
 /// 卷积内核路径的编译期选择（[`PlanGraph::compile_with_kernel`] 的入参）。
@@ -131,7 +131,7 @@ pub const CROSSOVER_PARTITIONED_MIN_TAPS: usize = crossover::PARTITIONED_MIN_TAP
 /// 相反（见 `khaen_core::kernels::direct_simd` 的「状态表示」），同一 epoch 内混用会读到对方
 /// 的镜像历史。因此路径在 `PlanGraph::compile` 时按本机探测结果一次确定，之后只读。
 ///
-/// 两条路径的数值关系：`Scalar` 与 T56 之前的实现逐位一致（bit-exact 口径，保留给对拍与
+/// 两条路径的数值关系：`Scalar` 与优化前的实现逐位一致（bit-exact 口径，保留给对拍与
 /// 回退）；`Optimized` 走核心的 SIMD 入口，与标量的差异只有 FMA 融合/累加顺序的舍入，
 /// 容差与 core 的对拍口径一致（direct 单样本绝对 ≤ 1e-6 / 相对 L2 ≤ 1e-6；partitioned
 /// 单样本绝对 ≤ 1e-4 / 相对 L2 ≤ 1e-5）。
@@ -392,7 +392,7 @@ pub struct PlanGraph {
     planes_d: Vec<f32>,
     /// content 段。
     content: ContentStage,
-    /// T404 可选单 worker（None = 原单线程路径）。
+    /// 可选单 worker（None = 原单线程路径）。
     content_worker: Option<ContentWorker>,
     /// crossover 段。
     crossover: CrossoverStage,
@@ -427,7 +427,7 @@ impl PlanGraph {
     /// 编译一份方案为可执行图，并显式指定卷积内核路径（[`KernelChoice`]）。
     ///
     /// 与 [`Self::compile`] 的唯一差别是卷积内核入口的选择：`Scalar` 强制标量参考内核
-    /// （与 T56 之前逐位一致，bit-exact 口径）；`Optimized` 强制核心优化入口；`Auto`
+    /// （与优化前逐位一致，bit-exact 口径）；`Optimized` 强制核心优化入口；`Auto`
     /// 按本机探测后端决定（默认）。选择在编译期一次固定：已编译的图不会在运行期换内核
     /// （direct 标量/SIMD 两条路径的 state 历史方向不同，混用会读错历史，见 [`KernelChoice`]）。
     pub fn compile_with_kernel(
@@ -439,7 +439,7 @@ impl PlanGraph {
         Self::compile_with_kernel_and_workers(plan, config, limits, kernel_choice, 0, None)
     }
 
-    /// T404 原型：与 [`Self::compile_with_kernel`] 相同，但 `content_workers > 0` 时在编译期
+    /// content worker 原型：与 [`Self::compile_with_kernel`] 相同，但 `content_workers > 0` 时在编译期
     /// （控制路径）为 content 段启动一个 helper 线程。默认 API/生产路径传 0，仍是原单线程。
     ///
     /// 约束：只在 content 有足够 FIR 工作时才会真正起线程（无 FIR/单 lane 返回 None）；
@@ -786,7 +786,7 @@ mod tests {
         times[blocks / 2]
     }
 
-    /// T404 真实 plan 分段耗时：content / crossover / matrix / protection / routing / 整图。
+    /// 真实 plan 分段耗时：content / crossover / matrix / protection / routing / 整图。
     /// 用于判断长 FIR 与 matrix 是否值得并行；只读 plan 文件，不碰设备。
     /// 运行（**必须 --release**）：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_real_plan_stage_breakdown`
     #[test]
@@ -922,7 +922,7 @@ mod tests {
         }
     }
 
-    /// T404 原型：content worker 路径与单线程逐位相同（含多块 FIR 历史与块边界归并）。
+    /// content worker 路径与单线程逐位相同（含多块 FIR 历史与块边界归并）。
     #[test]
     fn content_worker_graph_is_bit_identical_to_single_thread() {
         let plan = worker_test_plan();
@@ -966,7 +966,7 @@ mod tests {
         }
     }
 
-    /// T404：显式绑核失败必须 fail-closed，并且已启动的 worker 要能被 stop+unpark 立刻回收
+    /// 显式绑核失败必须 fail-closed，并且已启动的 worker 要能被 stop+unpark 立刻回收
     /// （不能卡在 park 上导致编译/换图挂死）。用不存在的 CPU 号强制 `pin_current_thread_to_cpu` 失败。
     #[test]
     fn content_worker_invalid_pin_fails_closed() {
@@ -1001,7 +1001,7 @@ mod tests {
         );
     }
 
-    /// T404 原型：真实 plan 的整图单线程 vs 1 个 content worker（含 dispatch/归并）。
+    /// 原型：真实 plan 的整图单线程 vs 1 个 content worker（含 dispatch/归并）。
     /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_real_plan_with_content_worker`
     #[test]
     #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]

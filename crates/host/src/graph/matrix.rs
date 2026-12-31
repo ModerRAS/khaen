@@ -1,4 +1,4 @@
-//! matrix 段：跨 lane 满矩阵（全速率直算 / 3 kHz 低速率域 + 有理数重采样，T22）。
+//! matrix 段：跨 lane 满矩阵（全速率直算 / 3 kHz 低速率域 + 有理数重采样）。
 //!
 //! 两种执行形态，编译期由方案的 `decimation` / `interpolation` 决定：
 //!
@@ -46,9 +46,9 @@
 //! 编译期一次性分配。运行期每块帧数也必须是 `F` 的整数倍：不足一组的尾部按 fail-safe 写
 //! +0.0（不 panic、不破坏跨块状态）；真实块由引擎 / 调用方保证是整倍块长。
 //!
-//! # SIMD 派发评估（T56，未接 optimized，附实测依据）
+//! # SIMD 派发评估（未接 optimized，附实测依据）
 //!
-//! T56 把 crossover 两条卷积路径接到 `khaen_core::kernels::dispatch` 的优化入口；本段**没有**
+//! SIMD 派发把 crossover 两条卷积路径接到 `khaen_core::kernels::dispatch` 的优化入口；本段**没有**
 //! 同样接线，原因来自实测拆分而不是"漏了"（本机 release quick，22 lane / B=128 / 48 kHz，
 //! 单块预算 2.667 ms，p50 见 `khaen-bench` 的 graph 档位）：
 //!
@@ -62,7 +62,7 @@
 //!
 //! 1. **生产形态（3 kHz 低速率域）的成本几乎全在重采样器**：C1 与 C 只差 8 µs（8 个 tap 的
 //!    矩阵 FIR 全部代价），其余 ~82 µs 是每列抽取器 + 每行插值器（[RationalResampler]，
-//!    16 taps/phase）。重采样器在 `khaen_core::kernels::resample`，T39a/T56 的内核优化入口
+//!    16 taps/phase）。重采样器在 `khaen_core::kernels::resample`，现有内核优化入口
 //!    只覆盖 direct / partitioned 卷积，**没有** resample 的 optimized 入口；在 core 之外
 //!    无法把这段接到 SIMD，属于后续 core 任务。矩阵 FIR 本身即使归零也只省 ~0.3% 预算。
 //! 2. **全速率形态（factor = 1）的矩阵 FIR 才是本段唯一可 SIMD 化的热点**（E 档 ~130 µs 的
@@ -70,7 +70,7 @@
 //!    （`calibration::plan_levels`）用的是 identity 矩阵（编译期折叠为直通）。要接线只能
 //!    按格子调 1 源/1 角色/1 容器的 direct 优化入口、再用 scratch 累加（内核入口是写不是
 //!    累加）：每块 262 次内核调用 + 2 次额外搬运，估算收益 ~2-3% 预算，代价是 factor = 1
-//!    配置的默认舍入行为改变，且需要一套新的矩阵格子对拍测试。T56 的写范围只含
+//!    配置的默认舍入行为改变，且需要一套新的矩阵格子对拍测试。该次优化的改动范围只含
 //!    `crates/host/src/graph/**` 与两个既有测试文件，不值得为这个非生产形态扩大数值面；
 //!    结论记为后续任务（若 factor = 1 成为生产配置，再按上面设计接线并补对拍）。
 //!
@@ -110,7 +110,7 @@
 //! 路径同一套缓冲 / 同一套更新规则，只是 δ 格只维护真正会被读到的 `d` 个样本）；`d == 0`
 //! 退化成纯缩放。快路径不分配、不加锁、不 panic、不写日志（RT 路径要求）。
 //!
-//! # T22 边界
+//! # 低速率矩阵边界
 //!
 //! 未实现（留给后续）：系数在块边界的原子切换（方案切换由 host 的 commit 层做整图切换）、
 //! 变比重采样（ASRC）、低速率域分区卷积、矩阵段的 SIMD/Core-optimized 格子卷积（见上节）。
@@ -749,7 +749,7 @@ impl MatrixStage {
         // 1) 每列抽取到低速率域（列间状态互相独立；块线程串行）。
         Self::low_rate_decimate(low, cols, input, stride, aligned, low_frames);
         // 2) 每行的低速率矩阵卷积 + 插值。这里只按完整行做；每行的 `low_out` 和插值器
-        // 都是独立状态，后续多核 worker 可按行区间切分（T404，尚未接线）。
+        // 都是独立状态，后续多核 worker 可按行区间切分（尚未接线）。
         let low_in = &low.low_in;
         let low_out = &mut low.low_out;
         let interpolators = &mut low.interpolators;
@@ -794,7 +794,7 @@ impl MatrixStage {
     /// 低速率域的按行工作：矩阵 FIR 累加 + 该行插值 + 尾部静音。
     ///
     /// `cells` / `low_out` / `interpolators` 必须同为整段行（调用方负责按行切片的对应关系）。
-    /// 行状态互不共享，`low_in` 只读；这是 T404 row-worker 的候选切分点，本函数本身不创建线程。
+    /// 行状态互不共享，`low_in` 只读；这是 row-worker 的候选切分点，本函数本身不创建线程。
     #[allow(clippy::too_many_arguments)]
     fn low_rate_rows(
         cells: &mut [MatrixCell],
@@ -1473,7 +1473,7 @@ mod tests {
         samples[iterations / 2]
     }
 
-    /// T404 行并行上限：真实 `low_rate` 矩阵（7×13×512，抽取/插值 16，块 128）里
+    /// 行并行上限：真实 `low_rate` 矩阵（7×13×512，抽取/插值 16，块 128）里
     /// 「列抽取（串行）」与「行卷积+插值（可并行）」各占多少；两线程理想收益 = dec + rows/2。
     /// 本函数只测 `low_rate_matrix` 这一段，不含 crossover/protection/routing；不创建线程、不改引擎。
     /// 运行（**必须 --release**）：`cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_low_rate_band_decimate_vs_rows`
@@ -1569,7 +1569,7 @@ mod tests {
         );
     }
 
-    /// T404 两线程原型（仅离线 bench）：真实 `low_rate` 行按 4/3 行分给两个线程，块线程做列抽取，
+    /// 两线程原型（仅离线 bench）：真实 `low_rate` 行按 4/3 行分给两个线程，块线程做列抽取，
     /// 三线程用 `Barrier`（测试专用；不进 RT）。比较整段耗时、检查输出逐位一致。
     /// 运行（**必须 --release**）：`cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_low_rate_band_two_thread_rows`
     #[test]
@@ -1882,7 +1882,7 @@ mod tests {
         );
     }
 
-    /// T404 真实方案占比：同一份真实 plan 上，matrix 段单独耗时 vs 整个 PlanGraph.process。
+    /// 真实方案占比：同一份真实 plan 上，matrix 段单独耗时 vs 整个 PlanGraph.process。
     /// 决定是否值得接 worker 池的判据：matrix 段占比 * (1 - 1/1.44) 是否 ≥ 整块 15%。
     /// 只读离线方案文件，不碰设备。
     /// 运行（**必须 --release**）：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_real_plan_matrix_share`

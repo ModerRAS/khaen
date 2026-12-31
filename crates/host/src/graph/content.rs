@@ -4,11 +4,11 @@
 //! 映射在编译期折叠为逐样本拷贝（identity 判据），保证与输入逐位相等；没有任何折叠项的
 //! lane 输出 +0.0（静音）。
 //!
-//! # T404b：content 长 FIR 复用 crossover 内核
+//! # content 长 FIR 复用 crossover 内核
 //!
 //! 每 lane 恰好一条 FIR fold、增益 1.0、tap ≤ `DIRECT_MAX_TAPS` 时，不再逐样本跑标量环形
 //! 直算，而是复用 [`CrossoverStage`](super::crossover::CrossoverStage) 的 direct / UPOLS 分区
-//! 内核（同一份 `KernelPath` 派发：`Scalar` 标量参考 / `Optimized` SIMD）。T403 的 6 条
+//! 内核（同一份 `KernelPath` 派发：`Scalar` 标量参考 / `Optimized` SIMD）。6 条
 //! HF 支路 FIR（1536/4096 taps）因此从占整图 80–92% 降到个位数百分比；纯单线程、无 worker、
 //! 无 syscall。其余情况（IIR、同 lane 多条折叠加权、gain != 1、超长/非法 tap）仍走本模块的
 //! 标量 fold runtime，行为与改动前一致；非法 FIR 系数仍由 content 校验拒绝。
@@ -454,7 +454,7 @@ struct WorkerShared {
     worker_out: UnsafeCell<Vec<f32>>,
 }
 
-/// Optional one-thread content helper (T404 prototype; created in compile/control path).
+/// Optional one-thread content helper (prototype; created in compile/control path).
 ///
 /// The RT path only stores atomics and spins on `done`; the worker thread is spawned at
 /// compile time and joined in `Drop` (control path). No mutex/channel is used. Pin the
@@ -771,7 +771,7 @@ mod tests {
         }
     }
 
-    /// T404b：content 单条 FIR fold（增益 1.0）走 crossover 的 direct/UPOLS 内核；
+    /// content 单条 FIR fold（增益 1.0）走 crossover 的 direct/UPOLS 内核；
     /// 与标量卷积参考在容差内一致、copy lane 逐位不变、流跨块状态连续。
     #[test]
     fn fast_fir_matches_naive_convolution_and_copy_lane() {
@@ -883,7 +883,7 @@ mod tests {
         );
     }
 
-    /// T404：content 段 HF FIR 两线程上界（只读真实 plan；不算 dispatch/merge，不代表生产）。
+    /// content 段 HF FIR 两线程上界（只读真实 plan；不算 dispatch/merge，不代表生产）。
     /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_content_two_thread_hf_fir`
     #[test]
     #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
@@ -969,7 +969,7 @@ mod tests {
         );
     }
 
-    /// T404：content 两线程 + 每块 Barrier 同步的代价（persistent threads，但每块握手；仅离线 bench）。
+    /// content 两线程 + 每块 Barrier 同步的代价（persistent threads，但每块握手；仅离线 bench）。
     /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_content_two_thread_sync_overhead`
     #[test]
     #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
@@ -1058,7 +1058,7 @@ mod tests {
         );
     }
 
-    /// T404：原子自旋握手 + 块边界归并拷贝（无 mutex/condvar）。worker 写 `out_b` 的 lane
+    /// 原子自旋握手 + 块边界归并拷贝（无 mutex/condvar）。worker 写 `out_b` 的 lane
     /// 区间，主线程完成后把该区间拷回 `out_a`，再与单线程输出逐位比较；仅离线 bench。
     /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_content_two_thread_atomic_handshake`
     #[test]
@@ -1221,7 +1221,7 @@ mod tests {
         (ticks(kernel) + ticks(user)) as f64 * 1e-7
     }
 
-    /// T404：worker 空闲退避（短自旋 → park/unpark）与恢复延迟、连续流逐位一致。
+    /// worker 空闲退避（短自旋 → park/unpark）与恢复延迟、连续流逐位一致。
     /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --test-threads=1 --ignored --nocapture bench_content_worker_idle_backoff`
     /// （CPU 断言使用进程级计数，必须单测试串行跑，避免同进程其它测试线程干扰。）
     #[test]
@@ -1329,7 +1329,7 @@ mod tests {
         );
     }
 
-    /// T404：模拟实时块间隔（128 帧约 2.67 ms、256 帧约 5.33 ms）下，每块间隙 worker 应 park，
+    /// 模拟实时块间隔（128 帧约 2.67 ms、256 帧约 5.33 ms）下，每块间隙 worker 应 park，
     /// 主线程唤醒后恢复并保持逐位一致；同时看进程 CPU 不再被 worker 占满。
     /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --test-threads=1 --ignored --nocapture bench_content_worker_park_resume_paced`
     #[test]
@@ -1421,7 +1421,7 @@ mod tests {
             bit_equal,
             "paced worker output must match single-thread bit-exactly"
         );
-        // 进程 CPU 含主线程与 worker 的真实 DSP 工作：T403 并行段本身合计约一个核的工作量，
+        // 进程 CPU 含主线程与 worker 的真实 DSP 工作：并行段本身合计约一个核的工作量，
         // 不能拿进程 CPU 百分比当空闲自旋判据（双核实测 92–113%，dualrate 44–73%）。
         // 这里只把 CPU 打印出来作参考；是否让出 CPU 由 parked_before（每块开始前已 park）
         // 证明，流停止后的空闲 CPU 由 bench_content_worker_idle_backoff 单独量（0.000 ms/500 ms）。
