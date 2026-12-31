@@ -1698,6 +1698,8 @@ fn compute_plant_perturbation_robustness(
                     "seeds": holdout_seeds,
                     "trials_per_seed": holdout_trials,
                     "trials": holdout_sets.len(),
+                    "guard_tolerance_is_strict": guard_tolerance.is_strict(),
+                    "guard_tolerance_relaxed_fields": guard_tolerance.relaxed_field_names(),
                     "resolved_artifact": serde_json::to_value(&holdout_resolved_summary)?,
                     "reference_baseline_artifact": match &holdout_baseline_summary {
                         Some(summary) => serde_json::to_value(summary)?,
@@ -1847,6 +1849,8 @@ fn compute_plant_perturbation_robustness(
         "amplitude_db": amplitude_db,
         "phase_deg": phase_deg,
         "nominal_guard_slack_db": nominal_guard_slack_db,
+        "guard_tolerance_is_strict": guard_tolerance.is_strict(),
+        "guard_tolerance_relaxed_fields": guard_tolerance.relaxed_field_names(),
         "trials": total_trials,
         "trials_per_seed": trials,
         "seeds": seeds,
