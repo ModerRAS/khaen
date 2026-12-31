@@ -975,6 +975,8 @@ fn main() -> Result<()> {
             "nominal_guard_slack_db": nominal_guard_slack_db,
             "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
             "nominal_reference_frequency_slack_db": nominal_reference_frequency_slack_db,
+            "guard_tolerance_is_strict": guard_tolerance.is_strict(),
+            "guard_tolerance_relaxed_fields": guard_tolerance.relaxed_field_names(),
             "ratio_penalty_all_seats": ratio_penalty_all_seats,
             "position_weights": effective_position_weights,
             "reference_profile_index": reference_profile_index,
@@ -1009,6 +1011,11 @@ fn main() -> Result<()> {
         );
         println!("position_weights {:?}", effective_position_weights);
         println!("nominal_guard_slack_db {}", nominal_guard_slack_db);
+        println!(
+            "guard_tolerance is_strict={} relaxed_fields={:?}",
+            guard_tolerance.is_strict(),
+            guard_tolerance.relaxed_field_names()
+        );
         println!(
             "nominal_phase_guard_slack_deg {}",
             nominal_phase_guard_slack_deg
@@ -1394,6 +1401,12 @@ fn compute_plant_perturbation_robustness(
     let perturbed_plant_sets =
         research_perturbed_plant_sets(plants, amplitude_db, phase_deg, &seeds, trials)?;
     let total_trials = perturbed_plant_sets.len();
+    let guard_tolerance = CommonReferenceGuardTolerance {
+        weighted_cost_db: 0.0,
+        pre_response_db: nominal_guard_slack_db,
+        phase_rms_deg: nominal_phase_guard_slack_deg,
+        reference_frequency_db: nominal_reference_frequency_slack_db,
+    };
     if robust_selection_requested {
         // 显式 opt-in 稳健解析：由库方法对参考基线与全部 nominal eligible 候选做扰动审计，
         // 只在存在跨全部扰动 within 的候选时升级为 RobustCandidate；否则如实保留 nominal
@@ -1402,12 +1415,6 @@ fn compute_plant_perturbation_robustness(
             CommonReferenceAdmissionPolicy::RequireQualifiedCandidate
         } else {
             CommonReferenceAdmissionPolicy::RequireQualifiedReference
-        };
-        let guard_tolerance = CommonReferenceGuardTolerance {
-            weighted_cost_db: 0.0,
-            pre_response_db: nominal_guard_slack_db,
-            phase_rms_deg: nominal_phase_guard_slack_deg,
-            reference_frequency_db: nominal_reference_frequency_slack_db,
         };
         let fallback_policy = match std::env::var("ADAPTIVE_ROBUST_FALLBACK") {
             Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -1511,6 +1518,8 @@ fn compute_plant_perturbation_robustness(
             "nominal_guard_slack_db": nominal_guard_slack_db,
             "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
             "nominal_reference_frequency_slack_db": nominal_reference_frequency_slack_db,
+            "guard_tolerance_is_strict": guard_tolerance.is_strict(),
+            "guard_tolerance_relaxed_fields": guard_tolerance.relaxed_field_names(),
             "reference_choice": if robust_reference_choice_best {
                 "best_in_scan"
             } else {
@@ -1716,6 +1725,8 @@ fn compute_plant_perturbation_robustness(
             "nominal_guard_slack_db": nominal_guard_slack_db,
             "nominal_phase_guard_slack_deg": nominal_phase_guard_slack_deg,
             "nominal_reference_frequency_slack_db": nominal_reference_frequency_slack_db,
+            "guard_tolerance_is_strict": guard_tolerance.is_strict(),
+            "guard_tolerance_relaxed_fields": guard_tolerance.relaxed_field_names(),
             "trials": total_trials,
             "trials_per_seed": trials,
             "seeds": seeds,

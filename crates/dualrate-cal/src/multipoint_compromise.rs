@@ -2199,6 +2199,34 @@ impl CommonReferenceGuardTolerance {
         );
         Ok(self)
     }
+
+    /// 是否全部容差项均为 0（默认严格口径）。调用方报告结果时应同时披露本标志与
+    /// [`Self::relaxed_field_names`]，避免把带容差入选误称为严格合格。
+    pub fn is_strict(self) -> bool {
+        self.weighted_cost_db == 0.0
+            && self.pre_response_db == 0.0
+            && self.phase_rms_deg == 0.0
+            && self.reference_frequency_db == 0.0
+    }
+
+    /// 非严格口径下被显式放宽的容差字段名（固定顺序：加权 cost、预响应、逐座相位、
+    /// 参考位频域）；严格口径返回空列表。仅报告非零字段，不重新解释或修改任何容差。
+    pub fn relaxed_field_names(self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.weighted_cost_db != 0.0 {
+            names.push("weighted_cost_db");
+        }
+        if self.pre_response_db != 0.0 {
+            names.push("pre_response_db");
+        }
+        if self.phase_rms_deg != 0.0 {
+            names.push("phase_rms_deg");
+        }
+        if self.reference_frequency_db != 0.0 {
+            names.push("reference_frequency_db");
+        }
+        names
+    }
 }
 
 impl AdaptivePreResponseResult {
@@ -7182,6 +7210,47 @@ mod automatic_pre_response_tests {
         assert!(slack.evaluations[2].eligible);
         assert_eq!(slack.selected_profile_index, Some(1));
         assert_eq!(slack.selected_weighted_cost_db, Some(3.0));
+    }
+
+    #[test]
+    fn guard_tolerance_reports_strictness_and_relaxed_fields_for_disclosure() {
+        let strict = CommonReferenceGuardTolerance::default();
+        assert!(strict.is_strict());
+        assert!(strict.relaxed_field_names().is_empty());
+        let phase_only = CommonReferenceGuardTolerance {
+            weighted_cost_db: 0.0,
+            pre_response_db: 0.0,
+            phase_rms_deg: 0.5,
+            reference_frequency_db: 0.0,
+        };
+        assert!(!phase_only.is_strict());
+        assert_eq!(phase_only.relaxed_field_names(), vec!["phase_rms_deg"]);
+        let research = CommonReferenceGuardTolerance {
+            weighted_cost_db: 0.01,
+            pre_response_db: 0.3,
+            phase_rms_deg: 0.75,
+            reference_frequency_db: 0.05,
+        };
+        assert!(!research.is_strict());
+        assert_eq!(
+            research.relaxed_field_names(),
+            vec![
+                "weighted_cost_db",
+                "pre_response_db",
+                "phase_rms_deg",
+                "reference_frequency_db"
+            ]
+        );
+        let reference_only = CommonReferenceGuardTolerance {
+            weighted_cost_db: 0.0,
+            pre_response_db: 0.0,
+            phase_rms_deg: 0.0,
+            reference_frequency_db: 0.05,
+        };
+        assert_eq!(
+            reference_only.relaxed_field_names(),
+            vec!["reference_frequency_db"]
+        );
     }
 
     #[test]
