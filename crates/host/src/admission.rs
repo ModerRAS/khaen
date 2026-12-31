@@ -6,6 +6,7 @@
 //! 延迟预算的建模部分由 taps/延迟/系数直接算；`admit` 另用真实 `PlanGraph` 单位脉冲电输出
 //! 实测峰覆盖建模低估，未覆盖/尾部活动/非有限输出显式拒绝。这里仍是电数字口径，不含传播或声学质量。
 
+use khaen_core::latency::{DelaySource, LatencyLedger, StageDelay, StageKind};
 use khaen_core::plan::{MAX_POST_FIR_PHASE_FAMILY, MAX_POST_FIR_TAPS};
 use khaen_core::rt::SAMPLE_RATES_HZ;
 use khaen_core::Plan;
@@ -122,6 +123,15 @@ pub struct Budget {
     /// post_fir 取 `max(声明 latency_samples, 各 lane FIR 冲激峰位置)`，**不是** (taps-1)/2；
     /// 与 `graph::post_fir_latency_samples` 是同一个函数（单一来源）。
     pub latency_samples: u64,
+    /// 延迟分项（单一来源：`admit` 与 `plan_latency_breakdown` 共用同一份计算）。
+    ///
+    /// 恒有 `latency_breakdown.total_samples() == latency_samples`；整图单位脉冲峰
+    /// 超过四项建模和时，差额只在 `whole_graph_impulse_peak_samples` / `impulse_excess_samples()`
+    /// 如实体现，不摊进任何单项。
+    ///
+    /// 用 `Box` 存是为了不把 `Admission`/`Budget` 撑大：该结构嵌在 `RuntimeError::Admission`
+    /// 与 `CompileError` 里，内联 48 字节会触发 `clippy::result_large_err`（>128 字节）。
+    pub latency_breakdown: Box<LatencyBreakdown>,
     /// lane 数。
     pub lanes: u16,
     /// 输入通道数（content.in_channels）。
@@ -157,6 +167,137 @@ impl Admission {
                 .collect::<Vec<_>>()
                 .join("; ")
         }
+    }
+}
+
+/// 准入延迟分项（全采样率样本），与 `Budget::latency_samples` 同一口径。
+///
+/// 由 [`plan_latency_breakdown`]（只算建模四项）或 [`admit`]（另填整图实测峰）取得；
+/// 调用方不需要自己复算任何一段公式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LatencyBreakdown {
+    /// 分频 FIR 建模群延迟：各 lane `(taps - 1) / 2` 的最大值。
+    /// IIR 分频没有线性相位群延迟，不计入分项；其非线性相位由整图单位脉冲峰覆盖。
+    pub crossover_samples: u64,
+    /// 矩阵段延迟：`graph::matrix::latency_samples`（重采样两侧群延迟 + 主抽头 × 抽取因子）。
+    pub matrix_samples: u64,
+    /// post-FIR 延迟：`graph::post_fir_latency_samples`（声明延迟与各 lane 峰取最大）。
+    pub post_fir_samples: u64,
+    /// protection 段最大声明延迟（各 lane `delay` 取最大）。
+    pub protection_samples: u64,
+    /// 整图单位脉冲实测峰（与 `admit` 同一 `ElectricalLatencyOptions` 口径）。
+    ///
+    /// `None` 表示没测到完整覆盖的实测峰（方案不自洽、图不可构造、输出非有限、
+    /// 尾部未安静或超出窗口）；此时 `total_samples()` 只等于建模和。
+    /// `Some(peak)` 时 `total_samples() = max(建模和, peak)`。
+    pub whole_graph_impulse_peak_samples: Option<u64>,
+}
+
+impl LatencyBreakdown {
+    /// 四项建模值之和（饱和加，防止手工构造的极端值溢出）。
+    pub fn modeled_samples(&self) -> u64 {
+        self.crossover_samples
+            .saturating_add(self.matrix_samples)
+            .saturating_add(self.post_fir_samples)
+            .saturating_add(self.protection_samples)
+    }
+
+    /// 准入采用的数字延迟合计：`max(建模和, 整图实测峰)`，与 `Budget::latency_samples` 恒等。
+    pub fn total_samples(&self) -> u64 {
+        self.modeled_samples()
+            .max(self.whole_graph_impulse_peak_samples.unwrap_or(0))
+    }
+
+    /// 整图单位脉冲峰相对四项建模和的超出量（不为正时为 0）。
+    ///
+    /// 这是唯一允许解释 `total_samples() > modeled_samples()` 的字段：
+    /// 差额不会被摊进上面四个分项。
+    pub fn impulse_excess_samples(&self) -> u64 {
+        self.whole_graph_impulse_peak_samples
+            .unwrap_or(0)
+            .saturating_sub(self.modeled_samples())
+    }
+
+    /// 转成 `khaen-core` 的全链延迟账本阶段（core 已是本 crate 依赖，不新增依赖）。
+    ///
+    /// 四项分项各一条 `PlanDerived`（零值也写入，阶段形状稳定）；
+    /// 整图脉冲峰超出建模和时，再把差额写成一条带 label 的 `Measured` 阶段。
+    /// 因此 `to_ledger(fs).total_known_samples() == Ok(self.total_samples())`。
+    pub fn to_ledger(&self, sample_rate_hz: u32) -> LatencyLedger {
+        let mut ledger = LatencyLedger::new(sample_rate_hz)
+            .with_stage(
+                StageKind::Crossover,
+                self.crossover_samples,
+                DelaySource::PlanDerived,
+            )
+            .with_stage(
+                StageKind::Matrix,
+                self.matrix_samples,
+                DelaySource::PlanDerived,
+            )
+            .with_stage(
+                StageKind::PostFir,
+                self.post_fir_samples,
+                DelaySource::PlanDerived,
+            )
+            .with_stage(
+                StageKind::Protection,
+                self.protection_samples,
+                DelaySource::PlanDerived,
+            );
+        let excess = self.impulse_excess_samples();
+        if excess > 0 {
+            ledger.push_stage_delay(
+                StageDelay::new(StageKind::Other, excess, DelaySource::Measured)
+                    .with_label("whole_graph_impulse_peak_excess"),
+            );
+        }
+        ledger
+    }
+}
+
+/// 分频 FIR 建模群延迟：各 lane `(taps - 1) / 2` 的最大值（IIR lane 与空 FIR 不计）。
+fn crossover_fir_group_delay(plan: &Plan) -> u64 {
+    plan.crossover.as_ref().map_or(0, |crossover| {
+        crossover
+            .filters
+            .iter()
+            .filter(|filter| !filter.is_iir() && !filter.coeffs.is_empty())
+            .map(|filter| (filter.coeffs.len() as u64 - 1) / 2)
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// protection 建模延迟：各 lane 声明 `delay` 的最大值。
+fn protection_declared_delay(plan: &Plan) -> u64 {
+    plan.protection.as_ref().map_or(0, |protection| {
+        protection
+            .entries
+            .iter()
+            .map(|entry| u64::from(entry.delay))
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// 只算分项建模值（不构造 `PlanGraph`、不做整图实测峰）。
+///
+/// 与 `admit` 共用同一份分项逻辑：这里返回的 `whole_graph_impulse_peak_samples`
+/// 恒为 `None`，`total_samples()` 等于四项建模和；要拿到含实测峰的合计用 `admit`。
+pub fn plan_latency_breakdown(plan: &Plan) -> LatencyBreakdown {
+    LatencyBreakdown {
+        crossover_samples: crossover_fir_group_delay(plan),
+        matrix_samples: plan
+            .matrix
+            .as_ref()
+            .map_or(0, crate::graph::matrix_latency_samples),
+        post_fir_samples: plan
+            .post_fir
+            .as_ref()
+            .map_or(0, crate::graph::post_fir_latency_samples),
+        protection_samples: protection_declared_delay(plan),
+        whole_graph_impulse_peak_samples: None,
     }
 }
 
@@ -263,7 +404,6 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
 
     let mut coefficients = 0u64;
     let mut convolution_taps = 0u64;
-    let mut crossover_latency = 0u64;
     let mut crossover_state = 0u64;
     if let Some(crossover) = &plan.crossover {
         lanes = lanes.max(crossover.lanes);
@@ -297,7 +437,7 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
                 coefficients += sections * 5;
                 convolution_taps += sections * 5;
                 crossover_state += sections * 2;
-                // IIR 没有线性相位群延迟；延迟由 crossover_latency（FIR）与矩阵统一计。
+                // IIR 没有线性相位群延迟；延迟由分频 FIR 群延迟与矩阵统一计。
                 continue;
             }
             if filter.invert {
@@ -316,13 +456,10 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
             let taps = filter.coeffs.len() as u64;
             coefficients += taps;
             convolution_taps += taps;
-            // 假定线性相位：群延迟 = (taps - 1) / 2。
-            crossover_latency = crossover_latency.max((taps - 1) / 2);
             crossover_state += taps - 1;
         }
     }
 
-    let mut matrix_latency = 0u64;
     let mut matrix_state = 0u64;
     if let Some(matrix) = &plan.matrix {
         lanes = lanes.max(matrix.rows);
@@ -416,7 +553,7 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         // 假设。部署方案的 5 条 4081 tap 延迟线唯一非零系数在 tap 4080（85 ms 前视），于是同一份
         // 方案报了三个数：准入 2040 / 图 12527 / 冲激实测 4080。合同值是**实测那个**：4080。
         // 现在两处调的是同一个函数，图与准入必然相等（图侧只是读编译期存下的同一个值）。
-        matrix_latency = crate::graph::matrix_latency_samples(matrix);
+        // 分项数值由下面的 `plan_latency_breakdown` 统一取；这里只做校验。
         // 低速率域不允许跨 lane 耦合。
         //
         // **这是正确性限制，不是性能限制** —— 将来若有人觉得这条规则太严，先读这段：
@@ -489,7 +626,6 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         ));
     }
 
-    let mut protection_latency = 0u64;
     let mut protection_state = 0u64;
     if let Some(protection) = &plan.protection {
         lanes = lanes.max(protection.lanes);
@@ -520,13 +656,11 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
                     ),
                 ));
             }
-            protection_latency = protection_latency.max(u64::from(entry.delay));
             protection_state += u64::from(entry.delay);
             coefficients += (entry.peq.len() as u64) * 5;
         }
     }
 
-    let mut post_fir_latency = 0u64;
     let mut post_fir_state = 0u64;
     if let Some(section) = &plan.post_fir {
         lanes = lanes.max(section.lanes);
@@ -551,9 +685,8 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
             rejections.push(Rejection::new("post_fir_lanes", "post_fir lanes = 0"));
         }
         // 延迟预算：声明 D 只是设计目标/对齐声明；实测冲激峰可能晚于 D（既有测量：budget +1..2，
-        // 低频/超低 lane +68..123）。这里取 max(声明, 各 lane 峰) 作为保守的 worst-lane 延迟；
-        // 与 graph::post_fir_latency_samples 共用同一个函数。
-        post_fir_latency = crate::graph::post_fir_latency_samples(section);
+        // 低频/超低 lane +68..123）。分项按 max(声明, 各 lane 峰) 由
+        // `plan_latency_breakdown` 调 `graph::post_fir_latency_samples` 统一取。
         let mut seen = vec![false; section.lanes as usize];
         for entry in &section.entries {
             if entry.lane >= section.lanes {
@@ -654,8 +787,7 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
     budget.coefficients = coefficients;
     budget.convolution_taps = convolution_taps;
     budget.state_samples = crossover_state + matrix_state + post_fir_state + protection_state;
-    let modeled_latency =
-        crossover_latency + matrix_latency + post_fir_latency + protection_latency;
+    let mut latency_breakdown = plan_latency_breakdown(plan);
     // 分阶段群延迟之和只是线性相位主抽头的建模值；多抽头/多输入合成、重采样相位与
     // 非线性相位 IIR 可能把真实电峰推得更晚（部署单点方案 LF-only 实测 1127 > 1007）。
     // 准入必须在控制路径核对整图实际单位脉冲峰，取两者较大值；否则会把低估的方案放进来。
@@ -687,8 +819,10 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
             None
         }
     };
-    let latency = modeled_latency.max(measured.unwrap_or(0));
+    latency_breakdown.whole_graph_impulse_peak_samples = measured;
+    let latency = latency_breakdown.total_samples();
     budget.latency_samples = latency;
+    budget.latency_breakdown = Box::new(latency_breakdown);
     budget.memory_bytes = (coefficients + budget.state_samples) * 4 + plan_bytes;
 
     if let Some((code, message)) = observation_failure {
@@ -738,5 +872,283 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         accepted: rejections.is_empty(),
         rejections,
         budget,
+    }
+}
+
+#[cfg(test)]
+mod latency_breakdown_tests {
+    use super::*;
+    use khaen_core::plan::{
+        ContentSection, CrossoverFilter, CrossoverSection, Fold, LaneFir, MatrixSection,
+        PeqSection, Plan, PostFirSection, ProtectionEntry, ProtectionSection, RoutingSection,
+    };
+
+    fn base_plan() -> Plan {
+        Plan {
+            post_fir: None,
+            block_size: 128,
+            sample_rate: 96_000,
+            content: Some(ContentSection {
+                in_channels: 2,
+                out_lanes: 2,
+                folds: vec![
+                    Fold {
+                        src: 0,
+                        dst: 0,
+                        gain: 1.0,
+                        filter: None,
+                    },
+                    Fold {
+                        src: 1,
+                        dst: 1,
+                        gain: 1.0,
+                        filter: None,
+                    },
+                ],
+            }),
+            crossover: Some(CrossoverSection {
+                lanes: 2,
+                filters: vec![
+                    CrossoverFilter::fir(0, vec![0.5, 0.5]),
+                    CrossoverFilter::fir(1, vec![0.5, 0.5]),
+                ],
+            }),
+            matrix: Some(MatrixSection {
+                bands: Vec::new(),
+                rows: 2,
+                cols: 2,
+                decimation: 8,
+                interpolation: 8,
+                taps: 4,
+                coeffs: {
+                    let mut coeffs = vec![0.0f32; 16];
+                    coeffs[0] = 1.0;
+                    coeffs[12] = 1.0;
+                    coeffs
+                },
+            }),
+            protection: Some(ProtectionSection {
+                lanes: 2,
+                entries: vec![ProtectionEntry {
+                    lane: 0,
+                    delay: 12,
+                    polarity: 1,
+                    gain_db: 0.0,
+                    peq: vec![PeqSection {
+                        b0: 1.0,
+                        b1: 0.0,
+                        b2: 0.0,
+                        a1: 0.0,
+                        a2: 0.0,
+                    }],
+                }],
+            }),
+            routing: Some(RoutingSection {
+                dac_channels: 2,
+                routes: vec![(0, 0), (1, 1)],
+            }),
+        }
+    }
+
+    fn assert_total_consistent(admission: &Admission, sample_rate_hz: u32) {
+        let b = *admission.budget.latency_breakdown;
+        assert_eq!(
+            b.total_samples(),
+            b.modeled_samples()
+                .max(b.whole_graph_impulse_peak_samples.unwrap_or(0)),
+            "total 必须是四项建模和与整图实测峰取大"
+        );
+        assert_eq!(
+            b.total_samples(),
+            admission.budget.latency_samples,
+            "分项合计必须与旧字段 latency_samples 恒等"
+        );
+        assert_eq!(
+            b.impulse_excess_samples(),
+            b.total_samples().saturating_sub(b.modeled_samples())
+        );
+        // 账本总延迟与合计一致（core 账本作为消费端）。
+        let ledger = b.to_ledger(sample_rate_hz);
+        assert_eq!(ledger.total_known_samples(), Ok(b.total_samples()));
+    }
+
+    #[test]
+    fn breakdown_matches_old_total_and_tracks_crossover_matrix_protection() {
+        // 基线：分频 0 + 矩阵 127 + post_fir 0 + 保护 12 = 139。
+        let plan = base_plan();
+        let modeled = plan_latency_breakdown(&plan);
+        assert_eq!(modeled.crossover_samples, 0);
+        assert_eq!(modeled.matrix_samples, 127);
+        assert_eq!(modeled.post_fir_samples, 0);
+        assert_eq!(modeled.protection_samples, 12);
+        assert_eq!(modeled.whole_graph_impulse_peak_samples, None);
+        assert_eq!(modeled.modeled_samples(), 139);
+        assert_eq!(modeled.total_samples(), 139);
+
+        let admission = admit(&plan, &AdmissionLimits::default());
+        assert!(admission.accepted, "{}", admission.summary());
+        let b = *admission.budget.latency_breakdown;
+        assert_eq!(b.crossover_samples, 0);
+        assert_eq!(b.matrix_samples, 127);
+        assert_eq!(b.post_fir_samples, 0);
+        assert_eq!(b.protection_samples, 12);
+        assert_eq!(admission.budget.latency_samples, 139);
+        assert_eq!(b.total_samples(), 139);
+        assert_eq!(b.impulse_excess_samples(), 0);
+        assert_total_consistent(&admission, 96_000);
+
+        // 分频 FIR 变长：9 tap 对称 FIR → 群延迟 4。
+        let mut plan = base_plan();
+        plan.crossover = Some(CrossoverSection {
+            lanes: 2,
+            filters: vec![
+                CrossoverFilter::fir(0, vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+                CrossoverFilter::fir(1, vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+            ],
+        });
+        let modeled = plan_latency_breakdown(&plan);
+        assert_eq!(modeled.crossover_samples, 4);
+        assert_eq!(modeled.modeled_samples(), 143);
+        let admission = admit(&plan, &AdmissionLimits::default());
+        assert!(admission.accepted, "{}", admission.summary());
+        assert_eq!(admission.budget.latency_breakdown.crossover_samples, 4);
+        assert!(
+            admission.budget.latency_samples >= 143,
+            "total={} 应覆盖建模和 143",
+            admission.budget.latency_samples
+        );
+        assert_total_consistent(&admission, 96_000);
+
+        // 矩阵抽取/插值因子变化：分项必须跟着 graph 的同一函数走。
+        let mut plan = base_plan();
+        let matrix = plan.matrix.as_mut().expect("base matrix");
+        matrix.decimation = 4;
+        matrix.interpolation = 4;
+        let expected_matrix = crate::graph::matrix_latency_samples(matrix);
+        let modeled = plan_latency_breakdown(&plan);
+        assert_eq!(modeled.matrix_samples, expected_matrix);
+        assert_ne!(modeled.matrix_samples, 127);
+        let admission = admit(&plan, &AdmissionLimits::default());
+        assert!(admission.accepted, "{}", admission.summary());
+        assert_eq!(
+            admission.budget.latency_breakdown.matrix_samples,
+            expected_matrix
+        );
+        assert_total_consistent(&admission, 96_000);
+
+        // 保护延迟变化：12 → 30，保护分项必须跟着变。
+        let mut plan = base_plan();
+        plan.protection.as_mut().expect("base protection").entries[0].delay = 30;
+        let modeled = plan_latency_breakdown(&plan);
+        assert_eq!(modeled.protection_samples, 30);
+        assert_eq!(modeled.modeled_samples(), 127 + 30);
+        let admission = admit(&plan, &AdmissionLimits::default());
+        assert!(admission.accepted, "{}", admission.summary());
+        assert_eq!(admission.budget.latency_breakdown.protection_samples, 30);
+        assert!(
+            admission.budget.latency_samples >= 157,
+            "total={} 应覆盖建模和 157",
+            admission.budget.latency_samples
+        );
+        assert_total_consistent(&admission, 96_000);
+    }
+
+    #[test]
+    fn breakdown_tracks_post_fir_component() {
+        let mut plan = base_plan();
+        plan.post_fir = Some(PostFirSection {
+            lanes: 2,
+            latency_samples: 5,
+            entries: vec![
+                // lane 0 峰在 6（晚于声明 5，允许）；lane 1 峰在 5。
+                LaneFir {
+                    lane: 0,
+                    phase_family: 0,
+                    coeffs: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                },
+                LaneFir {
+                    lane: 1,
+                    phase_family: 0,
+                    coeffs: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                },
+            ],
+        });
+        let modeled = plan_latency_breakdown(&plan);
+        assert_eq!(modeled.post_fir_samples, 6);
+        assert_eq!(modeled.modeled_samples(), 127 + 6 + 12);
+        let admission = admit(&plan, &AdmissionLimits::default());
+        assert!(admission.accepted, "{}", admission.summary());
+        let b = *admission.budget.latency_breakdown;
+        assert_eq!(b.post_fir_samples, 6);
+        assert!(admission.budget.latency_samples >= 145);
+        assert_total_consistent(&admission, 96_000);
+    }
+
+    #[test]
+    fn whole_graph_peak_excess_is_reported_separately_not_pushed_into_components() {
+        // 非对称 21-tap FIR：峰在 tap 15，但建模按 (taps-1)/2 = 10 计。
+        // 整图实测峰比四项建模和多出若干样本，差额只能由 peak/excess 表达。
+        let mut plan = base_plan();
+        let mut coeffs = vec![0.0f32; 21];
+        coeffs[15] = 1.0;
+        plan.crossover = Some(CrossoverSection {
+            lanes: 2,
+            filters: vec![
+                CrossoverFilter::fir(0, coeffs.clone()),
+                CrossoverFilter::fir(1, coeffs),
+            ],
+        });
+        let modeled = plan_latency_breakdown(&plan);
+        assert_eq!(modeled.crossover_samples, 10);
+        assert_eq!(modeled.modeled_samples(), 10 + 127 + 12);
+
+        let admission = admit(&plan, &AdmissionLimits::default());
+        assert!(admission.accepted, "{}", admission.summary());
+        let b = *admission.budget.latency_breakdown;
+        // 建模四项值不被整图峰改写。
+        assert_eq!(b.crossover_samples, 10);
+        assert_eq!(b.matrix_samples, 127);
+        assert_eq!(b.post_fir_samples, 0);
+        assert_eq!(b.protection_samples, 12);
+        assert_eq!(b.modeled_samples(), 149);
+        let peak = b
+            .whole_graph_impulse_peak_samples
+            .expect("非对称 FIR 的整图实测峰应可取得");
+        assert!(peak > b.modeled_samples(), "peak={peak} 应超过建模和 149");
+        assert_eq!(b.impulse_excess_samples(), peak - 149);
+        assert_eq!(b.total_samples(), peak);
+        assert_eq!(admission.budget.latency_samples, peak);
+        assert_total_consistent(&admission, 96_000);
+        // 账本多出一条实测差额阶段，阶段总数 = 4 + 1。
+        let ledger = b.to_ledger(96_000);
+        assert_eq!(ledger.stages.len(), 5);
+    }
+
+    #[test]
+    fn old_budget_fields_and_defaults_remain_compatible() {
+        // 旧 API：字段与 Default 语义不变；新字段默认全零/None。
+        let budget = Budget::default();
+        assert_eq!(budget.latency_samples, 0);
+        assert_eq!(*budget.latency_breakdown, LatencyBreakdown::default());
+        assert_eq!(budget.latency_breakdown.total_samples(), 0);
+        assert_eq!(budget.latency_breakdown.impulse_excess_samples(), 0);
+
+        // 手工构造新类型：四项建模和 / 取大 / 差额语义。
+        let breakdown = LatencyBreakdown {
+            crossover_samples: 3,
+            matrix_samples: 5,
+            post_fir_samples: 7,
+            protection_samples: 11,
+            whole_graph_impulse_peak_samples: None,
+        };
+        assert_eq!(breakdown.modeled_samples(), 26);
+        assert_eq!(breakdown.total_samples(), 26);
+        let with_peak = LatencyBreakdown {
+            whole_graph_impulse_peak_samples: Some(40),
+            ..breakdown
+        };
+        assert_eq!(with_peak.total_samples(), 40);
+        assert_eq!(with_peak.impulse_excess_samples(), 14);
+        assert_eq!(with_peak.modeled_samples(), 26);
     }
 }
