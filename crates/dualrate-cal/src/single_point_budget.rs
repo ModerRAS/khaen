@@ -1,6 +1,7 @@
-//! 单测点预算驱动的可控延迟混合相位 FIR 设计入口（库级一次调用）。
+//! 单参考听位预算驱动的可控延迟混合相位 FIR 设计入口（库级一次调用）。
 //!
-//! 目标：调用方给出单测点 PlantSet、目标/权重、**用户可配置的总数字延迟预算**以及其他数字阶段
+//! 目标：调用方给出 1 个或多个测量位置的 PlantSet（参考听位由 `reference_position` 选出，
+//! 通常为权重最大且并列取下标最小者）、目标/权重、**用户可配置的总数字延迟预算**以及其他数字阶段
 //! 延迟（显式预算账本，不是设备实测），返回一份可用的 ABI v3 分叉支路 FIR 方案 + 滤波包 +
 //! 结构化诊断。
 //!
@@ -8,13 +9,16 @@
 //! 内部质量门（如 -40 dB/2 ms 预响应门）只用于排序与如实披露，不能当硬拒绝。
 //! 因此本模块直接调用设计器预算搜索拿到全部候选（含不可行候选），优先选预算内且过内部门的
 //! 候选；若都在内部门外，仍选预算内得分最优者导出方案并标注 `met_gate=false` 与未达标指标。
-//! 只有非法输入（非有限/负预算、无位置、非单测点、维度错等）才返回 `Err`；预算小到放不下
+//! 只有非法输入（非有限/负预算、无位置、维度错等）才返回 `Err`；预算小到放不下
 //! 任何候选时返回 `SinglePointStatus::BudgetInsufficient` 与所需最小延迟，不产出假方案。
 //!
 //! 复用现有组件：`khaen_designer::mixed_phase_budget::design_with_common_delay_budget`（预算
 //! D_sys/taps/相位比例搜索）、`joint::run_joint_calibration`（LF MIMO + HF 联合校准；单点时
 //! 空间方差退化为 0，但多低音在该测点的匹配/消驻波仍由 LF MIMO 完成）、
 //! `export::build_plan` / `export::build_filter_package`（ABI v3 分叉支路 FIR 导出）。
+//! 多点 PlantSet 时：LF MIMO 与 `system_metrics` 按 `PlantSet::position_weights()` 跨位置加权；
+//! HF 支路原始 IR 只取参考听位（`build_branches` 用 `reference_position`），HF 残差幅度目标
+//! 由 `robust_hf_target_points` 按跨位置功率平均后以参考听位归零。
 //! 这是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不做设备写入。
 
 use anyhow::{bail, Context, Result};
@@ -87,7 +91,7 @@ impl SinglePointCandidate {
     }
 }
 
-/// 单测点预算设计请求。
+/// 单参考听位预算设计请求（支持 1 个或多个测量位置）。
 #[derive(Clone, Debug)]
 pub struct SinglePointBudgetRequest {
     /// 用户可配置的总数字延迟预算（ms，含 HF FIR、分频器/LF 重采样/保护/缓冲等其他阶段）。
@@ -216,7 +220,7 @@ pub struct SinglePointCandidateReport {
     pub reason: String,
 }
 
-/// 单测点预算设计结果（Clone/Debug，含 plan 字节与摘要所需字段）。
+/// 单参考听位预算设计结果（Clone/Debug，含 plan 字节与摘要所需字段）。
 #[derive(Clone, Debug)]
 pub struct SinglePointBudgetOutcome {
     pub status: SinglePointStatus,
@@ -261,6 +265,13 @@ struct BranchData {
     peak: usize,
 }
 
+/// 构建各 HF 卫星支路的原始 IR（`C_HP · H_ref`）。
+///
+/// 多点 PlantSet 时这里只取 `reference_position(plants)` 指向的参考听位（权重最大者，
+/// 并列取下标最小；全 0 权重取 0），与 `derive_hf_lane_targets` / `robust_hf_target_points`
+/// 的 `position` 参数同口径：HF 残差目标的输出幅度按该参考听位 1 kHz 归零，但目标幅度本身
+/// 是跨全部位置的加权功率平均。跨位置权重不在这里展开，由 LF MIMO、HF 目标推导与
+/// `evaluate_system` 按 `position_weights()` 统一处理。
 fn build_branches(
     plants: &PlantSet,
     cfg: &DualRateConfig,
@@ -271,10 +282,11 @@ fn build_branches(
     let (_c_lp, c_hp) = xover.responses(&freqs);
     let fft = Fft::new(cfg.nfft);
     let n_hf = plants.n_hf_speakers;
+    let ref_pos = reference_position(plants);
     let mut out = Vec::with_capacity(n_hf);
     for s in 0..n_hf {
         let branch: Vec<_> = (0..bins)
-            .map(|k| c_hp[k] * plants.positions[0].h[s][k])
+            .map(|k| c_hp[k] * plants.positions[ref_pos].h[s][k])
             .collect();
         let ir = fft.irfft(&branch);
         let peak = find_peak(&ir);
@@ -669,7 +681,7 @@ fn band_pair_acceptable(name: &str, old_db: f64, new_db: f64) -> std::result::Re
     Ok(())
 }
 
-/// 主入口（默认不启用外层迭代）：单测点 + 总数字延迟预算 → 可用 ABI v3 分叉支路 FIR 方案 + 诊断。
+/// 主入口（默认不启用外层迭代）：1 个或多个测量位置 + 总数字延迟预算 → 可用 ABI v3 分叉支路 FIR 方案 + 诊断。
 ///
 /// 只对非法输入返回 `Err`；预算不足/内部质量门未过都以结构化结果返回（见
 /// `SinglePointStatus`）。`met_gate=true` 也只表示内部指标通过，不是 Dirac 合格结论。
@@ -724,13 +736,7 @@ fn design_single_point_budget_impl(
         bail!("xover.fs={} 与 cfg.fs={} 不一致", xover.fs, cfg.fs);
     }
     if plants.positions.is_empty() {
-        bail!("单测点入口要求恰好一个测量位置");
-    }
-    if plants.n_positions() != 1 {
-        bail!(
-            "单测点入口只接受单测量位置 PlantSet，实际 {} 个位置；多点请走系统级预算入口",
-            plants.n_positions()
-        );
+        bail!("至少需要一个测量位置（PlantSet 为空）");
     }
     if plants.n_hf_speakers == 0 || plants.n_hf_speakers > plants.n_speakers {
         bail!(
@@ -1334,7 +1340,7 @@ fn design_single_point_budget_impl(
         .encode_checked()
         .map_err(|e| anyhow::anyhow!("编码 ABI v3 方案失败：{e}"))?;
     let notes = vec![
-        "单测点预算驱动设计：HF 预算搜索 + LF MIMO 联合校准 + ABI v3 分叉支路 FIR".to_string(),
+        "单参考听位预算驱动设计：HF 预算搜索 + LF MIMO 联合校准 + ABI v3 分叉支路 FIR".to_string(),
         format!(
             "预算账本：总 {:.3} ms（{} samples），其他阶段 {:.3} ms（{} samples），可用 {} samples；所选 D_sys={} samples，实际总延迟 {} samples（{:.3} ms）",
             request.total_latency_budget_ms,
@@ -1444,6 +1450,7 @@ fn design_single_point_budget_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::Cx;
     use crate::sim::{synthetic_plants, synthetic_target, SimSpec};
     use khaen_core::plan::Plan;
 
@@ -1453,6 +1460,24 @@ mod tests {
         let (mut plants, _) = synthetic_plants(&cfg, &SimSpec::default()).expect("synthetic plant");
         // 单测点（皇帝位）入口：只保留参考位置，验证确为单点退化而非多点折中。
         plants.positions.truncate(1);
+        let target = synthetic_target(&cfg);
+        let weights = Weights::default_for(&cfg);
+        (cfg, xover, plants, target, weights)
+    }
+
+    /// 合成 2 测量位置 PlantSet（默认布局下权重 1.0 / 0.7，两位置 IR 不同）。
+    /// 非实测、非 Dirac：仅用于验证库级多点路径与跨位置加权是否真实生效。
+    fn multi_fixture() -> (DualRateConfig, Crossover, PlantSet, TargetCurve, Weights) {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let (plants, _) = synthetic_plants(
+            &cfg,
+            &SimSpec {
+                n_positions: 2,
+                ..SimSpec::default()
+            },
+        )
+        .expect("synthetic 2-position plant");
         let target = synthetic_target(&cfg);
         let weights = Weights::default_for(&cfg);
         (cfg, xover, plants, target, weights)
@@ -1808,6 +1833,208 @@ mod tests {
             &request_with(60.0, -40.0)
         )
         .is_err());
+    }
+
+    #[test]
+    fn multiple_positions_are_supported_and_weighted() {
+        let (cfg, xover, plants, target, weights) = multi_fixture();
+        assert_eq!(plants.n_positions(), 2, "夹具必须含 2 个测量位置");
+        // position_weights() 归一化为和为 1：原始权重 1.0 / 0.7 → 1/1.7、0.7/1.7。
+        // 第二位置权重非零，确保它有效参与加权目标与指标（不是仅保留参考位）。
+        let pos_weights = plants.position_weights();
+        assert_eq!(pos_weights.len(), 2, "两个测量位置都必须有权重");
+        assert!(
+            (pos_weights[0] - 1.0 / 1.7).abs() < 1e-12
+                && (pos_weights[1] - 0.7 / 1.7).abs() < 1e-12,
+            "跨位置权重必须来自 PlantSet 并归一化，实际 {pos_weights:?}"
+        );
+        assert_eq!(
+            reference_position(&plants),
+            0,
+            "参考听位应为权重最大的第 0 位置"
+        );
+        let out = design_single_point_budget(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &request_with(120.0, -40.0),
+        )
+        .expect("合法多点预算设计必须有结果");
+
+        let bytes = out
+            .plan_bytes
+            .as_ref()
+            .expect("多点设计必须产出 ABI v3 方案字节");
+        let decoded = Plan::decode(bytes).expect("多点方案字节必须可解码");
+        assert!(decoded.crossover.is_some(), "方案应含分频段");
+        assert!(decoded.matrix.is_some(), "方案应含矩阵段");
+        assert!(decoded.post_fir.is_none(), "ABI v3 无 post_fir 段");
+
+        // met_gate 必须是真实布尔结果：状态、outcome 与 gate 报告三者一致，
+        // 且 best-effort 时如实披露未达标项（D-62）。
+        assert_eq!(out.best_effort, !out.met_gate);
+        assert_eq!(out.met_gate, out.gate.met_gate);
+        match out.status {
+            SinglePointStatus::MetGate => {
+                assert!(out.met_gate, "MetGate 必须对应 met_gate=true");
+                assert!(out.gate.disclosed.is_empty(), "达标时不应有未达标披露");
+            }
+            SinglePointStatus::BestEffortGateFailed => {
+                assert!(
+                    !out.met_gate,
+                    "BestEffortGateFailed 必须对应 met_gate=false"
+                );
+                assert!(
+                    !out.gate.disclosed.is_empty(),
+                    "best-effort 方案必须如实披露未达标项"
+                );
+            }
+            SinglePointStatus::BudgetInsufficient => {
+                panic!("120 ms 预算下不应返回 BudgetInsufficient：{out:?}");
+            }
+        }
+
+        let names: Vec<&str> = out.system_metrics.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["LF 25-150", "Xover 150-250", "HF 250-16k", "Full 25-16k"],
+            "system_metrics 必须覆盖现有标准四频带"
+        );
+        for m in &out.system_metrics {
+            assert!(
+                m.rms_complex_err_db.is_finite(),
+                "{} 的加权 RMS 复误差必须为有限值，实际 {}",
+                m.name,
+                m.rms_complex_err_db
+            );
+        }
+        assert!(out.selected_candidate.is_some(), "必须记录选中候选");
+        assert_eq!(out.hf_lane_scales.len(), plants.n_hf_speakers);
+        eprintln!(
+            "[multi-point] 2 positions weights={:?} status={:?} met_gate={} selected={:?}",
+            plants.position_weights(),
+            out.status,
+            out.met_gate,
+            out.selected_candidate
+        );
+        for m in &out.system_metrics {
+            eprintln!(
+                "[multi-point] {} rms_complex_err_db={:.6} ref={:.6} avg_mag_dev_mean_db={:.6} spatial_std_mean_db={:.6}",
+                m.name,
+                m.rms_complex_err_db,
+                m.ref_rms_complex_err_db,
+                m.avg_mag_dev_mean_db,
+                m.spatial_std_mean_db
+            );
+        }
+    }
+
+    #[test]
+    fn second_position_ir_changes_multipoint_design_and_metrics() {
+        let (cfg, xover, plants_a, target, weights) = multi_fixture();
+        let req = request_with(120.0, -40.0);
+        let out_a = design_single_point_budget(&plants_a, &cfg, &xover, &target, &weights, &req)
+            .expect("基准多点设计必须有结果");
+
+        // 只改第二测量位置的 IR（幅度 ×0.5、相位 +0.25 rad 的统一复数因子），
+        // 参考听位（位置 0）与全部权重保持不变；若实现仍硬取 positions[0] 或忽略
+        // 其余位置权重，设计结果/指标将完全相同。
+        let mut plants_b = plants_a.clone();
+        let factor = Cx::new(0.5, 0.25);
+        for s in 0..plants_b.n_hf_speakers {
+            for k in 0..plants_b.positions[1].h[s].len() {
+                plants_b.positions[1].h[s][k] *= factor;
+            }
+        }
+        assert_ne!(
+            plants_a.positions[1].h[0][0], plants_b.positions[1].h[0][0],
+            "夹具必须实际改变第二位置 IR"
+        );
+        assert_eq!(
+            plants_a.positions[0].h, plants_b.positions[0].h,
+            "参考听位 IR 必须保持不变"
+        );
+        assert_eq!(plants_a.position_weights(), plants_b.position_weights());
+
+        let out_b = design_single_point_budget(&plants_b, &cfg, &xover, &target, &weights, &req)
+            .expect("扰动第二位置后的多点设计必须有结果");
+
+        let mut changed_metrics = Vec::new();
+        for (ma, mb) in out_a.system_metrics.iter().zip(&out_b.system_metrics) {
+            let diffs = [
+                (
+                    "rms_complex_err_db",
+                    ma.rms_complex_err_db,
+                    mb.rms_complex_err_db,
+                ),
+                (
+                    "ref_rms_complex_err_db",
+                    ma.ref_rms_complex_err_db,
+                    mb.ref_rms_complex_err_db,
+                ),
+                (
+                    "avg_mag_dev_mean_db",
+                    ma.avg_mag_dev_mean_db,
+                    mb.avg_mag_dev_mean_db,
+                ),
+                (
+                    "avg_mag_dev_max_db",
+                    ma.avg_mag_dev_max_db,
+                    mb.avg_mag_dev_max_db,
+                ),
+                (
+                    "mag_mean_abs_dev_db",
+                    ma.mag_mean_abs_dev_db,
+                    mb.mag_mean_abs_dev_db,
+                ),
+                (
+                    "mag_max_abs_dev_db",
+                    ma.mag_max_abs_dev_db,
+                    mb.mag_max_abs_dev_db,
+                ),
+                (
+                    "phase_rms_err_deg",
+                    ma.phase_rms_err_deg,
+                    mb.phase_rms_err_deg,
+                ),
+                (
+                    "spatial_std_mean_db",
+                    ma.spatial_std_mean_db,
+                    mb.spatial_std_mean_db,
+                ),
+                (
+                    "spatial_std_max_db",
+                    ma.spatial_std_max_db,
+                    mb.spatial_std_max_db,
+                ),
+            ];
+            for (field, a, b) in diffs {
+                if (a - b).abs() > 1e-6 {
+                    changed_metrics.push(format!("{} {field}: {a:.6} → {b:.6}", ma.name));
+                }
+            }
+        }
+        assert!(
+            !changed_metrics.is_empty(),
+            "改变第二位置 IR 必须改变至少一项 system_metrics；若全部相同说明第二位置被静默忽略"
+        );
+        eprintln!(
+            "[multi-point] 第二位置 IR 扰动后变化的指标（{} 项）：{}",
+            changed_metrics.len(),
+            changed_metrics.join("; ")
+        );
+        eprintln!(
+            "[multi-point] plan_bytes 是否变化={}；hf_lane_scales A={:?} B={:?}",
+            out_a.plan_bytes != out_b.plan_bytes,
+            out_a.hf_lane_scales,
+            out_b.hf_lane_scales
+        );
+        assert!(
+            out_a.plan_bytes != out_b.plan_bytes || out_a.hf_lane_scales != out_b.hf_lane_scales,
+            "第二位置 IR 变化必须影响设计本身（方案字节或 HF 逐 lane 增益/目标）"
+        );
     }
 
     #[test]
