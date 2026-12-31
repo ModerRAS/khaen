@@ -27,13 +27,14 @@ use khaen_designer::mixed_phase_budget::{
 
 use crate::crossover::Crossover;
 use crate::export::{build_filter_package, build_plan, FilterPackage, PlanExportOptions};
-use crate::hf_mixed_phase::{HfMixedPhaseLane, HfMixedPhaseOptions, HfMixedPhaseResult};
-use crate::joint::{run_joint_calibration, JointOptions};
+use crate::hf_mixed_phase::{
+    robust_hf_target_points, HfMixedPhaseLane, HfMixedPhaseOptions, HfMixedPhaseResult,
+};
+use crate::joint::{optimize_lf_with_fixed_hf, run_joint_calibration, JointOptions};
 use crate::linalg::Fft;
-use crate::metrics::{evaluate_system, BandMetrics};
+use crate::metrics::{evaluate_system, reference_position, BandMetrics};
 use crate::model::{
-    total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet,
-    TargetCurve, Weights,
+    DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, Weights,
 };
 
 /// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
@@ -287,6 +288,7 @@ struct StrategyEval {
 fn search_strategy(
     cfg: &DualRateConfig,
     branches: &[BranchData],
+    lane_targets: &[Vec<TargetPoint>],
     strategy_index: usize,
     candidate: &SinglePointCandidate,
     total_ms: f64,
@@ -294,8 +296,10 @@ fn search_strategy(
     pre_ringing_threshold_db: f64,
 ) -> Result<StrategyEval> {
     let spec = HfMixedPhaseOptions::default().spec;
+    // 目标覆盖全可听频段 20 Hz–20 kHz，不预设 500 Hz 起点。
+    let band_hz = [20.0, 20_000.0];
     let mut request =
-        BudgetMixedPhaseRequest::new(total_ms, vec![candidate.taps], spec.band_hz, candidate.role);
+        BudgetMixedPhaseRequest::new(total_ms, vec![candidate.taps], band_hz, candidate.role);
     request.other_stages_delay_ms = other_ms;
     request.fs = cfg.fs;
     request.delay_fractions = vec![candidate.delay_fraction];
@@ -305,28 +309,112 @@ fn search_strategy(
     request.cut_db = spec.cut_db;
     request.smooth_oct = spec.smooth_oct;
     request.eval_smooth_oct = spec.eval_smooth_oct;
-    let target_pts: Vec<TargetPoint> = HfMixedPhaseOptions::default().target;
+    if lane_targets.len() != branches.len() {
+        bail!(
+            "HF 逐 lane 目标数 {} 必须等于 HF lane 数 {}",
+            lane_targets.len(),
+            branches.len()
+        );
+    }
     let lane_inputs: Vec<CommonDelayLaneInput<'_>> = branches
         .iter()
-        .map(|b| CommonDelayLaneInput {
+        .enumerate()
+        .map(|(s, b)| CommonDelayLaneInput {
             ir: &b.ir,
             peak: b.peak,
-            target: &target_pts,
+            target: &lane_targets[s],
             role: candidate.role,
         })
         .collect();
-    let solution = match design_with_common_delay_budget(&lane_inputs, &request) {
-        Ok(s) => Some(s),
-        Err(BudgetOptimizerError::NoDesign(_)) => None,
-        Err(BudgetOptimizerError::InvalidRequest(msg)) => {
-            bail!("候选 {} 预算请求非法：{msg}", candidate.label)
+    // 预算模式必须保证每条 lane 的 FIR 实际峰严格等于声明的共同系统延迟 D_sys。
+    // 全频（20 Hz–20 kHz）目标下，某个 ORIGINAL delay_fraction 可能无法满足峰值约束
+    // （设计器会返回 peak_index != fir_delay 的候选）；此时按 1/2、1/4… 回退搜索
+    // 更小的 D_sys，并把所有候选保留在同一解里交给上层按“峰值一致”过滤。
+    let mut fractions = vec![candidate.delay_fraction];
+    for k in 1..=4 {
+        let f = candidate.delay_fraction * 0.5f64.powi(k);
+        if f >= 0.03 {
+            fractions.push(f);
         }
-    };
+    }
+    let mut merged: Option<CommonDelaySolution> = None;
+    for frac in fractions {
+        request.delay_fractions = vec![frac];
+        let sol = match design_with_common_delay_budget(&lane_inputs, &request) {
+            Ok(s) => s,
+            Err(BudgetOptimizerError::NoDesign(_)) => continue,
+            Err(BudgetOptimizerError::InvalidRequest(msg)) => {
+                bail!("候选 {} 预算请求非法：{msg}", candidate.label)
+            }
+        };
+        let consistent = sol.candidates.iter().any(|c| {
+            !c.lanes.is_empty()
+                && c.lanes
+                    .iter()
+                    .all(|l| l.design.ringing.peak_index == l.fir_delay_samples as usize)
+        });
+        let consistent_selected = sol
+            .candidates
+            .iter()
+            .find(|c| {
+                !c.lanes.is_empty()
+                    && c.lanes
+                        .iter()
+                        .all(|l| l.design.ringing.peak_index == l.fir_delay_samples as usize)
+            })
+            .cloned();
+        match &mut merged {
+            None => {
+                let mut m = sol;
+                if let Some(sel) = consistent_selected {
+                    m.selected = sel.clone();
+                    m.feasible = sel.feasible;
+                }
+                merged = Some(m);
+            }
+            Some(m) => {
+                m.candidates.extend(sol.candidates.clone());
+                if let Some(sel) = consistent_selected {
+                    m.selected = sel.clone();
+                    m.feasible = sel.feasible;
+                }
+            }
+        }
+        if consistent {
+            break;
+        }
+    }
+    let solution = merged;
     Ok(StrategyEval {
         strategy_index,
         candidate: candidate.clone(),
         solution,
     })
+}
+
+/// 用当前 LF 解推导 HF 支路应补的残差目标（逐 lane）：`T_full − C_LP·H·W_LF`，
+/// 以参考听位 1 kHz 归零并限制在 `weights.hf_max_gain_db` 内；目标频段固定 20 Hz–20 kHz。
+fn derive_hf_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    target: &TargetCurve,
+    weights: &Weights,
+) -> Result<Vec<Vec<TargetPoint>>> {
+    let position = reference_position(plants);
+    let (lane_targets, _lane_scales) = robust_hf_target_points(
+        plants,
+        cfg,
+        xover,
+        lf,
+        target,
+        position,
+        weights.hf_max_gain_db,
+        [20.0, 20_000.0],
+    )
+    .context("由 LF 解推导稳健 HF 残差目标失败")?;
+    Ok(lane_targets)
 }
 
 fn lane_met_gate(l: &khaen_designer::mixed_phase_budget::CommonDelayLaneCandidate) -> bool {
@@ -492,11 +580,38 @@ pub fn design_single_point_budget(
 
     // ---- 逐候选策略预算搜索（直接调设计器，保留全部候选含不可行） ----
     let branches = build_branches(plants, cfg, xover).context("构建 HF 支路 IR 失败")?;
+    // 先取得 LF MIMO 种子解，再用 `T_full − C_LP·H·W_LF` 残差推导逐 lane HF 目标。
+    // 参考位与上限口径与 budget_pipeline / 联合阶段一致；种子 D 用 cfg.target_delay，
+    // 候选搜索只瞄目标幅度残差，最终 LF 在选中 D_sys 下重解并再与固定预算 HF 联合优化。
+    let mut seed_opts = JointOptions::from_config(cfg);
+    seed_opts.hf_mode = HfMode::Fir;
+    if let Some(rounds) = request.joint_rounds {
+        seed_opts.joint_rounds = rounds;
+    }
+    let seed_joint = run_joint_calibration(plants, cfg, xover, target, weights, &seed_opts)
+        .context("HF 目标推导前的 LF MIMO 种子校准失败")?;
+    let lane_targets = derive_hf_lane_targets(plants, cfg, xover, &seed_joint.lf, target, weights)?;
+    if cfg.fs > 0.0 {
+        for (s, pts) in lane_targets.iter().enumerate() {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in pts {
+                lo = lo.min(p.mag_db);
+                hi = hi.max(p.mag_db);
+            }
+            eprintln!(
+                "TARGET lane {s}: n={} lo={lo:.2} hi={hi:.2} first={:?} last={:?}",
+                pts.len(),
+                pts.first(),
+                pts.last()
+            );
+        }
+    }
     let mut evals: Vec<StrategyEval> = Vec::with_capacity(candidates.len());
     for (idx, c) in candidates.iter().enumerate() {
         evals.push(search_strategy(
             cfg,
             &branches,
+            &lane_targets,
             idx,
             c,
             request.total_latency_budget_ms,
@@ -513,6 +628,7 @@ pub fn design_single_point_budget(
         actual_samples: usize,
         within_budget: bool,
         met_gate: bool,
+        peak_consistent: bool,
         worst_pre_peak: Option<f64>,
         worst_pre_energy: Option<f64>,
         score: f64,
@@ -536,6 +652,11 @@ pub fn design_single_point_budget(
             let actual_samples = max_output.saturating_add(other_stages_samples);
             let within_budget = actual_samples <= total_budget_samples;
             let met_gate = cand.feasible && cand.lanes.iter().all(lane_met_gate);
+            let peak_consistent = !cand.lanes.is_empty()
+                && cand
+                    .lanes
+                    .iter()
+                    .all(|l| l.design.ringing.peak_index == l.fir_delay_samples as usize);
             let worst_pre_peak = cand
                 .lanes
                 .iter()
@@ -558,6 +679,7 @@ pub fn design_single_point_budget(
                 actual_samples,
                 within_budget,
                 met_gate,
+                peak_consistent,
                 worst_pre_peak,
                 worst_pre_energy,
                 score,
@@ -566,7 +688,9 @@ pub fn design_single_point_budget(
     }
 
     // 预算内排序：过门优先，其次最差 lane 得分低，再其次实际延迟低，最后策略靠前。
-    let mut order: Vec<usize> = (0..flat.len()).filter(|&i| flat[i].within_budget).collect();
+    let mut order: Vec<usize> = (0..flat.len())
+        .filter(|&i| flat[i].within_budget && flat[i].peak_consistent)
+        .collect();
     order.sort_by(|&a, &b| {
         let ka = (
             !flat[a].met_gate,
@@ -588,6 +712,9 @@ pub fn design_single_point_budget(
         let ev = &evals[f.strategy_index];
         let reason = if !f.candidate.lanes.is_empty() && f.within_budget && f.met_gate {
             "预算内且内部质量门通过".to_string()
+        } else if !f.peak_consistent {
+            "FIR 实际峰与声明共同 D_sys 不一致（lane 峰不等于 fir_delay），不可用于共同延迟对齐"
+                .to_string()
         } else if f.within_budget {
             format!(
                 "预算内但内部质量门未过（feasible={}，最差预响应峰 {:?} dB，能量 {:?} dB）",
@@ -789,9 +916,20 @@ pub fn design_single_point_budget(
     }
     let joint = run_joint_calibration(plants, &adjusted, xover, target, weights, &joint_opts)
         .context("LF MIMO 联合校准失败")?;
-    let lf = joint.lf.clone();
-    let total = total_response(plants, &lf, &hf_solution, xover, &adjusted)
-        .context("构建最终总响应失败")?;
+    // 固定预算 HF FIR，重新优化 LF MIMO，使最终 LF 与导出的 HF 支路同一联合目标。
+    let refined = optimize_lf_with_fixed_hf(
+        plants,
+        &adjusted,
+        xover,
+        target,
+        weights,
+        &joint_opts,
+        &joint.lf,
+        &hf_solution,
+    )
+    .context("固定预算 HF 下重优化 LF MIMO 失败")?;
+    let lf = refined.lf;
+    let total = refined.total;
     let system_metrics = evaluate_system(&adjusted, plants, &total, target);
 
     // ---- ABI v3 方案与滤波包导出 ----
@@ -940,6 +1078,80 @@ mod tests {
             joint_rounds: Some(1),
             plan_options: PlanExportOptions::default(),
         }
+    }
+
+    #[test]
+    fn user_target_drives_hf_residual_targets_and_design() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let mut tilted = target.clone();
+        let freqs = cfg.freqs();
+        for (k, f) in freqs.iter().enumerate() {
+            if *f < 2_000.0 {
+                tilted.gain_db[k] -= 3.0;
+            } else if *f > 4_000.0 {
+                tilted.gain_db[k] += 6.0;
+            }
+        }
+        let branches = build_branches(&plants, &cfg, &xover).unwrap();
+        let seed_opts = JointOptions::from_config(&cfg);
+        let seed = run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &seed_opts)
+            .expect("seed joint");
+        let flat_targets =
+            derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &target, &weights).unwrap();
+        let tilted_targets =
+            derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &tilted, &weights).unwrap();
+        // 覆盖全可听频段 20 Hz–20 kHz，而不是旧的 500 Hz–20 kHz。
+        let pts = &flat_targets[0];
+        assert!(pts.first().unwrap().freq_hz <= 25.0, "目标应从 ~20 Hz 起");
+        assert!(
+            pts.last().unwrap().freq_hz >= 19_000.0,
+            "目标应覆盖到 ~20 kHz"
+        );
+        let max_diff = flat_targets[0]
+            .iter()
+            .zip(tilted_targets[0].iter())
+            .map(|(a, b)| (a.mag_db - b.mag_db).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff > 1.0,
+            "非平坦用户目标必须改变逐 lane HF 残差目标：{max_diff}"
+        );
+        let cand = candidate();
+        let ev_flat = search_strategy(&cfg, &branches, &flat_targets, 0, &cand, 60.0, 20.0, -40.0)
+            .unwrap()
+            .solution
+            .expect("flat target solution");
+        let ev_tilt = search_strategy(
+            &cfg,
+            &branches,
+            &tilted_targets,
+            0,
+            &cand,
+            60.0,
+            20.0,
+            -40.0,
+        )
+        .unwrap()
+        .solution
+        .expect("tilted target solution");
+        let coeff_diff = ev_flat
+            .selected
+            .lanes
+            .iter()
+            .zip(ev_tilt.selected.lanes.iter())
+            .map(|(a, b)| {
+                a.design
+                    .coeffs
+                    .iter()
+                    .zip(b.design.coeffs.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f64, f64::max)
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            coeff_diff > 1e-9,
+            "不同用户目标应导出不同 HF FIR 系数：max_diff={coeff_diff}"
+        );
     }
 
     #[test]
