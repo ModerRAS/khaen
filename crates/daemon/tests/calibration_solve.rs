@@ -28,6 +28,7 @@ use khaen_calibration::microfft::{irfft, next_pow2_at_least, rfft, C64};
 use khaen_core::plan::Plan;
 use khaen_daemon::audio_profile::model::SpeakerRole;
 use khaen_daemon::calibration::analysis::{render_reference, StimulusSpec};
+use khaen_daemon::calibration::budget_design::RuntimeStageDelaysInput;
 use khaen_daemon::calibration::measure_job::{
     CAPTURE_INDEX_SCHEMA, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
 };
@@ -6595,6 +6596,43 @@ fn budget_too_tight_fails_structurally_with_minimum_required() {
     assert!(
         !project.path().join("plan/plan.bin").exists(),
         "预算不足不得写出假方案"
+    );
+}
+
+#[test]
+fn runtime_stage_delays_too_large_fails_structurally_with_minimum_required() {
+    let project = TempProject::new("runtime-stage-budget-too-tight");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let mut req = budget_request("demo", curves(&[("front", &curve)]), 120.0);
+    // 120 ms 预算被 200 ms 的运行时阶段占满：剩余预算无法容纳任何合法 FIR，必须结构化失败。
+    req.runtime_stage_delays_ms = Some(RuntimeStageDelaysInput {
+        input_jitter_buffer: Some(200.0),
+        asrc: None,
+        block_scheduling: None,
+        device_buffer: None,
+    });
+    let error = solve_project(project.path(), &req, &group)
+        .expect_err("运行时阶段延迟超过总预算必须结构化失败而不是 panic 或写出假方案");
+    assert_eq!(error.code(), E_SOLVE_ADMISSION, "{error}");
+    assert_eq!(error.stage(), STAGE_COMPILE, "{error}");
+    assert!(
+        error.message().contains("minimum required"),
+        "失败信息必须附最小所需延迟（含运行时阶段）：{error}"
+    );
+    assert!(
+        error.message().contains("total_latency_budget_ms"),
+        "失败信息必须指出预算字段：{error}"
+    );
+    assert!(
+        error.message().contains("200") || error.message().contains("runtime"),
+        "失败信息必须让运行时阶段延迟的占用可审计：{error}"
+    );
+    assert!(
+        !project.path().join("plan/plan.bin").exists(),
+        "运行时阶段预算不足不得写出假方案"
     );
 }
 
