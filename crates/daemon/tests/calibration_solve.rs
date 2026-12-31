@@ -624,6 +624,7 @@ fn request(project: &str, group_curves: BTreeMap<String, String>) -> SolveReques
         fir: None,
         total_latency_budget_ms: None,
         runtime_stage_delays_ms: None,
+        runtime_stage_delays_origin: None,
         mic_calibration: None,
     }
 }
@@ -1007,6 +1008,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         fir: None,
         total_latency_budget_ms: None,
         runtime_stage_delays_ms: None,
+        runtime_stage_delays_origin: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad curve id");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -1022,6 +1024,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         fir: None,
         total_latency_budget_ms: None,
         runtime_stage_delays_ms: None,
+        runtime_stage_delays_origin: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad block size");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -1037,6 +1040,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         fir: None,
         total_latency_budget_ms: None,
         runtime_stage_delays_ms: None,
+        runtime_stage_delays_origin: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("zero channels");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -2551,6 +2555,7 @@ fn solve_input_validation_covers_fir_shape() {
         fir: Some(post_fir_request()),
         total_latency_budget_ms: None,
         runtime_stage_delays_ms: None,
+        runtime_stage_delays_origin: None,
     };
     validate_solve_inputs(&base()).expect("the test FIR request is valid");
     let mut empty = base();
@@ -2744,6 +2749,7 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
         }),
         total_latency_budget_ms: None,
         runtime_stage_delays_ms: None,
+        runtime_stage_delays_origin: None,
     };
     let request = resolve_solve_request(&inputs, project).expect("resolve real solve request");
     let request =
@@ -7339,6 +7345,315 @@ async fn budget_runtime_stage_delays_are_frozen_budgeted_and_in_the_chain_ledger
         "runtime-stage solve numbers: baseline_plan_host={baseline_host} baseline_reserved_ms={baseline_reserved:.6} runtime_plan_host={host} runtime_chain={} runtime_reserved_ms={reserved:.6} chain_ms={expected_ms:.6}",
         host + 324
     );
+}
+
+// ---------------------------------------------------------------------------
+// 1d) 运行时阶段延迟的 rt-host status 自动填充：
+//     显式输入 > 自动填充；自动值来自 fresh status 文件顶层 latency（配置值非实测）；
+//     缺失/过期继续 NOT_WIRED。
+// ---------------------------------------------------------------------------
+
+/// 写一份 fresh 的 rt-host status 文件（khaen-rt-status/v1 + 顶层 latency 配置值）。
+fn write_rt_host_status_with_latency(path: &Path) {
+    let document = json!({
+        "schema": "khaen-rt-status/v1",
+        "latency": {
+            "source": "rt_host_runtime_config (configured, not measured)",
+            "sample_rate_hz": 48_000,
+            "input_streams_considered": 1,
+            "input_jitter_target_frames": 384,
+            "asrc_target_fill_frames": 384,
+            "asrc_output_delay_frames": 48,
+            "block_frames": 128,
+            "device_buffer_frames": 512,
+            "reasons": [],
+        },
+    });
+    fs::write(
+        path,
+        serde_json::to_vec(&document).expect("serialize rt status"),
+    )
+    .expect("write rt-host status file");
+}
+
+/// 起一个注入生产校准 backend 与自定义 rt-host 状态文件路径的 daemon（用于自动填充用例）。
+async fn spawn_solve_daemon_with_rt_status_file(
+    state: &support::TempStateDir,
+    rt_status_file: &Path,
+) -> support::TestServer {
+    let backend = JobManagerCalibration::new(state.path()).expect("offline calibration backend");
+    let mut server = support::spawn_at_with_service_and_rt_status_file(
+        state.path(),
+        Arc::new(backend),
+        rt_status_file.to_path_buf(),
+    )
+    .await;
+    server.sign_in().await;
+    server
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_runtime_stage_delays_auto_filled_from_fresh_rt_host_status() {
+    let state = support::TempStateDir::new("solve-job-runtime-stage-auto-fill");
+    prepare_solve_project(state.path(), "demo");
+    let rt_status_file = state.path().join("rt-host-status.json");
+    let server = spawn_solve_daemon_with_rt_status_file(&state, &rt_status_file).await;
+    // 登录完成后再落盘：read_rt_status 的新鲜度窗口是 2 s（FRESH_MS）。
+    write_rt_host_status_with_latency(&rt_status_file);
+
+    let (solution, terminal) = solve_demo_with_120ms_budget(&server, state.path(), None).await;
+
+    // 1) 自动填充并冻结回显：384/384/48/128/512 帧 @48 kHz -> 8.0/1.0/2.666../10.666.. ms。
+    let delays = &solution["inputs"]["runtime_stage_delays_ms"];
+    assert!(
+        delays.is_object(),
+        "未显式提供时从 fresh rt-host status 自动填充并冻结回显：{solution}"
+    );
+    let assert_close = |key: &str, expected: f64| {
+        let actual = delays[key]
+            .as_f64()
+            .unwrap_or_else(|| panic!("runtime_stage_delays_ms.{key} missing: {delays}"));
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "runtime_stage_delays_ms.{key}: {actual} != {expected}"
+        );
+    };
+    assert_close("input_jitter_buffer", 8.0);
+    assert_close("asrc", 1.0);
+    assert_close("block_scheduling", 128.0 / 48.0);
+    assert_close("device_buffer", 512.0 / 48.0);
+    assert_eq!(
+        terminal["inputs_solve"]["runtime_stage_delays_ms"], *delays,
+        "job inputs_solve 必须回显自动填充后的冻结输入：{terminal}"
+    );
+
+    // 2) design.runtime_stage_delays 来源披露：rt_host_status_file.latency（配置、非实测）。
+    let design = &solution["design"];
+    let runtime = &design["runtime_stage_delays"];
+    assert_eq!(runtime["provided"], json!(true), "{design}");
+    assert_eq!(runtime["origin"], json!("rt_host_status_file"));
+    let source = runtime["source"].as_str().unwrap_or("");
+    assert!(
+        source.contains("rt_host_status_file.latency"),
+        "source 必须披露 rt_host_status_file.latency 来源：{source}"
+    );
+    assert!(
+        !source.contains("solve_inputs"),
+        "自动填充不得标成显式 solve_inputs 来源：{source}"
+    );
+    assert_eq!(
+        runtime["accounting"],
+        json!("included_in_budget_and_ledger")
+    );
+    // 逐阶段 ceil(ms/1000*fs)：384 + 48 + 128 + 512 = 1072 samples。
+    assert_eq!(
+        runtime["stage_samples"],
+        json!({
+            "input_jitter_buffer": 384,
+            "asrc": 48,
+            "block_scheduling": 128,
+            "device_buffer": 512,
+        })
+    );
+    assert_eq!(runtime["total_samples"], json!(1072));
+    let disclosure = runtime["disclosure"].as_str().unwrap_or("");
+    assert!(
+        disclosure.contains("rt-host status file"),
+        "disclosure 必须说明来自 rt-host status 文件：{disclosure}"
+    );
+    assert!(
+        disclosure.contains("NOT device-measured"),
+        "disclosure 必须说明配置值非实测：{disclosure}"
+    );
+    assert!(
+        disclosure.contains("one block"),
+        "disclosure 必须说明 block_scheduling 是一块保守预留：{disclosure}"
+    );
+    assert!(
+        disclosure.contains("hw_params"),
+        "disclosure 必须说明 device_buffer 是请求配置值而非 hw_params 实测：{disclosure}"
+    );
+    assert!(
+        disclosure.contains("requested_buffer_periods")
+            || disclosure.contains("requested configuration value"),
+        "disclosure 必须说明 device_buffer 是配置请求值：{disclosure}"
+    );
+
+    // 3) 预算/账本：actual_total = plan host + 1072 ≤ 5760（120 ms @48 kHz）。
+    assert_eq!(design["mode"], json!("budget_hybrid"));
+    assert!(
+        design["met_gate"].is_boolean(),
+        "met_gate 必须如实存在（布尔）"
+    );
+    assert!(
+        solution["plan"]["post_fir"].is_null(),
+        "预算混合相位方案保持 ABI v3、不产生 post_fir：{}",
+        solution["plan"]
+    );
+    let host = design["budget_ledger"]["plan_host_latency_samples"]
+        .as_u64()
+        .expect("budget_ledger.plan_host_latency_samples");
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host + 1072),
+        "actual_total_delay_samples == plan_host_latency_samples + 1072"
+    );
+    assert!(
+        host + 1072 <= 5760,
+        "整链延迟必须在 120 ms @48 kHz 预算内：{} samples > 5760",
+        host + 1072
+    );
+    assert_eq!(
+        design["budget_ledger"]["total_chain_latency_samples"],
+        json!(host + 1072)
+    );
+
+    // 4) chain_latency_ledger 阶段合计 == actual_total，且含 4 个 Configured 运行时阶段。
+    let chain_stages = design["chain_latency_ledger"]["stages"]
+        .as_array()
+        .expect("chain_latency_ledger.stages");
+    let chain_sum: u64 = chain_stages
+        .iter()
+        .map(|stage| stage["samples"].as_u64().expect("stage samples"))
+        .sum();
+    assert_eq!(
+        chain_sum,
+        host + 1072,
+        "chain_latency_ledger 阶段合计必须 == budget_ledger.actual_total_delay_samples"
+    );
+    for (kind, samples) in [
+        ("jitter_buffer", 384u64),
+        ("asrc", 48),
+        ("block_schedule", 128),
+        ("device_buffer", 512),
+    ] {
+        let stage = chain_stages
+            .iter()
+            .find(|stage| stage["kind"] == json!(kind) && stage["source"] == json!("configured"))
+            .unwrap_or_else(|| {
+                panic!("chain_latency_ledger 缺少运行时阶段 {kind}：{chain_stages:?}")
+            });
+        assert_eq!(stage["samples"], json!(samples), "运行时阶段 {kind} 样本数");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_runtime_stage_delays_explicit_input_wins_over_rt_host_status() {
+    let state = support::TempStateDir::new("solve-job-runtime-stage-explicit-wins");
+    prepare_solve_project(state.path(), "demo");
+    let rt_status_file = state.path().join("rt-host-status.json");
+    let server = spawn_solve_daemon_with_rt_status_file(&state, &rt_status_file).await;
+    write_rt_host_status_with_latency(&rt_status_file);
+
+    let runtime_input = json!({
+        "input_jitter_buffer": 0.125,
+        "asrc": 0.125,
+        "block_scheduling": 0.125,
+        "device_buffer": 0.125,
+    });
+    let (solution, terminal) =
+        solve_demo_with_120ms_budget(&server, state.path(), Some(runtime_input.clone())).await;
+    assert_eq!(
+        solution["inputs"]["runtime_stage_delays_ms"], runtime_input,
+        "显式输入原样回显，不被 rt-host status 覆盖：{solution}"
+    );
+    assert_eq!(
+        terminal["inputs_solve"]["runtime_stage_delays_ms"], runtime_input,
+        "job inputs_solve 回显显式输入：{terminal}"
+    );
+    let design = &solution["design"];
+    let runtime = &design["runtime_stage_delays"];
+    assert_eq!(runtime["provided"], json!(true));
+    assert_eq!(runtime["origin"], json!("solve_inputs"));
+    let source = runtime["source"].as_str().unwrap_or("");
+    assert!(
+        source.contains("solve_inputs.runtime_stage_delays_ms"),
+        "显式输入 source 必须披露 solve_inputs：{source}"
+    );
+    assert!(
+        !source.contains("rt_host_status_file"),
+        "显式输入不得标成 rt_host_status_file 自动来源：{source}"
+    );
+    assert_eq!(
+        runtime["accounting"],
+        json!("included_in_budget_and_ledger")
+    );
+    // 0.125 ms @48 kHz 每阶段 ceil(6) = 6 samples，共 24。
+    assert_eq!(
+        runtime["stage_samples"],
+        json!({
+            "input_jitter_buffer": 6,
+            "asrc": 6,
+            "block_scheduling": 6,
+            "device_buffer": 6,
+        })
+    );
+    assert_eq!(runtime["total_samples"], json!(24));
+    let host = design["budget_ledger"]["plan_host_latency_samples"]
+        .as_u64()
+        .expect("budget_ledger.plan_host_latency_samples");
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host + 24)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_runtime_stage_delays_missing_or_stale_rt_host_status_stays_not_wired() {
+    for stale in [false, true] {
+        let state = support::TempStateDir::new(if stale {
+            "solve-job-runtime-stage-stale"
+        } else {
+            "solve-job-runtime-stage-missing"
+        });
+        prepare_solve_project(state.path(), "demo");
+        let rt_status_file = state.path().join("rt-host-status.json");
+        let server = spawn_solve_daemon_with_rt_status_file(&state, &rt_status_file).await;
+        let label = if stale {
+            write_rt_host_status_with_latency(&rt_status_file);
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&rt_status_file)
+                .expect("open rt status file");
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                .expect("set stale mtime");
+            drop(file);
+            "stale rt-host status"
+        } else {
+            "missing rt-host status"
+        };
+        let (solution, _terminal) = solve_demo_with_120ms_budget(&server, state.path(), None).await;
+        assert!(
+            solution["inputs"].get("runtime_stage_delays_ms").is_none(),
+            "{label} 不得自动注入：{solution}"
+        );
+        let design = &solution["design"];
+        let runtime = &design["runtime_stage_delays"];
+        assert_eq!(runtime["provided"], json!(false), "{label}: {design}");
+        assert_eq!(runtime["source"], json!("not_provided"), "{label}");
+        let accounting = runtime["accounting"].as_str().unwrap_or("");
+        assert!(
+            accounting.starts_with("NOT_WIRED"),
+            "{label}: accounting 必须保持 NOT_WIRED：{accounting}"
+        );
+        let host = design["budget_ledger"]["plan_host_latency_samples"]
+            .as_u64()
+            .expect("budget_ledger.plan_host_latency_samples");
+        assert_eq!(
+            design["budget_ledger"]["actual_total_delay_samples"],
+            json!(host),
+            "{label}: actual_total 必须保持 plan host latency"
+        );
+        assert_eq!(
+            design["budget_ledger"]["total_chain_latency_samples"],
+            json!(host),
+            "{label}"
+        );
+        assert_eq!(
+            design["chain_latency_ledger"], design["plan_latency_ledger"],
+            "{label}: 整链账本必须等于 plan 账本"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

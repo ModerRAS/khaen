@@ -127,7 +127,7 @@ use crate::calibration::analysis::{
 };
 use crate::calibration::budget_design::{
     design_budget_hybrid, validate_runtime_stage_delays_json, BudgetHybridError,
-    BudgetHybridRequest, BudgetPositionInput, RuntimeStageDelaysInput,
+    BudgetHybridRequest, BudgetPositionInput, RuntimeStageDelaysInput, RuntimeStageDelaysOrigin,
 };
 use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
@@ -1246,6 +1246,9 @@ pub struct SolveJobInputs {
     /// 调用方显式提供的运行时数字阶段延迟（ms；配置值非实测）。None = 未提供（继续披露 NOT_WIRED）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_stage_delays_ms: Option<RuntimeStageDelaysInput>,
+    /// 运行时阶段延迟来源（solve_inputs / rt_host_status_file；None = 未提供）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_stage_delays_origin: Option<RuntimeStageDelaysOrigin>,
 }
 
 /// 解析后的求解请求（组 id 之外的全部参数都已落成强类型值）。
@@ -1267,6 +1270,8 @@ pub struct SolveRequest {
     pub total_latency_budget_ms: Option<f64>,
     /// 调用方显式提供的运行时数字阶段延迟（已校验；None = 未提供）。
     pub runtime_stage_delays_ms: Option<RuntimeStageDelaysInput>,
+    /// 运行时阶段延迟来源（solve_inputs / rt_host_status_file；None = 未提供/旧快照）。
+    pub runtime_stage_delays_origin: Option<RuntimeStageDelaysOrigin>,
     /// 受理时冻结的麦克风/接口标定与频响修正曲线（旧快照缺省 None = 未标定 legacy）。
     pub mic_calibration: Option<FrozenMicCalibration>,
 }
@@ -1660,6 +1665,13 @@ pub fn resolve_solve_request(
             .runtime_stage_delays_ms
             .clone()
             .filter(|delays| delays.is_provided()),
+        runtime_stage_delays_origin: inputs.runtime_stage_delays_origin.or_else(|| {
+            inputs
+                .runtime_stage_delays_ms
+                .as_ref()
+                .filter(|delays| delays.is_provided())
+                .map(|_| RuntimeStageDelaysOrigin::SolveInputs)
+        }),
         mic_calibration: None,
     })
 }
@@ -3566,6 +3578,7 @@ pub fn solve_project_with_stimulus(
             total_latency_budget_ms: request.total_latency_budget_ms.unwrap_or(0.0),
             other_stages_delay_ms: 0.0,
             runtime_stage_delays: request.runtime_stage_delays_ms.as_ref(),
+            runtime_stage_delays_origin: request.runtime_stage_delays_origin,
             irs_f32: &ir_samples_f32,
             positions: budget_positions,
             target_points: target_points_owned.as_deref(),
@@ -4546,6 +4559,9 @@ pub fn prepare_solve_inputs(
         {
             request_json["runtime_stage_delays_ms"] =
                 serde_json::to_value(delays).unwrap_or(Value::Null);
+            if let Some(origin) = request.runtime_stage_delays_origin {
+                request_json["runtime_stage_delays_origin"] = json!(origin.as_str());
+            }
         }
         let snapshot = SnapshotDocument {
             schema: solution_bundle::SNAPSHOT_SCHEMA.to_string(),
@@ -4684,6 +4700,18 @@ fn request_from_snapshot(
             Some(delays).filter(RuntimeStageDelaysInput::is_provided)
         }
     };
+    let runtime_stage_delays_origin = match request.get("runtime_stage_delays_origin") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some("solve_inputs") => Some(RuntimeStageDelaysOrigin::SolveInputs),
+            Some("rt_host_status_file") => Some(RuntimeStageDelaysOrigin::RtHostStatusFile),
+            _ => {
+                return Err(invalid(
+                    "frozen snapshot request.runtime_stage_delays_origin is invalid".to_string(),
+                ));
+            }
+        },
+    };
     let mic_calibration = match request.get("mic_calibration") {
         None | Some(Value::Null) => None,
         Some(value) => Some(FrozenMicCalibration::from_snapshot_json(value)?),
@@ -4698,6 +4726,7 @@ fn request_from_snapshot(
             fir,
             total_latency_budget_ms,
             runtime_stage_delays_ms,
+            runtime_stage_delays_origin,
             mic_calibration,
         },
         stimulus,
@@ -4998,6 +5027,7 @@ mod tests {
             fir: None,
             total_latency_budget_ms: None,
             runtime_stage_delays_ms: None,
+            runtime_stage_delays_origin: None,
         };
         validate_solve_inputs(&inputs).expect("budget None is valid");
         let old_json = serde_json::to_value(&inputs).unwrap();

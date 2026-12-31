@@ -416,6 +416,23 @@ pub async fn spawn_at_with_service(
     .await
 }
 
+/// 同 [`spawn_at_with_service`]，但显式注入 rt-host 状态文件路径（测试校准求解读取 rt-host 状态文件）。
+pub async fn spawn_at_with_service_and_rt_status_file(
+    state_dir: &Path,
+    service: Arc<dyn CalibrationService>,
+    rt_status_file: PathBuf,
+) -> TestServer {
+    spawn_custom(
+        state_dir,
+        AuthConfig::for_tests(state_dir.to_path_buf()),
+        Some(rt_status_file),
+        Some(service),
+        None,
+        None,
+    )
+    .await
+}
+
 /// 用临时状态目录 + 注入 MOTU 控制面启动服务（T57；自动 setup/login）。
 pub async fn spawn_with_motu(motu: Arc<dyn MotuControl>) -> TestServer {
     let dir = Arc::new(TempStateDir::new("motu"));

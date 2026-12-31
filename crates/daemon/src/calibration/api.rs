@@ -44,7 +44,9 @@ use serde_json::{json, Map, Value};
 use khaen_core::sha256::sha256_hex;
 
 use super::{StagedControlKind, StagedControlOp};
-use crate::calibration::budget_design::validate_runtime_stage_delays_json;
+use crate::calibration::budget_design::{
+    validate_runtime_stage_delays_json, RuntimeStageDelaysInput, RuntimeStageDelaysOrigin,
+};
 use crate::calibration::measure_job::{
     MeasureChannelBand, MeasureChannelLevel, MeasureJobInputs, MeasureProbeSpec,
 };
@@ -679,10 +681,23 @@ pub(crate) async fn create_job(
             ) {
                 return error.into_response();
             }
-            let inputs = match parse_solve_inputs(inputs_object) {
+            let mut inputs = match parse_solve_inputs(inputs_object) {
                 Ok(inputs) => inputs,
                 Err(error) => return error.into_response(),
             };
+            // 用户显式提供的 runtime_stage_delays_ms 优先，不被自动填充覆盖；未提供（或空对象）时
+            // 从 rt-host status 文件顶层 latency 对象只读换算（配置值，非实测）。读取失败/过期/
+            // 字段不全时不注入，后续求解继续按 NOT_WIRED 披露。
+            if inputs
+                .runtime_stage_delays_ms
+                .as_ref()
+                .is_some_and(RuntimeStageDelaysInput::is_provided)
+            {
+                inputs.runtime_stage_delays_origin = Some(RuntimeStageDelaysOrigin::SolveInputs);
+            } else if let Some(delays) = runtime_stage_delays_from_rt_status(state.rt_status_file()) {
+                inputs.runtime_stage_delays_ms = Some(delays);
+                inputs.runtime_stage_delays_origin = Some(RuntimeStageDelaysOrigin::RtHostStatusFile);
+            }
             match state.calibration().service().start_solve_job(&inputs) {
                 Ok(record) => accepted_job_response(record),
                 Err(error) => error.into_response(),
@@ -730,6 +745,58 @@ fn parse_solve_inputs(object: &Map<String, Value>) -> Result<SolveJobInputs, Cal
     validate_solve_inputs(&inputs)
         .map_err(|(field, reason)| CalibrationError::invalid_request(&field, reason))?;
     Ok(inputs)
+}
+
+/// 只读地把 rt-host 状态文件（khaen-rt-status/v1）顶层 `latency` 对象里**已配置**的运行时阶段
+/// 延迟换算成毫秒；文件缺失、过期（[`crate::status::read_rt_status`] 的新鲜度窗口）、解析失败、
+/// `latency` 缺失或没有任何可换算字段时返回 None，调用方保持 NOT_WIRED。
+///
+/// 全部是 rt-host 运行时配置值，不是设备实测：
+/// - `input_jitter_buffer_ms` = max(input_jitter_target_frames, asrc_target_fill_frames) / fs * 1000
+///   （asrc_target_fill 是 jitter 目标的同源派生预填，取较大者、不重复计入）；
+/// - `asrc_ms` = asrc_output_delay_frames / fs * 1000（ASRC 关闭/null 时省略，不伪造 0）；
+/// - `block_scheduling_ms` = block_frames / fs * 1000（保守预留 1 块）；
+/// - `device_buffer_ms` = device_buffer_frames / fs * 1000（requested_buffer_periods() * block_frames
+///   的配置请求值，不是 hw_params 实测）。
+fn runtime_stage_delays_from_rt_status(path: &std::path::Path) -> Option<RuntimeStageDelaysInput> {
+    let crate::status::RtFile::Fresh { document, .. } =
+        crate::status::read_rt_status(path, SystemTime::now())
+    else {
+        return None;
+    };
+    let latency = document.get("latency")?.as_object()?;
+    let fs = latency
+        .get("sample_rate_hz")
+        .and_then(Value::as_f64)
+        .filter(|fs| fs.is_finite() && *fs > 0.0)?;
+    let frames = |key: &str| -> Option<f64> {
+        latency
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let jitter_frames = match (
+        frames("input_jitter_target_frames"),
+        frames("asrc_target_fill_frames"),
+    ) {
+        (Some(input), Some(fill)) => Some(input.max(fill)),
+        (input, None) => input,
+        (None, Some(fill)) => Some(fill),
+    };
+    let to_ms = |frames: f64| frames / fs * 1000.0;
+    let delays = RuntimeStageDelaysInput {
+        input_jitter_buffer: jitter_frames.map(to_ms),
+        asrc: frames("asrc_output_delay_frames").map(to_ms),
+        block_scheduling: frames("block_frames").map(to_ms),
+        device_buffer: frames("device_buffer_frames").map(to_ms),
+    };
+    if delays == RuntimeStageDelaysInput::default() {
+        return None;
+    }
+    // 构造后仍走既有强类型校验（有限非负、总和有限）：不合法就不注入。
+    let value = serde_json::to_value(&delays).ok()?;
+    validate_runtime_stage_delays_json("rt-host status latency", &value).ok()?;
+    Some(delays)
 }
 
 /// 202 创建回执（离线/rt-host job 共用同一形状）。

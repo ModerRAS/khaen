@@ -301,6 +301,7 @@ fn prepare_solved_project(state_dir: &Path) -> String {
         fir: None,
         total_latency_budget_ms: None,
         runtime_stage_delays_ms: None,
+        runtime_stage_delays_origin: None,
         mic_calibration: None,
     };
     solve_project(&project_dir, &request, &derivation).expect("solve the fixture project");

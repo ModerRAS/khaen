@@ -74,6 +74,8 @@ pub(crate) struct BudgetHybridRequest<'a> {
     pub other_stages_delay_ms: f64,
     /// 调用方显式提供的运行时数字阶段延迟（ms；配置值，非实测）。None = 未提供（NOT_WIRED）。
     pub runtime_stage_delays: Option<&'a RuntimeStageDelaysInput>,
+    /// 运行时阶段延迟的来源（显式 solve_inputs / rt-host status 文件自动填充）；None = 旧快照/未提供。
+    pub runtime_stage_delays_origin: Option<RuntimeStageDelaysOrigin>,
     /// 旧单测点每声道原始 f32 冲激响应（键=实测 DAC 通道号）；`positions` 非空时忽略。
     pub irs_f32: &'a BTreeMap<u16, Vec<f32>>,
     /// 多点位置列表；为空表示旧单测点路径，非空时按 role/weight 构造优化 PlantSet。
@@ -108,6 +110,25 @@ pub struct RuntimeStageDelaysInput {
     pub block_scheduling: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_buffer: Option<f64>,
+}
+
+/// `runtime_stage_delays_ms` 的来源（内部溯源字段，随求解快照冻结；旧快照缺省按 solve_inputs 语义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeStageDelaysOrigin {
+    /// 调用方在 solve inputs 里显式给出。
+    SolveInputs,
+    /// 用户未提供，由 daemon 从 rt-host status 文件顶层 latency 对象自动转换填充。
+    RtHostStatusFile,
+}
+
+impl RuntimeStageDelaysOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SolveInputs => "solve_inputs",
+            Self::RtHostStatusFile => "rt_host_status_file",
+        }
+    }
 }
 
 /// 运行时阶段固定顺序（输入键），不按字典序重排。
@@ -208,6 +229,8 @@ pub fn validate_runtime_stage_delays_json(
 #[derive(Clone, Debug)]
 struct RuntimeStageAccounting {
     provided: bool,
+    /// 来源；None = 未提供或旧快照（按 solve_inputs 旧语义披露）。
+    origin: Option<RuntimeStageDelaysOrigin>,
     /// 每个阶段是否被调用方显式给出（用于 chain_latency_ledger 只追加已提供的阶段）。
     given: [bool; 4],
     /// 输入毫秒（未提供的键记 0.0）。
@@ -222,6 +245,7 @@ struct RuntimeStageAccounting {
 /// total_ms 是输入毫秒的算术和；total_samples 换算回毫秒仅用于披露/预算预留。
 fn runtime_stage_accounting(
     input: Option<&RuntimeStageDelaysInput>,
+    origin: Option<RuntimeStageDelaysOrigin>,
     sample_rate_hz: u32,
 ) -> RuntimeStageAccounting {
     let provided = input.is_some_and(RuntimeStageDelaysInput::is_provided);
@@ -246,6 +270,7 @@ fn runtime_stage_accounting(
     let total_ms: f64 = ms.iter().sum();
     RuntimeStageAccounting {
         provided,
+        origin: if provided { origin } else { None },
         given,
         ms,
         samples,
@@ -261,13 +286,33 @@ impl RuntimeStageAccounting {
         } else {
             "NOT_WIRED: runtime input jitter buffer / ASRC / block scheduling / device buffer are not collected automatically; they are not included in the budget or ledger (solve_inputs.runtime_stage_delays_ms is absent; configured, not measured values may be supplied explicitly)"
         };
+        let origin = if !self.provided {
+            None
+        } else {
+            Some(self.origin.unwrap_or(RuntimeStageDelaysOrigin::SolveInputs))
+        };
+        let source = match origin {
+            None => "not_provided",
+            Some(RuntimeStageDelaysOrigin::SolveInputs) => {
+                "solve_inputs.runtime_stage_delays_ms (configured, not measured)"
+            }
+            Some(RuntimeStageDelaysOrigin::RtHostStatusFile) => {
+                "rt_host_status_file.latency (rt-host runtime config, configured, not measured)"
+            }
+        };
+        let disclosure = match origin {
+            None => "NOT_WIRED: runtime input jitter buffer / ASRC / block scheduling / device buffer were not supplied and no usable rt-host status latency was available; they are NOT included in the budget or the chain latency ledger; no fabricated zeros; still not a Dirac qualification",
+            Some(RuntimeStageDelaysOrigin::SolveInputs) => {
+                "caller-supplied configured runtime stage delays (milliseconds), NOT device-measured and NOT automatically collected; included in the budget and the chain latency ledger; still not a Dirac qualification"
+            }
+            Some(RuntimeStageDelaysOrigin::RtHostStatusFile) => {
+                "auto-filled from the rt-host status file (khaen-rt-status/v1, fresh) top-level latency object: configured runtime values, NOT device-measured; converted frames/fs*1000 using latency.sample_rate_hz: input_jitter_buffer = max(input_jitter_target_frames, asrc_target_fill_frames) (ASRC target fill is the same-source derived prefill of the jitter target, not added twice), asrc = asrc_output_delay_frames, block_scheduling = block_frames (one block conservative reservation), device_buffer = device_buffer_frames (requested_buffer_periods*block_frames requested configuration value, NOT hw_params measured); included in the budget and the chain latency ledger; still not a Dirac qualification"
+            }
+        };
         json!({
             "provided": self.provided,
-            "source": if self.provided {
-                "solve_inputs.runtime_stage_delays_ms (configured, not measured)"
-            } else {
-                "not_provided"
-            },
+            "origin": origin.map(RuntimeStageDelaysOrigin::as_str),
+            "source": source,
             "stages": {
                 "input_jitter_buffer_ms": self.ms[0],
                 "asrc_ms": self.ms[1],
@@ -285,11 +330,7 @@ impl RuntimeStageAccounting {
             "sample_rate_hz": sample_rate_hz,
             "sample_conversion": "per-stage ceil(ms / 1000 * sample_rate_hz), then summed (conservative: each stage rounded up independently)",
             "accounting": accounting,
-            "disclosure": if self.provided {
-                "caller-supplied configured runtime stage delays (milliseconds), NOT device-measured and NOT automatically collected; included in the budget and the chain latency ledger; still not a Dirac qualification"
-            } else {
-                "runtime input jitter buffer / ASRC / block scheduling / device buffer are NOT_WIRED: not collected from rt-host and not included in the budget or ledger; not device measurements"
-            },
+            "disclosure": disclosure,
         })
     }
 
@@ -798,8 +839,11 @@ pub(crate) fn design_budget_hybrid(
     // 设计库的 actual_total_delay 是名义 D_sys 口径；导出 Plan 后由 host admission 复核真实
     // 图延迟（crossover + matrix 峰 + protection）。若真实图延迟超过用户预算，把差额作为
     // 额外 other_stages 预留再设计，直到预算内可用或结构化报最小所需总延迟。
-    let runtime_stages =
-        runtime_stage_accounting(request.runtime_stage_delays, request.sample_rate_hz);
+    let runtime_stages = runtime_stage_accounting(
+        request.runtime_stage_delays,
+        request.runtime_stage_delays_origin,
+        request.sample_rate_hz,
+    );
     let runtime_stage_samples = runtime_stages.total_samples;
     // 预留口径：把运行时阶段按 per-stage ceil 得到的样本数换算回毫秒，初始即并入 other_stages，
     // 使双速率库的 D_sys 为 plan 图内延迟留出足够余量（避免运行时阶段挤占 FIR 预算）。
@@ -1055,14 +1099,21 @@ pub(crate) fn design_budget_hybrid(
             )
         })?;
     let runtime_stage_delays_json = runtime_stages.to_json(request.sample_rate_hz);
-    let runtime_stage_summary = if runtime_stages.provided {
+    let auto_filled = runtime_stages.origin == Some(RuntimeStageDelaysOrigin::RtHostStatusFile);
+    let runtime_stage_summary = if runtime_stages.provided && auto_filled {
+        format!(
+            "用户未显式提供 runtime_stage_delays_ms，daemon 从 rt-host status 文件（khaen-rt-status/v1，fresh）顶层 latency 对象自动换算并注入运行时阶段 {} samples = {:.6} ms（rt-host 运行配置值，非设备实测：帧数按 latency.sample_rate_hz 换算 ms；input_jitter_buffer = max(input_jitter_target_frames, asrc_target_fill_frames)，ASRC target fill 是 jitter 目标的同源派生预填、不重复计入；block_scheduling = block_frames 为一块保守预留；device_buffer = device_buffer_frames 是 requested_buffer_periods*block_frames 的配置请求值、不是 hw_params 实测；逐阶段 ceil(ms/1000*fs) 后相加），已计入预算约束与整链账本（chain_latency_ledger 追加 Configured 阶段，带 label 与 sample_rate_hz；运行时 ASRC 与 plan matrix/resampler_side 是不同实例，各自计入不重复扣）；仍不是 Dirac 合格结论",
+            runtime_stage_samples,
+            runtime_stage_samples as f64 / fs * 1000.0,
+        )
+    } else if runtime_stages.provided {
         format!(
             "调用方经 solve_inputs.runtime_stage_delays_ms 显式提供的运行时阶段 {} samples = {:.6} ms（配置输入，非设备实测、非自动采集；逐阶段 ceil(ms/1000*fs) 后相加），已计入预算约束与整链账本（chain_latency_ledger 追加 Configured 阶段，带 label 与 sample_rate_hz；运行时 ASRC 与 plan matrix/resampler_side 是不同实例，各自计入不重复扣）；仍不是 Dirac 合格结论",
             runtime_stage_samples,
             runtime_stage_samples as f64 / fs * 1000.0,
         )
     } else {
-        "运行时阶段未提供（input_jitter_buffer/asrc/block_scheduling/device_buffer 共 0 samples）：运行时 ASRC/抖动环/设备缓冲仍未入账（NOT_WIRED，未从 rt-host 自动采集），本轮不伪造自动采集；plan 图内延迟仍在用户预算内，不是设备实测".to_string()
+        "运行时阶段未提供（input_jitter_buffer/asrc/block_scheduling/device_buffer 共 0 samples）：用户未提供 solve_inputs.runtime_stage_delays_ms，且 rt-host status 文件缺失/过期/字段不全/不可转换，故未自动注入；运行时 ASRC/抖动环/设备缓冲仍未入账（NOT_WIRED），本轮不伪造自动采集；plan 图内延迟仍在用户预算内，不是设备实测".to_string()
     };
     let mut budget_ledger_json = json!(outcome.budget);
     if let Some(object) = budget_ledger_json.as_object_mut() {
@@ -1084,9 +1135,13 @@ pub(crate) fn design_budget_hybrid(
         );
         object.insert(
             "actual_total_delay_source".to_string(),
-            json!(
+            json!(if auto_filled {
+                "host admission plan graph latency + auto-filled rt-host status latency runtime stage delays (rt_host_status_file.latency, configured not measured); plan-only host latency stays in plan_host_latency_samples; not a device measurement"
+            } else if runtime_stages.provided {
                 "host admission plan graph latency + caller-supplied configured runtime stage delays (solve_inputs.runtime_stage_delays_ms); plan-only host latency stays in plan_host_latency_samples; not a device measurement"
-            ),
+            } else {
+                "host admission plan graph latency only; runtime stage delays NOT_WIRED (not provided and no usable rt-host status latency); plan-only host latency stays in plan_host_latency_samples; not a device measurement"
+            }),
         );
     }
     let plan_latency_breakdown = json!({
@@ -1195,7 +1250,13 @@ pub(crate) fn design_budget_hybrid(
         "budget_ledger": budget_ledger_json,
         "total_chain_latency_samples": chain_latency_samples,
         "total_chain_latency_ms": chain_latency_samples as f64 / fs * 1000.0,
-        "chain_latency_source": "host admission plan graph latency + caller-supplied configured runtime stage delays (solve_inputs.runtime_stage_delays_ms); not a device measurement",
+        "chain_latency_source": if auto_filled {
+            "host admission plan graph latency + auto-filled rt-host status latency runtime stage delays (rt_host_status_file.latency, configured not measured); not a device measurement"
+        } else if runtime_stages.provided {
+            "host admission plan graph latency + caller-supplied configured runtime stage delays (solve_inputs.runtime_stage_delays_ms); not a device measurement"
+        } else {
+            "host admission plan graph latency only; runtime stage delays NOT_WIRED (not provided and no usable rt-host status latency); not a device measurement"
+        },
         "runtime_stage_delays": runtime_stage_delays_json,
         "gate": outcome.gate,
         "target_source": target_source,
