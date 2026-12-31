@@ -461,7 +461,169 @@ fn lane_met_gate(l: &khaen_designer::mixed_phase_budget::CommonDelayLaneCandidat
     l.feasible && l.design.accepted && l.design.passed && l.pre_ringing.passed
 }
 
-/// 主入口：单测点 + 总数字延迟预算 → 可用 ABI v3 分叉支路 FIR 方案 + 诊断。
+struct AssembledBudgetHf {
+    solution: CommonDelaySolution,
+    hf_solution: HfSolution,
+    hf_result: HfMixedPhaseResult,
+    lane_gates: Vec<SinglePointLaneGate>,
+    warnings: Vec<String>,
+    met_gate: bool,
+    actual_samples: usize,
+    worst_pre_peak: Option<f64>,
+    worst_pre_energy: Option<f64>,
+}
+
+/// 组装预算 HF 结果（应用 lane_scales、检查 lane 峰值与声明 D_sys 一致、计算门/警告）。
+/// `solution.selected` 必须已指向要导出的 lane 候选；`selected_candidate_idx` 是同一候选在
+/// `solution.candidates` 中的下标（保证选中解与候选报告按同一增益缩放）。
+#[allow(clippy::too_many_arguments)]
+fn assemble_budget_hf(
+    mut solution: CommonDelaySolution,
+    selected_candidate_idx: usize,
+    lane_scales: &[f64],
+    branches: &[BranchData],
+    selected_d: usize,
+    other_stages_samples: usize,
+    pre_ringing_threshold_db: f64,
+    n_hf: usize,
+) -> Result<AssembledBudgetHf> {
+    let selected = solution.selected.clone();
+    let mut fir: Vec<Vec<f64>> = Vec::with_capacity(n_hf);
+    let mut lanes_out: Vec<HfMixedPhaseLane> = Vec::with_capacity(n_hf);
+    let mut lane_gates: Vec<SinglePointLaneGate> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for (s, lane_candidate) in selected.lanes.iter().enumerate() {
+        let mut design = lane_candidate.design.clone();
+        // 混合相位设计器只匹配相对形状（1 kHz 归零）；逐 lane 绝对增益由
+        // robust_hf_target_points 的 lane_scales（1 kHz |W_t|）给出，必须乘到 FIR。
+        scale_mixed_phase_design(lane_scales[s], &mut design);
+        if design.coeffs.len() != lane_candidate.taps {
+            bail!(
+                "HF 预算 lane {s} 返回 {} taps，期望 {}",
+                design.coeffs.len(),
+                lane_candidate.taps
+            );
+        }
+        let branch_peak = branches.get(s).map(|b| b.peak).unwrap_or(0);
+        if design.ringing.peak_index != lane_candidate.fir_delay_samples as usize {
+            warnings.push(format!(
+                "lane {s} FIR 实际峰 {} 与声明 D={} 不一致；共同系统延迟可能偏移",
+                design.ringing.peak_index, lane_candidate.fir_delay_samples
+            ));
+        }
+        let actual_peak = branch_peak + design.ringing.peak_index;
+        if actual_peak > selected_d {
+            warnings.push(format!(
+                "lane {s} 实际输出位置 {actual_peak} > 声明 D_sys={selected_d}"
+            ));
+        }
+        fir.push(design.coeffs.clone());
+        let feasible = lane_candidate.feasible;
+        let accepted = design.accepted;
+        let passed = design.passed;
+        let pre_pass = lane_candidate.pre_ringing.passed;
+        let pre_peak = lane_candidate.pre_ringing.outside_window_peak_db;
+        let pre_energy = lane_candidate.pre_ringing.outside_window_energy_db;
+        if !pre_pass {
+            warnings.push(format!(
+                "lane {s} 预响应未过内部 {} dB/{} ms 门：outside_window_peak={:?} dB，energy={:?} dB",
+                pre_ringing_threshold_db,
+                lane_candidate.pre_ringing.window_ms,
+                pre_peak,
+                pre_energy
+            ));
+        }
+        if !accepted || !passed {
+            let failures = if design.failures.is_empty() {
+                "accepted=false/passed=false（设计器未给出明细）".to_string()
+            } else {
+                design.failures.join("; ")
+            };
+            warnings.push(format!("lane {s} 混合相位质量门未过：{failures}"));
+        }
+        lane_gates.push(SinglePointLaneGate {
+            lane: s,
+            taps: lane_candidate.taps,
+            fir_delay_samples: lane_candidate.fir_delay_samples,
+            score: lane_candidate.score,
+            feasible,
+            accepted,
+            passed,
+            pre_ringing_passed: pre_pass,
+            pre_peak_db: pre_peak,
+            pre_energy_db: pre_energy,
+            failures: design.failures.clone(),
+        });
+        lanes_out.push(HfMixedPhaseLane { speaker: s, design });
+    }
+    for lane_candidate in &mut solution.selected.lanes {
+        if let Some(scale) = lane_scales.get(lane_candidate.lane) {
+            scale_mixed_phase_design(*scale, &mut lane_candidate.design);
+        }
+    }
+    if let Some(sel) = solution.candidates.get_mut(selected_candidate_idx) {
+        for lane_candidate in &mut sel.lanes {
+            if let Some(scale) = lane_scales.get(lane_candidate.lane) {
+                scale_mixed_phase_design(*scale, &mut lane_candidate.design);
+            }
+        }
+    }
+    let hf_solution = HfSolution {
+        mode: HfMode::Fir,
+        phase: PhaseMode::Mixed,
+        fir,
+        peq: vec![Vec::new(); n_hf],
+    };
+    let hf_result = HfMixedPhaseResult {
+        solution: hf_solution.clone(),
+        lanes: lanes_out,
+        budget: Some(solution.clone()),
+        support_fallback: None,
+    };
+    let worst_pre_peak = selected
+        .lanes
+        .iter()
+        .filter_map(|l| l.pre_ringing.outside_window_peak_db)
+        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))));
+    let worst_pre_energy = selected
+        .lanes
+        .iter()
+        .filter_map(|l| l.pre_ringing.outside_window_energy_db)
+        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a: f64| a.max(v))));
+    let max_output = selected
+        .lanes
+        .iter()
+        .map(|l| {
+            let branch_peak = branches.get(l.lane).map(|b| b.peak).unwrap_or(0);
+            branch_peak + l.design.ringing.peak_index
+        })
+        .max()
+        .unwrap_or(0);
+    let actual_samples = max_output.saturating_add(other_stages_samples);
+    let met_gate = selected.feasible && selected.lanes.iter().all(lane_met_gate);
+    Ok(AssembledBudgetHf {
+        solution,
+        hf_solution,
+        hf_result,
+        lane_gates,
+        warnings,
+        met_gate,
+        actual_samples,
+        worst_pre_peak,
+        worst_pre_energy,
+    })
+}
+
+/// Full 25–16 kHz 标准频带的加权 RMS 复误差（`evaluate_system` 的最后一档）。
+/// 仅比较同一输入下的原解/新解，不用于对外宣称达标。
+fn full_band_rms_complex_err_db(metrics: &[BandMetrics]) -> f64 {
+    let Some(full) = metrics.last() else {
+        return f64::NAN;
+    };
+    full.rms_complex_err_db
+}
+
+/// 主入口（默认不启用外层迭代）：单测点 + 总数字延迟预算 → 可用 ABI v3 分叉支路 FIR 方案 + 诊断。
 ///
 /// 只对非法输入返回 `Err`；预算不足/内部质量门未过都以结构化结果返回（见
 /// `SinglePointStatus`）。`met_gate=true` 也只表示内部指标通过，不是 Dirac 合格结论。
@@ -472,6 +634,34 @@ pub fn design_single_point_budget(
     target: &TargetCurve,
     weights: &Weights,
     request: &SinglePointBudgetRequest,
+) -> Result<SinglePointBudgetOutcome> {
+    design_single_point_budget_impl(plants, cfg, xover, target, weights, request, false)
+}
+
+/// 显式启用 1 次外层 HF/LF 迭代的入口（须用户/调用方明确授权，不得默认启用）。
+///
+/// 仅在选中候选、以最终 D_sys 第一次重解 LF 之后，用最终 LF 重推 HF 残差目标与 lane_scales，
+/// 在相同 D_sys/taps/相位比例下只重设计选中候选；仅当 Full 25–16 kHz 加权 RMS 复误差不劣化
+/// 时采用新 HF 并再解一次 LF，否则保留原解。耗时约增加 1 次 HF 单候选重设计 + 1 次 LF 重优化。
+pub fn design_single_point_budget_with_hf_refine(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    weights: &Weights,
+    request: &SinglePointBudgetRequest,
+) -> Result<SinglePointBudgetOutcome> {
+    design_single_point_budget_impl(plants, cfg, xover, target, weights, request, true)
+}
+
+fn design_single_point_budget_impl(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    weights: &Weights,
+    request: &SinglePointBudgetRequest,
+    allow_hf_refine: bool,
 ) -> Result<SinglePointBudgetOutcome> {
     // ---- 输入合法性（只有非法输入才 Err） ----
     cfg.validate().context("校验双采样率配置")?;
@@ -844,8 +1034,6 @@ pub fn design_single_point_budget(
         .context("内部错误：选中候选下标越界")?;
     let selected = solution.selected.clone();
     let selected_d = selected.system_target_delay_samples as usize;
-    let actual_samples = chosen.actual_samples;
-    let met_gate = chosen.met_gate;
 
     // 对齐配置：target_delay = D_sys，hf_taps = 候选 taps。
     let mut adjusted = cfg.clone();
@@ -854,98 +1042,26 @@ pub fn design_single_point_budget(
 
     // 组装预算 HF 结果（lane 峰值必须等于声明延迟，否则如实标记，不静默）。
     let n_hf = plants.n_hf_speakers;
-    let mut fir: Vec<Vec<f64>> = Vec::with_capacity(n_hf);
-    let mut lanes_out: Vec<HfMixedPhaseLane> = Vec::with_capacity(n_hf);
-    let mut lane_gates: Vec<SinglePointLaneGate> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    for (s, lane_candidate) in selected.lanes.iter().enumerate() {
-        let mut design = lane_candidate.design.clone();
-        // 混合相位设计器只匹配相对形状（1 kHz 归零）；逐 lane 绝对增益由
-        // robust_hf_target_points 的 lane_scales（1 kHz |W_t|）给出，必须乘到 FIR。
-        scale_mixed_phase_design(lane_scales[s], &mut design);
-        if design.coeffs.len() != lane_candidate.taps {
-            bail!(
-                "HF 预算 lane {s} 返回 {} taps，期望 {}",
-                design.coeffs.len(),
-                lane_candidate.taps
-            );
-        }
-        let branch_peak = branches.get(s).map(|b| b.peak).unwrap_or(0);
-        if design.ringing.peak_index != lane_candidate.fir_delay_samples as usize {
-            warnings.push(format!(
-                "lane {s} FIR 实际峰 {} 与声明 D={} 不一致；共同系统延迟可能偏移",
-                design.ringing.peak_index, lane_candidate.fir_delay_samples
-            ));
-        }
-        let actual_peak = branch_peak + design.ringing.peak_index;
-        if actual_peak > selected_d {
-            warnings.push(format!(
-                "lane {s} 实际输出位置 {actual_peak} > 声明 D_sys={selected_d}"
-            ));
-        }
-        fir.push(design.coeffs.clone());
-        let feasible = lane_candidate.feasible;
-        let accepted = design.accepted;
-        let passed = design.passed;
-        let pre_pass = lane_candidate.pre_ringing.passed;
-        let pre_peak = lane_candidate.pre_ringing.outside_window_peak_db;
-        let pre_energy = lane_candidate.pre_ringing.outside_window_energy_db;
-        if !pre_pass {
-            warnings.push(format!(
-                "lane {s} 预响应未过内部 {} dB/{} ms 门：outside_window_peak={:?} dB，energy={:?} dB",
-                request.pre_ringing_threshold_db,
-                lane_candidate.pre_ringing.window_ms,
-                pre_peak,
-                pre_energy
-            ));
-        }
-        if !accepted || !passed {
-            let failures = if design.failures.is_empty() {
-                "accepted=false/passed=false（设计器未给出明细）".to_string()
-            } else {
-                design.failures.join("; ")
-            };
-            warnings.push(format!("lane {s} 混合相位质量门未过：{failures}"));
-        }
-        lane_gates.push(SinglePointLaneGate {
-            lane: s,
-            taps: lane_candidate.taps,
-            fir_delay_samples: lane_candidate.fir_delay_samples,
-            score: lane_candidate.score,
-            feasible,
-            accepted,
-            passed,
-            pre_ringing_passed: pre_pass,
-            pre_peak_db: pre_peak,
-            pre_energy_db: pre_energy,
-            failures: design.failures.clone(),
-        });
-        lanes_out.push(HfMixedPhaseLane { speaker: s, design });
-    }
-    for lane_candidate in &mut solution.selected.lanes {
-        if let Some(scale) = lane_scales.get(lane_candidate.lane) {
-            scale_mixed_phase_design(*scale, &mut lane_candidate.design);
-        }
-    }
-    if let Some(sel) = solution.candidates.get_mut(chosen_candidate_idx) {
-        for lane_candidate in &mut sel.lanes {
-            if let Some(scale) = lane_scales.get(lane_candidate.lane) {
-                scale_mixed_phase_design(*scale, &mut lane_candidate.design);
-            }
-        }
-    }
-    let hf_solution = HfSolution {
-        mode: HfMode::Fir,
-        phase: PhaseMode::Mixed,
-        fir,
-        peq: vec![Vec::new(); n_hf],
-    };
-    let hf_result = HfMixedPhaseResult {
-        solution: hf_solution.clone(),
-        lanes: lanes_out,
-        budget: Some(solution),
-        support_fallback: None,
-    };
+    let assembled = assemble_budget_hf(
+        solution,
+        chosen_candidate_idx,
+        &lane_scales,
+        &branches,
+        selected_d,
+        other_stages_samples,
+        request.pre_ringing_threshold_db,
+        n_hf,
+    )?;
+    let mut solution = assembled.solution;
+    let mut hf_solution = assembled.hf_solution;
+    let mut hf_result = assembled.hf_result;
+    let mut lane_gates = assembled.lane_gates;
+    let mut warnings = assembled.warnings;
+    let mut met_gate = assembled.met_gate;
+    let mut actual_samples = assembled.actual_samples;
+    let mut worst_pre_peak = assembled.worst_pre_peak;
+    let mut worst_pre_energy = assembled.worst_pre_energy;
+    let mut hf_lane_scales = lane_scales;
 
     // ---- LF MIMO 联合校准（保持开启），随后替换为预算 HF FIR 并重算 ----
     let mut joint_opts = JointOptions::from_config(cfg);
@@ -971,10 +1087,179 @@ pub fn design_single_point_budget(
         &hf_solution,
     )
     .context("固定预算 HF 下重优化 LF MIMO 失败")?;
-    let lf = refined.lf;
-    let total = refined.total;
-    let system_metrics = evaluate_system(&adjusted, plants, &total, target);
+    let mut lf = refined.lf;
+    let mut system_metrics = evaluate_system(&adjusted, plants, &refined.total, target);
 
+    // ---- 可选 1 次外层 HF/LF 迭代 ----
+    // 第一次 optimize_lf_with_fixed_hf 已用最终 D_sys 重解 LF；若启用，则用这份最终 LF 重推
+    // HF 残差目标/绝对增益，在相同 D_sys、taps、相位预算比例下只重设计选中候选，不重跑整轮
+    // 网格搜索；若系统级 Full 频带加权 RMS 复误差不劣化则采用新 HF 并再解一次 LF。
+    let mut hf_refine_iterations = 0usize;
+    let mut hf_refine_note =
+        "未启用外层 HF/LF 迭代（hf_refine_requested=0）：HF 残差目标按种子 LF 推导，hf_refine_iterations=0。"
+            .to_string();
+    if allow_hf_refine {
+        match derive_hf_lane_targets(plants, &adjusted, xover, &lf, target, weights) {
+            Err(e) => {
+                hf_refine_note = format!(
+                    "已尝试 1 次外层 HF/LF 迭代：按最终 LF 重推 HF 残差目标失败，保留原解（hf_refine_iterations=0）：{e:#}"
+                );
+            }
+            Ok((new_targets, new_lane_scales)) => {
+                match search_strategy(
+                    &adjusted,
+                    &branches,
+                    &new_targets,
+                    chosen.strategy_index,
+                    &chosen_spec,
+                    request.total_latency_budget_ms,
+                    request.other_stages_delay_ms,
+                    request.pre_ringing_threshold_db,
+                ) {
+                    Err(e) => {
+                        hf_refine_note = format!(
+                            "已尝试 1 次外层 HF/LF 迭代：按最终 LF 重新设计预算 HF 失败，保留原解（hf_refine_iterations=0）：{e:#}"
+                        );
+                    }
+                    Ok(ev) => match ev.solution {
+                        None => {
+                            hf_refine_note = "已尝试 1 次外层 HF/LF 迭代：重设计策略没有预算解，保留原解（hf_refine_iterations=0）。"
+                                .to_string();
+                        }
+                        Some(mut new_solution) => {
+                            // 同一 D_sys、已声明 taps/相位比例且 lane 峰值一致的候选中，取分数最接近原选中者。
+                            let matched = new_solution
+                                .candidates
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| {
+                                    c.system_target_delay_samples as usize == selected_d
+                                        && c.lanes.iter().all(|l| {
+                                            l.design.ringing.peak_index
+                                                == l.fir_delay_samples as usize
+                                        })
+                                })
+                                .min_by(|(_, a), (_, b)| {
+                                    let da = (a.worst_lane_score - chosen.score).abs();
+                                    let db = (b.worst_lane_score - chosen.score).abs();
+                                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(i, _)| i);
+                            match matched {
+                                None => {
+                                    hf_refine_note = format!(
+                                        "已尝试 1 次外层 HF/LF 迭代：未找到同 D_sys={selected_d}、同 taps 且 lane 峰值一致的重设计候选，保留原解（hf_refine_iterations=0）。"
+                                    );
+                                }
+                                Some(new_idx) => {
+                                    new_solution.selected =
+                                        new_solution.candidates[new_idx].clone();
+                                    match assemble_budget_hf(
+                                        new_solution,
+                                        new_idx,
+                                        &new_lane_scales,
+                                        &branches,
+                                        selected_d,
+                                        other_stages_samples,
+                                        request.pre_ringing_threshold_db,
+                                        n_hf,
+                                    ) {
+                                        Err(e) => {
+                                            hf_refine_note = format!(
+                                                "已尝试 1 次外层 HF/LF 迭代：重设计结果组装失败，保留原解（hf_refine_iterations=0）：{e:#}"
+                                            );
+                                        }
+                                        Ok(new_assembled) => {
+                                            if new_assembled.actual_samples > total_budget_samples {
+                                                hf_refine_note = format!(
+                                                    "已尝试 1 次外层 HF/LF 迭代：新 HF 实际延迟 {} samples 超出总预算 {} samples，保留原解（hf_refine_iterations=0）。"
+                                                    , new_assembled.actual_samples, total_budget_samples
+                                                );
+                                            } else {
+                                                match optimize_lf_with_fixed_hf(
+                                                    plants,
+                                                    &adjusted,
+                                                    xover,
+                                                    target,
+                                                    weights,
+                                                    &joint_opts,
+                                                    &lf,
+                                                    &new_assembled.hf_solution,
+                                                ) {
+                                                    Err(e) => {
+                                                        hf_refine_note = format!(
+                                                            "已尝试 1 次外层 HF/LF 迭代：新 HF 下重优化 LF 失败，保留原解（hf_refine_iterations=0）：{e:#}"
+                                                        );
+                                                    }
+                                                    Ok(refined2) => {
+                                                        let new_metrics = evaluate_system(
+                                                            &adjusted,
+                                                            plants,
+                                                            &refined2.total,
+                                                            target,
+                                                        );
+                                                        let old_err = full_band_rms_complex_err_db(
+                                                            &system_metrics,
+                                                        );
+                                                        let new_err = full_band_rms_complex_err_db(
+                                                            &new_metrics,
+                                                        );
+                                                        if new_err.is_finite()
+                                                            && old_err.is_finite()
+                                                            && new_err <= old_err + 1e-9
+                                                        {
+                                                            hf_refine_iterations = 1;
+                                                            hf_refine_note = format!(
+                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；Full 25-16 kHz 加权 RMS 复误差 {old_err:.6} -> {new_err:.6} dB（不劣化）；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB（采用判据只看系统级 Full 频带）。",
+                                                                chosen_spec.taps,
+                                                                chosen_spec.phase_budget_fraction,
+                                                                old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                new_lf = new_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                old_xo = system_metrics.get(1).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                new_xo = new_metrics.get(1).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                old_hf = system_metrics.get(2).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                new_hf = new_metrics.get(2).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                            );
+                                                            solution = new_assembled.solution;
+                                                            hf_solution = new_assembled.hf_solution;
+                                                            hf_result = new_assembled.hf_result;
+                                                            lane_gates = new_assembled.lane_gates;
+                                                            warnings = new_assembled.warnings;
+                                                            met_gate = new_assembled.met_gate;
+                                                            actual_samples =
+                                                                new_assembled.actual_samples;
+                                                            worst_pre_peak =
+                                                                new_assembled.worst_pre_peak;
+                                                            worst_pre_energy =
+                                                                new_assembled.worst_pre_energy;
+                                                            hf_lane_scales = new_lane_scales;
+                                                            lf = refined2.lf;
+                                                            system_metrics = new_metrics;
+                                                        } else {
+                                                            hf_refine_note = format!(
+                                                                "已尝试 1 次外层 HF/LF 迭代但未采用：Full 25-16 kHz 加权 RMS 复误差原解 {old_err:.6} dB -> 新解 {new_err:.6} dB（劣化）；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB；保留原解（hf_refine_iterations=0）。",
+                                                                old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                new_lf = new_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                old_xo = system_metrics.get(1).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                new_xo = new_metrics.get(1).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                old_hf = system_metrics.get(2).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                                new_hf = new_metrics.get(2).map_or(f64::NAN, |m| m.rms_complex_err_db),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    let selected = solution.selected.clone();
     // ---- ABI v3 方案与滤波包导出 ----
     let plan = build_plan(&adjusted, xover, &lf, &hf_solution, &request.plan_options)
         .context("构建 ABI v3 方案失败")?;
@@ -1012,8 +1297,6 @@ pub fn design_single_point_budget(
     let hf_budget_report =
         crate::budget_report::hf_budget_report(&hf_result).context("生成 HF 预算结构化诊断失败")?;
 
-    let worst_pre_peak = chosen.worst_pre_peak;
-    let worst_pre_energy = chosen.worst_pre_energy;
     let worst_pre_margin = worst_pre_peak.map(|v| v - request.pre_ringing_threshold_db);
     let failed_lanes: Vec<usize> = lane_gates
         .iter()
@@ -1054,12 +1337,9 @@ pub fn design_single_point_budget(
     let mut all_notes = notes;
     all_notes.push(format!(
         "已应用逐 lane HF 绝对增益 lane_scales（1 kHz |W_t|，线性幅度）：{:?}；HF FIR 系数与 lane 元数据已按此乘算，system_metrics 用 evaluate_system 重算。",
-        lane_scales
+        hf_lane_scales
     ));
-    all_notes.push(
-        "最终 D_sys/LF 确定后未再迭代 HF 残差目标（hf_refine_iterations=0），以控制单次设计耗时。"
-            .to_string(),
-    );
+    all_notes.push(hf_refine_note);
     all_notes.push(
         "best-effort 时内部质量门未过仍返回方案：调用方必须向用户如实披露 met_gate=false 与未达标指标。"
             .to_string(),
@@ -1086,8 +1366,8 @@ pub fn design_single_point_budget(
         gate,
         candidates: reports,
         selected_candidate: Some(chosen_flat),
-        hf_lane_scales: lane_scales,
-        hf_refine_iterations: 0,
+        hf_lane_scales,
+        hf_refine_iterations,
         hf_budget_report,
         lf_mimo_enabled: true,
         notes: all_notes,
@@ -1461,5 +1741,78 @@ mod tests {
             &request_with(60.0, -40.0)
         )
         .is_err());
+    }
+
+    #[test]
+    fn optional_outer_hf_lf_iteration_is_disclosed_and_consistent_with_exports() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let req = request_with(120.0, -40.0);
+        let out = design_single_point_budget_with_hf_refine(
+            &plants, &cfg, &xover, &target, &weights, &req,
+        )
+        .expect("启用外层迭代的合法设计必须有结果");
+        assert!(
+            out.hf_refine_iterations <= 1,
+            "外层迭代最多 1 次，实际 {}",
+            out.hf_refine_iterations
+        );
+        assert!(
+            out.notes.iter().any(|n| n.contains("外层 HF/LF 迭代")),
+            "notes 必须说明是否执行/采用外层迭代及原因：{:?}",
+            out.notes
+        );
+        let hf = out.hf.as_ref().expect("HF 结果");
+        let n_hf = plants.n_hf_speakers;
+        assert_eq!(out.hf_lane_scales.len(), n_hf);
+        assert!(out.hf_lane_scales.iter().all(|s| s.is_finite() && *s > 0.0));
+        assert_eq!(hf.lanes.len(), n_hf);
+        let budget_sel = hf.budget.as_ref().expect("预算信息").selected.clone();
+        for (s, lane) in hf.lanes.iter().enumerate() {
+            let coeffs = &lane.design.coeffs;
+            let peak = coeffs.iter().fold(0.0_f64, |a, c| a.max(c.abs()));
+            assert!(
+                (peak - lane.design.peak_abs).abs() <= 1e-9 * peak.max(1.0),
+                "lane {s} 峰值与缩放后系数不一致"
+            );
+            assert_eq!(
+                lane.design.ringing.peak_index as u32, budget_sel.lanes[s].fir_delay_samples,
+                "lane {s} 峰值必须等于声明延迟"
+            );
+            assert_eq!(
+                budget_sel.lanes[s].design.coeffs, *coeffs,
+                "选中预算 lane 的系数必须与导出的 HF FIR 一致（已应用 lane_scales）"
+            );
+        }
+        // 导出滤波包与最终 HF 系数完全一致（导出的就是采用的解）。
+        let package = out.filter_package.as_ref().expect("滤波包");
+        assert_eq!(package.hf.fir, hf.solution.fir);
+        // 预算/延迟约束不变。
+        let total_budget_samples = (req.total_latency_budget_ms / 1000.0 * cfg.fs).floor() as usize;
+        let actual = out
+            .budget
+            .actual_total_delay_samples
+            .expect("实际延迟必须记录");
+        assert!(
+            actual <= total_budget_samples,
+            "实际总延迟 {actual} 超出预算 {total_budget_samples}"
+        );
+        assert_eq!(
+            out.budget.remaining_budget_samples,
+            Some(total_budget_samples - actual)
+        );
+        // 候选报告与选中一致。
+        let selected = out.selected_candidate.expect("选中下标");
+        assert!(out.candidates[selected].selected);
+        assert_eq!(
+            out.candidates.iter().filter(|c| c.selected).count(),
+            1,
+            "只能有一个选中候选"
+        );
+        assert_eq!(out.gate.lane_gates.len(), n_hf);
+        // 导出方案仍可解码且为 ABI v3 分叉支路 FIR。
+        let decoded = Plan::decode(out.plan_bytes.as_ref().expect("方案字节")).expect("方案可解码");
+        assert!(decoded.crossover.is_some());
+        assert!(decoded.matrix.is_some());
+        assert!(decoded.post_fir.is_none());
     }
 }
