@@ -1,4 +1,4 @@
-//! 更新用的外部执行器：脱离 daemon 生命周期的命令、磁盘探针、tar.gz 解包（T48）。
+//! 更新用的外部执行器：脱离 daemon 生命周期的命令、磁盘探针、tar.gz 解包。
 //!
 //! 为什么必须脱离生命周期：deploy/install.sh 的最后一步是 systemctl restart khaen-daemon。
 //! daemon 的直接子进程与 daemon 在同一个 systemd cgroup 里，restart 时会被一起 SIGTERM；

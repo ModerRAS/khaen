@@ -257,7 +257,7 @@ impl ModelStore {
         Ok(stored.master_volume_db)
     }
 
-    /// 用户期望的静音开关（T42；None = 从没表过态）。
+    /// 用户期望的静音开关（None = 从没表过态）。
     ///
     /// 只读 daemon 侧的用户意图，**不**是引擎的静音回读（那是 rt-host status 的 mute 字段）；
     /// 引擎因保护/设备缺失自动静音不会写这里（两种语义分开，见 crate::mute_restore）。
@@ -267,7 +267,7 @@ impl ModelStore {
         inner.model.desired_mute
     }
 
-    /// 持久化用户静音意图（T42）：单次持锁读改写，不覆盖并发写路径的其它 model 字段。
+    /// 持久化用户静音意图：单次持锁读改写，不覆盖并发写路径的其它 model 字段。
     ///
     /// 不改 version（静音开关不是方案内容，改它不该触发重编/重下发）；model.json 还不存在时
     /// 返回 Ok(None)（不为了一个开关凭空造一份模型文件，种子/写路径拥有它）。

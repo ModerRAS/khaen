@@ -1,4 +1,4 @@
-//! 系统信息采集（T46）：主机名 / 内核 / 发行版 / 声卡 / systemd 服务 / journalctl 日志 / 重启。
+//! 系统信息采集：主机名 / 内核 / 发行版 / 声卡 / systemd 服务 / journalctl 日志 / 重启。
 //!
 //! 设计：trait SystemProbe 是平台无关的采集接口，NativeProbe 是默认实现（读 /proc 与
 //! /etc/os-release、spawn systemctl/journalctl）。所有失败都返回原因字符串，由 handler 变成
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 pub const DAEMON_UNIT: &str = "khaen-daemon";
 /// rt-host 的 systemd unit 名。
 pub const RT_HOST_UNIT: &str = "khaen-rt-host";
-/// journalctl 单次调用超时（3 s，见任务 T46）。
+/// journalctl 单次调用超时（3 s）。
 pub const LOG_TIMEOUT: Duration = Duration::from_secs(3);
 /// systemctl 单个查询超时（本机 systemd 正常毫秒级；3 s 足够）。
 pub const SERVICE_TIMEOUT: Duration = Duration::from_secs(3);

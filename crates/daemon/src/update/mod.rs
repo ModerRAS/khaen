@@ -1,4 +1,4 @@
-//! 一键自动更新（T48）：检查 → 下载 → 校验 → 解包 → 校验 manifest → 交棒安装 → 重启后对账。
+//! 一键自动更新：检查 → 下载 → 校验 → 解包 → 校验 manifest → 交棒安装 → 重启后对账。
 //!
 //! 用户要求（2026-12-13）："做一个在后台点一下按钮，能够全都自动更新的功能"。
 //!
@@ -148,7 +148,7 @@ pub mod error_code {
 /// 更新模块的错误：HTTP 状态 + 稳定码 + 人读说明 + 结构化 details。
 ///
 /// 单独一个类型（而不是复用 crate 私有的 api_error::ApiError），因为 update 是 pub mod，
-/// 公开方法签名里不能出现私有类型；错误体仍沿用 M1 的 {error:{code,message,details}} 形状。
+/// 公开方法签名里不能出现私有类型；错误体仍沿用 {error:{code,message,details}} 形状。
 #[derive(Debug, Clone)]
 pub struct UpdateError {
     status: axum::http::StatusCode,

@@ -1,4 +1,4 @@
-//! 构建信息（T46）：crate 版本 / release 版本 / commit 三口径分离，外加 rustc、profile、target。
+//! 构建信息：crate 版本 / release 版本 / commit 三口径分离，外加 rustc、profile、target。
 //!
 //! 版本事实来源（全部真实，不编造）：
 //! - crate_version：编译进二进制的 Cargo 版本（workspace version，即 /healthz 历史上错误上报的 0.1.0）；

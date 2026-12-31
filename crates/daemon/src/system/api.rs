@@ -1,11 +1,11 @@
-//! /api/system/* handler（T46）：info / logs / diagnostics / password / restart。
+//! /api/system/* handler：info / logs / diagnostics / password / restart。
 //!
 //! 纪律（与 /api/status 一致）：
 //! - 拿不到的值一律 null + reasons（字段路径 -> 原因），整组缺失时给空组，不编造；
 //! - 采集失败（/proc 读不到、systemctl/journalctl 不存在、socket 不可用）只降级，不 500；
 //! - 只有明确的请求错误用 400（invalid_request），journalctl 不可用 503 logs_unavailable，
 //!   重启未启用 403 restart_disabled，重启失败 503 restart_failed；
-//! - 错误体保持 M1 契约：{"error":{"code","message","details"}}。
+//! - 错误体保持统一契约：{"error":{"code","message","details"}}。
 //!
 //! 阻塞边界：/proc 读、systemctl/journalctl spawn、host_link socket 往返都是阻塞操作，
 //! 全部放进 tokio blocking 线程池，不占用 axum reactor。
@@ -42,7 +42,7 @@ fn now_rfc3339(now: SystemTime) -> String {
     crate::status::rfc3339_utc(now)
 }
 
-/// M1 错误体：{"error":{"code","message","details"}}。
+/// 统一错误体：{"error":{"code","message","details"}}。
 fn error_response(
     status: StatusCode,
     error_code: &'static str,
@@ -75,7 +75,7 @@ fn invalid_request(message: impl Into<String>, details: Value) -> Response {
 // GET /api/system/info
 // ---------------------------------------------------------------------------
 
-/// GET /api/system/info：系统信息页唯一数据源（T47 契约对齐）。
+/// GET /api/system/info：系统信息页唯一数据源（与前端契约对齐）。
 pub(crate) async fn info(State(state): State<Arc<DaemonState>>) -> Response {
     let worker = Arc::clone(&state);
     let body =
@@ -635,7 +635,7 @@ pub(crate) fn diagnostics_filename(build: &BuildInfo, now: SystemTime) -> String
 // POST /api/system/password
 // ---------------------------------------------------------------------------
 
-/// POST /api/system/password：{old,new}；复用 M1 认证语义（中间件已保证登录 + CSRF）。
+/// POST /api/system/password：{old,new}；复用既有认证语义（中间件已保证登录 + CSRF）。
 pub(crate) async fn password(
     State(state): State<Arc<DaemonState>>,
     body: axum::body::Bytes,
@@ -717,7 +717,7 @@ pub(crate) async fn password(
 ///
 /// 注意：**启动引擎不等于可以出声**——出声仍受操作窗口约束，本端点只管进程状态。
 ///
-/// T477：启停 rt-host 的 systemctl 动作与合并校准 apply/rollback 共用 `FLOW_LOCK`；
+/// 启停 rt-host 的 systemctl 动作与合并校准 apply/rollback 共用 `FLOW_LOCK`；
 /// 等锁放在策略校验之后、调用探针之前，避免请求落在合并流程的 prepare→commit 窗口里。
 pub(crate) async fn engine(
     State(state): State<Arc<DaemonState>>,
@@ -809,7 +809,7 @@ pub(crate) async fn engine(
 // ---------------------------------------------------------------------------
 
 /// POST /api/system/restart：{target:"rt-host"}；只有 KHAEN_ALLOW_RESTART=1 才启用。
-/// T477：与合并校准 apply/rollback 共用 `FLOW_LOCK`，重启不能插进合并流程的写-推窗口。
+/// 与合并校准 apply/rollback 共用 `FLOW_LOCK`，重启不能插进合并流程的写-推窗口。
 pub(crate) async fn restart(
     State(state): State<Arc<DaemonState>>,
     body: axum::body::Bytes,
@@ -926,7 +926,7 @@ mod tests {
 
     #[test]
     fn diagnostics_filename_carries_release_version_and_compact_utc() {
-        // 2026-11-26T07:35:23Z（与 T47 文档里的时间戳同形）。
+        // 2026-11-26T07:35:23Z（与文档里的时间戳同形）。
         let now = UNIX_EPOCH + Duration::from_secs(1_795_678_523);
         let name = diagnostics_filename(&build_info(Some("v0.1.2")), now);
         assert_eq!(name, "khaen-diagnostics-v0.1.2-20261126T073523Z.json");

@@ -1,4 +1,4 @@
-//! 系统信息 / 日志 / 诊断 / 改密 / 重启 API（T46；M6 系统页后端提前到本轮）。
+//! 系统信息 / 日志 / 诊断 / 改密 / 重启 API（系统页后端）。
 //!
 //! 端点（全部挂到全局 auth 中间件之下；只有 /healthz 匿名）：
 //! - GET /api/system/info：版本三口径（crate_version / release_version / commit）、构建信息、
@@ -8,7 +8,7 @@
 //!   N 上限 500；journalctl 不可用返回 503 logs_unavailable + details.reason（不 500、不假成功）。
 //! - GET /api/system/diagnostics：合并 status + system info + 设备 + 最近日志摘要的 JSON 下载，
 //!   Content-Disposition 带文件名；不包含密码 / 会话 token / CSRF 等敏感字段。
-//! - POST /api/system/password：{old,new}，复用 M1 认证语义（必须登录 + CSRF；旧密码错
+//! - POST /api/system/password：{old,new}，复用既有认证语义（必须登录 + CSRF；旧密码错
 //!   401 invalid_credentials；新密码短 400 invalid_password；成功作废旧会话并下发新会话）。
 //! - POST /api/system/restart：{target:"rt-host"}，只有 KHAEN_ALLOW_RESTART=1 才启用
 //!   （systemctl restart khaen-rt-host）；daemon 自身重启不实现（501 + reason）。
@@ -38,7 +38,7 @@ use crate::DaemonState;
 pub use build_info::BuildInfo;
 pub use probe::{DeviceInfo, HostPaths, NativeProbe, ServiceSnapshot, SystemProbe};
 
-/// /api/system/info 的 schema（前端 T47 按需校验；存在必须匹配）。
+/// /api/system/info 的 schema（前端按需校验；存在必须匹配）。
 pub const INFO_SCHEMA: &str = "khaen-system-info/v1";
 /// /api/system/logs 的 schema。
 pub const LOGS_SCHEMA: &str = "khaen-system-logs/v1";
@@ -64,9 +64,9 @@ pub const DAEMON_UNIT: &str = probe::DAEMON_UNIT;
 pub mod error_code {
     /// 参数错（unit/lines/target/body 非法）。
     pub const INVALID_REQUEST: &str = "invalid_request";
-    /// 新密码不满足最小长度（T47 契约的稳定码，与 /api/auth/password 的 weak_password 区分）。
+    /// 新密码不满足最小长度（契约约定的稳定码，与 /api/auth/password 的 weak_password 区分）。
     pub const INVALID_PASSWORD: &str = "invalid_password";
-    /// 旧密码错（复用 M1 语义）。
+    /// 旧密码错（复用认证语义）。
     pub const INVALID_CREDENTIALS: &str = "invalid_credentials";
     /// journalctl 不可用/超时/退出码非 0。
     pub const LOGS_UNAVAILABLE: &str = "logs_unavailable";

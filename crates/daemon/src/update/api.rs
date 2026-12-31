@@ -1,4 +1,4 @@
-//! /api/update/* handler（T48）。
+//! /api/update/* handler。
 //!
 //! - GET  /api/update/status   200：当前版本 / latest / job / rollback / 能力（永远 200，坏状态文件只降级）
 //! - POST /api/update/check    200：只读检查更新源（失败 502/503 + 稳定码）

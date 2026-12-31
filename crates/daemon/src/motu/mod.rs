@@ -1,6 +1,6 @@
-//! MOTU UltraLite-mk5 控制面接线（T57）：检测 + 静音/音量端点。
+//! MOTU UltraLite-mk5 控制面接线：检测 + 静音/音量端点。
 //!
-//! 端点（全部挂到全局 [crate::auth::guard] 认证中间件之下：需要 M1 会话，写方法还要 CSRF）：
+//! 端点（全部挂到全局 [crate::auth::guard] 认证中间件之下：需要有效会话，写方法还要 CSRF）：
 //! - `GET /api/motu`：检测对象（detected / model / card_id / card_index / control_reachable /
 //!   reason）+ 当前 `mute` / `vol` 现状；设备读不到时字段 null + `reasons`（路径 -> 原因），
 //!   恒 200。Windows / 无设备时 detected=false、不报错、不 500。

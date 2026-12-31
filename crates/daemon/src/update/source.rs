@@ -1,4 +1,4 @@
-//! 更新源读取与解析（T48）。
+//! 更新源读取与解析。
 //!
 //! 支持三种来源，都用可注入的 [UpdateTransport] 抽象：
 //! - 默认 GitHub Releases API：JSON 数组，取第一条非 draft / 非 prerelease；

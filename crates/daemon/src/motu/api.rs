@@ -1,4 +1,4 @@
-//! MOTU REST 层（T57，独立可选控制模块）：`GET /api/motu` + `POST/PUT /api/motu/volume`（两阶段）。
+//! MOTU REST 层（独立可选控制模块）：`GET /api/motu` + `POST/PUT /api/motu/volume`（两阶段）。
 //!
 //! 阻塞边界：检测（/proc 读 + TCP probe）与设备读写都是阻塞调用，全部放进 tokio blocking
 //! 线程池；handler 里没有 await 期间的锁持有。
@@ -38,7 +38,7 @@ use super::{
 
 /// 组装 MOTU 路由（挂在全局 auth 中间件之下：会话 + 写方法 CSRF 自动生效）。
 ///
-/// `/api/motu/volume` 同时注册 POST 与 PUT：T54 任务描述写的是 PUT，T57 定稿用 POST；
+/// `/api/motu/volume` 同时注册 POST 与 PUT：起初用 PUT，最终定稿为 POST；
 /// 两者走同一个 handler / 同一套两阶段语义，都算写方法（CSRF 强制）。
 pub fn routes() -> Router<Arc<DaemonState>> {
     Router::new()
@@ -292,7 +292,7 @@ fn reasons_json(reasons: &BTreeMap<String, String>) -> Value {
 
 /// 检测原因的稳定文案（检测本身只给稳定码，这里补人类可读解释）。
 ///
-/// T71 起 /api/audio-profile 的 device_inputs 能力探测复用同一份文案。
+/// /api/audio-profile 的 device_inputs 能力探测复用同一份文案。
 pub(crate) fn detection_reason_text(reason: &str) -> String {
     match reason {
         REASON_DETECTED => {

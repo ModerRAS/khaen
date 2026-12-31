@@ -1,5 +1,5 @@
 //! audio_profile 单元测试：模型默认值/校验/下混/fanout、存储两阶段、profile -> plan、
-//! 以及「回读 = 已生效状态」（从通道模型 model.json 派生，T314）。
+//! 以及「回读 = 已生效状态」（从通道模型 model.json 派生）。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -803,7 +803,7 @@ fn generated_plan_file_is_content_addressed_and_atomic() {
 }
 
 // ---------------------------------------------------------------------------
-// 回读 = 已生效状态：从通道模型（model.json）派生（T314）
+// 回读 = 已生效状态：从通道模型（model.json）派生
 // ---------------------------------------------------------------------------
 
 /// 造一份 22 路 DAC 的通道模型（只填 motivate 到的角色；其余通道 role = null）。
@@ -1206,7 +1206,7 @@ fn empty_output_profile_refuses_plan_generation() {
 }
 
 // ---------------------------------------------------------------------------
-// T330：profile 角色 ⇄ 通道模型同步（commit 事务 / channels 写回 / drift 兜底）
+// profile 角色 ⇄ 通道模型同步（commit 事务 / channels 写回 / drift 兜底）
 // ---------------------------------------------------------------------------
 
 use std::sync::Mutex;

@@ -1,4 +1,4 @@
-//! profile ⇄ 通道模型（model.json）的角色同步（T330）。
+//! profile ⇄ 通道模型（model.json）的角色同步。
 //!
 //! # 背景：为什么需要这一步（真实缺陷，不是重构）
 //!
@@ -397,7 +397,7 @@ fn model_role(text: Option<&str>) -> Result<SpeakerRole, Option<String>> {
 
 /// `PUT /api/channels/{id}` 改完模型角色之后，把模型角色写回已保存的 profile。
 ///
-/// 这是「channels -> profile」方向的选择（T330 的第 5 条）：不写回的话，下一次
+/// 这是「channels -> profile」方向的选择：不写回的话，下一次
 /// `GET /api/audio-profile` 会继续报 `reasons.profile_model_drift`。备选方案「让 drift 变成硬错误」
 /// 被否掉：`GET /api/audio-profile` 的契约是 read-only 永远 200，把回读变 500 会砸掉 WebUI 的
 /// 「以回读为准」比对；而在写路径上拒绝角色改动等于禁止用户改单个通道角色。
