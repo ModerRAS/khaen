@@ -5,7 +5,7 @@
 //! - 非法值**启动即失败**：stderr 打印稳定错误并以退出码 2 退出，不再静默回退默认值
 //!   （解析规则与优先级见 `khaen_daemon::bind`）。
 //!
-//! 设备监督器（T70c）在这里接线：
+//! 设备监督器在这里接线：
 //! - `KHAEN_DEVICE_ID`：设备标识（在 `/sys/class/sound/card*/id` 里按子串匹配；MOTU 用 `MOTU`）。
 //! - `KHAEN_RATE_READ` / `KHAEN_RATE_ASSERT`：读速率 / 写速率命令（argv 用空格分隔，写命令可用
 //!   `{rate}` 占位符）。不配置时不做速率写操作，`/api/device` 的 `device.wired` 如实为 false。
@@ -18,7 +18,7 @@
 //!   JobManager + 离线 backend；`off`/`0` 显式关闭）。初始化失败（目录不可写/索引损坏）
 //!   如实降级为 not_wired + 真实原因，不静默、不假成功。
 //! - `KHAEN_RT_TARGET` / `KHAEN_RT_SOCKET` / `KHAEN_RT_TIMEOUT_MS`：daemon→rt-host 控制通道
-//!   （T70f-b，见 `khaen_daemon::host_link`）。目标默认 `rt-host`（`process` 仅测试/离线演示，
+//!   （见 `khaen_daemon::host_link`）。目标默认 `rt-host`（`process` 仅测试/离线演示，
 //!   响应与状态显式标 `target: daemon-process`）；socket 默认 `/run/khaen/rt-host.sock`；
 //!   往返超时默认 10000 ms（必须大于 rt-host 的 5 s 块边界 ack 上限）。非法值启动即失败
 //!   （稳定错误 + 退出码 2），不静默回退。
@@ -37,7 +37,7 @@ use khaen_host::supervisor::{
 use khaen_host::EngineConfig;
 use tokio::net::TcpListener;
 
-/// 命令行参数（T34）：只认 `--version` / `-V` / `--help` / `-h`。
+/// 命令行参数：只认 `--version` / `-V` / `--help` / `-h`。
 ///
 /// 为什么必须有、而且必须在服务初始化之前：2026-12-13 实测——`khaen-daemon --version` 不被识别，
 /// 于是继续走完启动流程（tokio 运行时、监听 socket、后台线程），进程**挂在监听端口上不退出**；
@@ -228,10 +228,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|path| !path.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_RT_STATUS_FILE));
-    // 系统页重启能力（T46）：只有 KHAEN_ALLOW_RESTART=1 才允许 POST /api/system/restart
+    // 系统页重启能力：只有 KHAEN_ALLOW_RESTART=1 才允许 POST /api/system/restart
     // 重启 khaen-rt-host；handler 不读环境，解析后注入 DaemonState。
     let restart_policy = khaen_daemon::system::RestartPolicy::from_env();
-    // 通道识别测试音（T71）：KHAEN_SPEAKER_TEST=on 才启用；KHAEN_SOUND_WINDOW 配置声音窗口。
+    // 通道识别测试音：KHAEN_SPEAKER_TEST=on 才启用；KHAEN_SOUND_WINDOW 配置声音窗口。
     // 非法值启动即失败（与本文件其它配置同样的 fail-closed 策略）；handler 不读环境。
     let speaker_test = match khaen_daemon::speaker_test::SpeakerTestConfig::from_env() {
         Ok(config) => config,
@@ -240,7 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-    // 启动下发开关（T303）：KHAEN_APPLY_ON_START（默认 1=开启；0=关闭，排障用）。
+    // 启动下发开关：KHAEN_APPLY_ON_START（默认 1=开启；0=关闭，排障用）。
     // 非法值启动即失败（与本文件其它配置同样的 fail-closed 策略）；handler 不读环境。
     let apply_on_start = match khaen_daemon::startup_apply::ApplyOnStartConfig::from_env() {
         Ok(config) => config,
@@ -249,7 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-    // 引擎方案看门狗（T318x）：KHAEN_PLAN_WATCH（默认开）/ KHAEN_PLAN_WATCH_MS（默认 1000）；
+    // 引擎方案看门狗：KHAEN_PLAN_WATCH（默认开）/ KHAEN_PLAN_WATCH_MS（默认 1000）；
     // 非法值启动即失败（与本文件其它配置同样的 fail-closed 策略）；线程不读环境变量。
     let plan_watch = match khaen_daemon::plan_watch::PlanWatchConfig::from_env() {
         Ok(config) => config,
@@ -267,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-    // 用户静音意图恢复（T42）：KHAEN_MUTE_RESTORE（默认开）/ KHAEN_MUTE_RESTORE_MS（默认 1000）；
+    // 用户静音意图恢复：KHAEN_MUTE_RESTORE（默认开）/ KHAEN_MUTE_RESTORE_MS（默认 1000）；
     // 非法值启动即失败（与其它开关同样的 fail-closed 策略）；线程不读环境变量。
     let mute_restore = match khaen_daemon::mute_restore::RestoreConfig::from_env() {
         Ok(config) => config,
@@ -276,7 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-    // MOTU 控制面（T57）：默认跟随 crate 默认检测（/proc/asound/cards + 169.254.111.126:1280）；
+    // MOTU 控制面：默认跟随 crate 默认检测（/proc/asound/cards + 169.254.111.126:1280）；
     // KHAEN_MOTU_* 覆盖地址/密码/超时或显式关闭，非法值启动即失败（与 bind 同样的 fail-closed）。
     let motu_config = match MotuConfig::from_env() {
         Ok(config) => config,
@@ -294,7 +294,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_host_link(host_link)
         .with_motu(Arc::clone(&motu_control))
         .with_speaker_test(speaker_test);
-    // 校准 job 生产后端（T70h-b）：默认在 daemon 状态目录下接线 JobManager + 离线 backend。
+    // 校准 job 生产后端：默认在 daemon 状态目录下接线 JobManager + 离线 backend。
     // 初始化失败（目录不可写/索引损坏）时如实降级为 not_wired + 真实原因，不静默吞掉；
     // KHAEN_CAL_BACKEND=off 显式关闭（保留上传/向导，job 写操作 503 not_wired）。
     let calibration_backend = match std::env::var("KHAEN_CAL_BACKEND").ok().as_deref() {
@@ -324,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
     }
-    // 一键自动更新（T48）：KHAEN_UPDATE（默认开；0/false/off 关闭）/ KHAEN_UPDATE_SOURCE（默认
+    // 一键自动更新：KHAEN_UPDATE（默认开；0/false/off 关闭）/ KHAEN_UPDATE_SOURCE（默认
     // GitHub Releases）/ KHAEN_UPDATE_DIR / KHAEN_UPDATE_DEPLOY_ROOT / KHAEN_UPDATE_INSTALL_TIMEOUT_MS /
     // KHAEN_UPDATE_AUTO_ROLLBACK / KHAEN_UPDATE_WATCHDOG_MS。非法值按 fail-closed 降级并写进
     // status.reasons；handler 不读环境。
@@ -346,7 +346,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let state = Arc::new(state);
 
-    // T48 启动对账：上一次更新/回滚是否已经把 daemon 换到目标版本（install.sh 会重启 daemon，
+    // 启动对账：上一次更新/回滚是否已经把 daemon 换到目标版本（install.sh 会重启 daemon，
     // 结论只能在下一个进程里收）；版本没变记 failed 并按配置自动回滚（同样脱离生命周期执行）。
     {
         let reconcile_state = Arc::clone(&state);
@@ -361,7 +361,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("khaen-daemon update {line}");
         }
     }
-    // T48 看门狗：交棒后安装脚本早退（daemon 没重启）时按 INSTALL_TIMEOUT_MS 收尾并自动回滚。
+    // 看门狗：交棒后安装脚本早退（daemon 没重启）时按 INSTALL_TIMEOUT_MS 收尾并自动回滚。
     if state.update().config().enabled() {
         let watchdog_state = Arc::clone(&state);
         std::thread::spawn(move || khaen_daemon::update::run_watchdog(watchdog_state));
@@ -372,7 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 运行期不可用就延后 —— 第一次写路由时由写路径补齐内容声道，并随那次写的整份模型落盘。
     // 读路径（GET /api/routing）永远不写 model.json，只做只读推导 + reasons.inputs。
     //
-    // T303：同一个后台线程紧接着做**启动下发**（把当前 model.json 编译并下发给引擎）。
+    // 同一个后台线程紧接着做**启动下发**（把当前 model.json 编译并下发给引擎）。
     // 顺序固定为先种子后下发：新装现场种子先写出 model.json，下发才有一份真实的“当前模型”可编；
     // 反过来会出现“种子刚写文件、下发已经跳过说没有 model.json”的互文。
     // 两者都不阻塞 daemon 启动：种子失败/下发失败或等待超时只打一行日志并写进
@@ -385,7 +385,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("khaen-daemon {}", applied.line());
     });
 
-    // 引擎方案看门狗（T318x）：rt-host 重启后按自己的 KHAEN_PLAN 载入静态方案，与 model.json 分叉
+    // 引擎方案看门狗：rt-host 重启后按自己的 KHAEN_PLAN 载入静态方案，与 model.json 分叉
     // （现场 P1：路由/下混/滤波静默失效，WebUI 还显示有路由）。看门狗每秒比较一次引擎自报的
     // graph_id 与“最后一次成功下发的 graph_id”，不一致就把同一份方案再 prepare + commit 一次；
     // 一致时只花一次 status 往返。独立线程 + 退避 + 如实写 /api/status.plan_watch，失败不影响服务。
@@ -400,7 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         khaen_daemon::volume::run_restore_watch(volume_state, volume_restore)
     });
 
-    // 用户静音意图恢复（T42）：rt-host 重启后 fail-closed 静音（KHAEN_START_MUTED），方案看门狗
+    // 用户静音意图恢复：rt-host 重启后 fail-closed 静音（KHAEN_START_MUTED），方案看门狗
     // 先把方案推回去；这里等 plan_watch.in_sync 之后才按 model.json 的 desired_mute 恢复用户意图。
     // 设备缺失/安全故障/输入未就绪时保持静音（fail-closed）并写 /api/status.mute_restore。
     println!("khaen-daemon {}", mute_restore.line());

@@ -1,6 +1,6 @@
 //! /api/audio-profile 与 /api/device/{inputs,outputs} 的 REST 层（docs/API.md §12.2）。
 //!
-//! - GET /api/audio-profile：read-only 永远 200。回读 = 已生效状态（T314）：没有已存 profile 时
+//! - GET /api/audio-profile：read-only 永远 200。回读 = 已生效状态：没有已存 profile 时
 //!   从通道模型（model.json）派生——角色/启用/电平/device.channels/内容声道槽位都来自模型，模型
 //!   不记录的字段保持文档默认值并在 reasons 里写明「不是已生效值」；模型也没有（首次运行/读坏）
 //!   才退回首次运行默认 2.0。已存 profile 原样返回（并记录与通道模型的差异）+ validation +
@@ -9,7 +9,7 @@
 //! - PUT /api/audio-profile：两阶段 prepare（校验+diff+一次性 token，不碰引擎）/ commit（先写通道
 //!   模型的角色、再原子落盘 profile + revision；profile 写失败把模型回滚到操作前快照）/ abort（丢弃
 //!   草稿）。结构性错误 400 bad_request（details.validation）。commit 是「profile 与 model 角色
-//!   一致」的唯一入口（T330，实现见 audio_profile::sync）。
+//!   一致」的唯一入口（实现见 audio_profile::sync）。
 //! - GET /api/device/inputs：声卡采集通道能力。ALSA capture 设备枚举已实现（`alsa_capture`
 //!   加法字段），但 ALSA 不给逐通道 analog/optical 角色，所以 `available:false` + reason，
 //!   不编通道列表；采样率能只读读到就如实给。
@@ -128,7 +128,7 @@ pub(crate) fn compose_profile_snapshot(state: &DaemonState) -> Value {
     }
     let (profile, saved, revision) = match &current {
         CurrentProfile::Default { revision } => {
-            // 回读 = 已生效状态（T314）：没有已存 profile 时以通道模型（model.json）为准；
+            // 回读 = 已生效状态：没有已存 profile 时以通道模型（model.json）为准；
             // 模型也不存在/读不出来才退回旧的首次运行 2.0 默认，并在 reasons 里说明。
             (
                 Some(default_profile_readback(state, &mut reasons)),
@@ -141,7 +141,7 @@ pub(crate) fn compose_profile_snapshot(state: &DaemonState) -> Value {
             // 原样返回它（往返一致）；通道模型可能被 /api/channels 写过而与它分叉，这里只
             // 把差异写进 reasons，不用模型替换回读值（替换会破坏 apply -> GET 的往返）。
             //
-            // T330 起两条写路径已经互相同步（commit 写 model 角色、PUT /api/channels/{id} 写回
+            // 两条写路径已经互相同步（commit 写 model 角色、PUT /api/channels/{id} 写回
             // profile），所以正常流程走完这里不该再有差异；drift 只作兜底告警。
             note_model_drift(state, &saved.profile, &mut reasons);
             (Some(saved.profile.clone()), true, Some(saved.revision))
@@ -195,7 +195,7 @@ pub(crate) fn compose_profile_snapshot(state: &DaemonState) -> Value {
 
 /// 没有已存 profile 时的回读：以通道模型（model.json）为准，模型也不可用才退回 2.0 默认。
 ///
-/// 这是 T314 的核心：daemon 已经把角色写进 model.json（PUT /api/channels），回读必须报同一份
+/// 这是这一回读语义的核心：daemon 已经把角色写进 model.json（PUT /api/channels），回读必须报同一份
 /// 状态，否则 WebUI「以回读为准」的比对永远失败（用户配不出超过 2.0 的布局）。
 fn default_profile_readback(
     state: &DaemonState,
@@ -250,12 +250,12 @@ fn model_readback(
 
 /// 已存 profile 与通道模型的差异（只写进 reasons，不替换回读值）。
 ///
-/// 复核结论（T314）：已存 profile 分支**也会**掩盖模型差异——profile 由 audio-profile 的
+/// 复核结论：已存 profile 分支**也会**掩盖模型差异——profile 由 audio-profile 的
 /// prepare/commit 写入，而通道模型由 /api/channels 写入，两条写路径可以各自变化。但回读主体
 /// 必须仍是已存 profile：它是 apply 生成方案的真实输入，apply 后再 GET 必须原样返回它。
 /// 因此这里不替换回读值，只把分叉如实报出来（否则差异被静默吞掉）。
 ///
-/// T330 起两条写路径互相同步（commit 把 profile 角色写进模型、PUT /api/channels/{id} 把模型角色
+/// 两条写路径互相同步（commit 把 profile 角色写进模型、PUT /api/channels/{id} 把模型角色
 /// 写回 profile），所以正常流程走完后这里**不该再报警**：这条 reason 退化为兜底——只有回滚失败、
 /// 模型写失败、或同步覆盖不到的 DAC（模型比 profile 窄）才会出现。判据见
 /// [`super::sync::drift_dacs`]（与 commit 的同步规则同一套；设备通道数本身不算分叉，原因见那里）。
@@ -646,7 +646,7 @@ async fn commit_profile(state: Arc<DaemonState>, object: Map<String, Value>) -> 
         Err(error) => return error.into_response(),
     };
     let now_rfc = status::rfc3339_utc(SystemTime::now());
-    // T473：commit 会先读 model 快照、把 profile 角色写入再保存（失败还可能回滚整份 model）；
+    // commit 会先读 model 快照、把 profile 角色写入再保存（失败还可能回滚整份 model）；
     // 与校准 apply/rollback 共用流程锁，避免把并发合并刚写入的 model 覆盖成操作前快照。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);

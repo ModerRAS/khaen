@@ -1,4 +1,4 @@
-//! daemon → rt-host 控制通道代理（T70f-b）。
+//! daemon → rt-host 控制通道代理。
 //!
 //! daemon（控制面，REST）与 rt-host（数据面：AES67 -> 方案图 -> ALSA）是两个进程。rt-host 在
 //! `crates/rt-host/src/control/` 里提供契约 B 的行 JSON 服务端（UNIX socket，一行请求 / 一行响应），
@@ -70,7 +70,7 @@ pub const FORWARDED_OPS: &[&str] = &[
 /// 只读状态 op。
 pub const STATUS_OP: &str = "status";
 
-/// rt-host M3b 热重配 op（T61）：与 `crates/rt-host/src/control/reconfigure.rs` 的
+/// rt-host M3b 热重配 op：与 `crates/rt-host/src/control/reconfigure.rs` 的
 /// `CHANNELS_OPS` 同源。它们不在契约 B 的 `khaen_host::control::WIRED_OPS` 里——是 rt-host
 /// 控制层对契约 B 的增量能力（同一行 JSON 通道、同一份传输与编解码），因此单独一份常量，
 /// 不并入 [`FORWARDED_OPS`]（那个断言必须与 `WIRED_OPS` 一一对应）。
@@ -81,12 +81,12 @@ pub const CHANNELS_OPS: &[&str] = &[
     "channels_abort",
 ];
 
-/// rt-host 通道识别测试音 op（T71）：与 `crates/rt-host/src/control/test_tone.rs` 的
+/// rt-host 通道识别测试音 op：与 `crates/rt-host/src/control/test_tone.rs` 的
 /// `TEST_TONE_OPS` 同源。它们是 rt-host 控制层对契约 B 的增量能力（同一行 JSON 通道），
 /// 因此和 CHANNELS_OPS 一样单独成表，不并入与 `WIRED_OPS` 一一对应的 `FORWARDED_OPS`。
 pub const SPEAKER_TEST_OPS: &[&str] = &["test_tone", "test_tone_stop"];
 
-/// rt-host 进程内校准 op（T70f-c / C2）：与 `crates/rt-host/src/control/cal/mod.rs` 的
+/// rt-host 进程内校准 op：与 `crates/rt-host/src/control/cal/mod.rs` 的
 /// `CAL_OPS` 同源。它们是 rt-host 控制层对契约 B 的增量能力（同一行 JSON 通道、同一份
 /// 传输与编解码），因此和 CHANNELS_OPS / SPEAKER_TEST_OPS 一样单独成表，**不并入**
 /// [`FORWARDED_OPS`]（那个断言必须与 `khaen_host::control::WIRED_OPS` 一一对应）。
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn cal_ops_are_a_separate_rt_host_extension_set() {
-        // 校准 op 是 rt-host 控制层（T70f-c/C2）对契约 B 的增量能力：必须与
+        // 校准 op 是 rt-host 控制层对契约 B 的增量能力：必须与
         // crates/rt-host/src/control/cal/mod.rs 的 CAL_OPS 同源，不能混进
         // FORWARDED_OPS（那个断言必须与 khaen_host::control::WIRED_OPS 一一对应）。
         assert_eq!(
