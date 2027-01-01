@@ -568,7 +568,7 @@ pub fn verify_selected_plan_acoustic_reference(
     options: &AcousticReferenceCheckOptions,
 ) -> Result<AcousticReferenceReport> {
     verify_selected_plan_acoustic_reference_impl(
-        plants, cfg, xover, lf, hf, options, true, false, None,
+        plants, cfg, xover, lf, hf, options, true, false, None, None,
     )
 }
 
@@ -582,7 +582,7 @@ pub fn verify_selected_plan_acoustic_reference_for_risk(
     options: &AcousticReferenceCheckOptions,
 ) -> Result<AcousticReferenceReport> {
     verify_selected_plan_acoustic_reference_impl(
-        plants, cfg, xover, lf, hf, options, false, true, None,
+        plants, cfg, xover, lf, hf, options, false, true, None, None,
     )
 }
 
@@ -596,6 +596,7 @@ fn verify_selected_plan_acoustic_reference_impl(
     enforce_limits: bool,
     include_sub_inputs: bool,
     prepared: Option<&PreparedSimulation>,
+    reference_override: Option<usize>,
 ) -> Result<AcousticReferenceReport> {
     plants.validate(cfg)?;
     if options.impulse_samples == 0 || options.impulse_samples > (1usize << 20) {
@@ -635,7 +636,17 @@ fn verify_selected_plan_acoustic_reference_impl(
     }
     let side = resampler_side_delay_samples(cfg)?;
     let expected = cfg.target_delay.saturating_add(side);
-    let reference = reference_position(plants);
+    let reference = match reference_override {
+        Some(position) => {
+            ensure!(
+                position < plants.n_positions(),
+                "评估参考位置下标 {position} 越界（共 {} 个位置）",
+                plants.n_positions()
+            );
+            position
+        }
+        None => reference_position(plants),
+    };
     let prepared_owned;
     let prepared = match prepared {
         Some(cache) => cache,
@@ -854,12 +865,9 @@ fn verify_selected_plan_acoustic_positions_impl(
     };
     let mut reports = Vec::with_capacity(plants.positions.len());
     for position in 0..plants.positions.len() {
-        let mut selected = plants.clone();
-        for (i, seat) in selected.positions.iter_mut().enumerate() {
-            seat.weight = if i == position { 1.0 } else { 0.0 };
-        }
+        // 逐位置报告只改“评估参考位”下标（reference_override），不再克隆整个 PlantSet 并改写权重。
         let mut report = verify_selected_plan_acoustic_reference_impl(
-            &selected,
+            plants,
             cfg,
             xover,
             lf,
@@ -868,6 +876,7 @@ fn verify_selected_plan_acoustic_positions_impl(
             enforce_limits,
             include_sub_inputs,
             Some(&prepared),
+            Some(position),
         )
         .with_context(|| format!("合成声学参考核对位置 {position} 失败"))?;
         report.reference_position = position;
