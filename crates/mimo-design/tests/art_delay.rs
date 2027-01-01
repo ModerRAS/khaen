@@ -223,8 +223,8 @@ fn scene(n_src: usize, n_design: usize, bins: &[usize]) -> SceneInput {
     let design_mics: Vec<usize> = (0..design_pos.len()).collect();
     let holdout_mics: Vec<usize> = (design_pos.len()..n_mics).collect();
     SceneInput {
-        scene_id: format!("t97-art-{n_src}src-{n_design}pt"),
-        fixture_dir: "synthetic/t97-art".to_string(),
+        scene_id: format!("art-delay-{n_src}src-{n_design}pt"),
+        fixture_dir: "synthetic/art-delay".to_string(),
         ground_truth_sha256: "0".repeat(64),
         seed: 11,
         rir_scale: 0.5,
@@ -628,8 +628,8 @@ fn delay_layer_end_to_end_smoke() {
         h.push(mic);
     }
     let input = SceneInput {
-        scene_id: "t97-smoke".to_string(),
-        fixture_dir: "synthetic/t97-smoke".to_string(),
+        scene_id: "art-delay-smoke".to_string(),
+        fixture_dir: "synthetic/art-delay-smoke".to_string(),
         ground_truth_sha256: "0".repeat(64),
         seed: 3,
         rir_scale: 0.5,

@@ -280,8 +280,8 @@ fn scene(n_src: usize, n_design: usize, bins: &[usize]) -> SceneInput {
     let design_mics: Vec<usize> = (0..design_pos.len()).collect();
     let holdout_mics: Vec<usize> = (design_pos.len()..n_mics).collect();
     SceneInput {
-        scene_id: format!("t96-modal-{n_src}src-{n_design}pt"),
-        fixture_dir: "synthetic/t96-modal".to_string(),
+        scene_id: format!("source-scaling-{n_src}src-{n_design}pt"),
+        fixture_dir: "synthetic/source-scaling".to_string(),
         ground_truth_sha256: "0".repeat(64),
         seed: 11,
         rir_scale: 0.5,

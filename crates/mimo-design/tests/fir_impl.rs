@@ -217,8 +217,8 @@ fn scene(n_src: usize, n_design: usize, bins: &[usize]) -> SceneInput {
     let design_mics: Vec<usize> = (0..design_pos.len()).collect();
     let holdout_mics: Vec<usize> = (design_pos.len()..n_mics).collect();
     SceneInput {
-        scene_id: format!("t99-impl-{n_src}src-{n_design}pt"),
-        fixture_dir: "synthetic/t99-impl".to_string(),
+        scene_id: format!("impl-loss-{n_src}src-{n_design}pt"),
+        fixture_dir: "synthetic/impl-loss".to_string(),
         ground_truth_sha256: "0".repeat(64),
         seed: 99,
         rir_scale: 0.5,
