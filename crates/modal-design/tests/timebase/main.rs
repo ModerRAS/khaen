@@ -516,7 +516,7 @@ fn make_session(spec: &Spec) -> IngestSession {
 
 fn bundle(session: IngestSession, positions: Vec<IngestPosition>) -> IngestBundle {
     IngestBundle {
-        root: PathBuf::from("C:/t49-direct-fixtures"),
+        root: PathBuf::from("C:/timebase-direct-fixtures"),
         session,
         session_sha256: fake_sha(99),
         positions,
@@ -2064,14 +2064,11 @@ fn materialize_bundle(
 ) -> (PathBuf, Vec<(String, String)>) {
     let base = std::env::current_exe()
         .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .map(|parent| parent.join("t49-timebase-fixtures"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("t49-timebase-fixtures"));
+        .and_then(|exe| exe.parent().map(|parent| parent.join("timebase-fixtures")))
+        .unwrap_or_else(|| std::env::temp_dir().join("timebase-fixtures"));
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let root = base.join(format!("t49-e2e-{}-{unique}", std::process::id()));
+    let root = base.join(format!("timebase-e2e-{}-{unique}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("create fixture root");
     let mut files: Vec<(String, String)> = Vec::new();

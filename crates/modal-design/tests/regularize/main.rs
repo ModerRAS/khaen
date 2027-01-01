@@ -545,13 +545,13 @@ fn make_baseline(grid: &[f64], participants: ModalParticipants) -> FrozenPostBas
     let tone = ToneBinding::flat();
     let curve = CurveBinding::baseline_only(tone.curve_id()).unwrap();
     let input = PostBaselineInput {
-        baseline_id: "t52-baseline".to_string(),
+        baseline_id: "regularize-baseline".to_string(),
         sample_rate_hz: FS,
         participants,
         tone,
         curve,
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t52-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"regularize-fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.to_vec(),
         roles,
@@ -1747,7 +1747,7 @@ fn regularize_known_fixture_dump() {
     let mut json = String::new();
     json.push('{');
     json.push_str(&format!(
-        "\"schema\":\"khaen-t52-fixture/v1\",\"m\":{m},\"taps\":{},\"fs\":{},\"grid_points\":{grid_len},",
+        "\"schema\":\"khaen-regularize-fixture/v1\",\"m\":{m},\"taps\":{},\"fs\":{},\"grid_points\":{grid_len},",
         report.taps, report.sample_rate_hz
     ));
     json.push_str("\"grid\":[");

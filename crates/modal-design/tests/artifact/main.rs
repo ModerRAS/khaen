@@ -175,7 +175,7 @@ fn make_baseline(
         tone,
         curve,
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t54-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"artifact-fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.to_vec(),
         roles,
@@ -431,7 +431,7 @@ fn overlay_binding() -> OverlayDacBinding {
     ];
     OverlayDacBinding::new(
         P1_LAYOUT_4_1_2,
-        sha256_hex(b"t54-overlay-layout-presets-fixture-v1"),
+        sha256_hex(b"overlay-layout-presets-fixture-v1"),
         8,
         roles,
     )
@@ -439,14 +439,14 @@ fn overlay_binding() -> OverlayDacBinding {
 }
 
 fn tool() -> ArtifactTool {
-    ArtifactTool::new("khaen-modal-design", "t54-tests").unwrap()
+    ArtifactTool::new("khaen-modal-design", "test-suite").unwrap()
 }
 
 fn provenance() -> ArtifactProvenance {
     ArtifactProvenance::new(
-        sha256_hex(b"t54-profile-binding"),
-        Some(sha256_hex(b"t54-measurement-session")),
-        Some(sha256_hex(b"t54-calibration-ir")),
+        sha256_hex(b"profile-binding"),
+        Some(sha256_hex(b"measurement-session")),
+        Some(sha256_hex(b"calibration-ir")),
     )
     .with_tuning_inputs(TUNING_INPUTS_SHA256)
 }
@@ -466,7 +466,7 @@ struct Fixture {
 fn fixture() -> Fixture {
     let grid = bass_grid();
     let participants = ModalParticipants::p1_4_1_2();
-    let baseline = make_baseline(&grid, participants.clone(), "t54-baseline");
+    let baseline = make_baseline(&grid, participants.clone(), "artifact-baseline");
     let design_plant = make_design_plant(&baseline, &participants, &grid);
     let target = build_target(&baseline, &design_plant);
     let solve = solve_outcome(&target, &design_plant);
@@ -1014,7 +1014,7 @@ fn artifact_role_hash_and_overlay_dac() {
     let roles = fx.overlay.roles().to_vec();
     let mutated_overlay = OverlayDacBinding::new(
         P1_LAYOUT_4_1_2,
-        sha256_hex(b"t54-overlay-layout-presets-fixture-v2"),
+        sha256_hex(b"overlay-layout-presets-fixture-v2"),
         8,
         roles,
     )
@@ -1315,7 +1315,7 @@ fn artifact_incomplete_not_deliverable() {
 #[test]
 fn artifact_incomplete_missing_provenance() {
     let fx = fixture();
-    let bare = ArtifactProvenance::new(sha256_hex(b"t54-profile-binding"), None, None);
+    let bare = ArtifactProvenance::new(sha256_hex(b"profile-binding"), None, None);
     let input = ArtifactInput::new(
         &fx.target,
         ArtifactSolution::Regularized(&fx.regularize),
@@ -1509,7 +1509,7 @@ fn artifact_overlay_mismatch_rejected() {
     // missing SUB1.
     let missing = OverlayDacBinding::new(
         P1_LAYOUT_4_1_2,
-        sha256_hex(b"t54-overlay-missing"),
+        sha256_hex(b"overlay-missing"),
         8,
         vec![
             OverlayRole::new("FL", vec![0]).unwrap(),
@@ -1528,7 +1528,7 @@ fn artifact_overlay_mismatch_rejected() {
     // overlay first output differs from participant DAC (FL declared as 2).
     let swapped = OverlayDacBinding::new(
         P1_LAYOUT_4_1_2,
-        sha256_hex(b"t54-overlay-swapped"),
+        sha256_hex(b"overlay-swapped"),
         8,
         vec![
             OverlayRole::new("FL", vec![2]).unwrap(),
@@ -1548,7 +1548,7 @@ fn artifact_overlay_mismatch_rejected() {
     // ch6 used by an extra role -> 4.1.2 must reject instead of silently remapping.
     let ch6_used = OverlayDacBinding::new(
         P1_LAYOUT_4_1_2,
-        sha256_hex(b"t54-overlay-ch6"),
+        sha256_hex(b"overlay-ch6"),
         8,
         vec![
             OverlayRole::new("FL", vec![0]).unwrap(),
@@ -1569,7 +1569,7 @@ fn artifact_overlay_mismatch_rejected() {
     // layout mismatch.
     let wrong_layout = OverlayDacBinding::new(
         "5.3.2",
-        sha256_hex(b"t54-overlay-layout"),
+        sha256_hex(b"overlay-layout"),
         8,
         vec![
             OverlayRole::new("FL", vec![0]).unwrap(),
@@ -1615,8 +1615,11 @@ fn artifact_provenance_invalid_rejected() {
     .expect_err("bad profile hash must be rejected");
     assert_eq!(error.kind(), ArtifactErrorKind::Provenance);
 
-    let bad_measurement =
-        ArtifactProvenance::new(sha256_hex(b"t54-profile"), Some("XYZ".to_string()), None);
+    let bad_measurement = ArtifactProvenance::new(
+        sha256_hex(b"profile-binding"),
+        Some("XYZ".to_string()),
+        None,
+    );
     let error = build_artifact(&ArtifactInput::new(
         &fx.target,
         ArtifactSolution::Regularized(&fx.regularize),
@@ -1762,7 +1765,7 @@ fn artifact_write_to_dir() {
     let bundle = regularized_artifact(&fx);
     // R:\Temp may be read-only in this workspace; fall back to the build tree when the system
     // temp dir is not writable. Neither location is inside the repository source tree.
-    let name = format!("khaen-t54-artifact-{}", std::process::id());
+    let name = format!("khaen-artifact-{}", std::process::id());
     let temp_candidate = std::env::temp_dir().join(&name);
     let dir = if fs::create_dir_all(&temp_candidate).is_ok() {
         temp_candidate
@@ -1922,7 +1925,7 @@ struct StereoFixture {
 fn stereo_fixture() -> StereoFixture {
     let grid = bass_grid();
     let participants = ModalParticipants::stereo_strict();
-    let baseline = make_baseline(&grid, participants.clone(), "t54-stereo-baseline");
+    let baseline = make_baseline(&grid, participants.clone(), "stereo-baseline");
     let design_positions: Vec<RawPosition> = STEREO_ROWS
         .iter()
         .enumerate()

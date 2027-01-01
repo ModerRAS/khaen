@@ -147,13 +147,13 @@ fn make_baseline(grid: &[f64], participants: ModalParticipants) -> FrozenPostBas
     let tone = ToneBinding::flat();
     let curve = CurveBinding::baseline_only(tone.curve_id()).unwrap();
     let input = PostBaselineInput {
-        baseline_id: "t51-baseline".to_string(),
+        baseline_id: "solve-baseline".to_string(),
         sample_rate_hz: FS,
         participants,
         tone,
         curve,
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t51-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"solve-fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.to_vec(),
         roles,
@@ -1683,13 +1683,13 @@ fn solve_adapter_requires_matching_baseline() {
     let target_a = build_reduced_target(&baseline_a, &plant_a);
     // 另一条冻结 P 基线（不同 fit_inputs hash → 不同 baseline hash）的 plant。
     let mut input = PostBaselineInput {
-        baseline_id: "t51-baseline-other".to_string(),
+        baseline_id: "solve-baseline-other".to_string(),
         sample_rate_hz: FS,
         participants: participants.clone(),
         tone: ToneBinding::flat(),
         curve: CurveBinding::baseline_only("flat_baseline").unwrap(),
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t51-fit-inputs-other"),
+        fit_inputs_sha256: sha256_hex(b"solve-fit-inputs-other"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.clone(),
         roles: Vec::new(),

@@ -227,13 +227,10 @@ impl Fixture {
         // fixture 放在测试二进制所在的构建目录（可重建、不在仓库内）。
         let base = std::env::current_exe()
             .ok()
-            .and_then(|exe| {
-                exe.parent()
-                    .map(|parent| parent.join("t48-ingest-fixtures"))
-            })
-            .unwrap_or_else(|| std::env::temp_dir().join("t48-ingest-fixtures"));
+            .and_then(|exe| exe.parent().map(|parent| parent.join("ingest-fixtures")))
+            .unwrap_or_else(|| std::env::temp_dir().join("ingest-fixtures"));
         let root = base.join(format!(
-            "khaen-t48-{}-{}-{}",
+            "khaen-ingest-{}-{}-{}",
             std::process::id(),
             unique,
             tag

@@ -227,13 +227,13 @@ fn try_fitted_baseline_with_roles(
 ) -> Result<FittedPostBaseline, TargetError> {
     let curve = CurveBinding::baseline_only(tone.curve_id()).unwrap();
     let input = PostBaselineInput {
-        baseline_id: "t50-baseline-a".to_string(),
+        baseline_id: "baseline-a".to_string(),
         sample_rate_hz: FS,
         participants,
         tone,
         curve,
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t50-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.to_vec(),
         roles,
@@ -318,7 +318,7 @@ fn speaker(name: &str, out_index: u32, kind: &str) -> SpeakerInfo {
 
 fn session(layout: &str, participants: Vec<&str>, speakers: Vec<SpeakerInfo>) -> IngestSession {
     IngestSession {
-        session_id: "t50-session".to_string(),
+        session_id: "target-session".to_string(),
         layout: layout.to_string(),
         sample_rate_hz: FS,
         block_frames: Some(128),
@@ -692,13 +692,13 @@ fn target_p_freeze_is_deterministic_and_timestamp_free() {
 
     // 时间戳不进入 hash。
     let mut with_timestamp = PostBaselineInput {
-        baseline_id: "t50-baseline-a".to_string(),
+        baseline_id: "baseline-a".to_string(),
         sample_rate_hz: FS,
         participants: participants.clone(),
         tone: ToneBinding::flat(),
         curve: CurveBinding::baseline_only("flat_baseline").unwrap(),
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t50-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.clone(),
         roles: baseline_roles(&grid, &participants, 0.0, 0, 1),
@@ -782,13 +782,13 @@ fn target_rejects_invalid_p_baseline_contracts() {
     ];
     // 缺高度（4.1.2 multichannel 需要 HFL/HFR 全频 scope，但基线输入本身允许无高度；构建 target 时才拒）。
     let input = PostBaselineInput {
-        baseline_id: "t50-baseline-b".to_string(),
+        baseline_id: "baseline-b".to_string(),
         sample_rate_hz: FS,
         participants: participants.clone(),
         tone: ToneBinding::flat(),
         curve: CurveBinding::baseline_only("flat_baseline").unwrap(),
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t50-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.clone(),
         roles: invalid_roles,
@@ -859,13 +859,13 @@ fn target_rejects_invalid_p_baseline_contracts() {
         .with_band_limit(BandLimit::LowPass { freq_hz: 200.0 });
     expect_kind(
         FittedPostBaseline::new(PostBaselineInput {
-            baseline_id: "t50-baseline-b".to_string(),
+            baseline_id: "baseline-b".to_string(),
             sample_rate_hz: FS,
             participants: participants.clone(),
             tone: ToneBinding::flat(),
             curve: CurveBinding::baseline_only("flat_baseline").unwrap(),
             tone_applications: ToneApplicationProof::baseline_only(),
-            fit_inputs_sha256: sha256_hex(b"t50-fit-inputs-v1"),
+            fit_inputs_sha256: sha256_hex(b"fit-inputs-v1"),
             common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
             grid_hz: grid.clone(),
             roles: sub_protection,
@@ -882,13 +882,13 @@ fn target_rejects_invalid_p_baseline_contracts() {
         .clone()
         .with_band_limit(BandLimit::LowPass { freq_hz: 120.0 });
     let sub_ok = FittedPostBaseline::new(PostBaselineInput {
-        baseline_id: "t50-baseline-b".to_string(),
+        baseline_id: "baseline-b".to_string(),
         sample_rate_hz: FS,
         participants: participants.clone(),
         tone: ToneBinding::flat(),
         curve: CurveBinding::baseline_only("flat_baseline").unwrap(),
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t50-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.clone(),
         roles: sub_ok_roles,
@@ -1047,13 +1047,13 @@ fn target_heff_polarity_normalized_exactly_once() {
 
 fn valid_baseline_input(grid: &[f64], participants: &ModalParticipants) -> PostBaselineInput {
     PostBaselineInput {
-        baseline_id: "t50-baseline-a".to_string(),
+        baseline_id: "baseline-a".to_string(),
         sample_rate_hz: FS,
         participants: participants.clone(),
         tone: ToneBinding::flat(),
         curve: CurveBinding::baseline_only("flat_baseline").unwrap(),
         tone_applications: ToneApplicationProof::baseline_only(),
-        fit_inputs_sha256: sha256_hex(b"t50-fit-inputs-v1"),
+        fit_inputs_sha256: sha256_hex(b"fit-inputs-v1"),
         common_d0: CommonD0::new(D0_SAMPLES).unwrap(),
         grid_hz: grid.to_vec(),
         roles: baseline_roles(grid, participants, 0.0, 0, 1),
@@ -2539,7 +2539,7 @@ fn target_evidence_dump_known_fixture() {
     }
     println!("T50_EVIDENCE_JSON={}", target.to_evidence_json());
     println!(
-        "T50_NUMERIC_JSON={{\"fixture\":\"t50-known-1\",\"sample_rate_hz\":48000,\"grid_points\":{},\"p_gain_db\":{},\"p_delay_samples\":7,\"p_polarity\":-1,\"raw_gain_db\":{},\"common_d0_samples\":{},\"samples\":[{}]}}",
+        "T50_NUMERIC_JSON={{\"fixture\":\"known-1\",\"sample_rate_hz\":48000,\"grid_points\":{},\"p_gain_db\":{},\"p_delay_samples\":7,\"p_polarity\":-1,\"raw_gain_db\":{},\"common_d0_samples\":{},\"samples\":[{}]}}",
         grid.len(),
         json_num(3.0),
         json_num(-6.0),

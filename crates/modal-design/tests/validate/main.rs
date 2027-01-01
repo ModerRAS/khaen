@@ -589,7 +589,12 @@ impl<'a> JsonSyntax<'a> {
 fn holdout_fixture_smoke() {
     let grid = bass_grid();
     let participants = ModalParticipants::p1_4_1_2();
-    let baseline = make_baseline(&grid, participants.clone(), "t53-baseline", b"t53-fixture");
+    let baseline = make_baseline(
+        &grid,
+        participants.clone(),
+        "validate-baseline",
+        b"validate-fixture",
+    );
     let design_plant = make_design_plant(&baseline, &participants, &grid);
     assert_eq!(design_plant.design_positions().count(), 6);
     let target = build_target(&baseline, &design_plant, reduced_decay(0.85));
@@ -650,7 +655,12 @@ fn solve_exact_g(target: &TargetMatrix, design_plant: &EffectivePlant) -> ModalM
 fn pass_fixture() -> Fixture {
     let grid = bass_grid();
     let participants = ModalParticipants::p1_4_1_2();
-    let baseline = make_baseline(&grid, participants.clone(), "t53-baseline", b"t53-fixture");
+    let baseline = make_baseline(
+        &grid,
+        participants.clone(),
+        "validate-baseline",
+        b"validate-fixture",
+    );
     let design_plant = make_design_plant(&baseline, &participants, &grid);
     let target = build_target(&baseline, &design_plant, reduced_decay(0.85));
     let solution = solve_exact_g(&target, &design_plant);
@@ -1590,8 +1600,8 @@ fn holdout_plant_binding_errors() {
     let other_baseline = make_baseline(
         &fixture.grid,
         fixture.participants.clone(),
-        "t53-baseline-other",
-        b"t53-fixture-other",
+        "validate-baseline-other",
+        b"validate-fixture-other",
     );
     let other_holdout = make_holdout_plant(
         &other_baseline,
