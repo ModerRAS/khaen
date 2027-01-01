@@ -7,7 +7,7 @@
 //! - [`service`]：服务抽象（`CalibrationService` + `JobSink`）与稳定错误；
 //! - [`backend`]：生产实现（khaen-calibration JobManager + 离线 OfflineJobBackend +
 //!   daemon 侧 job 审计索引；main 注入）；
-//! - [`rt_host_backend`]：旧全链真实测量 job backend（C3b1/C3b2；D-029 保留，行为不变）；
+//! - [`rt_host_backend`]：旧全链真实测量 job backend（D-029 保留，行为不变）；
 //! - [`measure_tool`]/[`measure_job`]：D-038 的 measure-only job——测量由专用工具独占设备
 //!   把 WAV 写进工程目录（`projects/<id>/measurement/`），daemon 只做索引与 sha256 校验，
 //!   不求解/不编译/不产 plan；

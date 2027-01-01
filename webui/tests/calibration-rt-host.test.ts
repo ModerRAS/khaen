@@ -1,7 +1,7 @@
 /**
- * C5：校准向导第 5 步 rt-host 真实测量（single_point_rt_host）前端契约测试。
+ * 校准向导第 5 步 rt-host 真实测量（single_point_rt_host）前端契约测试。
  *
- * 覆盖（任务 task-81）：
+ * 覆盖：
  * - POST /api/calibration/jobs 的 create request body/kind（discriminated union，§7.2 的 audible/channels/level_dbfs）；
  * - audible 未显式 true 时 store 本地拒绝、不发请求（P08）；
  * - 真实 job 轮询状态机（running -> succeeded，终态停轮询并刷新 wizard/state）；
@@ -139,8 +139,8 @@ function rtHostGateState(status: WizardGateStatus): CalibrationWizardStateRespon
       step: index + 1,
       key,
       status: index === 4 ? status : index < 4 ? 'passed' : 'not_available',
-      reason: index === 4 ? 'rt-host measurement job state' : index >= 5 ? 'solve/design/apply belong to C3b2' : null,
-      task: index >= 5 ? 'C3b2' : null
+      reason: index === 4 ? 'rt-host measurement job state' : index >= 5 ? 'solve/design/apply run as later stages of the measurement job' : null,
+      task: index >= 5 ? 'solve' : null
     })),
     active_job_id: null,
     last_job_id: 'job-rt-1',
@@ -517,7 +517,7 @@ test('job detail parsing keeps rt-host kind/steps/inputs_rt_host and unknown ste
     result: null,
     artifacts: RT_HOST_ARTIFACTS,
     error: null,
-    reasons: { verdict: 'measurement-only slice: no PASS (C3b2)', inputs: 'session inputs are echoed as inputs_rt_host' }
+    reasons: { verdict: 'measurement-only slice: no PASS (measurement job does not solve)', inputs: 'session inputs are echoed as inputs_rt_host' }
   }
 
   const parsed = parseJobResponse(detail)

@@ -3,7 +3,7 @@
 //! 请求行里的 path 原样发送，不经过客户端规范化——这样才能测试 ..、百分号编码等
 //! 穿越路径在服务端的真实行为。
 //!
-//! M1 起 /api 除 auth 三个公开端点外都要求会话：spawn() 用临时状态目录自动完成
+//! /api 除 auth 三个公开端点外都要求会话：spawn() 用临时状态目录自动完成
 //! setup（或已配置时 login），request() 自动带 Cookie、写方法自动带 X-KHAEN-CSRF。
 //! 需要匿名/未配置/自定义头的场景用 spawn_at()（不自动登录）与 request_with()（不自动加头）。
 
@@ -139,7 +139,7 @@ impl TestServer {
         self.session.as_ref()
     }
 
-    /// 未自动登录的服务：完成 setup/login 并把会话挂到本测试服务上（M2 状态聚合测试用）。
+    /// 未自动登录的服务：完成 setup/login 并把会话挂到本测试服务上（状态聚合测试用）。
     pub async fn sign_in(&mut self) {
         self.session = Some(bootstrap_session(self).await);
     }
@@ -170,7 +170,7 @@ pub async fn spawn_at_with_config(state_dir: &Path, config: AuthConfig) -> TestS
     spawn_custom(state_dir, config, None, None, None, None).await
 }
 
-/// 同 spawn_at_with_config，但注入 rt-host 状态文件路径（测试 M2 聚合的 fixture）。
+/// 同 spawn_at_with_config，但注入 rt-host 状态文件路径（rt-host 状态聚合测试的 fixture）。
 pub async fn spawn_at_with_rt_status_file(state_dir: &Path, rt_status_file: PathBuf) -> TestServer {
     spawn_custom(
         state_dir,
@@ -333,7 +333,7 @@ pub async fn spawn_at_with_system_and_engine(
 
 /// 用指定状态目录 + 注入校准服务与 rt-host 控制通道启动服务；不自动登录。
 ///
-/// C3b2b 的 apply 测试需要 REST 层按 host_link.target=rt-host 路由两阶段 prepare/commit，
+/// apply 测试需要 REST 层按 host_link.target=rt-host 路由两阶段 prepare/commit，
 /// 所以 daemon 的 host link 必须与校准 backend 用同一条注入链路（否则 apply 会打到进程内
 /// 引擎而不是伪造的 rt-host 控制面）。
 pub async fn spawn_at_with_service_and_link(

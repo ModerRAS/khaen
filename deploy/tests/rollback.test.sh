@@ -12,7 +12,7 @@
 # 退出码：0 = 全过；1 = 有断言失败；2 = 环境不满足。
 #
 # 做法：KHAEN_ROLLBACK_ROOT 指到临时目录，PATH 最前放假 systemctl（只记账）；
-# 不验真 systemd 重启是否成功、不验设备上的 exe 切换（真机由 T404 F 演练覆盖）。
+# 不验真 systemd 重启是否成功、不验设备上的 exe 切换（真机演练覆盖）。
 set -uo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -36,7 +36,7 @@ use serde_json::{json, Map, Value};
 // 稳定错误码
 // ---------------------------------------------------------------------------
 
-/// REST 错误码（稳定；前端按 code 映射文案，见 task-37 契约）。
+/// REST 错误码（稳定；前端按 code 映射文案，契约见 docs/API.md）。
 ///
 /// 全部错误体是 PLAN §4.1 的固定形状：
 /// `{"error":{"code","message","details":{}}}`。
@@ -300,7 +300,7 @@ impl CalibrationError {
     /// 真实测量 job 缺少已保存的麦克风 profile（409）。
     ///
     /// 这里是**创建期**拒绝：没有 mic 声明就没有真实测量的几何/校准依据，不能排队一个注定
-    /// 失败或会产生伪造数据的 job（C3b1 契约）。
+    /// 失败或会产生伪造数据的 job（rt-host 真实测量契约）。
     pub fn mic_profile_missing(reason: impl Into<String>) -> Self {
         Self::new(
             StatusCode::CONFLICT,
@@ -376,7 +376,7 @@ impl IntoResponse for CalibrationError {
 /// 离线单点校准 job 种类（PLAN §4.7）。
 pub const JOB_KIND_SINGLE_POINT_OFFLINE: &str = "single_point_offline";
 
-/// rt-host 真实单点测量 job 种类（C3b1：daemon 驱动 rt-host 的 cal_* op）。
+/// rt-host 真实单点测量 job 种类（daemon 驱动 rt-host 的 cal_* op）。
 pub const JOB_KIND_SINGLE_POINT_RT_HOST: &str = "single_point_rt_host";
 
 /// **只录测量** job 种类（D-038：把测量阶段从全链 job 里单独拆出）。
@@ -400,7 +400,7 @@ pub const JOB_KIND_CALIBRATION_SOLVE: &str = "calibration_solve";
 pub const OFFLINE_JOB_STEPS: [&str; 5] = ["validate", "compile", "levels", "closed_loop", "bundle"];
 
 /// rt-host 真实测量 job 的步骤顺序（如实映射 khaen_calibration::job::SINGLE_POINT_RT_HOST_PLAN：
-/// validate -> sweep_capture -> quality_check -> solve_g -> compile -> bundle；C3b2b 的
+/// validate -> sweep_capture -> quality_check -> solve_g -> compile -> bundle；
 /// compile 只校验/落盘 rt-host cal_solve 写出的 plan，**不 apply**——应用仍是用户显式
 /// 两阶段控制面操作）。
 pub const RT_HOST_JOB_STEPS: [&str; 6] = [
@@ -454,7 +454,7 @@ pub enum JobState {
 }
 
 impl JobState {
-    /// REST 机器名（与前端 task-37 契约逐字一致）。
+    /// REST 机器名（与前端约定逐字一致）。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -563,7 +563,7 @@ pub struct JobInputs {
     pub min_bands: u32,
 }
 
-/// rt-host 真实测量 job 的会话输入（C3b1）。
+/// rt-host 真实测量 job 的会话输入。
 ///
 /// 真实测量不读上传录音：扫频由 rt-host 在真实设备上播放/采集，daemon 只传会话参数。
 /// 所有可选字段缺省时由 rt-host 自己的配置决定（daemon 不替换默认值、不猜）。
@@ -1057,7 +1057,7 @@ pub trait CalibrationService: Send + Sync {
     /// 创建 job（202）。互斥/校验失败返回稳定错误。
     fn start_job(&self, request: &NewJob) -> Result<JobRecord, CalibrationError>;
 
-    /// 创建 rt-host 真实测量 job（C3b1，202）。
+    /// 创建 rt-host 真实测量 job（202）。
     ///
     /// 默认实现如实返回 503 not_wired：只有接入了 rt-host 控制通道的生产后端才能执行真实
     /// 测量；未接线实现/fake 不得排队一个永远不会真跑的 job（不假成功）。

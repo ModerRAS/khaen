@@ -582,7 +582,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     wizard: {
       pageTitle: '校准向导',
       subtitle:
-        'Dirac 式 8 步校准向导。每步门禁由 daemon 的 /api/calibration/wizard/state 判定；第 5 步可发起 rt-host 真实测量（C3b1，会出声），solve/design/apply 属 C3b2；缺失能力（多点/ART 等）灰态明示，不伪造进度与结果。',
+        'Dirac 式 8 步校准向导。每步门禁由 daemon 的 /api/calibration/wizard/state 判定；第 5 步可发起 rt-host 真实测量（会出声），solve/compile 由同一 job 的后续阶段执行，apply 仍是用户显式两阶段操作；缺失能力（多点/ART 等）灰态明示，不伪造进度与结果。',
       stepNav: '向导步骤',
       stepShort: '第 {step} 步',
       stepOf: '第 {current} / {total} 步',
@@ -695,7 +695,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         artReason: 'ART 需要多点测量与支持组，khaen 当前没有对应后端。'
       },
       measure: {
-        desc: '第 5 步有两条互不替代的路径：rt-host 真实测量（主路径，C3b1，会出声，需显式 audible 授权）与离线 WAV 上传（离线/CI）。',
+        desc: '第 5 步有两条互不替代的路径：rt-host 真实测量（主路径，会出声，需显式 audible 授权）与离线 WAV 上传（离线/CI）。',
         baseline: 'baseline（校准前）',
         applied: 'applied（校准后）',
         hint: '48 kHz / 16–24 bit / 单声道或双声道；≤ 64 MiB。',

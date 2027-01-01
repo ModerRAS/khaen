@@ -583,7 +583,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     wizard: {
       pageTitle: 'Calibration wizard',
       subtitle:
-        'Dirac-style 8-step calibration wizard. Every gate is decided by the daemon (/api/calibration/wizard/state); step 5 can start a real rt-host measurement (C3b1, audible), while solve/design/apply belong to C3b2; missing capabilities (multi-point/ART, ...) are shown grey with NOT_AVAILABLE. No fake progress or results.',
+        'Dirac-style 8-step calibration wizard. Every gate is decided by the daemon (/api/calibration/wizard/state); step 5 can start a real rt-host measurement (audible), and solve/compile run as later stages of that job (apply stays an explicit two-phase user action); missing capabilities (multi-point/ART, ...) are shown grey with NOT_AVAILABLE. No fake progress or results.',
       stepNav: 'Wizard steps',
       stepShort: 'Step {step}',
       stepOf: 'Step {current} / {total}',
@@ -696,7 +696,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
         artReason: 'ART needs multi-point measurements and support groups; khaen has no such backend.'
       },
       measure: {
-        desc: 'Step 5 has two mutually exclusive paths: real rt-host measurement (primary, C3b1, audible, requires an explicit audible authorization) and offline WAV upload (offline/CI).',
+        desc: 'Step 5 has two mutually exclusive paths: real rt-host measurement (primary, audible, requires an explicit audible authorization) and offline WAV upload (offline/CI).',
         baseline: 'baseline (before calibration)',
         applied: 'applied (after calibration)',
         hint: '48 kHz / 16–24 bit / mono or stereo; ≤ 64 MiB.',

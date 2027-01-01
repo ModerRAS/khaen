@@ -19,7 +19,7 @@
 //! | POST | /api/calibration/mic/calibration | 200 | 原始 UMIK txt（≤1 MiB）→ 校验 + 内容寻址存储 |
 //! | GET | /api/calibration/mic | 200 | 当前 MicProfile（无 → profile:null + reasons） |
 //! | PUT | /api/calibration/mic | 200 | 部分更新 device/serial/orientation/cal_sha256 |
-//! | GET | /api/calibration/mic/status | 200 | profile + rt_host 实时 UMIK 状态（C3a：经 host link 的 cal_status；失败如实降级） |
+//! | GET | /api/calibration/mic/status | 200 | profile + rt_host 实时 UMIK 状态（经 host link 的 cal_status；失败如实降级） |
 //! | GET | /api/calibration/groups | 200 | 第 2 步：按当前布局派生组（组定义不落盘，见 calib/targets.rs） |
 //! | POST/GET | /api/calibration/target-curves | 201/200 | 第 2 步：按组目标曲线（内容寻址落 projects/<id>/targets/） |
 //! | GET/PUT/DELETE | /api/calibration/target-curves/{id} | 200/204 | 第 2 步：详情 / 新版本（旧条目 superseded_by）/ 删除 |
@@ -118,7 +118,7 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
         .route("/api/calibration/wizard", get(get_wizard).put(put_wizard))
         .route("/api/calibration/wizard/state", get(get_wizard_state))
         .route("/api/calibration/wizard/apply", post(wizard_apply))
-        // 真实校准桥接 C1：MicProfile + UMIK 校准文件（rt-host 未接线，status 如实降级）。
+        // 真实校准输入：MicProfile + UMIK 校准文件（rt-host 未接线，status 如实降级）。
         .route(
             "/api/calibration/mic",
             get(get_mic_profile).put(put_mic_profile),
@@ -589,7 +589,7 @@ pub(crate) async fn create_job(
                 Err(error) => error.into_response(),
             }
         }
-        // C3b1：真实测量 job。创建期由服务层校验 MicProfile/rt-host 可用性；这里只做
+        // rt-host 真实测量 job。创建期由服务层校验 MicProfile/rt-host 可用性；这里只做
         // REST 输入形状校验（P08 可闻授权必须显式 true；未知字段 400）。
         JOB_KIND_SINGLE_POINT_RT_HOST => {
             let inputs_object = match required_object(&object, "inputs") {
@@ -2028,7 +2028,7 @@ pub(crate) async fn job_detail(
                 "error": job["error"].clone(),
                 "reasons": job_reasons(&record),
             });
-            // C3b1 加法：rt-host 真实测量 job 的会话输入（离线 job 无此字段；离线输入仍走 inputs）。
+            // 加法字段：rt-host 真实测量 job 的会话输入（离线 job 无此字段；离线输入仍走 inputs）。
             if record.kind == JOB_KIND_SINGLE_POINT_RT_HOST {
                 if let Some(inputs) = hub.service().rt_host_inputs(&record.job_id) {
                     body["inputs_rt_host"] = json!({
@@ -3941,10 +3941,10 @@ pub(crate) async fn put_mic_profile(
 }
 
 // ---------------------------------------------------------------------------
-// 实时 rt-host UMIK 状态（C3a：GET /api/calibration/mic/status 的 rt_host 段）
+// 实时 rt-host UMIK 状态（GET /api/calibration/mic/status 的 rt_host 段）
 // ---------------------------------------------------------------------------
 
-/// process 目标下实时 UMIK 状态的固定降级原因（C3a；process 目标没有校准能力）。
+/// process 目标下实时 UMIK 状态的固定降级原因（process 目标没有校准能力）。
 pub const PROCESS_TARGET_MIC_REASON: &str =
     "rt-host control target required for live UMIK status (process target cannot calibrate)";
 /// rt-host `cal_status` 回执不是可用状态文档时的稳定码（缺 `umik`/字段类型不符）。
@@ -4081,7 +4081,7 @@ async fn live_rt_host_mic_status(state: &std::sync::Arc<DaemonState>) -> Value {
 /// GET /api/calibration/mic/status：MicProfile + rt-host 实时 UMIK 状态（恒 200，只读）。
 ///
 /// profile/reasons 仍来自 MicProfileStore（C1，不受 rt-host 状态影响）；`rt_host` 来自
-/// host link 的 `cal_status`（C3a）。rt-host 未接线/不可用/回执畸形时如实降级为
+/// host link 的 `cal_status`。rt-host 未接线/不可用/回执畸形时如实降级为
 /// `available:false` + 稳定 code/reason，**绝不编造 declared/open**。
 pub(crate) async fn get_mic_status(State(state): State<std::sync::Arc<DaemonState>>) -> Response {
     let load = state.calibration().mic().load();

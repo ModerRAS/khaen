@@ -1,5 +1,5 @@
 /**
- * M4 REST 客户端：声道热重配两阶段（PUT /api/channels）+ 方案上传/历史/回滚 + 控制面两阶段。
+ * REST 客户端：声道热重配两阶段（PUT /api/channels）+ 方案上传/历史/回滚 + 控制面两阶段。
  *
  * 契约来源：docs/API.md v1.1 §5（唯一合同）+ crates/daemon/src/channels.rs（真实实现）。
  * - GET  /api/channels -> 恒 200 khaen-channels/v1：current/device/format/generation/busy/pending/
@@ -349,7 +349,7 @@ export interface ChannelsPatch {
   aes67_channels?: number
   /** AES67 输出槽映射（长度必须 = aes67_channels；每个槽 < channels 且不重复）。 */
   aes67_map?: number[]
-  /** 原始 SDP 文本（IO I2c）：rt-host 解析并整体替换 AES67 接收参数；与显式 aes67_* 字段互斥。 */
+  /** 原始 SDP 文本：rt-host 解析并整体替换 AES67 接收参数；与显式 aes67_* 字段互斥。 */
   sdp?: string
   jitter_frames?: number
   /** 方案 routing：lane -> DAC（dac 0-based；与 dac_map 二选一，同时给必须一致）。 */
@@ -1364,7 +1364,7 @@ export const CHANNELS_MAX_CONTENT = 64
 /** AES67 RTP 通道上限（khaen_host::aes67_input::MAX_RTP_CHANNELS）。 */
 export const CHANNELS_MAX_AES67 = 8
 
-/** IO I2b：目的地址可以是组播组或单播本端地址；0.0.0.0 与广播没有具体接收端。 */
+/** 目的地址可以是组播组或单播本端地址；0.0.0.0 与广播没有具体接收端。 */
 function isConcreteIpv4Destination(value: string): boolean {
   const parts = value.trim().split(".")
   if (parts.length !== 4) {
@@ -1390,7 +1390,7 @@ function isConcreteIpv4Destination(value: string): boolean {
  *
  * 前端只做「提交前的可见校验」；后端是权威（docs/API.md §5）。范围取真实常量：
  * 输出 1..=22、采样率 48k/96k、AES67 1..=8、PT 96..=127、AES67 目的地址为具体单播或组播
- * （IO I2b：单播 SDP 的 c= 是本端地址）。
+ * （单播 SDP 的 c= 是本端地址）。
  */
 export function validateChannelsPatch(patch: ChannelsPatch): string | null {
   const keys = Object.keys(patch).filter((key) => (patch as Record<string, unknown>)[key] !== undefined)
@@ -1556,7 +1556,7 @@ export interface ChannelsApi {
   rollbackPlan(target?: number): Promise<ControlDraft>
 }
 
-/** 用共享 ApiClient 构造 M4 API（单测注入 fetchImpl 即可脱离网络）。 */
+/** 用共享 ApiClient 构造（单测注入 fetchImpl 即可脱离网络）。 */
 export function createChannelsApi(client: ApiClient): ChannelsApi {
   return {
     async fetchChannels(): Promise<ChannelsInfo> {
@@ -1777,7 +1777,7 @@ function failureDetails(error: ApiError): ChannelsCommitFailure | undefined {
   }
 }
 
-/** 把 M4 失败归类为 UI 可分支的稳定类别 + 本地化文案键。 */
+/** 把控制面失败归类为 UI 可分支的稳定类别 + 本地化文案键。 */
 export function classifyChannelsError(error: unknown): ChannelsErrorInfo {
   if (!(error instanceof ApiError)) {
     const detail = error instanceof Error ? error.message : undefined

@@ -522,7 +522,7 @@ export interface WizardStepGate {
   key: WizardStepKey
   status: WizardGateStatus
   reason: string | null
-  /** 缺失能力对应的后续任务/里程碑（如 M4 / P3），无则为 null。 */
+  /** 缺失能力对应的后续任务标识（由 daemon 给出），无则为 null。 */
   task: string | null
 }
 
@@ -1065,7 +1065,7 @@ function parseJobObject(
       parseArtifact(item, endpoint, path + '.artifacts[' + String(index) + ']')
     ),
     inputs: parseJobInputs(jobRecord.inputs, endpoint, path + '.inputs'),
-    // C3b1 加法字段在**详情顶层**（job 内没有）：兼容两种位置，缺失为 null。
+    // rt-host 真实测量 job 的加法字段在**详情顶层**（job 内没有）：兼容两种位置，缺失为 null。
     inputs_rt_host: parseRtHostJobInputs(
       jobRecord.inputs_rt_host ?? fallback?.inputs_rt_host,
       endpoint,
@@ -1694,7 +1694,7 @@ export function isJobActive(status: CalibrationJobStatus | null | undefined): bo
   return status === 'queued' || status === 'running'
 }
 
-/** 该 job kind 是否为 rt-host 真实测量（C3b1；UI 据此区分真实测量与离线闭环两条路径）。 */
+/** 该 job kind 是否为 rt-host 真实测量（UI 据此区分真实测量与离线闭环两条路径）。 */
 export function isRtHostJobKind(kind: string | null | undefined): boolean {
   return kind === JOB_KIND_SINGLE_POINT_RT_HOST
 }
