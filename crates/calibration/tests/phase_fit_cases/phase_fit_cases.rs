@@ -260,7 +260,7 @@ fn phase_design_label(plan: &MultipointPlan, index: usize) -> String {
 fn phase_target_tmp(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/tmp")
-        .join("T65")
+        .join("phase-fit")
         .join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();

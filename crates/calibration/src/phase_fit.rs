@@ -147,14 +147,14 @@ pub const SUB_SAMPLE_REFINE_LIMIT: f64 = 1.0;
 pub const MAX_DEVICE_CHANNEL_INDEX: u32 = 256;
 
 /// 测量复响应相位约定（report/ops 都写入，防止下游再扣一次相位或反号）。
-pub const PHASE_CONVENTION_STATEMENT: &str = "measured X(f)=|X|*exp(+j*phi)，残余到达延迟 tau 贡献 phi=+2*pi*f*tau/fs（正斜率=更晚到达；T49 de_phase_analysis 已按声明 CommonD0 只扣一次）；物理延迟 D 的 FIR 在标准 DTFT 下 H=e^{-j*w*D}，故作用到本测量复响应必须乘 conj(H)=e^{+j*w*D}，方向写反会把错位放大";
+pub const PHASE_CONVENTION_STATEMENT: &str = "measured X(f)=|X|*exp(+j*phi)，残余到达延迟 tau 贡献 phi=+2*pi*f*tau/fs（正斜率=更晚到达；de_phase_analysis 已按声明 CommonD0 只扣一次）；物理延迟 D 的 FIR 在标准 DTFT 下 H=e^{-j*w*D}，故作用到本测量复响应必须乘 conj(H)=e^{+j*w*D}，方向写反会把错位放大";
 /// 整数样本契约（report 写入，防止把「相对最早到达」误当 D）。
 pub const DELAY_CONTRACT_STATEMENT: &str = "D_i = round(max_j t_j - t_i)（施加到通道 i 的延迟补偿；t=实测到达）；min(D)=0；D=0 的通道=到达最晚=参考通道；单位 samples@fs 的整数，0<=D<=floor(0.2*fs)；超过上限报错不截断";
 /// 极性基准声明（report 写入；电学环回不覆盖声学绝对极性，C-P1-12）。
-pub const POLARITY_BASIS_STATEMENT: &str = "极性符号按 UMIK-1 手册约定（正压->正样本）解释：invert=该通道实测物理极性与约定相反，应用时乘 -1；ACCEPTANCE T1 只标定 MOTU 播放/采集段，不覆盖声学绝对极性（C-P1-12），本模块只给约定下的 correction，不宣称声学绝对极性已标定";
+pub const POLARITY_BASIS_STATEMENT: &str = "极性符号按 UMIK-1 手册约定（正压->正样本）解释：invert=该通道实测物理极性与约定相反，应用时乘 -1；验收只标定 MOTU 播放/采集段，不覆盖声学绝对极性（C-P1-12），本模块只给约定下的 correction，不宣称声学绝对极性已标定";
 
 /// FIR 执行方向说明（report 写入）。
-pub const FIR_EXECUTION_STATEMENT: &str = "每通道执行 op = integer delta delay D_i + 极性 invert（T40 design_integer）；执行校验把 T40 真实 FIR 系数响应 conj 后作用到参考测点复响应，要求各通道残余到达差 <= tolerance sample 且补偿后极性=normal；错误方向（乘 H 而非 conj(H)）在负向用例中必须失败";
+pub const FIR_EXECUTION_STATEMENT: &str = "每通道执行 op = integer delta delay D_i + 极性 invert（design_integer）；执行校验把真实 FIR 系数响应 conj 后作用到参考测点复响应，要求各通道残余到达差 <= tolerance sample 且补偿后极性=normal；错误方向（乘 H 而非 conj(H)）在负向用例中必须失败";
 
 // ---------------------------------------------------------------------------
 // 错误
@@ -552,7 +552,7 @@ impl PhaseFitOptions {
         }
         if !self.require_design_quality {
             warnings.push(
-                "require_design_quality=false：未强制 T63 design scope SNR/clock/phase 质量门（仅开发/单元测试）"
+                "require_design_quality=false：未强制 design scope SNR/clock/phase 质量门（仅开发/单元测试）"
                     .to_string(),
             );
         }
@@ -1531,7 +1531,7 @@ fn evaluate_quality_gate(
                 return phase_err(
                     "E_PHF_QUALITY_BLOCKED",
                     format!(
-                        "T63 design quality continue_allowed=false (points_usable={}/{})",
+                        "design quality continue_allowed=false (points_usable={}/{})",
                         quality.points_usable, quality.points_total
                     ),
                 );
@@ -1550,7 +1550,7 @@ fn evaluate_quality_gate(
             if request.options.require_design_quality {
                 return phase_err(
                     "E_PHF_QUALITY_MISSING",
-                    "require_design_quality=true but no T63 design scope quality report (SNR/clock/phase gate missing)",
+                    "require_design_quality=true but no design scope quality report (SNR/clock/phase gate missing)",
                 );
             }
             Ok(PhaseFitQualitySummary {
@@ -1604,14 +1604,14 @@ pub fn fit_phase(request: &PhaseFitRequest<'_>) -> Result<PhaseFitOutput, PhaseF
     if plan_basis == PhaseBasis::DelayRemoved {
         return phase_err(
             "E_PHF_PHASE_BASIS",
-            "plan.phase_ref=delay_removed has no machine-readable removed delay; declare aligned_segment + CommonD0 (T49 v2)",
+            "plan.phase_ref=delay_removed has no machine-readable removed delay; declare aligned_segment + CommonD0",
         );
     }
     let slots = collect_response_slots(request.plan, request.responses, plan_basis, common_d0)?;
     let quality = evaluate_quality_gate(request)?;
     if quality.present && !quality.continue_allowed && !request.options.require_design_quality {
         warnings.push(
-            "T63 design quality continue_allowed=false 但 require_design_quality=false（开发模式继续，结果不可当 T6 证据）"
+            "design quality continue_allowed=false 但 require_design_quality=false（开发模式继续，结果不可当全链验收证据）"
                 .to_string(),
         );
     }
@@ -1731,7 +1731,7 @@ pub fn fit_phase(request: &PhaseFitRequest<'_>) -> Result<PhaseFitOutput, PhaseF
     }
     if request.channel_indices.is_empty() {
         warnings.push(
-            "未提供 channel_indices：report.reference_index=null；T66/T57 必须按 overlay 实际解析把角色映射到 DAC index（本模块不猜）"
+            "未提供 channel_indices：report.reference_index=null；下游 overlay 阶段必须按实际解析把角色映射到 DAC index（本模块不猜）"
                 .to_string(),
         );
     }
@@ -1827,7 +1827,7 @@ pub fn fit_phase(request: &PhaseFitRequest<'_>) -> Result<PhaseFitOutput, PhaseF
             return phase_err(
                 "E_PHF_POLARITY_CONFLICT",
                 format!(
-                    "channel {channel:?}: measured polarity {measured_sign:+} conflicts with T63 production polarity at {reference_position:?}"
+                    "channel {channel:?}: measured polarity {measured_sign:+} conflicts with production polarity at {reference_position:?}"
                 ),
             );
         }
@@ -1854,7 +1854,7 @@ pub fn fit_phase(request: &PhaseFitRequest<'_>) -> Result<PhaseFitOutput, PhaseF
             return phase_err(
                 "E_PHF_FIR",
                 format!(
-                    "channel {:?}: T40 integer-delay FIR verification failed (D={delay})",
+                    "channel {:?}: integer-delay FIR verification failed (D={delay})",
                     channels[channel_index]
                 ),
             );

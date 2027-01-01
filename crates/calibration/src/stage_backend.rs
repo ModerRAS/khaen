@@ -1075,7 +1075,7 @@ pub fn build_rt60_artifacts(
             "external deconvolved IR WAVs supplied via --rt60-ir (offline replay; not this job's capture)".to_string()
         } else {
             format!(
-                "deconvolved from this job's capture (T61 sweep + T62 capture, tail_ms={})",
+                "deconvolved from this job's capture (sweep + capture, tail_ms={})",
                 config.tail_ms
             )
         },
@@ -2299,7 +2299,7 @@ impl ToolsEngine {
             return Err(StageError::new(
                 E_PLAYBACK_FAILED,
                 format!(
-                    "host-plan: T61 playback channels {} != plan.n_in {}（stereo 2ch 单点路径要求逐通道一致）",
+                    "host-plan: playback channels {} != plan.n_in {}（stereo 2ch 单点路径要求逐通道一致）",
                     playback.channels(),
                     input_channels
                 ),
@@ -2669,7 +2669,7 @@ fn playback_format_config(devices: &StageDeviceConfig) -> Result<FormatConfig, S
     .map_err(|status| {
         StageFailure::failed(
             E_CONFIG_INVALID,
-            format!("T22 playback FormatConfig rejected: {status:?}"),
+            format!("playback FormatConfig rejected: {status:?}"),
         )
     })?;
     Ok(FormatConfig {
@@ -2750,7 +2750,7 @@ impl PlaybackSource for TimelinePlaybackSource {
         .map_err(|status| {
             StageError::new(
                 E_PLAYBACK_FAILED,
-                format!("T22 convert_playback rejected: {status:?}"),
+                format!("convert_playback rejected: {status:?}"),
             )
         })?;
         self.next_block_seq = self.next_block_seq.saturating_add(1);
@@ -2849,7 +2849,7 @@ pub struct ResolvedRemeasurePlan {
 pub fn read_host_plan_geometry(bytes: &[u8]) -> Result<HostPlanGeometry, String> {
     if bytes.len() < 128 {
         return Err(format!(
-            "plan 字节 {} < 128（header 不完整；不是 T66 compile/plan.bin）",
+            "plan 字节 {} < 128（header 不完整；不是 compile 产出的 plan.bin）",
             bytes.len()
         ));
     }
@@ -2943,7 +2943,7 @@ pub fn remeasure_host_config_text(
     use std::fmt::Write as _;
     let toml_path = |path: &Path| path.to_string_lossy().replace('\\', "/");
     let mut text = String::with_capacity(1024);
-    text.push_str("# khaen-cal remeasure playback: T61 timeline -> 2ch WAV -> plan-arena host (stereo 2.0 points)\n");
+    text.push_str("# khaen-cal remeasure playback: playback timeline -> 2ch WAV -> plan-arena host (stereo 2.0 points)\n");
     text.push_str("[host]\n");
     let _ = writeln!(text, "block_size = {}", geometry.block_size);
     let _ = writeln!(text, "sample_rate = {}", devices.sample_rate);
@@ -3025,7 +3025,7 @@ fn render_host_plan_input_wav(
             return Err(StageError::new(
                 E_PLAYBACK_FAILED,
                 format!(
-                    "host-plan: playback block bytes {} < {wanted}（T22 S24_3LE 转换不足）",
+                    "host-plan: playback block bytes {} < {wanted}（S24_3LE 转换不足）",
                     block_bytes.len()
                 ),
             ));
@@ -3037,7 +3037,7 @@ fn render_host_plan_input_wav(
         return Err(StageError::new(
             E_PLAYBACK_FAILED,
             format!(
-                "host-plan: rendered {frames_written} frames != T61 timeline {total_frames} frames"
+                "host-plan: rendered {frames_written} frames != playback timeline {total_frames} frames"
             ),
         ));
     }
@@ -3408,7 +3408,7 @@ pub fn protection_gates(
     let snr_detail = match &summary.snr {
         Some(report) => format!(
             "snr_db={:?} min={} dB mode={} estimator={} onset={}@{:.3}s noise_window={:.3}..{:.3}s \
-             transient_rejected={} (T63 band-limited gate still required)",
+             transient_rejected={} (band-limited gate still required)",
             summary.snr_db,
             protection.min_snr_db,
             report.mode,
@@ -3420,7 +3420,7 @@ pub fn protection_gates(
             report.transient_rejected
         ),
         None => format!(
-            "snr_db={:?} min={} dB mode={} (not estimable; T63 band-limited gate still required)",
+            "snr_db={:?} min={} dB mode={} (not estimable; band-limited gate still required)",
             summary.snr_db, protection.min_snr_db, SNR_GATE_MODE_ROBUST_BROADBAND
         ),
     };
@@ -3571,7 +3571,7 @@ pub fn gates_json(gates: &[StageGateResult]) -> String {
 
 /// capture crate 错误 → StageFailure（稳定码 E_STAGE_CAPTURE_FINALIZE）。
 fn capture_failure(error: CaptureError) -> StageFailure {
-    StageFailure::failed(E_CAPTURE_FINALIZE, format!("T62 capture: {error:?}"))
+    StageFailure::failed(E_CAPTURE_FINALIZE, format!("capture: {error:?}"))
 }
 
 /// 扫频配置错误 → StageFailure（稳定码 E_STAGE_SWEEP_CONFIG；取消保留 cancelled 标志）。
@@ -3991,7 +3991,7 @@ impl PlaybackSource for WarmupPlaybackSource {
         .map_err(|status| {
             StageError::new(
                 E_PLAYBACK_FAILED,
-                format!("warmup T22 convert_playback rejected: {status:?}"),
+                format!("warmup convert_playback rejected: {status:?}"),
             )
         })?;
         self.blocks_done += 1;
@@ -4269,7 +4269,7 @@ pub fn run_acoustic_measurement_with_playback(
                 return Err(StageFailure::failed(
                     E_SNR_BELOW_MIN,
                     format!(
-                        "T62 capture: {error}; snr_db={snr_db:?} min={} dB capture_peak={capture_peak_dbfs:.1} \
+                        "UMIK capture: {error}; snr_db={snr_db:?} min={} dB capture_peak={capture_peak_dbfs:.1} \
                          dBFS drive_level={level:.1} dBFS (noise dominates onset detection)",
                         config.protection.min_snr_db
                     ),
@@ -4521,7 +4521,7 @@ fn duplex_format_config(devices: &StageDeviceConfig) -> Result<FormatConfig, Sta
     .map_err(|status| {
         StageFailure::failed(
             E_CONFIG_INVALID,
-            format!("T22 duplex FormatConfig rejected: {status:?}"),
+            format!("duplex FormatConfig rejected: {status:?}"),
         )
     })?;
     Ok(FormatConfig {
@@ -4614,7 +4614,7 @@ impl StageDelegate for NotWiredDelegate {
             E_STAGE_NOT_WIRED,
             format!(
                 "stage {} is not wired in the real stage backend yet (fit/solve/compile/apply \
-                 chain pending T63-T66 composition); refusing to fake success",
+                 chain pending composition); refusing to fake success",
                 stage.as_str()
             ),
         ))
@@ -5055,8 +5055,8 @@ impl StageBackend {
         out.push_str(",\"gates\":");
         out.push_str(&gates_json(&gates));
         out.push_str(
-            ",\"notes\":\"broadband SNR gate is a conservative approximation; T63 \
-                      band-limited SNR/coherence gates still required for T6 PASS\"",
+            ",\"notes\":\"broadband SNR gate is a conservative approximation; \
+                      band-limited SNR/coherence gates still required for full-chain PASS\"",
         );
         out.push('}');
         (out, passed)
@@ -5338,8 +5338,8 @@ pub fn run_board_measurement_with_engine(
     quality.push_str(",\"gates\":");
     quality.push_str(&gates_json(&gates));
     quality.push_str(
-        ",\"notes\":\"broadband SNR gate is a conservative approximation; T63 \
-                     band-limited SNR/coherence gates still required for T6 PASS\"",
+        ",\"notes\":\"broadband SNR gate is a conservative approximation; \
+                     band-limited SNR/coherence gates still required for full-chain PASS\"",
     );
     quality.push('}');
     write("quality/report.json", quality.as_bytes())?;

@@ -566,12 +566,12 @@ fn umik_capture_timebase_recovers_injected_ppm_and_t19_cross_check() {
     let cross = timebase
         .clock
         .t19_cross_check
-        .expect("T19 PpmEstimator cross check");
+        .expect("PpmEstimator cross check");
     assert!(cross.frame_valid);
     assert!(cross.frame_ppm_ppb > 0);
     assert!(
         (cross.frame_ppm_ppb as f64 - injected_ppm * 1000.0).abs() <= 20_000.0,
-        "T19 cross check {} ppb vs injected {} ppm",
+        "PpmEstimator cross check {} ppb vs injected {} ppm",
         cross.frame_ppm_ppb,
         injected_ppm
     );
@@ -1096,7 +1096,7 @@ fn umik_capture_calibration_stays_incomplete_until_t67_sign_self_test() {
     assert!(json.contains("\"accuracy_db\":null"));
     assert!(
         !json.contains("\"accuracy_db\":3"),
-        "must not claim ±3 dB before T67 sign self-test: {json}"
+        "must not claim ±3 dB before sign self-test: {json}"
     );
 }
 
@@ -1143,7 +1143,7 @@ fn umik_capture_writes_evidence_example_when_requested() {
         std::fs::create_dir_all(&dir).expect("create evidence dir");
         let path = dir.join("capture-report-example.json");
         std::fs::write(&path, json.as_bytes()).expect("write capture-report-example.json");
-        eprintln!("T62 evidence example written: {}", path.display());
+        eprintln!("UMIK capture evidence example written: {}", path.display());
     }
 }
 

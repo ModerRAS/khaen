@@ -959,7 +959,7 @@ pub fn prepare_target_for_source(
     if target.has_phase_target() {
         return fit_err(
             E_FIT_TARGET_PHASE,
-            "PEQ fit 只消费幅度目标；带 phase 的目标请走 T40/T65 相位设计",
+            "PEQ fit 只消费幅度目标；带 phase 的目标请走 phase fit 相位设计",
         );
     }
     // 分流：用户曲线先做内容校验（非法 E_TARGET_CURVE_INVALID）；内置仍只走末尾 sha256 反查。
@@ -988,7 +988,7 @@ pub fn prepare_target_for_source(
                     E_FIT_TARGET,
                     format!(
                         "target sha256={} 不是内置 flat/tilt10（用户裁决只允许 flat/tilt10；\
-                         自定义目标需先走 T11 目标导入裁决）",
+                         自定义目标需先走目标导入裁决）",
                         target.target_sha256()
                     ),
                 )
@@ -1999,7 +1999,7 @@ fn prepare_context(request: &PeqFitRequest<'_>) -> Result<FitContext, PeqFitErro
             return fit_err(
                 E_FIT_QUALITY_BLOCKED,
                 format!(
-                    "T63 quality gate 拒绝继续（{}/{} usable）：{}",
+                    "design quality gate 拒绝继续（{}/{} usable）：{}",
                     report.points_usable,
                     report.points_total,
                     report.reasons.join(",")
@@ -2009,7 +2009,7 @@ fn prepare_context(request: &PeqFitRequest<'_>) -> Result<FitContext, PeqFitErro
     } else if request.options.require_design_quality {
         return fit_err(
             E_FIT_QUALITY_MISSING,
-            "缺 T63 design scope quality 报告，不得进入拟合",
+            "缺 design scope quality 报告，不得进入拟合",
         );
     }
 

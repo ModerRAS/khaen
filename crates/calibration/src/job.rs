@@ -4185,7 +4185,7 @@ mod tests {
     fn full_request(auto_apply: bool) -> JobRequest {
         JobRequest {
             kind: JobKind::Full,
-            label: "T60 full flow".to_string(),
+            label: "full flow".to_string(),
             layout: "4.1.2".to_string(),
             sample_rate: 48_000,
             design_points: 1,

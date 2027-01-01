@@ -1018,7 +1018,7 @@ impl ElectricalReferenceConfig {
         channel.validate()?;
         let layout = format::validate(&format).map_err(|status| CaptureError::InvalidConfig {
             field: "reference.format",
-            detail: format!("T22 FormatConfig rejected: {status:?}"),
+            detail: format!("FormatConfig rejected: {status:?}"),
         })?;
         let mapped = ingest_sample_format_of(format.hw.sample_format)?;
         if mapped != channel.sample_format {
@@ -2162,7 +2162,7 @@ impl ElectricalReferenceCapture {
         let stats = format::convert_capture(&self.config.format, interleaved, &mut planar)
             .map_err(|status| CaptureError::InvalidBlock {
                 block: self.builder.blocks.len() as u64,
-                detail: format!("T22 convert_capture rejected: {status:?}"),
+                detail: format!("convert_capture rejected: {status:?}"),
             })?;
         let channel = self.config.channel.input_channel as usize;
         let start = channel * layout.period_frames;
