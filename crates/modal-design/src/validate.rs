@@ -25,10 +25,10 @@
 //!    构造，但本文件只对 validation 测点做预测评估）；TuningDeclaration 声明 design labels、
 //!    调参输入 hash 与 holdout labels/seal；任何 holdout label 出现在调参 labels、或 target 的
 //!    `validation_positions_reserved` 与本轮 holdout 清单不一致（事后增删/替换）→ F-07 失败。
-//! 2. **独立 plant 预测误差**：对每个 holdout 测点 p、每个 input i，按 T6 §4.3 在 63–250 Hz
+//! 2. **独立 plant 预测误差**：对每个 holdout 测点 p、每个 input i，按 MIMO 设计规范 §4.3 在 63–250 Hz
 //!    改善带计算 `E_off(p,i)`（G=I 基线相对冻结目标 D 的误差能量）、`E_on(p,i)`（G 应用后的预测
 //!    误差能量 y_pred(p,i,f)=Σ_j H_p,j(f)·G_{j,i}(f) 相对对角目标 D_ii(f) 的 63–250 Hz 能量）、
-//!    `I_raw/I_use`（I_use 用重复测量噪声能量 E_noise 保守化）。按 T6 §4.3，**I_raw 与 I_use 都截断到
+//!    `I_raw/I_use`（I_use 用重复测量噪声能量 E_noise 保守化）。按 MIMO 设计规范 §4.3，**I_raw 与 I_use 都截断到
 //!    60 dB 报告上限**（不参与超额加分）；JSON 逐点标注 `i_raw_truncated/i_use_truncated`，数值底
 //!    （E_on 或 E_noise = 0）另以 `numeric_floor` 标注。
 //! 3. **T20 质量窗**：对每个 holdout 测点 × 必需 1/3 oct 带（63/125 Hz）× off/on 提供的
@@ -40,7 +40,7 @@
 //!    对应 E_off/E_on/E_noise 全部报告；单点不达标即 F-01，不允许汇总值遮盖。
 //! 5. **σ 定义（本文件冻结）**：
 //!    - `σ²_c(p,j,f) = mean_{a<b} 0.5·|X^(a)_{p,j}(f) − X^(b)_{p,j}(f)|²`（重复测量对；
-//!      与 T6 §4.3 `E_noise = 0.5·Σ|X^a−X^b|²` 同一口径，估计单次测量的复噪声总方差）；
+//!      与 MIMO 设计规范 §4.3 `E_noise = 0.5·Σ|X^a−X^b|²` 同一口径，估计单次测量的复噪声总方差）；
 //!    - `E_noise(p,i) = Σ_j Σ_f σ²_c(p,j,f)·|G_{j,i}(f)|²`（噪声经 G 传播到 input i 的
 //!      预测响应误差能量；E_off 侧对角噪声能量 `E_noise_off(p,i) = Σ_f σ²_c(p,i,f)`）；
 //!    - `σ_I(p,i) = 10/ln(10) · sqrt( (E_noise_off/E_off)² + (E_noise/max(E_on,E_noise))² )`（I_use 的
@@ -60,10 +60,10 @@
 //! ## 本文件不做什么（明确非目标）
 //!
 //! - 不测量/不采音/不打开 ALSA/UMIK/MOTU/不写文件/不启线程（纯计算；静态守卫测试保证）；
-//! - 不做实际应用后复测、不产 checker 实测报告、不签 T6 PASS（复测层/独立验证层 的实测门由独立 checker
+//! - 不做实际应用后复测、不产 checker 实测报告、不签 MIMO 设计验收 PASS（复测层/独立验证层 的实测门由独立 checker
 //!   从真实 raw 重算；本文件只能给 **PREDICTED** 结论）；
 //! - 不做 solver/正则/PEQ/delay 拟合（solver/正则化层/PEQ/延迟拟合层）、不产 WAV/manifest、不编译/热切
-//!   、不启 daemon job（T60）；
+//!   、不启 daemon job；
 //! - 不把 design 点结果当 holdout PASS 依据；不删点、不改门、不做"最佳对齐"/事后归一/平移；
 //! - 不改旧 calibration-spec/集成证据层 spec 字段语义，不复制 legacy_s1 的上混/高度带限错误。
 //!
@@ -151,57 +151,57 @@ pub const VALIDATE_CLAIM: &str = "design-side predicted validation only; holdout
 // 预声明工程门（固定；无 options 可放宽）
 // ===========================================================================
 
-/// T6 §4.3 改善门：所有 valid holdout (p,i) 的 I_use ≥ 3.0 dB（含最差/每 input 最低点）。
+/// MIMO 设计规范 §4.3 改善门：所有 valid holdout (p,i) 的 I_use ≥ 3.0 dB（含最差/每 input 最低点）。
 pub const IMPROVEMENT_GATE_DB: f64 = 3.0;
-/// T6 §4.5 T20 门：median(T20_on) ≤ 0.85 × median(T20_off)（≥15% 下降）。
+/// MIMO 设计规范 §4.5 T20 门：median(T20_on) ≤ 0.85 × median(T20_off)（≥15% 下降）。
 pub const T20_REDUCTION_GATE_RATIO: f64 = 0.85;
-/// T6 §4.5 T20 门：任一测点 on 相对 off 恶化 ≤5%（ratio ≤ 1.05）。
+/// MIMO 设计规范 §4.5 T20 门：任一测点 on 相对 off 恶化 ≤5%（ratio ≤ 1.05）。
 pub const T20_POSITION_WORSEN_RATIO: f64 = 1.05;
-/// T6 §4.4 近零基线：E_off ≤ 4·E_noise → I = N/A。
+/// MIMO 设计规范 §4.4 近零基线：E_off ≤ 4·E_noise → I = N/A。
 pub const NEAR_ZERO_E_OFF_OVER_NOISE: f64 = 4.0;
 /// 改善 dB 报告上限（数值底；不参与超额加分）。
 pub const NUMERIC_FLOOR_I_DB: f64 = 60.0;
 
-/// T6 §3.2 正式 holdout 最少测点数。
+/// MIMO 设计规范 §3.2 正式 holdout 最少测点数。
 pub const MIN_HOLDOUT_POSITIONS: usize = 3;
-/// T6 §3.6 有效 (p,i) 最低比例（4.1.2：3×5=15 → ≥12）。
+/// MIMO 设计规范 §3.6 有效 (p,i) 最低比例（4.1.2：3×5=15 → ≥12）。
 pub const MIN_VALID_POINT_FRACTION: f64 = 0.80;
-/// T6 §3.6 至少 2 个 holdout 测点各 ≥4 个有效 input。
+/// MIMO 设计规范 §3.6 至少 2 个 holdout 测点各 ≥4 个有效 input。
 pub const MIN_POSITIONS_WITH_FOUR_VALID_INPUTS: usize = 2;
-/// T6 §3.6 每个 input 至少 2 个有效测点。
+/// MIMO 设计规范 §3.6 每个 input 至少 2 个有效测点。
 pub const MIN_POSITIONS_PER_INPUT: usize = 2;
-/// T6 §4.4 N/A 比例上限（超过 → I-07）。
+/// MIMO 设计规范 §4.4 N/A 比例上限（超过 → I-07）。
 pub const MAX_NA_FRACTION: f64 = 0.20;
-/// T6 §3.3 改善带网格覆盖率门。
+/// MIMO 设计规范 §3.3 改善带网格覆盖率门。
 pub const IMPROVEMENT_GRID_MIN_COVERAGE: f64 = 0.80;
-/// T6 §3.3 分析网格分辨率（1/24 oct）。
+/// MIMO 设计规范 §3.3 分析网格分辨率（1/24 oct）。
 pub const CRITERION_GRID_DIVISIONS_PER_OCTAVE: f64 = 24.0;
 
-/// T6 §4.5 V1 噪声底余量（dB）。
+/// MIMO 设计规范 §4.5 V1 噪声底余量（dB）。
 pub const T20_NOISE_MARGIN_DB: f64 = 10.0;
-/// T6 §4.5 V2 采集时长因子。
+/// MIMO 设计规范 §4.5 V2 采集时长因子。
 pub const T20_DURATION_FACTOR: f64 = 1.2;
-/// T6 §4.5 V2 尾部噪声底容差（dB）。
+/// MIMO 设计规范 §4.5 V2 尾部噪声底容差（dB）。
 pub const T20_TAIL_MARGIN_DB: f64 = 5.0;
-/// T6 §4.5 V3 拟合 R² 下限。
+/// MIMO 设计规范 §4.5 V3 拟合 R² 下限。
 pub const T20_MIN_R2: f64 = 0.99;
-/// T6 §4.5 V3 回归残差 RMS 上限（dB）。
+/// MIMO 设计规范 §4.5 V3 回归残差 RMS 上限（dB）。
 pub const T20_MAX_RESIDUAL_RMS_DB: f64 = 1.0;
-/// T6 §4.5 V4 T20 物理下限（s）。
+/// MIMO 设计规范 §4.5 V4 T20 物理下限（s）。
 pub const T20_MIN_S: f64 = 0.05;
-/// T6 §4.5 V4 T20 物理上限（s）。
+/// MIMO 设计规范 §4.5 V4 T20 物理上限（s）。
 pub const T20_MAX_S: f64 = 2.0;
-/// T6 §4.5 V5 带内 SNR 下限（dB）。
+/// MIMO 设计规范 §4.5 V5 带内 SNR 下限（dB）。
 pub const T20_MIN_SNR_DB: f64 = 25.0;
-/// T6 §4.5 V1 噪声底尾部窗口（IR 最后 5%）。
+/// MIMO 设计规范 §4.5 V1 噪声底尾部窗口（IR 最后 5%）。
 pub const T20_NOISE_TAIL_FRACTION: f64 = 0.05;
-/// T6 §4.5 拟合区间下限（dB）。
+/// MIMO 设计规范 §4.5 拟合区间下限（dB）。
 pub const T20_FIT_LO_DB: f64 = -5.0;
-/// T6 §4.5 拟合区间上限（dB）。
+/// MIMO 设计规范 §4.5 拟合区间上限（dB）。
 pub const T20_FIT_HI_DB: f64 = -25.0;
-/// T6 §4.5 每 band 至少 3 个有效测点。
+/// MIMO 设计规范 §4.5 每 band 至少 3 个有效测点。
 pub const T20_MIN_VALID_POSITIONS: usize = 3;
-/// T6 §4.5 每 band ≥2/3 holdout 测点有有效估计。
+/// MIMO 设计规范 §4.5 每 band ≥2/3 holdout 测点有有效估计。
 pub const T20_MIN_VALID_POSITION_FRACTION: f64 = 2.0 / 3.0;
 /// T20 最小拟合样本数（防止退化回归）。
 pub const T20_MIN_FIT_POINTS: usize = 16;
@@ -415,7 +415,7 @@ pub fn holdout_labels_sha256(labels: &[String]) -> String {
     sha256_hex(format!("{HOLDOUT_LABELS_HASH_DOMAIN}\n{}", sorted.join("\n")).as_bytes())
 }
 
-/// 调参/密封声明（T6 §5.1/§5.3：holdout 从未参与调参；点清单先于设计选定并 hash 冻结）。
+/// 调参/密封声明（MIMO 设计规范 §5.1/§5.3：holdout 从未参与调参；点清单先于设计选定并 hash 冻结）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TuningDeclaration {
     /// 参与目标/拟合/正则/选择/分析参数确定的 design labels。
@@ -670,9 +670,9 @@ pub struct PointPrediction {
     pub i_use_db: Option<f64>,
     /// 数值底（E_on/E_noise 为 0）。
     pub numeric_floor: bool,
-    /// I_raw 是否被 60 dB 报告上限截断（T6 §4.3）。
+    /// I_raw 是否被 60 dB 报告上限截断（MIMO 设计规范 §4.3）。
     pub i_raw_truncated: bool,
-    /// I_use 是否被 60 dB 报告上限截断（T6 §4.3）。
+    /// I_use 是否被 60 dB 报告上限截断（MIMO 设计规范 §4.3）。
     pub i_use_truncated: bool,
     /// 代表复噪声 RMS 幅度（sqrt(mean σ²_c)）。
     pub sigma_abs_rms: Option<f64>,
@@ -2817,11 +2817,11 @@ fn evaluate_prediction(
                         point.numeric_floor = true;
                         point.i_raw_db = Some(cap_db);
                         point.i_use_db = Some(cap_db);
-                        // 理论边界（E_on/E_noise 同为 0）：I 为 +inf，按 T6 §4.3 报告上限截断。
+                        // 理论边界（E_on/E_noise 同为 0）：I 为 +inf，按 MIMO 设计规范 §4.3 报告上限截断。
                         point.i_raw_truncated = true;
                         point.i_use_truncated = true;
                     } else {
-                        // T6 §4.3：I_raw 与 I_use 都受 60 dB 报告上限约束（不参与超额加分）。
+                        // MIMO 设计规范 §4.3：I_raw 与 I_use 都受 60 dB 报告上限约束（不参与超额加分）。
                         let raw = db_ratio(e_off, e_on);
                         point.i_raw_db = raw.map(|value| value.min(cap_db));
                         point.i_raw_truncated = raw.map(|value| value > cap_db).unwrap_or(false);

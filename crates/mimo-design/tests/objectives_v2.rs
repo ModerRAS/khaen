@@ -210,7 +210,7 @@ fn seat_std_objective_beats_emodal_on_seat_std_metric() {
 /// （本文件 make_input()）并冻结迁移时（legacy 等价实现）的计算结果：
 /// 同一算术路径必须逐位不变，任何数值漂移都会让本测试失败。
 ///
-/// T95（2026-12-03）重采：fir.rs 的 undelay/rot 成对修正（T94-S1）改变了带内
+/// fir.rs 的 undelay/rot 成对修正后（2026-12-03）重采：该修正改变了带内
 /// 目标插值的相位，B2/B3 的实际 FIR 与整条流水线指标随之改变；此前冻结值带着
 /// “延迟被乘两次”的偏差（恒等目标在稀疏网格上被做成 -1.16…-2.77 dB，B2/B3
 /// 的 E_modal 改善量因此虚高）。B1 为解析单 tap，不受影响；CV 选中的 λ 不变。
@@ -231,7 +231,7 @@ fn default_emodal_pipeline_is_frozen_on_synthetic_scene() {
     }
 }
 
-/// 合成场景 + 默认 RunConfig 的冻结值（T95 修复 T94-S1 后重采，2026-12-03；
+/// 合成场景 + 默认 RunConfig 的冻结值（undelay/rot 成对修正后重采，2026-12-03；
 /// 原值采集自 legacy/pre-rewrite 等价实现，2026-11-25）。
 const FROZEN_DEFAULT_EMODAL: &[(&[&str], f64)] = &[
     (&["variants", "B1", "design", "e_modal_db"], 0.0),

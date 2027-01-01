@@ -16,7 +16,7 @@
 //!   frequency_weights（逐频权重）原语；SolveProblem 字段公开（positions/weights/target），可在
 //!   design 内做留出/CV 子集重解；ridge>0 时报告 lambda 有偏与 W_SOLVE_RIDGE_USED。
 //! - crate::target（目标校验层）：TargetMatrix/EffectivePlant/ModalMatrix/validate_solution；目标校验层 §9 接口
-//!   约定：只用 design positions/目标矩阵，不按 position 单独最佳对齐（T6 FC-04）。
+//!   约定：只用 design positions/目标矩阵，不按 position 单独最佳对齐（MIMO 设计规范 FC-04）。
 //! - rt-stack/README.md（集成约定）：leaf 只写本文件 + tests/regularize；不写 Cargo.toml /
 //!   lib.rs / public_registration.rs / CLI；不新增第三方依赖。
 //!
@@ -79,7 +79,7 @@
 //!   paths_into_input_i * taps <= min(2*band_points*positions, unknowns_max)；design 内 CV 的每折
 //!   只用 P-1 个训练 position，故保守可用域为
 //!   `taps <= 2*(P-1)*band_points / free_paths`（free_paths 取候选总自由路径数是每 input 入路径
-//!   数的上界，故该式是充分条件）。默认 taps=256、T6 正式 P>=6、1/6 oct 拟合带 25 点（1/24 oct
+//!   数的上界，故该式是充分条件）。默认 taps=256、正式口径 P>=6、1/6 oct 拟合带 25 点（1/24 oct
 //!   94 点）时，full/diag_sub1 的折训练集欠定 → 候选 cv_valid=false；若无任何 CV 有效候选则回退
 //!   L-curve，且 P=6 时全矩阵覆盖未必可辨识（2*P*band_points < free_paths*taps）→ 最终状态
 //!   Underdetermined、deliverable=false（best-effort 返回），不得把 ridge 欠定解当可交付。

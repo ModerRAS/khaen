@@ -1,7 +1,7 @@
-//! T94：MIMO 设计的频率网格契约与目标实现（合成数据）。
+//! MIMO 设计的频率网格契约与目标实现（合成数据）。
 //!
 //! 设计路径（fir::design_fir_by_frequency_sampling）要求每个设计频点都精确落在
-//! NFFT=65536 的 FFT bin 上；H(f) 的实测来源（T49 fr.csv）不是这种网格，因此
+//! NFFT=65536 的 FFT bin 上；H(f) 的实测来源（fr.csv）不是这种网格，因此
 //! "不在网格上就报错"这条边界必须被钉住（静默吸附会悄悄设计错频带）。
 //!
 //! 覆盖点：
@@ -9,8 +9,8 @@
 //! 2. 恒等目标 + 每 bin 都是控制点（连续网格）时必须精确等于 δ_D（含群延迟 D）；
 //! 3. 带内 +6.02 dB 目标在控制频点上由真实 FIR 响应实现（不用理想 F 冒充），
 //!    且 Σ|h| 有界；
-//! 4. 稀疏 log 网格 + D>0 时同一恒等目标必须也是平坦 0 dB（T94-S1 回归；
-//!    T95 修正 fir.rs 的 undelay/rot 成对相位后成立，原先因双重延迟而失败）。
+//! 4. 稀疏 log 网格 + D>0 时同一恒等目标必须也是平坦 0 dB（undelay/rot 成对修正回归；
+//!    fir.rs 的 undelay/rot 成对相位修正后成立，原先因双重延迟而失败）。
 //!
 //! synthetic only：不碰设备、不读文件；与 SIMULATED 口径一致。
 
@@ -63,7 +63,7 @@ fn assert_flat_at(h: &[f64], freqs: &[f64], expected_db: f64, tolerance_db: f64)
 
 #[test]
 fn off_grid_design_frequencies_are_rejected_not_snapped() {
-    // T49 式整数 Hz 网格（20/40/80/160 Hz）在 65536 点网格上不是 bin：
+    // fr.csv 实测的整数 Hz 网格（20/40/80/160 Hz）在 65536 点网格上不是 bin：
     // 20 Hz -> 27.3067 bin，40 Hz -> 54.6133 bin。
     let off_grid = [20.0, 40.0, 80.0, 160.0];
     let c = target(&off_grid, 1.0, DELAY);
@@ -141,11 +141,11 @@ fn band_boost_on_contiguous_grid_is_realized_with_bounded_taps() {
     assert_flat_at(&h, &[1_000.0, 5_000.0], 0.0, 0.1);
 }
 
-/// T94-S1 回归：稀疏 log 网格 + D>0 时恒等目标必须平坦 0 dB。
+/// undelay/rot 成对修正回归：稀疏 log 网格 + D>0 时恒等目标必须平坦 0 dB。
 ///
 /// 此前 design_fir_by_frequency_sampling 在带内把目标乘了两次 e^{-j2πfD/fs} 再插值
 /// （undelay/rot 两处符号与注释相反），控制点之间残留多余相位，于是"恒等目标"
-/// 被实现成控制点 -1.16…-2.77 dB、Σ|h|=1.58。T95 成对修正后恒等目标精确为 δ_D。
+/// 被实现成控制点 -1.16…-2.77 dB、Σ|h|=1.58。成对修正后恒等目标精确为 δ_D。
 #[test]
 fn identity_target_on_sparse_log_grid_must_be_flat() {
     let bins: Vec<usize> = (30..=341).step_by(10).collect();

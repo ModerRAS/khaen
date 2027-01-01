@@ -1,7 +1,7 @@
-//! T96：声源数量 N 扫描 —— 离线仿真（SIMULATED ONLY；不碰设备、不出声、不改算法数值路径）。
+//! 声源数量 N 扫描 —— 离线仿真（SIMULATED ONLY；不碰设备、不出声、不改算法数值路径）。
 //!
 //! ## 问题
-//! 审计（HANDOFF/20261203-khaen-cal-mimo-validation/AUDIT.md）与 T95 之后，B2/B3 的
+//! 审计（HANDOFF/20261203-khaen-cal-mimo-validation/AUDIT.md）与 undelay/rot 成对修正之后，B2/B3 的
 //! design e_modal 改善是 −3.40 / −3.50 dB，但那只用了 2 个声源的合成场景；实际设备是
 //! MOTU UltraLite-mk5 的 22 路输出。本文件把"声源数 N → 改善上限"做成可重复运行的扫描：
 //! 房间 / 座位 / 目标曲线（target_beta=0.70）/ 求解流程（RunConfig::default()）全部固定，

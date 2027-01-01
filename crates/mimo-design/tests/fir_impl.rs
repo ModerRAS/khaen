@@ -1,6 +1,6 @@
-//! T99：实现损失（implementation loss）与实现感知 FIR 设计实验。
+//! 实现损失（implementation loss）与实现感知 FIR 设计实验。
 //!
-//! 背景：T97 发现理想频域解的 TA ≈ 0.0 dB，经 2048-tap 频域采样 FIR 实现后变成
+//! 背景：延迟自由度实验发现理想频域解的 TA ≈ 0.0 dB，经 2048-tap 频域采样 FIR 实现后变成
 //! 2.66 dB（N=8）/ 2.58 dB（N=22），比恒等基线 B0（0.17–0.29 dB）还差。本文件测量：
 //!
 //! 1. **抽头预算曲线**：同一目标/场景，taps ∈ {256 … 16384(+32768)}，记录
@@ -10,7 +10,7 @@
 //!    方案 A = 加权最小二乘，方案 B = 交替优化；
 //! 3. **目标可实现在性**：抽头不足时报告给出的降级建议（不硬截断）。
 //!
-//! 口径：全部 SIMULATED（合成模态房间 H，与 T96/T97 逐字一致）；不 ssh、不碰设备、不出声。
+//! 口径：全部 SIMULATED（合成模态房间 H，与模态房间扫描/延迟自由度实验逐字一致）；不 ssh、不碰设备、不出声。
 //!
 //! 运行（快测进门禁；实验是 #[ignore]）：
 //!
@@ -32,7 +32,7 @@ const FS: f64 = 48_000.0;
 const NFFT: usize = 65_536;
 const TAU: f64 = std::f64::consts::TAU;
 
-// ---------------------------------------------------------------- 房间模型（与 T96/T97 逐字一致）
+// ---------------------------------------------------------------- 房间模型（与模态房间扫描/延迟自由度实验逐字一致）
 
 const ROOM_LX: f64 = 6.4;
 const ROOM_LY: f64 = 4.8;
@@ -156,7 +156,7 @@ fn bin_hz(bin: usize) -> f64 {
     bin as f64 * FS / NFFT as f64
 }
 
-/// 连续 bin 口径（与 T96 主口径一致）：bin 27..=273（19.8–200 Hz），每个 bin 都是控制点。
+/// 连续 bin 口径（与模态房间扫描实验主口径一致）：bin 27..=273（19.8–200 Hz），每个 bin 都是控制点。
 fn dense_bins() -> Vec<usize> {
     (27..=273).collect()
 }
@@ -463,7 +463,7 @@ fn measure(
     let p_ideal_hold = solve::pressure(&h_hold, &f_src_major);
     let local_hold: Vec<usize> = (0..h_hold.len()).collect();
     let ta_ideal_hold = ta(&p_ideal_hold, &local_hold, &plan, &a_target);
-    // 逐源响应误差：实际 G vs 理想 C = F·e^{-jωD}（= T97 的 −3.2 dB 口径）
+    // 逐源响应误差：实际 G vs 理想 C = F·e^{-jωD}（= 延迟自由度实验的 −3.2 dB 口径）
     let mut errs: Vec<f64> = Vec::with_capacity(g_b3.len());
     for (ni, g) in g_b3.iter().enumerate() {
         let mut num = 0.0f64;

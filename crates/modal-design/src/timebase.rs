@@ -46,7 +46,7 @@
 //!      做最小二乘（不同 slot 的传播延迟被减掉，常数原点在主值上相消）；
 //!   3. `RepeatInterval`：同一 slot 相邻 repeat 的实测起点间隔 / ((sweep+gap)*fs)。
 //!   三法独立（不同物理量、不同字段）→ 交叉一致性；再与 diag 声明的 `clock` 对拍。
-//! - 声明口径（FC-06/B2 T2）：必须同时有 `clock_ppm` 与 `clock_ppm_uncertainty_ppm`；
+//! - 声明口径（FC-06/B2）：必须同时有 `clock_ppm` 与 `clock_ppm_uncertainty_ppm`；
 //!   只有 |ppm| > 2σ 才算漂移并要求声明校正（`correction`）。`correction=resample`
 //!   表示坐标已按声明 ppm 校正 → 记录坐标里的**残差** ppm 应≈0（本模块校验）；
 //!   `correction=none` 表示坐标未校正 → 残差 ppm 必须与声明一致（本模块校验）。

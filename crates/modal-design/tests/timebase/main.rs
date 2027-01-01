@@ -9,7 +9,7 @@
 //!   primitives（render_frame_index/nominal_start/actual_start/repeat_starts/
 //!   analysis.delay/polarity/phase_ref/fr），断言由闭式解析量 e^{-j2πfτ/fs}、
 //!   1+ppm·1e-6、sign(-1) 独立导出，不把 producer 的答案当输入；
-//! - T6 FC-04 公共整数 D0（[CommonD0]）：去相位**只扣 D0 一次**，绝不扣 ingest输入
+//! - MIMO 设计规范 FC-04 公共整数 D0（[CommonD0]）：去相位**只扣 D0 一次**，绝不扣 ingest输入
 //!   measured delay；137.25 + 非零 D0（0/120）双扣夹具、per-participant residual
 //!   provenance、D0 相对相位不变性；P3：delay_coarse/delay_ms 与 delay_samples 自洽复校。
 //! - coarse/frac 分解（137 + 0.25）与 τ=0/137/411 线性；23 Hz–10 kHz 复响应 ≤1e-9；
@@ -1332,7 +1332,7 @@ fn timebase_reference_channel_and_relative_phase() {
         .iter()
         .all(|warning| warning.code != "W_TB_ABSOLUTE_PHASE_ONLY"));
 
-    // T6 FC-04 关键性质：相对相位与公共 D0 无关（D0=0 vs 120 的相对响应逐点一致）。
+    // MIMO 设计规范 FC-04 关键性质：相对相位与公共 D0 无关（D0=0 vs 120 的相对响应逐点一致）。
     let mut spec_zero = spec;
     spec_zero.d0 = 0;
     let timebase_zero =
@@ -1417,7 +1417,7 @@ fn timebase_reference_rejections() {
 }
 
 // ===========================================================================
-// 7b) 公共整数 D0（T6 FC-04）：137.25 + 非零 D0 双扣夹具 / 声明界 / 延迟字段复校
+// 7b) 公共整数 D0（MIMO 设计规范 FC-04）：137.25 + 非零 D0 双扣夹具 / 声明界 / 延迟字段复校
 // ===========================================================================
 
 #[test]

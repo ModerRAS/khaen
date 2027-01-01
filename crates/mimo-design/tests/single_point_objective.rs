@@ -387,10 +387,10 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// 实测 digest/len（证据与完整推理见 HANDOFF/20261212-ci-mimo-design-digest/REPORT.md）。
 ///
 /// 为什么这次是有意更新、而不是「改常数迁就 CI」：
-/// 上一版 Linux 值（4def352 采，2026-11-25）是 T95 之前的。T95（a1e7db3，2026-12-04）
-/// 修 fir.rs 的 undelay/rot 成对符号（T94-S1），所有 B2/B3 的 FIR 设计**有意**整体改变，
+/// 上一版 Linux 值（4def352 采，2026-11-25）是 undelay/rot 成对修正之前的。该修正（a1e7db3，2026-12-04）
+/// 修 fir.rs 的 undelay/rot 成对符号，所有 B2/B3 的 FIR 设计**有意**整体改变，
 /// 三项摘要全部失效；当次任务只在本机重采了 Windows 表，Linux 表按 NOT_RUN 留了注：
-/// 「CI 首次跑 T95 后请用失败信息里的实测 digest/len 更新」。本次即补上那次采集。
+/// 「CI 首次跑该修正后请用失败信息里的实测 digest/len 更新」。本次即补上那次采集。
 /// 交付平台是 Linux（CI 与设备），故 Linux 表以 CI 实测为准；Windows 表是开发机自测用。
 const LINUX_REFERENCE: [(u64, usize); 3] = [
     (11282581608646316221, 63804),
@@ -398,7 +398,7 @@ const LINUX_REFERENCE: [(u64, usize); 3] = [
     (6823241535898873419, 57716),
 ];
 
-/// Windows（开发机）参考值（T95 修复 T94-S1 后重采，2026-12-03）。
+/// Windows（开发机）参考值（undelay/rot 成对修正后重采，2026-12-03）。
 const WINDOWS_REFERENCE: [(u64, usize); 3] = [
     (14428344210141508591, 63819),
     (4896938522624530757, 63039),
@@ -413,7 +413,7 @@ const WINDOWS_REFERENCE: [(u64, usize); 3] = [
 ///
 /// 更新纪律：本表只允许**有意**更新——算法/契约有意改变后，两平台各自重采；
 /// 禁止为了让某次 CI 变绿而改常数（那等于删掉这个回归闸门）。
-/// T95（2026-12-04，a1e7db3）修正 fir.rs 成对符号后，Windows 表当次重采；
+/// fir.rs 成对符号修正（2026-12-04，a1e7db3）后，Windows 表当次重采；
 /// Linux 表 2026-12-12 由 CI 实测补采（见 LINUX_REFERENCE 的说明）。
 #[test]
 fn existing_v2_objectives_report_digests_frozen() {

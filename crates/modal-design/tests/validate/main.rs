@@ -595,7 +595,7 @@ fn holdout_fixture_smoke() {
     let target = build_target(&baseline, &design_plant, reduced_decay(0.85));
     assert!(!target.is_position_variant());
     assert_eq!(target.participants().m(), 5);
-    // 网格覆盖 63-250 Hz 的 1/24 oct 点数必须 >= 39（T6 §3.3）。
+    // 网格覆盖 63-250 Hz 的 1/24 oct 点数必须 >= 39（MIMO 设计规范 §3.3）。
     let band_points = target
         .grid_hz()
         .iter()
@@ -1670,7 +1670,7 @@ fn holdout_bad_request_inputs() {
     let request = HoldoutRequest::new(base()).with_repeats(repeats);
     expect_error_with_code(run(&request), "E_VAL_REPEATS");
 
-    // IR band 非 T6 必需/报告频带。
+    // IR band 非 MIMO 设计规范必需/报告频带。
     let mut irs = good_ir.clone();
     irs[0].band_hz = 100.0;
     let request = HoldoutRequest::new(base()).with_ir(irs, IrOrigin::PredictedModel);

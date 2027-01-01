@@ -11,7 +11,7 @@
 //! - H_eff = H_raw x P：唯一复乘点、闭式独立复算、极性恰好归一化一次（double → E_TGT_POLARITY）、
 //!   网格/绑定/fs 不一致拒收、只扣 时间轴重建 D0（measured delay 只作 provenance，不双扣）；
 //! - 真实 5x5 目标：preserve（per-position = H_eff）与 reduce（position-invariant 功率平滑聚合、
-//!   T*_60 = ratio * 基线 T60、T20 >=15% 目标口径、软帽/硬帽状态、T6 §3.3 覆盖率）；
+//!   T*_60 = ratio * 基线 T60、T20 >=15% 目标口径、软帽/硬帽状态、MIMO 设计规范 §3.3 覆盖率）；
 //! - holdout 隔离：validation position 数据不参与目标（两份仅 holdout 不同的 plant → 同一 target hash）；
 //! - baseline tone 单次应用：ToneApplicationProof (1,0,0)、target 继承不重算、残留 curve 拒收；
 //! - 高度全频 scope 分离：HFL/HFR 全频/无 HP-LP/无人工 delay/不进低带矩阵；

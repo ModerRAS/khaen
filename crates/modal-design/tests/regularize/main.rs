@@ -2104,7 +2104,7 @@ fn regularize_cv_tie_break_selects_simpler_candidate_first() {
 fn regularize_underdetermined_taps_fallback_not_deliverable() {
     let grid = bass_grid();
     let gt = gt_matrix(5, 0.2);
-    // T6 正式 P=6 > M=5，默认 taps=256（solver DEFAULT_TAPS）。full 每 input 5*256=1280 未知量，
+    // 正式口径 P=6 > M=5，默认 taps=256（solver DEFAULT_TAPS）。full 每 input 5*256=1280 未知量，
     // 而每折（P-1=5）实方程 2*5*25=250 < 1280 → solver 判欠定 → 全部折不可用 → CV 无效；
     // 回退 L-curve 后全设计仍欠定（2*6*25=300 < 1280）→ deliverable=false，只返回 best-effort。
     let problem = make_problem(5, 6, &grid, &gt);
