@@ -615,7 +615,7 @@ fn underrun_fades_out_without_consuming_unarrived_media() {
     let status = runtime.status();
     assert_eq!(
         status.input.late, 0,
-        "T343：欠载不再把媒体时间轴推前，后续正常包不许被判 late"
+        "欠载不再把媒体时间轴推前，后续正常包不许被判 late"
     );
     assert_eq!(status.input.underruns, 19, "恢复块不再累计欠载");
     assert_eq!(status.blocks, 21);

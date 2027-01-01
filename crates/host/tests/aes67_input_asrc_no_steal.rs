@@ -169,7 +169,7 @@ fn asrc_underruns_keep_the_media_cursor_and_cause_no_late_chain() {
     assert_eq!(
         (read_after, written_after),
         (read_before, written_before),
-        "T347：欠载不推进媒体游标（旧实现 = 每块 +input_frames_next()，游标会跑到 {} 之后）",
+        "欠载不推进媒体游标（旧实现 = 每块 +input_frames_next()，游标会跑到 {} 之后）",
         fed_frames
     );
     let stats = input.stats();
@@ -204,7 +204,7 @@ fn asrc_underruns_keep_the_media_cursor_and_cause_no_late_chain() {
     assert_eq!(
         input.stats().late,
         0,
-        "T347：欠载后恢复包不许因为游标被推前而判 late"
+        "欠载后恢复包不许因为游标被推前而判 late"
     );
     assert_eq!(input.stats().reanchors, 0);
     // 媒体回来了：下一块必须重新是 Filled（欠载没有改变时间线）。

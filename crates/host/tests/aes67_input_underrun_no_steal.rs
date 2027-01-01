@@ -141,7 +141,7 @@ fn underrun_outputs_available_media_plus_silence_and_keeps_media_cursor() {
     assert_eq!(
         input.cursor_state().0,
         192,
-        "T343：媒体游标只前进实际可用帧，不跨过还没到达的媒体"
+        "媒体游标只前进实际可用帧，不跨过还没到达的媒体"
     );
     assert_eq!(
         input.cursor_state().1,
@@ -213,7 +213,7 @@ fn consecutive_underruns_do_not_lose_media_and_recover_to_the_pre_underrun_curso
     assert_eq!(
         input.cursor_state(),
         (768, 768, true),
-        "T343：欠载不推进媒体游标（旧实现 = 1152）"
+        "欠载不推进媒体游标（旧实现 = 1152）"
     );
     assert_eq!(input.stats().underruns, 3);
     assert_eq!(input.stats().late, 0, "欠载本身不产生 late");
@@ -222,11 +222,7 @@ fn consecutive_underruns_do_not_lose_media_and_recover_to_the_pre_underrun_curso
     for index in 8..12u16 {
         feed_ok(&mut input, index, u32::from(index) * PTIME_FRAMES as u32);
     }
-    assert_eq!(
-        input.stats().late,
-        0,
-        "T343：恢复包不许因为游标被推前而判 late"
-    );
+    assert_eq!(input.stats().late, 0, "恢复包不许因为游标被推前而判 late");
     // 播掉这 384 帧：占用先回到 384，再被播空；媒体一帧不丢。
     assert_eq!(input.jitter_fill(), 384);
     for block in 0..3u64 {

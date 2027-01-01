@@ -1321,7 +1321,7 @@ pub struct Aes67InputStats {
     pub underruns: u64,
     /// 输出里**没有真实媒体**的帧数（累计；预填暖机块不计）：欠载补齐 + 丢包空洞的等长补位。
     ///
-    /// 注意（T-PLC）：丢包空洞那部分现在由 [Aes67InputStats::plc_concealed_frames] 的衰减尾巴
+    /// 注意（PLC，packet-loss concealment）：丢包空洞那部分现在由 [Aes67InputStats::plc_concealed_frames] 的衰减尾巴
     /// 填（不是数字 0），但**计数口径一个字没改** —— 它数的始终是「本块没有真实媒体的帧」，
     /// 所以下面那条差式、以及与 hole_concealed_frames 的减法都照旧。
     ///
@@ -1336,7 +1336,7 @@ pub struct Aes67InputStats {
     /// 判定：空洞之后已写入的媒体 ≥ 一块（`written_max − read_frame >= block_frames`），才认为
     /// 卡住的不是「还在路上」而是「真的丢了」；洞长由「下一个有效帧 − 游标」精确给出。
     /// 丢多少补多少 ⇒ 媒体时间轴与输出时间轴一起走过这段，缓冲水位/延迟不变、也不产生 late。
-    /// 补位的**内容**自 T-PLC 起不再是数字 0，而是 PLC 衰减尾巴 + 出洞交叉淡化（见模块文档
+    /// 补位的**内容**在 PLC（packet-loss concealment）路径下不再是数字 0，而是 PLC 衰减尾巴 + 出洞交叉淡化（见模块文档
     /// 「丢包补位：PLC」）；本字段只数**帧数**，与内容无关。
     pub hole_concealed_frames: u64,
     /// 预填阶段跨过的已确认丢失空洞帧数（累计；此时还没有输出，所以不产生静音）。
@@ -4141,7 +4141,7 @@ mod asrc_unit_tests {
         assert_eq!(
             (input.read_frame, input.written_upto),
             (read_before, written_before),
-            "T347：欠载不推进媒体游标（旧行为 = 每块 +input_frames_next()）"
+            "欠载不推进媒体游标（旧行为 = 每块 +input_frames_next()）"
         );
         let stats = input.stats();
         assert_eq!(stats.underruns, underruns_before + 6);
@@ -4165,7 +4165,7 @@ mod asrc_unit_tests {
             let packet = tests_packet(index, timestamp, &samples);
             assert!(
                 matches!(input.feed_packet(&packet), Ok(FeedOutcome::Accepted { .. })),
-                "T347：欠载后恢复包不许因为游标被推前而判 late（seq={index}）"
+                "欠载后恢复包不许因为游标被推前而判 late（seq={index}）"
             );
         }
         assert_eq!(input.stats().late, 0);

@@ -958,7 +958,11 @@ fn targets_phase_real_ownership() {
     // 满秩；因此非 Nyquist 的任意有限相位点都不构成静态可判的实系数反例，静态层猜测会误拒。
     // 可表示性只在给定 taps / D / 预算后才有意义，属设计期（corrected：E_FIR_NONCAUSAL /
     // 相位误差判据 INCOMPLETE；报告层：corrected_phase_target/corrected_complex_error + E_TGT_BUDGET）。
-    let csv = csv_phase(&[(20.0, 0.0, 90.0), (1_000.0, 0.0, 0.0), (20_000.0, 0.0, 60.0)]);
+    let csv = csv_phase(&[
+        (20.0, 0.0, 90.0),
+        (1_000.0, 0.0, 0.0),
+        (20_000.0, 0.0, 60.0),
+    ]);
     let curve = import_csv_ok(
         &csv,
         &[
@@ -978,13 +982,14 @@ fn targets_phase_real_ownership() {
         "非 Nyquist 相位原样透传（静态层不判实系数可表示性）",
     );
     // spec 责任层归属必须写清（不留空），且与代码/测试互引一致（可复跑检查）。
-    let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/fir-toolbox.md");
+    let spec_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/fir-toolbox.md");
     let spec = std::fs::read_to_string(&spec_path).expect("读取 spec/fir-toolbox.md");
     for needle in [
-        "静态导入层 T11 判定",
+        "静态导入层判定",
         "静态导入层不可判",
-        "由设计层 T37",
-        "报告层 T55",
+        "由设计层",
+        "报告层",
         "t37_non_causal_target_rejected",
         "t55_report_corrected_complex_target_equivalence_and_delay",
     ] {

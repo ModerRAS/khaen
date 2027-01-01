@@ -1,6 +1,6 @@
 //! rt-check CLI 入口。
 //!
-//! 退出码：0 = PASS；1 = 检查失败；2 = 用法/未知命令；3 = 子命令尚未实现（有明确 owner）。
+//! 退出码：0 = PASS；1 = 检查失败；2 = 用法/未知命令；3 = 子命令尚未实现（附待实现功能）。
 //! 工具离线运行、无外部依赖、不参与 RT 路径。
 //!
 //! 已接 CI（2026-12-12）：`.github/workflows/ci.yml` 的 "RT contract checks" 步骤执行
@@ -46,8 +46,10 @@ pub fn run(args: &[String]) -> i32 {
             },
             Err(code) => code,
         },
-        Some("plan-hash") => not_implemented("plan-hash", "T12/T13（plan 打包与 graph_id 规范化）"),
-        Some("state-machine") => not_implemented("state-machine", "T21/T26（状态机模型测试）"),
+        Some("plan-hash") => {
+            not_implemented("plan-hash", "plan packaging and graph_id canonicalization")
+        }
+        Some("state-machine") => not_implemented("state-machine", "state machine model tests"),
         Some("-h") | Some("--help") => {
             print_help();
             0
@@ -239,16 +241,13 @@ fn fail_io(kind: &str, err: std::io::Error) -> i32 {
     2
 }
 
-fn not_implemented(kind: &str, owner: &str) -> i32 {
-    eprintln!("NOT_IMPLEMENTED {kind}: T06 scaffold 只提供入口；实现 owner = {owner}");
+fn not_implemented(kind: &str, feature: &str) -> i32 {
+    eprintln!("NOT_IMPLEMENTED {kind}: scaffold 只提供入口；待实现功能 = {feature}");
     3
 }
 
 fn print_help() {
-    println!(
-        "rt-check {} — KHAEN 离线契约检查（WBS T06 scaffold）",
-        TOOL_VERSION
-    );
+    println!("rt-check {} — KHAEN 离线契约检查（scaffold）", TOOL_VERSION);
     println!("用法:");
     println!("  rt-check abi-layout                  # core-v1 §11 ABI 布局 + §3 时限/容量向量");
     println!("  rt-check forbid [--root PATH]        # RT-MODULE 文件 F-01..F-44 子集扫描（默认 crates）");
@@ -260,7 +259,7 @@ fn print_help() {
     );
     println!("  rt-check deps [--root PATH] [--manifest PATH] [--strict]");
     println!("                                       # 依赖方向门禁单独入口；--strict 忽略 [allow-dep] 基线");
-    println!("  rt-check plan-hash                   # NOT_IMPLEMENTED（owner T12/T13）");
-    println!("  rt-check state-machine               # NOT_IMPLEMENTED（owner T21/T26）");
+    println!("  rt-check plan-hash                   # NOT_IMPLEMENTED（待实现：plan packaging and graph_id canonicalization）");
+    println!("  rt-check state-machine               # NOT_IMPLEMENTED（待实现：state machine model tests）");
     println!("退出码: 0=PASS 1=检查失败 2=用法/IO 3=尚未实现");
 }

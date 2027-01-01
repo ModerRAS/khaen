@@ -465,7 +465,7 @@ fn deployed_delta_matrix_latency_is_one_number() {
         reported, peak as u64,
         "图自报延迟 {reported} 与实测峰 {peak} 不一致：图与准入必须同源"
     );
-    println!("[T391] 部署形态延迟（全速率样本）：准入 {admitted} / 图 {reported} / 实测峰 {peak}");
+    println!("部署形态延迟（全速率样本）：准入 {admitted} / 图 {reported} / 实测峰 {peak}");
 }
 
 /// 同一条 4080 延迟线若搬进 16× 抽取域：延迟 = 4080×16 + 重采样器两侧 255 = 65535。
@@ -519,7 +519,5 @@ fn low_rate_delta_latency_is_measured_and_rejected_beyond_budget() {
         (peak as i64 - admitted as i64).abs() <= 1,
         "低速率形态实测峰 {peak} 与准入延迟 {admitted} 相差超过 1 样本"
     );
-    println!(
-        "[T391] 低速率形态延迟（全速率样本）：准入 {admitted} / 图 {reported} / 实测峰 {peak}"
-    );
+    println!("低速率形态延迟（全速率样本）：准入 {admitted} / 图 {reported} / 实测峰 {peak}");
 }
