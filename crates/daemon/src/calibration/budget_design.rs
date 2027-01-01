@@ -126,6 +126,11 @@ pub(crate) struct BudgetHybridRequest<'a> {
     /// 以及 LF MIMO 联合校准种子/重解与固定预算 HF 下的 LF 重优化（卫星 LF 分支目标按 T_i 拆分；
     /// sub 输入按 `sub_lane_targets`，未提供时为单一系统目标 T·C_LP）。
     pub hf_lane_targets: &'a [BudgetLaneTarget<'a>],
+    /// 可选逐 HF lane 角色（按扬声器顺序中的 HF 卫星 lane，即非低音炮 DAC 升序；
+    /// 长度必须等于 `n_hf_speakers`）。空 = 全部 Main 2 ms（旧行为）；非空时第 s 条
+    /// lane 的预响应时间窗取对应 `ChannelRole` 真值（Main 2 ms / Support 5 ms）；
+    /// 只影响 HF 预响应门窗口，不改变优化目标/候选评分/噪声权重/内部阈值。
+    pub hf_lane_roles: Vec<ChannelRole>,
     /// 可选逐 sub lane 分组目标（按低音炮 DAC 给出；budget_design 按低音炮通道升序映射到 sub lane）。
     /// 空 = 所有 sub 输入共用 `target_points` 的单一系统目标 `T·C_LP`（旧行为）；
     /// 非空时必须恰好覆盖全部低音炮 DAC（每个低音炮一条、无重复/缺失/多余/非法 DAC），否则 Invalid。
@@ -1137,6 +1142,7 @@ pub(crate) fn design_budget_hybrid(
             joint_rounds: None,
             plan_options: plan_options.clone(),
             hf_lane_targets: hf_lane_targets_curves.clone(),
+            hf_lane_roles: request.hf_lane_roles.clone(),
             sub_lane_targets: sub_lane_targets_curves.clone(),
         };
     let mut fallback_attempted = false;
@@ -1600,20 +1606,76 @@ pub(crate) fn design_budget_hybrid(
         "interpretation": interpretation_text,
     });
     // ---- 只读口径披露：Dirac 峰前预响应基线（不改变优化/门控/候选排序）----
-    // 当前预算候选固定使用 ChannelRole::Main；成功路径一定有 selected_report，其 role 即实际
-    // 应用角色。角色窗口从 ChannelRole 真值读取，避免在此复制死数。
-    let applied_design_role = selected_report
-        .map(|report| report.role.clone())
-        .unwrap_or_else(|| "main".to_string());
-    let applied_window_ms = outcome.gate.window_ms;
+    // 逐 HF lane 角色窗口已实现：角色由布局分组映射（front -> Main 2 ms，surround/height ->
+    // Support 5 ms；sub 只走 LF MIMO/Bass Control，不在 HF 门；custom/all/未知/无 assignment
+    // 保守回退 Main 2 ms）。逐 lane 实际角色/窗口直接取 outcome.gate.lane_gates 真值
+    // （顺序与 target_mapping.hf_lanes 一致），不在此处复制死数。全部 HF lane 角色/窗口
+    // 一致时 applied_design_role 为该标签、窗口为该数值；否则 applied_design_role=per_lane、
+    // applied_pre_ringing_window_ms=null（不把候选名义 2 ms 误报为全局实际）。
+    let w_main = ChannelRole::Main.dirac_pre_ringing_window_ms();
+    let w_support = ChannelRole::Support.dirac_pre_ringing_window_ms();
+    let w_sub = ChannelRole::Sub.dirac_pre_ringing_window_ms();
+    let applied_design_roles_by_hf_lane: Vec<String> = outcome
+        .gate
+        .lane_gates
+        .iter()
+        .map(|g| g.role.clone())
+        .collect();
+    let applied_pre_ringing_window_ms_by_hf_lane: Vec<f64> = outcome
+        .gate
+        .lane_gates
+        .iter()
+        .map(|g| g.window_ms)
+        .collect();
+    let uniform_role = applied_design_roles_by_hf_lane
+        .first()
+        .filter(|first| {
+            applied_design_roles_by_hf_lane
+                .iter()
+                .all(|role| role == *first)
+        })
+        .cloned();
+    let uniform_window = applied_pre_ringing_window_ms_by_hf_lane
+        .first()
+        .copied()
+        .filter(|first| {
+            applied_pre_ringing_window_ms_by_hf_lane
+                .iter()
+                .all(|window| (window - first).abs() <= 1e-9)
+        });
+    let applied_design_role = if applied_design_roles_by_hf_lane.is_empty() {
+        selected_report
+            .map(|report| report.role.clone())
+            .unwrap_or_else(|| "main".to_string())
+    } else {
+        uniform_role.unwrap_or_else(|| "per_lane".to_string())
+    };
+    let applied_window_ms: Value = if applied_pre_ringing_window_ms_by_hf_lane.is_empty() {
+        json!(outcome.gate.window_ms)
+    } else {
+        json!(uniform_window)
+    };
     let applied_role_display = match applied_design_role.as_str() {
         "main" => "Main",
         "support" => "Support",
         "sub" => "Sub",
+        "per_lane" => "per-lane",
         other => other,
     };
+    let group_role_mapping = json!({
+        "front": format!("main ({w_main} ms)"),
+        "surround": format!("support ({w_support} ms)"),
+        "height": format!("support ({w_support} ms)"),
+        "sub": format!("sub ({w_sub} ms; LF-only Bass Control, not in HF pre-ringing gate)"),
+        "custom": format!("main ({w_main} ms; conservative fallback)"),
+        "all": format!("main ({w_main} ms; conservative fallback)"),
+        "unknown_or_unassigned": format!("main ({w_main} ms; conservative fallback)"),
+    });
+    let group_role_mapping_note = format!(
+        "layout group -> HF lane role window: front -> main {w_main} ms; surround/height -> support {w_support} ms; sub -> sub (LF-only Bass Control, not in HF pre-ringing gate); custom/all/unknown/unassigned -> main {w_main} ms conservative fallback. Role selection changes only each HF lane pre-ringing gate window; optimization objective, candidate scoring, noise weights and internal threshold (-40 dB) are unchanged; not Dirac certification."
+    );
     let dirac_applies_to = format!(
-        "当前 HF 预算候选的所有 HF 卫星 lane 均使用同一单窗口 applied_design_role={applied_design_role}（{applied_role_display}，{applied_window_ms} ms；对全部 HF lane，当前比 Support 5 ms / Sub 15 ms 更保守）；sub 只走 LF MIMO / Bass Control，不在 HF 预响应门内。当前未实现逐 lane 角色选择（per-lane role selection not implemented）。本对象为只读披露，不改变优化/门控/候选排序。 / Applies to every HF satellite lane of the current HF budget candidates: the single applied_design_role={applied_design_role} window ({applied_window_ms} ms; currently Main 2 ms for all HF lanes, more conservative than Support 5 ms / Sub 15 ms) is used by all HF lanes; sub inputs go only through LF MIMO / Bass Control and are not inside the HF pre-ringing gate; no per-lane role selection; read-only disclosure, does not change optimization, gating, or candidate ranking."
+        "当前 HF 预算候选已实现逐 lane 角色窗口（per-lane role selection now implemented）：HF 卫星 lane 按所属布局分组使用角色窗口 — front -> Main {w_main} ms、surround/height -> Support {w_support} ms；sub 只走 LF MIMO / Bass Control，不在 HF 预响应门内；custom/all/未知/无 assignment 保守回退 Main {w_main} ms。逐 lane 实际角色/窗口见 applied_design_roles_by_hf_lane / applied_pre_ringing_window_ms_by_hf_lane（顺序与 target_mapping.hf_lanes 一致）；applied_design_role={applied_design_role}（{applied_role_display}），applied_pre_ringing_window_ms={applied_window_ms}（所有 lane 一致时为该值，混合角色时为 null，不把候选名义窗口误报为全局实际）；gate.window_ms 仅为所选候选名义角色的名义窗口。本对象为只读披露，不改变优化/门控/候选排序；不是总延迟档，也不认证 Dirac。 / Applies to every HF satellite lane: per-lane role windows are now implemented — front uses Main {w_main} ms, surround/height use Support {w_support} ms; sub inputs go only through LF MIMO / Bass Control and are not inside the HF pre-ringing gate; custom/all/unknown/unassigned conservatively fall back to Main {w_main} ms. Per-lane actual roles/windows are in applied_design_roles_by_hf_lane / applied_pre_ringing_window_ms_by_hf_lane (same order as target_mapping.hf_lanes); applied_design_role={applied_design_role}, applied_pre_ringing_window_ms={applied_window_ms} (the shared value when all lanes match, null for mixed roles so a single window is never misreported as global); gate.window_ms is only the nominal candidate-role window. Read-only disclosure; does not change optimization, gating, or candidate ranking; not total-latency presets and not Dirac certification."
     );
     let dirac_baseline_interpretation = "用户确认的 Dirac 峰前预响应口径：主/支撑/超低 2 ms / 5 ms / 15 ms 是峰前预响应时间窗约束/评价基线（time-window constraints / evaluation baselines），不是总延迟档（not total-latency presets），也不是用户另给的门槛。solver_pre_ringing_threshold_db（如 -40 dB）仅为内部阈值/内部量化与候选评价/如实披露（internal threshold / disclosure only），不是 Dirac 合格线；不表示整体效果超过 Dirac，不是 Dirac 认证，也不构成 Dirac 合格结论。未做真实 Dirac 对照；全部为模型预测/合成夹具，非实测（model predictions / synthetic fixtures, not measurements）。本对象为只读口径披露，不改变优化、门控或候选排序。";
     let dirac_baseline_reference = json!({
@@ -1624,6 +1686,10 @@ pub(crate) fn design_budget_hybrid(
         },
         "applied_design_role": applied_design_role,
         "applied_pre_ringing_window_ms": applied_window_ms,
+        "applied_design_roles_by_hf_lane": applied_design_roles_by_hf_lane,
+        "applied_pre_ringing_window_ms_by_hf_lane": applied_pre_ringing_window_ms_by_hf_lane,
+        "group_role_mapping": group_role_mapping,
+        "group_role_mapping_note": group_role_mapping_note,
         "solver_pre_ringing_threshold_db": outcome.gate.pre_ringing_threshold_db,
         "worst_pre_peak_db": outcome.gate.worst_pre_peak_db,
         "worst_pre_energy_db": outcome.gate.worst_pre_energy_db,

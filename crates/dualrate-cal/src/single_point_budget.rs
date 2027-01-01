@@ -141,6 +141,11 @@ pub struct SinglePointBudgetRequest {
     /// 的系统目标与 LF 分支目标均为 `sub_lane_targets[j].complex(cfg)·C_LP`（逐 sub 分组目标），
     /// 并贯通 LF MIMO 种子/重解、system_metrics/内部质量门/候选排序与 position_reports。
     pub sub_lane_targets: Vec<TargetCurve>,
+    /// 可选逐 HF lane 角色（长度必须等于 HF 卫星 lane 数 `n_hf_speakers`）。空 = 所有 lane
+    /// 沿用 `SinglePointCandidate.role`（旧行为）；非空时第 s 条 lane 的预响应时间窗取
+    /// `hf_lane_roles[s].dirac_pre_ringing_window_ms()`（Main 2 ms / Support 5 ms / Sub 15 ms），
+    /// 仅影响 HF lane 预响应门窗口；不改变优化目标、候选评分、噪声权重或内部阈值。
+    pub hf_lane_roles: Vec<ChannelRole>,
 }
 
 impl Default for SinglePointBudgetRequest {
@@ -154,6 +159,7 @@ impl Default for SinglePointBudgetRequest {
             plan_options: PlanExportOptions::default(),
             hf_lane_targets: Vec::new(),
             sub_lane_targets: Vec::new(),
+            hf_lane_roles: Vec::new(),
         }
     }
 }
@@ -203,6 +209,10 @@ pub struct SinglePointBudgetLedger {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SinglePointLaneGate {
     pub lane: usize,
+    /// 该 lane 使用的角色窗口标签（main/support/sub；按 `request.hf_lane_roles` 或候选名义角色）。
+    pub role: String,
+    /// 该 lane 实际预响应时间窗（ms，取设计器 `pre_ringing.window_ms` 真值）。
+    pub window_ms: f64,
     pub taps: usize,
     pub fir_delay_samples: u32,
     pub score: f64,
@@ -219,6 +229,8 @@ pub struct SinglePointLaneGate {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SinglePointGateReport {
     pub pre_ringing_threshold_db: f64,
+    /// 所选候选名义角色（`SinglePointCandidate.role`）的窗口；逐 lane 实际窗口见
+    /// `lane_gates[].window_ms` / `lane_gates[].role`，不要用本字段代替逐 lane 口径。
     pub window_ms: f64,
     pub worst_pre_peak_db: Option<f64>,
     pub worst_pre_energy_db: Option<f64>,
@@ -241,7 +253,8 @@ pub struct SinglePointCandidateReport {
     pub taps: usize,
     pub delay_fraction: f64,
     pub phase_budget_fraction: f64,
-    /// 角色标签（main/support/sub）；设计器 ChannelRole 本身不实现 Serialize。
+    /// 角色标签：请求未提供 `hf_lane_roles` 时为候选名义角色（main/support/sub）；
+    /// 提供逐 lane 角色时为 `per_lane`（逐 lane 实际角色见 gate.lane_gates[].role）。
     pub role: String,
     pub feasible: bool,
     pub met_gate: bool,
@@ -356,6 +369,7 @@ fn search_strategy(
     total_ms: f64,
     other_ms: f64,
     pre_ringing_threshold_db: f64,
+    hf_lane_roles: &[ChannelRole],
 ) -> Result<StrategyEval> {
     let spec = HfMixedPhaseOptions::default().spec;
     // 目标覆盖全可听频段 20 Hz–20 kHz，不预设 500 Hz 起点。
@@ -385,7 +399,7 @@ fn search_strategy(
             ir: &b.ir,
             peak: b.peak,
             target: &lane_targets[s],
-            role: candidate.role,
+            role: hf_lane_roles.get(s).copied().unwrap_or(candidate.role),
         })
         .collect();
     // 预算模式必须保证每条 lane 的 FIR 实际峰严格等于声明的共同系统延迟 D_sys。
@@ -520,8 +534,27 @@ fn lane_met_gate(l: &khaen_designer::mixed_phase_budget::CommonDelayLaneCandidat
     l.feasible && l.design.accepted && l.design.passed && l.pre_ringing.passed
 }
 
+/// 角色标签（main/support/sub）；设计器 ChannelRole 本身不实现 Serialize。
+fn channel_role_label(role: ChannelRole) -> &'static str {
+    match role {
+        ChannelRole::Main => "main",
+        ChannelRole::Support => "support",
+        ChannelRole::Sub => "sub",
+    }
+}
+
+/// 逐 HF lane 有效角色：提供 `hf_lane_roles` 时按 lane 取角色，否则全部回退到候选名义角色。
+fn effective_hf_lane_roles(
+    hf_lane_roles: &[ChannelRole],
+    n_hf: usize,
+    fallback: ChannelRole,
+) -> Vec<ChannelRole> {
+    (0..n_hf)
+        .map(|s| hf_lane_roles.get(s).copied().unwrap_or(fallback))
+        .collect()
+}
+
 struct AssembledBudgetHf {
-    solution: CommonDelaySolution,
     hf_solution: HfSolution,
     hf_result: HfMixedPhaseResult,
     lane_gates: Vec<SinglePointLaneGate>,
@@ -544,6 +577,7 @@ fn assemble_budget_hf(
     selected_d: usize,
     other_stages_samples: usize,
     pre_ringing_threshold_db: f64,
+    lane_roles: &[ChannelRole],
     n_hf: usize,
 ) -> Result<AssembledBudgetHf> {
     let selected = solution.selected.clone();
@@ -602,6 +636,9 @@ fn assemble_budget_hf(
         }
         lane_gates.push(SinglePointLaneGate {
             lane: s,
+            role: channel_role_label(lane_roles.get(s).copied().unwrap_or(ChannelRole::Main))
+                .to_string(),
+            window_ms: lane_candidate.pre_ringing.window_ms,
             taps: lane_candidate.taps,
             fir_delay_samples: lane_candidate.fir_delay_samples,
             score: lane_candidate.score,
@@ -661,7 +698,6 @@ fn assemble_budget_hf(
     let actual_samples = max_output.saturating_add(other_stages_samples);
     let met_gate = selected.feasible && selected.lanes.iter().all(lane_met_gate);
     Ok(AssembledBudgetHf {
-        solution,
         hf_solution,
         hf_result,
         lane_gates,
@@ -790,6 +826,13 @@ fn design_single_point_budget_impl(
             "n_hf_speakers={} 必须落在 1..=n_speakers({})",
             plants.n_hf_speakers,
             plants.n_speakers
+        );
+    }
+    if !request.hf_lane_roles.is_empty() && request.hf_lane_roles.len() != plants.n_hf_speakers {
+        bail!(
+            "逐 HF lane 角色数量 {} 必须等于 HF 卫星 lane 数 n_hf_speakers={}",
+            request.hf_lane_roles.len(),
+            plants.n_hf_speakers
         );
     }
     if !request.sub_lane_targets.is_empty() {
@@ -973,6 +1016,7 @@ fn design_single_point_budget_impl(
             request.total_latency_budget_ms,
             request.other_stages_delay_ms,
             request.pre_ringing_threshold_db,
+            &request.hf_lane_roles,
         )?);
     }
 
@@ -1089,10 +1133,10 @@ fn design_single_point_budget_impl(
             taps: ev.candidate.taps,
             delay_fraction: ev.candidate.delay_fraction,
             phase_budget_fraction: ev.candidate.phase_budget_fraction,
-            role: match ev.candidate.role {
-                ChannelRole::Main => "main".to_string(),
-                ChannelRole::Support => "support".to_string(),
-                ChannelRole::Sub => "sub".to_string(),
+            role: if request.hf_lane_roles.is_empty() {
+                channel_role_label(ev.candidate.role).to_string()
+            } else {
+                "per_lane".to_string()
             },
             feasible: f.candidate.feasible,
             met_gate: f.met_gate,
@@ -1180,6 +1224,7 @@ fn design_single_point_budget_impl(
 
     // 组装预算 HF 结果（lane 峰值必须等于声明延迟，否则如实标记，不静默）。
     let n_hf = plants.n_hf_speakers;
+    let chosen_lane_roles = effective_hf_lane_roles(&request.hf_lane_roles, n_hf, chosen_spec.role);
     let assembled = assemble_budget_hf(
         solution,
         chosen_candidate_idx,
@@ -1188,9 +1233,9 @@ fn design_single_point_budget_impl(
         selected_d,
         other_stages_samples,
         request.pre_ringing_threshold_db,
+        &chosen_lane_roles,
         n_hf,
     )?;
-    let mut solution = assembled.solution;
     let mut hf_solution = assembled.hf_solution;
     let mut hf_result = assembled.hf_result;
     let mut lane_gates = assembled.lane_gates;
@@ -1281,6 +1326,7 @@ fn design_single_point_budget_impl(
                     request.total_latency_budget_ms,
                     request.other_stages_delay_ms,
                     request.pre_ringing_threshold_db,
+                    &request.hf_lane_roles,
                 ) {
                     Err(e) => {
                         hf_refine_note = format!(
@@ -1328,6 +1374,7 @@ fn design_single_point_budget_impl(
                                         selected_d,
                                         other_stages_samples,
                                         request.pre_ringing_threshold_db,
+                                        &chosen_lane_roles,
                                         n_hf,
                                     ) {
                                         Err(e) => {
@@ -1403,7 +1450,6 @@ fn design_single_point_budget_impl(
                                                                 old_hf = system_metrics.get(2).map_or(f64::NAN, |m| m.rms_complex_err_db),
                                                                 new_hf = new_metrics.get(2).map_or(f64::NAN, |m| m.rms_complex_err_db),
                                                             );
-                                                            solution = new_assembled.solution;
                                                             hf_solution = new_assembled.hf_solution;
                                                             hf_result = new_assembled.hf_result;
                                                             lane_gates = new_assembled.lane_gates;
@@ -1455,7 +1501,6 @@ fn design_single_point_budget_impl(
             }
         }
     }
-    let selected = solution.selected.clone();
     // ---- 多点折中只读报告：必须用最终导出 LF/HF 的同一模型预测重算 TotalResponse，
     // 不能用外层迭代前的旧 total；不改优化目标/候选排序/内部质量门/资格判断。 ----
     let mut multipoint_compromise: Option<MultipointCompromiseReport> = None;
@@ -1540,13 +1585,20 @@ fn design_single_point_budget_impl(
         ));
         disclosed.extend(warnings.clone());
     }
+    let lane_role_windows = lane_gates
+        .iter()
+        .map(|g| format!("lane {}: {} {} ms", g.lane, g.role, g.window_ms))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let role_window_note = format!(
+        "gate.window_ms={:.1} ms 是所选候选名义角色 {} 的名义窗口；逐 lane 实际预响应时间窗见 gate.lane_gates[].role/window_ms（{lane_role_windows}）。逐 lane 角色窗口只改变各 lane 预响应门的窗口，不改变优化目标、候选评分、噪声权重或内部阈值 -40 dB；仍不认证 Dirac。",
+        chosen_spec.role.dirac_pre_ringing_window_ms(),
+        channel_role_label(chosen_spec.role),
+    );
+    disclosed.push(role_window_note.clone());
     let gate = SinglePointGateReport {
         pre_ringing_threshold_db: request.pre_ringing_threshold_db,
-        window_ms: selected
-            .lanes
-            .first()
-            .map(|l| l.pre_ringing.window_ms)
-            .unwrap_or_else(|| chosen_spec.role.dirac_pre_ringing_window_ms()),
+        window_ms: chosen_spec.role.dirac_pre_ringing_window_ms(),
         worst_pre_peak_db: worst_pre_peak,
         worst_pre_energy_db: worst_pre_energy,
         worst_pre_margin_db: worst_pre_margin,
@@ -1569,6 +1621,7 @@ fn design_single_point_budget_impl(
         hf_lane_scales
     ));
     all_notes.push(hf_refine_note);
+    all_notes.push(role_window_note);
     all_notes.push(
         "best-effort 时内部质量门未过仍返回方案：调用方必须向用户如实披露 met_gate=false 与未达标指标。"
             .to_string(),
@@ -1673,6 +1726,7 @@ mod tests {
             plan_options: PlanExportOptions::default(),
             hf_lane_targets: Vec::new(),
             sub_lane_targets: Vec::new(),
+            hf_lane_roles: Vec::new(),
         }
     }
 
@@ -1820,10 +1874,20 @@ mod tests {
             "非平坦用户目标必须改变逐 lane HF 残差目标：{max_diff}"
         );
         let cand = candidate();
-        let ev_flat = search_strategy(&cfg, &branches, &flat_targets, 0, &cand, 60.0, 20.0, -40.0)
-            .unwrap()
-            .solution
-            .expect("flat target solution");
+        let ev_flat = search_strategy(
+            &cfg,
+            &branches,
+            &flat_targets,
+            0,
+            &cand,
+            60.0,
+            20.0,
+            -40.0,
+            &[],
+        )
+        .unwrap()
+        .solution
+        .expect("flat target solution");
         let ev_tilt = search_strategy(
             &cfg,
             &branches,
@@ -1833,6 +1897,7 @@ mod tests {
             60.0,
             20.0,
             -40.0,
+            &[],
         )
         .unwrap()
         .solution
@@ -2713,5 +2778,136 @@ mod tests {
         assert!(band_pair_acceptable("HF", 3.0, f64::NAN)
             .expect_err("NaN 应拒绝")
             .contains("非有限"));
+    }
+
+    fn small_role_fixture() -> (DualRateConfig, Crossover, PlantSet, TargetCurve, Weights) {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let (mut plants, _) = synthetic_plants(
+            &cfg,
+            &SimSpec {
+                n_speakers: 3,
+                n_hf_speakers: 2,
+                n_positions: 1,
+                ..SimSpec::default()
+            },
+        )
+        .expect("synthetic 2-HF-lane plant");
+        plants.positions.truncate(1);
+        let target = synthetic_target(&cfg);
+        let weights = Weights::default_for(&cfg);
+        (cfg, xover, plants, target, weights)
+    }
+
+    #[test]
+    fn hf_lane_roles_default_empty_preserves_nominal_role_behavior() {
+        let (cfg, xover, plants, target, weights) = small_role_fixture();
+        assert_eq!(plants.n_hf_speakers, 2);
+        let mut cand = candidate();
+        cand.role = ChannelRole::Support;
+        let mut req = request_with(120.0, -40.0);
+        req.candidates = vec![cand];
+        assert!(req.hf_lane_roles.is_empty());
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("合法单测点预算设计必须有结果");
+        // 空 hf_lane_roles = 旧行为：所有 lane 使用 candidate.role（此处 Support 5 ms）。
+        assert_eq!(
+            out.gate.window_ms,
+            ChannelRole::Support.dirac_pre_ringing_window_ms()
+        );
+        assert_eq!(out.gate.lane_gates.len(), 2);
+        for (lane, gate) in out.gate.lane_gates.iter().enumerate() {
+            assert_eq!(gate.lane, lane);
+            assert_eq!(gate.role, "support", "lane {lane}");
+            assert_eq!(
+                gate.window_ms,
+                ChannelRole::Support.dirac_pre_ringing_window_ms(),
+                "lane {lane}"
+            );
+        }
+        let selected = out.selected_candidate.expect("选中候选");
+        assert_eq!(
+            out.candidates[selected].role, "support",
+            "空 roles 时候选报告保留旧的名义角色标签"
+        );
+        let budget = out
+            .hf
+            .as_ref()
+            .and_then(|hf| hf.budget.as_ref())
+            .expect("预算 HF 结果");
+        assert_eq!(budget.selected.lanes.len(), 2);
+        for lane in &budget.selected.lanes {
+            assert_eq!(
+                lane.pre_ringing.window_ms,
+                ChannelRole::Support.dirac_pre_ringing_window_ms()
+            );
+        }
+    }
+
+    #[test]
+    fn hf_lane_roles_apply_per_lane_pre_ringing_windows() {
+        let (cfg, xover, plants, target, weights) = small_role_fixture();
+        let mut req = request_with(120.0, -40.0);
+        req.hf_lane_roles = vec![ChannelRole::Main, ChannelRole::Support];
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("合法逐 lane 角色预算设计必须有结果");
+        assert_eq!(out.gate.lane_gates.len(), 2);
+        assert_eq!(out.gate.lane_gates[0].role, "main");
+        assert_eq!(
+            out.gate.lane_gates[0].window_ms,
+            ChannelRole::Main.dirac_pre_ringing_window_ms()
+        );
+        assert_eq!(out.gate.lane_gates[1].role, "support");
+        assert_eq!(
+            out.gate.lane_gates[1].window_ms,
+            ChannelRole::Support.dirac_pre_ringing_window_ms()
+        );
+        // gate 顶层 window_ms 仍是所选候选的名义角色（Main）窗口，不是混合值。
+        assert_eq!(
+            out.gate.window_ms,
+            ChannelRole::Main.dirac_pre_ringing_window_ms()
+        );
+        // 设计器返回的 lane 预响应窗口真值必须分别为 2 ms / 5 ms（证明角色进入共同延迟预算门）。
+        let budget = out
+            .hf
+            .as_ref()
+            .and_then(|hf| hf.budget.as_ref())
+            .expect("预算 HF 结果");
+        assert_eq!(budget.selected.lanes.len(), 2);
+        assert_eq!(budget.selected.lanes[0].pre_ringing.window_ms, 2.0);
+        assert_eq!(budget.selected.lanes[1].pre_ringing.window_ms, 5.0);
+        assert_eq!(budget.selected.lanes[0].pre_ringing.threshold_db, -40.0);
+        assert_eq!(budget.selected.lanes[1].pre_ringing.threshold_db, -40.0);
+        let selected = out.selected_candidate.expect("选中候选");
+        assert_eq!(out.candidates[selected].role, "per_lane");
+        assert!(
+            out.gate
+                .disclosed
+                .iter()
+                .any(|d| d.contains("lane_gates") && d.contains("5 ms")),
+            "gate.disclosed 必须说明逐 lane 窗口：{:?}",
+            out.gate.disclosed
+        );
+        assert!(
+            out.notes
+                .iter()
+                .any(|n| n.contains("逐 lane 实际预响应时间窗")),
+            "notes 必须披露逐 lane 真实窗口：{:?}",
+            out.notes
+        );
+    }
+
+    #[test]
+    fn hf_lane_roles_length_mismatch_is_invalid_input_error() {
+        let (cfg, xover, plants, target, weights) = small_role_fixture();
+        let mut req = request_with(120.0, -40.0);
+        req.hf_lane_roles = vec![ChannelRole::Main];
+        let err = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect_err("hf_lane_roles 长度不等于 HF 卫星 lane 数必须 Err");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("逐 HF lane 角色数量 1") && msg.contains("n_hf_speakers=2"),
+            "错误信息必须说明长度不匹配：{msg}"
+        );
     }
 }

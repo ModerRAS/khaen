@@ -117,6 +117,7 @@ use khaen_calibration::plan_compile::{
 use khaen_calibration::positions::{MultipointPlan, MultipointPosition};
 use khaen_core::plan::{PostFirSection, MAX_POST_FIR_TAPS};
 use khaen_designer::mixed_phase::{MixedPhaseSpec, PhasePolicy, TargetPoint as T403TargetPoint};
+use khaen_designer::mixed_phase_budget::ChannelRole;
 use khaen_designer::modal_peq::{ChannelPeq, CurvePoint, PeqDesign};
 use khaen_designer::targets::TargetCurve;
 use khaen_host::admission::{admit, AdmissionLimits, DEFAULT_MAX_DAC_CHANNELS};
@@ -2149,6 +2150,25 @@ struct ChannelTarget {
 const SELECTION_EXPLICIT_SPECIFIC: &str = "explicit_specific";
 const SELECTION_FALLBACK_ALL: &str = "fallback_all";
 
+/// 预算 HF 卫星 lane 的角色窗口：按布局派生组归属，不依赖已声明目标曲线（只声明 all 时
+/// `assign_group_curves` 的记录组是 all，但不是扬声器的布局组角色）。
+/// front -> Main 2 ms；surround/height -> Support 5 ms；sub（不在 HF 卫星列表）/custom/未知 ->
+/// Main 2 ms 保守回退。只影响 HF 预响应门窗口。
+fn budget_hf_lane_role(derivation: &GroupsDerivation, dac: u16) -> ChannelRole {
+    let belongs = |group: &str| {
+        derivation
+            .group(group)
+            .is_some_and(|view| view.channels.contains(&dac))
+    };
+    if belongs(GROUP_FRONT) {
+        ChannelRole::Main
+    } else if belongs(GROUP_SURROUND) || belongs(GROUP_HEIGHT) {
+        ChannelRole::Support
+    } else {
+        ChannelRole::Main
+    }
+}
+
 /// 按"最具体的组优先"把被处理通道分配到声明的曲线。
 ///
 /// 组由当前布局派生（crate::calibration::targets）；一条通道可能同时属于 all 与其家族组
@@ -3655,6 +3675,17 @@ pub fn solve_project_with_stimulus(
         } else {
             Vec::new()
         };
+        // 逐 HF lane 角色窗口：按与预算设计器相同的 HF 卫星 lane 顺序（非低音炮 DAC 升序）。
+        // 角色取扬声器在布局派生组中的真实归属（front / surround / height / sub / custom），
+        // 不依赖已声明目标曲线：只声明 all 曲线时 assign_group_curves 会把所有通道记成 "all"，
+        // 但那不代表 surround/height 音箱失去 Support 5 ms 角色；hf_lane_targets 为空时同样映射。
+        // front -> Main(2 ms)；surround/height -> Support(5 ms)；sub 不在 HF 卫星列表（只走
+        // LF MIMO/Bass Control）；custom/未知/无归属 / 卫星被标为 sub 组时保守回退 Main(2 ms)。
+        // 角色只影响各 lane 预响应门窗口，不改变优化目标/候选评分/噪声权重/内部阈值。
+        let hf_lane_roles: Vec<ChannelRole> = hf_satellite_dacs
+            .iter()
+            .map(|dac| budget_hf_lane_role(derivation, *dac))
+            .collect();
         let sub_lane_targets: Vec<BudgetLaneTarget<'_>> = if !budget_subwoofers.is_empty()
             && budget_subwoofers.iter().all(|dac| {
                 assignment_by_dac
@@ -3690,6 +3721,7 @@ pub fn solve_project_with_stimulus(
             target_points: target_points_owned.as_deref(),
             target_source_label: &target_label,
             hf_lane_targets: &hf_lane_targets,
+            hf_lane_roles,
             sub_lane_targets: &sub_lane_targets,
             subwoofer_dacs,
             subwoofer_dac,

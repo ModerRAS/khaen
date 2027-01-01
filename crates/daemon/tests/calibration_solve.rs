@@ -6364,29 +6364,149 @@ fn assert_dirac_baseline_reference(design: &Value) {
     );
 
     let gate = &design["gate"];
+    let lane_gates = gate["lane_gates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("design.gate.lane_gates 必须是数组：{gate}"));
+    assert!(!lane_gates.is_empty(), "lane_gates 不能为空：{gate}");
+    let target_hf_lanes = design["target_mapping"]["hf_lanes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("target_mapping.hf_lanes 必须是数组：{design}"));
     assert_eq!(
-        reference["applied_design_role"],
-        json!("main"),
-        "当前预算候选实际应用角色必须是 main：{reference}"
+        target_hf_lanes.len(),
+        lane_gates.len(),
+        "dirac 逐 lane 数组顺序必须与 target_mapping.hf_lanes 的 HF lane 数一致：{reference}"
+    );
+    let roles_by_lane: Vec<String> = lane_gates
+        .iter()
+        .map(|g| {
+            g["role"]
+                .as_str()
+                .unwrap_or_else(|| panic!("lane_gate.role 必须是字符串：{g}"))
+                .to_string()
+        })
+        .collect();
+    let windows_by_lane: Vec<f64> = lane_gates
+        .iter()
+        .map(|g| {
+            g["window_ms"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("lane_gate.window_ms 必须是数值：{g}"))
+        })
+        .collect();
+    for (lane, g) in lane_gates.iter().enumerate() {
+        let expected = match roles_by_lane[lane].as_str() {
+            "main" => ChannelRole::Main.dirac_pre_ringing_window_ms(),
+            "support" => ChannelRole::Support.dirac_pre_ringing_window_ms(),
+            "sub" => ChannelRole::Sub.dirac_pre_ringing_window_ms(),
+            other => panic!("未知 lane 角色 {other}: {g}"),
+        };
+        assert_eq!(
+            windows_by_lane[lane], expected,
+            "lane_gate.window_ms 必须等于该 lane 角色窗口真值：{g}"
+        );
+    }
+    assert_eq!(
+        reference["applied_design_roles_by_hf_lane"],
+        json!(roles_by_lane),
+        "applied_design_roles_by_hf_lane 必须逐 lane 等于 gate.lane_gates[].role（顺序同 target_mapping.hf_lanes）：{reference}"
     );
     assert_eq!(
-        design["selected_candidate"]["report"]["role"], reference["applied_design_role"],
-        "applied_design_role 必须与 selected_candidate.report.role 一致：{reference}"
+        reference["applied_pre_ringing_window_ms_by_hf_lane"],
+        json!(windows_by_lane),
+        "applied_pre_ringing_window_ms_by_hf_lane 必须逐 lane 等于 gate.lane_gates[].window_ms：{reference}"
     );
-    assert_eq!(
-        reference["applied_pre_ringing_window_ms"], gate["window_ms"],
-        "applied_pre_ringing_window_ms 必须等于 design.gate.window_ms：{reference} / {gate}"
-    );
-    assert_eq!(
-        reference["applied_pre_ringing_window_ms"],
-        json!(2.0),
-        "当前预算候选的实际门控窗口必须为 2 ms（Main 单窗口，非 5 ms/15 ms）：{reference}"
+    let all_roles_same = roles_by_lane.iter().all(|role| role == &roles_by_lane[0]);
+    let all_windows_same = windows_by_lane
+        .iter()
+        .all(|window| (window - windows_by_lane[0]).abs() <= 1e-9);
+    if all_roles_same {
+        assert_eq!(
+            reference["applied_design_role"],
+            json!(roles_by_lane[0]),
+            "所有 HF lane 角色相同时 applied_design_role 必须等于该标签：{reference}"
+        );
+    } else {
+        assert_eq!(
+            reference["applied_design_role"],
+            json!("per_lane"),
+            "HF lane 角色混合时 applied_design_role 必须为 per_lane：{reference}"
+        );
+    }
+    if all_windows_same {
+        assert_eq!(
+            reference["applied_pre_ringing_window_ms"],
+            json!(windows_by_lane[0]),
+            "所有 HF lane 窗口相同时 applied_pre_ringing_window_ms 必须等于该数值：{reference}"
+        );
+    } else {
+        assert!(
+            reference["applied_pre_ringing_window_ms"].is_null(),
+            "HF lane 窗口混合时 applied_pre_ringing_window_ms 必须为 null（不得把单一窗口误报为全局实际）：{reference}"
+        );
+    }
+    let report_role = design["selected_candidate"]["report"]["role"]
+        .as_str()
+        .expect("selected_candidate.report.role 必须是字符串");
+    assert!(
+        report_role == reference["applied_design_role"]
+            || report_role == "per_lane",
+        "selected_candidate.report.role 必须为 applied_design_role 或 per_lane：{reference} / report={report_role}"
     );
     assert_eq!(
         gate["window_ms"],
         json!(2.0),
-        "design.gate.window_ms 必须为 2 ms（Main）：{gate}"
+        "design.gate.window_ms 仍是候选名义 Main 窗口 2 ms（逐 lane 实际窗口见 lane_gates）：{gate}"
     );
+    if all_windows_same {
+        assert_eq!(
+            reference["applied_pre_ringing_window_ms"], gate["window_ms"],
+            "单窗口时 applied_pre_ringing_window_ms 必须等于 design.gate.window_ms：{reference} / {gate}"
+        );
+    }
+    let group_role_mapping = &reference["group_role_mapping"];
+    assert!(
+        group_role_mapping.is_object(),
+        "group_role_mapping 必须是对象：{reference}"
+    );
+    for key in [
+        "front",
+        "surround",
+        "height",
+        "sub",
+        "custom",
+        "all",
+        "unknown_or_unassigned",
+    ] {
+        assert!(
+            group_role_mapping[key].as_str().is_some(),
+            "group_role_mapping.{key} 必须是非空字符串文案：{group_role_mapping}"
+        );
+    }
+    let front_mapping = group_role_mapping["front"].as_str().unwrap();
+    assert!(
+        front_mapping.contains("main") && front_mapping.contains("2"),
+        "front 必须映射 main 2 ms：{front_mapping}"
+    );
+    for key in ["surround", "height"] {
+        let mapping = group_role_mapping[key].as_str().unwrap();
+        assert!(
+            mapping.contains("support") && mapping.contains("5"),
+            "{key} 必须映射 support 5 ms：{mapping}"
+        );
+    }
+    let sub_mapping = group_role_mapping["sub"].as_str().unwrap();
+    assert!(
+        sub_mapping.contains("sub")
+            && (sub_mapping.contains("not in HF") || sub_mapping.contains("LF-only")),
+        "sub 必须披露为 LF-only / 不在 HF 门：{sub_mapping}"
+    );
+    for key in ["custom", "all", "unknown_or_unassigned"] {
+        let mapping = group_role_mapping[key].as_str().unwrap();
+        assert!(
+            mapping.contains("main") && mapping.contains("conservative"),
+            "{key} 必须披露为保守回退 main：{mapping}"
+        );
+    }
     assert_eq!(
         reference["solver_pre_ringing_threshold_db"],
         gate["pre_ringing_threshold_db"],
@@ -6432,14 +6552,16 @@ fn assert_dirac_baseline_reference(design: &Value) {
         .expect("dirac_baseline_reference.applies_to 必须是字符串");
     assert!(
         applies_to.contains("HF")
-            && applies_to.contains("applied_design_role=main")
-            && applies_to.contains("Support 5 ms / Sub 15 ms")
+            && applies_to.contains("per-lane role selection now implemented")
+            && applies_to.contains("front -> Main 2 ms")
+            && applies_to.contains("surround/height -> Support 5 ms")
             && applies_to.contains("LF MIMO")
             && applies_to.contains("Bass Control")
-            && applies_to.contains("per-lane role selection not implemented")
+            && applies_to.contains("custom/all")
+            && !applies_to.contains("per-lane role selection not implemented")
             && applies_to.contains("只读披露")
             && applies_to.contains("不改变优化/门控/候选排序"),
-        "applies_to 必须说明 Main 2 ms 单窗口应用于全部 HF lane、比 Support/Sub 更保守、sub 只走 LF MIMO/Bass Control、未做逐 lane 角色选择且只读：{applies_to}"
+        "applies_to 必须说明逐 lane 角色窗口已实现（front main 2 ms、surround/height support 5 ms）、sub 只走 LF MIMO/Bass Control、custom/all 保守回退且只读：{applies_to}"
     );
 
     let interpretation = reference["interpretation"]
@@ -6462,9 +6584,11 @@ fn assert_dirac_baseline_reference(design: &Value) {
     );
 
     println!(
-        "dirac_baseline_reference evidence: applied_design_role={} applied_pre_ringing_window_ms={} solver_pre_ringing_threshold_db={} worst_pre_peak_db={} worst_pre_energy_db={} worst_pre_margin_db={} met_gate={} gate_is_internal_only={} dirac_qualified={} windows_are_time_windows_not_latency_presets={}",
+        "dirac_baseline_reference evidence: applied_design_role={} applied_pre_ringing_window_ms={} applied_design_roles_by_hf_lane={} applied_pre_ringing_window_ms_by_hf_lane={} solver_pre_ringing_threshold_db={} worst_pre_peak_db={} worst_pre_energy_db={} worst_pre_margin_db={} met_gate={} gate_is_internal_only={} dirac_qualified={} windows_are_time_windows_not_latency_presets={}",
         reference["applied_design_role"],
         reference["applied_pre_ringing_window_ms"],
+        reference["applied_design_roles_by_hf_lane"],
+        reference["applied_pre_ringing_window_ms_by_hf_lane"],
         reference["solver_pre_ringing_threshold_db"],
         reference["worst_pre_peak_db"],
         reference["worst_pre_energy_db"],
@@ -6570,6 +6694,76 @@ fn assert_single_point_position_reports(design: &Value) {
         compromise_disclosure.chars().count()
     );
     assert_dirac_baseline_reference(design);
+}
+
+/// 显式断言逐 HF lane 角色/窗口（顺序 = target_mapping.hf_lanes / gate.lane_gates）。
+fn assert_per_lane_dirac_roles(design: &Value, expected_roles: &[&str], expected_windows: &[f64]) {
+    assert_eq!(
+        expected_roles.len(),
+        expected_windows.len(),
+        "夹具角色/窗口数必须一致"
+    );
+    let reference = &design["dirac_baseline_reference"];
+    let roles: Vec<String> = expected_roles.iter().map(|role| role.to_string()).collect();
+    assert_eq!(
+        reference["applied_design_roles_by_hf_lane"],
+        json!(roles),
+        "applied_design_roles_by_hf_lane 必须与目标夹具一致：{reference}"
+    );
+    assert_eq!(
+        reference["applied_pre_ringing_window_ms_by_hf_lane"],
+        json!(expected_windows),
+        "applied_pre_ringing_window_ms_by_hf_lane 必须与目标夹具一致：{reference}"
+    );
+    let all_same_role = expected_roles.iter().all(|role| *role == expected_roles[0]);
+    let all_same_window = expected_windows
+        .iter()
+        .all(|window| (*window - expected_windows[0]).abs() <= 1e-9);
+    if all_same_role {
+        assert_eq!(
+            reference["applied_design_role"],
+            json!(expected_roles[0]),
+            "全 lane 角色相同时 applied_design_role 应为该标签：{reference}"
+        );
+    } else {
+        assert_eq!(
+            reference["applied_design_role"],
+            json!("per_lane"),
+            "混合角色时 applied_design_role 必须为 per_lane：{reference}"
+        );
+    }
+    if all_same_window {
+        assert_eq!(
+            reference["applied_pre_ringing_window_ms"],
+            json!(expected_windows[0]),
+            "全 lane 窗口相同时 applied_pre_ringing_window_ms 应为该值：{reference}"
+        );
+    } else {
+        assert!(
+            reference["applied_pre_ringing_window_ms"].is_null(),
+            "混合窗口时 applied_pre_ringing_window_ms 必须为 null：{reference}"
+        );
+    }
+    let gate_lanes = design["gate"]["lane_gates"]
+        .as_array()
+        .expect("gate.lane_gates 数组");
+    assert_eq!(
+        gate_lanes.len(),
+        expected_roles.len(),
+        "gate.lane_gates 数量必须等于 HF lane 数：{design}"
+    );
+    for (lane, gate) in gate_lanes.iter().enumerate() {
+        assert_eq!(
+            gate["role"],
+            json!(expected_roles[lane]),
+            "gate.lane_gates[{lane}].role"
+        );
+        assert_eq!(
+            gate["window_ms"],
+            json!(expected_windows[lane]),
+            "gate.lane_gates[{lane}].window_ms"
+        );
+    }
 }
 
 /// 多点路径：design.position_reports 恰好 3 条（2 design + 1 validation holdout），
@@ -7135,6 +7329,11 @@ fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
             .is_some_and(|items| !items.is_empty()),
         "必须带 disclosure：{design}"
     );
+    // 2ch 回退：唯一 HF 卫星 lane（front DAC 0）保守/常规 Main 2 ms；sub（DAC 1，最后一只回退）不在 HF 门。
+    assert_per_lane_dirac_roles(design, &["main"], &[2.0]);
+    let reference = &design["dirac_baseline_reference"];
+    assert_eq!(reference["applied_design_role"], json!("main"));
+    assert_eq!(reference["applied_pre_ringing_window_ms"], json!(2.0));
     // 2ch 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
     assert_single_point_position_reports(design);
     // 方案身份与磁盘字节、manifest 对账一致（apply 的 verify 入口）。
@@ -7383,6 +7582,16 @@ fn budget_hybrid_seven_channel_single_point_maps_all_channels() {
         !solution.plan_bytes.is_empty() && project.path().join("plan/plan.bin").exists(),
         "7ch 预算求解必须落盘 plan/plan.bin"
     );
+    // 逐 HF lane 角色窗口：4.1.2 的 6 个 HF 卫星 lane（DAC 0..=5，非低音炮升序）：
+    // front(0,1) -> main 2 ms；surround(2,3)/height(4,5) -> support 5 ms；sub(6) 不在 HF 门。
+    assert_per_lane_dirac_roles(
+        design,
+        &["main", "main", "support", "support", "support", "support"],
+        &[2.0, 2.0, 5.0, 5.0, 5.0, 5.0],
+    );
+    let reference = &design["dirac_baseline_reference"];
+    assert_eq!(reference["applied_design_role"], json!("per_lane"));
+    assert!(reference["applied_pre_ringing_window_ms"].is_null());
     // 7ch 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
     assert_single_point_position_reports(design);
 }
@@ -7439,6 +7648,27 @@ fn budget_hybrid_subwoofer_follows_layout_sub_group_not_max_channel() {
     assert_eq!(
         design["budget_ledger"]["actual_total_delay_samples"],
         json!(host_latency_samples)
+    );
+    // 逐 HF lane 角色窗口：4.1 的 4 个 HF 卫星 lane（非低音炮升序 DAC 0,1,2,4）：
+    // front(0,1) -> main 2 ms；surround(2,4) -> support 5 ms；sub(3) 不在 HF 门（扬声器顺序最后）。
+    assert_per_lane_dirac_roles(
+        design,
+        &["main", "main", "support", "support"],
+        &[2.0, 2.0, 5.0, 5.0],
+    );
+    let reference = &design["dirac_baseline_reference"];
+    assert_eq!(reference["applied_design_role"], json!("per_lane"));
+    assert!(reference["applied_pre_ringing_window_ms"].is_null());
+    println!(
+        "5ch dirac per-lane evidence: roles={} windows={} applied_design_role={} applied_pre_ringing_window_ms={} worst_pre_peak_db={} worst_pre_energy_db={} worst_pre_margin_db={} met_gate={}",
+        reference["applied_design_roles_by_hf_lane"],
+        reference["applied_pre_ringing_window_ms_by_hf_lane"],
+        reference["applied_design_role"],
+        reference["applied_pre_ringing_window_ms"],
+        reference["worst_pre_peak_db"],
+        reference["worst_pre_energy_db"],
+        reference["worst_pre_margin_db"],
+        reference["met_gate"],
     );
     // 5ch 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
     assert_single_point_position_reports(design);
@@ -7638,6 +7868,21 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
         "gain_headroom_disclosure (5ch, 4 HF lanes): hf_lane_gain_db={} lf_mimo_max_gain_db={}",
         design["gain_headroom_disclosure"]["hf_lane_gain_db"],
         design["gain_headroom_disclosure"]["lf_mimo_max_gain_db"]
+    );
+    // 同一 4.1 夹具：逐 HF lane 角色窗口仍按布局分组（front main / surround support）。
+    assert_per_lane_dirac_roles(
+        design,
+        &["main", "main", "support", "support"],
+        &[2.0, 2.0, 5.0, 5.0],
+    );
+    let reference = &design["dirac_baseline_reference"];
+    println!(
+        "5ch per-lane-target dirac roles/windows: roles={} windows={} worst_pre_peak_db={} worst_pre_energy_db={} worst_pre_margin_db={}",
+        reference["applied_design_roles_by_hf_lane"],
+        reference["applied_pre_ringing_window_ms_by_hf_lane"],
+        reference["worst_pre_peak_db"],
+        reference["worst_pre_energy_db"],
+        reference["worst_pre_margin_db"],
     );
     assert_single_point_position_reports(design);
 }
@@ -7867,6 +8112,8 @@ fn budget_hybrid_multipoint_weighted_design_discloses_validation_holdout() {
         on_disk, solution.solution,
         "solution.json 落盘内容必须与返回一致"
     );
+    // 2 通道多点（front 卫星 + 回退 sub）：唯一 HF lane 仍为 Main 2 ms，不因多点变成 per_lane 混合。
+    assert_per_lane_dirac_roles(&on_disk["design"], &["main"], &[2.0]);
     // 多点：3 条逐座位报告（main/second 为 design，holdout 为 validation_holdout），
     // 同一最终滤波包对每个位置独立评估；指标有限且与汇总字段一致。
     assert_multipoint_position_reports(&on_disk["design"]);
@@ -8115,6 +8362,16 @@ fn budget_hybrid_two_subwoofers_map_all_subs_last_and_lf_only() {
         !solution.plan_bytes.is_empty() && project.path().join("plan/plan.bin").exists(),
         "6ch 2sub 预算求解必须落盘 plan/plan.bin"
     );
+    // 4.2 双 sub：HF 卫星顺序 [0,2,3,4]（非低音炮升序；sub 1/5 排最后且不在 HF 门）：
+    // front(0,2) -> main 2 ms；surround(3,4) -> support 5 ms。
+    assert_per_lane_dirac_roles(
+        design,
+        &["main", "main", "support", "support"],
+        &[2.0, 2.0, 5.0, 5.0],
+    );
+    let reference = &design["dirac_baseline_reference"];
+    assert_eq!(reference["applied_design_role"], json!("per_lane"));
+    assert!(reference["applied_pre_ringing_window_ms"].is_null());
     // 6ch 双 sub 单点：逐座位响应报告 1 条 single-point（design），4 频带指标有限。
     assert_single_point_position_reports(design);
 }
