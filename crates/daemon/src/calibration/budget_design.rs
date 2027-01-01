@@ -64,6 +64,22 @@ pub(crate) struct BudgetPositionInput<'a> {
     pub irs_f32: &'a BTreeMap<u16, Vec<f32>>,
 }
 
+/// 一个 HF 卫星 lane 的项目分组目标输入（按实测 DAC 关联）。
+///
+/// 由调用方从项目的 group_curves 解析结果给出；budget_design 按其扬声器顺序
+/// （非低音炮通道升序 + 低音炮通道升序）取前 `n_hf_speakers` 条卫星 lane，
+/// 用对应 DAC 的曲线作为该 lane 的 HF 残差目标 `T_full`。
+pub(crate) struct BudgetLaneTarget<'a> {
+    /// 实测 DAC 通道号。
+    pub dac: u16,
+    /// 该通道分配到的组 id（当前布局里真实存在的组）。
+    pub group: &'a str,
+    /// 该组声明的目标曲线 id。
+    pub curve: &'a str,
+    /// 曲线控制点 (Hz, dB)。
+    pub points: &'a [(f64, f64)],
+}
+
 /// 一次预算混合相位设计请求（daemon 侧整理后的输入）。
 pub(crate) struct BudgetHybridRequest<'a> {
     pub sample_rate_hz: u32,
@@ -84,6 +100,10 @@ pub(crate) struct BudgetHybridRequest<'a> {
     pub target_points: Option<&'a [(f64, f64)]>,
     /// 目标控制点来源标签（写进诊断）。
     pub target_source_label: &'a str,
+    /// 可选逐 HF lane 分组目标（按实测 DAC 给出；budget_design 按扬声器顺序映射到 HF lane）。
+    /// 空 = 所有 HF lane 共用 `target_points` 的单一系统目标（旧行为）；
+    /// 非空时必须恰好覆盖扬声器顺序中的全部 HF 卫星 lane（每个卫星 DAC 一条），否则 Invalid。
+    pub hf_lane_targets: &'a [BudgetLaneTarget<'a>],
     /// 布局 sub 组测得的全部低音炮 DAC 通道（升序、无重复）；非空时优先于 `subwoofer_dac`，
     /// 所有低音炮排在扬声器顺序最后并各自 LF-only；空时回退旧单值/默认最后一只。
     pub subwoofer_dacs: Vec<u16>,
@@ -805,6 +825,109 @@ pub(crate) fn design_budget_hybrid(
             ),
         ),
     };
+    // ---- HF 逐 lane 分组目标映射（局部改进；边界见 design.target_mapping.boundary）----
+    // 空输入 = 旧行为：所有 HF lane 共用上面的单一系统目标 target。
+    // 非空输入必须按 DAC 恰好覆盖扬声器顺序中的全部 HF 卫星 lane；缺/多/重复都拒绝，
+    // 不静默回退（避免把某个组的声明曲线悄悄换成另一条曲线）。
+    let mut hf_lane_target_meta: Vec<Value> = Vec::new();
+    let hf_lane_targets_curves: Vec<TargetCurve> = if request.hf_lane_targets.is_empty() {
+        Vec::new()
+    } else {
+        let mut by_dac: BTreeMap<u16, &BudgetLaneTarget<'_>> = BTreeMap::new();
+        for lane in request.hf_lane_targets {
+            if by_dac.insert(lane.dac, lane).is_some() {
+                return Err(invalid(
+                    "hf_lane_targets",
+                    format!("逐 HF lane 分组目标包含重复 DAC {}", lane.dac),
+                ));
+            }
+        }
+        let mut curves = Vec::with_capacity(n_hf_speakers);
+        for (hf_lane, &dac) in ordered_channels[..n_hf_speakers].iter().enumerate() {
+            let Some(lane) = by_dac.remove(&dac) else {
+                return Err(invalid(
+                    "hf_lane_targets",
+                    format!(
+                        "HF 卫星 lane {hf_lane}（DAC {dac}）缺少所属分组目标曲线；扬声器顺序 {:?}，已提供 DAC {:?}",
+                        ordered_channels,
+                        request
+                            .hf_lane_targets
+                            .iter()
+                            .map(|lane| lane.dac)
+                            .collect::<Vec<_>>()
+                    ),
+                ));
+            };
+            if lane.points.len() < 2 {
+                return Err(invalid(
+                    "hf_lane_targets",
+                    format!(
+                        "HF lane {hf_lane}（DAC {dac}）的分组目标（group={}, curve={}）控制点不足 2 个（实际 {}）",
+                        lane.group,
+                        lane.curve,
+                        lane.points.len()
+                    ),
+                ));
+            }
+            if lane
+                .points
+                .iter()
+                .any(|(freq, db)| !freq.is_finite() || *freq <= 0.0 || !db.is_finite())
+            {
+                return Err(invalid(
+                    "hf_lane_targets",
+                    format!(
+                        "HF lane {hf_lane}（DAC {dac}）的分组目标（group={}, curve={}）控制点必须为有限数且频率 > 0",
+                        lane.group, lane.curve
+                    ),
+                ));
+            }
+            let curve = TargetCurve::from_points(&freqs, lane.points, 0).map_err(|e| {
+                invalid(
+                    "hf_lane_targets",
+                    format!(
+                        "HF lane {hf_lane}（DAC {dac}）的分组目标（group={}, curve={}）映射到频点网格失败：{e}",
+                        lane.group, lane.curve
+                    ),
+                )
+            })?;
+            curves.push(curve);
+            hf_lane_target_meta.push(json!({
+                "hf_lane": hf_lane,
+                "dac": dac,
+                "group": lane.group,
+                "curve": lane.curve,
+                "target_points_count": lane.points.len(),
+            }));
+        }
+        if !by_dac.is_empty() {
+            return Err(invalid(
+                "hf_lane_targets",
+                format!(
+                    "逐 HF lane 分组目标包含非 HF 卫星 DAC（低音炮不承载 HF lane）：{:?}",
+                    by_dac.keys().copied().collect::<Vec<_>>()
+                ),
+            ));
+        }
+        curves
+    };
+    let target_mapping = if hf_lane_targets_curves.is_empty() {
+        json!({
+            "mode": "single_system_target",
+            "hf_lanes": [],
+            "lf_target_curve": target_source,
+            "system_gate_target_curve": target_source,
+            "boundary": "all HF lanes, LF MIMO seed/reopt and system_metrics/internal gate use the single system target curve; no per-group target mapping",
+        })
+    } else {
+        json!({
+            "mode": "per_lane_hf_group_curves",
+            "hf_lanes": hf_lane_target_meta,
+            "lf_target_curve": target_source,
+            "system_gate_target_curve": target_source,
+            "boundary": "HF lanes use per-lane declared group target curves; LF MIMO seed/reopt and system_metrics/internal gate still use single system target curve; not full per-input joint target mapping",
+        })
+    };
     let weights = Weights::default_for(&cfg);
     let plan_options = PlanExportOptions {
         block_size: request.block_size,
@@ -831,6 +954,7 @@ pub(crate) fn design_budget_hybrid(
             pre_ringing_threshold_db: -40.0,
             joint_rounds: None,
             plan_options: plan_options.clone(),
+            hf_lane_targets: hf_lane_targets_curves.clone(),
         };
     let mut fallback_attempted = false;
     let mut fallback_notes: Vec<String> = Vec::new();
@@ -1185,7 +1309,7 @@ pub(crate) fn design_budget_hybrid(
             "低音炮按 Bass Control 独立 LF-only：subwoofer_dacs={subwoofers:?}（count={subwoofer_count}，source={subwoofer_source}）；speaker_order=非低音炮通道升序+低音炮通道升序（低音炮全部排最后），n_hf_speakers={n_hf_speakers}={n_speakers}-{subwoofer_count}；多个低音炮是各自独立 DAC lane 的 LF-only 扬声器，不做联合/合并假设"
         ),
         format!(
-            "目标曲线为项目单一全频目标（来源：{target_source}）；项目按组目标未逐组映射；HF 预算目标由该目标与 LF 残差推导覆盖 20–20k；本次外层 HF/LF 迭代 {} 次（由库内 Full 不劣化 + 分带守卫 + 内部质量门不降级复合判据决定是否采用，详见 hf_refine_notes）；该判据仅内部候选比较，不是 Dirac 合格结论",
+            "LF MIMO 与系统质量门的目标曲线为项目单一全频目标（来源：{target_source}）；项目按组目标未逐组映射到 LF/系统门（HF 卫星 lane 已按所属项目分组曲线逐 lane 映射，见 target_mapping，非完整逐输入联合目标）；HF 预算目标由各 lane 的分组目标（未提供逐 lane 目标时用该单一系统目标）与 LF 残差推导覆盖 20–20k；本次外层 HF/LF 迭代 {} 次（由库内 Full 不劣化 + 分带守卫 + 内部质量门不降级复合判据决定是否采用，详见 hf_refine_notes）；该判据仅内部候选比较，不是 Dirac 合格结论",
             outcome.hf_refine_iterations
         ),
         if outcome.met_gate {
@@ -1260,6 +1384,7 @@ pub(crate) fn design_budget_hybrid(
         "runtime_stage_delays": runtime_stage_delays_json,
         "gate": outcome.gate,
         "target_source": target_source,
+        "target_mapping": target_mapping,
         "n_hf_speakers": n_hf_speakers,
         "position_mode": position_mode,
         "position_count": position_count,

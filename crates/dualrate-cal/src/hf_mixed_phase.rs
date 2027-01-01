@@ -139,6 +139,37 @@ pub fn robust_hf_target_points(
     cap_db: f64,
     band_hz: [f64; 2],
 ) -> Result<(Vec<Vec<TargetPoint>>, Vec<f64>)> {
+    robust_hf_target_points_with_lane_targets(
+        plants,
+        cfg,
+        xover,
+        lf,
+        target,
+        &[],
+        position,
+        cap_db,
+        band_hz,
+    )
+}
+
+/// 与 `robust_hf_target_points` 相同，但支持逐 HF lane 指定残差目标曲线。
+///
+/// - `lane_targets` 为空：所有卫星 lane 共用 `target`（与旧行为逐 bin 一致）；
+/// - `lane_targets` 非空：长度必须等于 `n_hf_speakers`，第 s 条 lane 的
+///   `T_full` 取 `lane_targets[s]`，即该 lane 的残差 `T_full − C_LP·H·W_LF`、
+///   1 kHz 归零与 `lane_scales` 都按 lane 自己的目标推导。
+/// - 只作用于 HF 幅度残差目标；LF MIMO 解与系统级质量门仍由调用方用单一系统目标评估。
+pub fn robust_hf_target_points_with_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    target: &TargetCurve,
+    lane_targets: &[TargetCurve],
+    position: usize,
+    cap_db: f64,
+    band_hz: [f64; 2],
+) -> Result<(Vec<Vec<TargetPoint>>, Vec<f64>)> {
     plants.validate(cfg)?;
     let n_p = plants.n_positions();
     if position >= n_p {
@@ -161,7 +192,26 @@ pub fn robust_hf_target_points(
     }
     let freqs = cfg.freqs();
     let bins = freqs.len();
-    let t_full = target.complex(cfg);
+    let shared_t_full = target.complex(cfg);
+    if !lane_targets.is_empty() {
+        if lane_targets.len() != n_hf {
+            bail!(
+                "逐 HF lane 目标数 {} 必须等于 n_hf_speakers({n_hf})",
+                lane_targets.len()
+            );
+        }
+        for (lane, lt) in lane_targets.iter().enumerate() {
+            if lt.gain_db.len() != bins {
+                bail!(
+                    "逐 lane 目标 {lane} 的增益数 {} 必须等于频点网格数 {bins}",
+                    lt.gain_db.len()
+                );
+            }
+            if lt.gain_db.iter().any(|g| !g.is_finite()) {
+                bail!("逐 lane 目标 {lane} 的增益必须全为有限值");
+            }
+        }
+    }
     let (c_lp, c_hp) = xover.responses(&freqs);
     let w_lf = eval_lf_filters(lf, cfg)?;
     if w_lf.len() != n_s || w_lf.iter().any(|r| r.len() < n_hf) {
@@ -190,6 +240,12 @@ pub fn robust_hf_target_points(
     let mut all_points = Vec::with_capacity(n_hf);
     let mut all_scales = Vec::with_capacity(n_hf);
     for s in 0..n_hf {
+        let lane_t_full = if lane_targets.is_empty() {
+            None
+        } else {
+            Some(lane_targets[s].complex(cfg))
+        };
+        let t_full: &[Cx] = lane_t_full.as_deref().unwrap_or(shared_t_full.as_slice());
         let mut raw_db = vec![f64::NAN; bins];
         let mut wt_1k = f64::NAN;
         for k in 0..bins {

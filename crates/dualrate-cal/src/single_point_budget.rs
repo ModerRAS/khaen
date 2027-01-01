@@ -32,7 +32,8 @@ use khaen_designer::mixed_phase_budget::{
 use crate::crossover::Crossover;
 use crate::export::{build_filter_package, build_plan, FilterPackage, PlanExportOptions};
 use crate::hf_mixed_phase::{
-    robust_hf_target_points, HfMixedPhaseLane, HfMixedPhaseOptions, HfMixedPhaseResult,
+    robust_hf_target_points_with_lane_targets, HfMixedPhaseLane, HfMixedPhaseOptions,
+    HfMixedPhaseResult,
 };
 use crate::joint::{optimize_lf_with_fixed_hf, run_joint_calibration, JointOptions};
 use crate::linalg::Fft;
@@ -107,6 +108,11 @@ pub struct SinglePointBudgetRequest {
     pub joint_rounds: Option<usize>,
     /// ABI v3 方案导出选项（DAC 路由/输入槽位/主带抽头等）。
     pub plan_options: PlanExportOptions,
+    /// 可选逐 HF lane 目标曲线（长度必须等于 `n_hf_speakers`）。空 = 所有卫星 lane 共用
+    /// `target`（旧行为）；非空时第 s 条 lane 的 HF 残差目标 `T_full − C_LP·H·W_LF` 用
+    /// `hf_lane_targets[s]` 推导。只影响 HF 幅度残差目标与 lane_scales；LF MIMO 种子/重解与
+    /// `evaluate_system`/内部质量门仍使用调用方传入的单一 `target` 系统目标。
+    pub hf_lane_targets: Vec<TargetCurve>,
 }
 
 impl Default for SinglePointBudgetRequest {
@@ -118,6 +124,7 @@ impl Default for SinglePointBudgetRequest {
             pre_ringing_threshold_db: -40.0,
             joint_rounds: None,
             plan_options: PlanExportOptions::default(),
+            hf_lane_targets: Vec::new(),
         }
     }
 }
@@ -417,15 +424,17 @@ fn derive_hf_lane_targets(
     xover: &Crossover,
     lf: &LfSolution,
     target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
     weights: &Weights,
 ) -> Result<(Vec<Vec<TargetPoint>>, Vec<f64>)> {
     let position = reference_position(plants);
-    let (lane_targets, lane_scales) = robust_hf_target_points(
+    let (lane_targets, lane_scales) = robust_hf_target_points_with_lane_targets(
         plants,
         cfg,
         xover,
         lf,
         target,
+        hf_lane_targets,
         position,
         weights.hf_max_gain_db,
         [20.0, 20_000.0],
@@ -874,8 +883,15 @@ fn design_single_point_budget_impl(
     }
     let seed_joint = run_joint_calibration(plants, cfg, xover, target, weights, &seed_opts)
         .context("HF 目标推导前的 LF MIMO 种子校准失败")?;
-    let (lane_targets, lane_scales) =
-        derive_hf_lane_targets(plants, cfg, xover, &seed_joint.lf, target, weights)?;
+    let (lane_targets, lane_scales) = derive_hf_lane_targets(
+        plants,
+        cfg,
+        xover,
+        &seed_joint.lf,
+        target,
+        &request.hf_lane_targets,
+        weights,
+    )?;
     let mut evals: Vec<StrategyEval> = Vec::with_capacity(candidates.len());
     for (idx, c) in candidates.iter().enumerate() {
         evals.push(search_strategy(
@@ -1151,7 +1167,15 @@ fn design_single_point_budget_impl(
         "未启用外层 HF/LF 迭代（hf_refine_requested=0）：HF 残差目标按种子 LF 推导，hf_refine_iterations=0。"
             .to_string();
     if allow_hf_refine {
-        match derive_hf_lane_targets(plants, &adjusted, xover, &lf, target, weights) {
+        match derive_hf_lane_targets(
+            plants,
+            &adjusted,
+            xover,
+            &lf,
+            target,
+            &request.hf_lane_targets,
+            weights,
+        ) {
             Err(e) => {
                 hf_refine_note = format!(
                     "已尝试 1 次外层 HF/LF 迭代：按最终 LF 重推 HF 残差目标失败，保留原解（hf_refine_iterations=0）：{e:#}"
@@ -1502,6 +1526,7 @@ mod tests {
             pre_ringing_threshold_db: threshold_db,
             joint_rounds: Some(1),
             plan_options: PlanExportOptions::default(),
+            hf_lane_targets: Vec::new(),
         }
     }
 
@@ -1613,9 +1638,11 @@ mod tests {
         let seed = run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &seed_opts)
             .expect("seed joint");
         let (flat_targets, flat_scales) =
-            derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &target, &weights).unwrap();
+            derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &target, &[], &weights)
+                .unwrap();
         let (tilted_targets, _tilted_scales) =
-            derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &tilted, &weights).unwrap();
+            derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &tilted, &[], &weights)
+                .unwrap();
         assert_eq!(flat_scales.len(), plants.n_hf_speakers);
         assert!(
             flat_scales.iter().all(|s| s.is_finite() && *s > 0.0),
@@ -1675,6 +1702,133 @@ mod tests {
         );
     }
 
+    /// 2 卫星合成夹具：lane0 用平直目标、lane1 用倾斜目标，验证 HF 逐 lane 残差目标
+    /// 与 lane_scales 真正按 lane 所属目标推导；LF 种子与系统评估仍用单一系统 target。
+    /// 合成数据，非实测、非 Dirac。
+    #[test]
+    fn per_lane_hf_targets_drive_lane_residuals_and_design() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let (plants, _) = synthetic_plants(
+            &cfg,
+            &SimSpec {
+                n_speakers: 2,
+                n_hf_speakers: 2,
+                n_positions: 1,
+                ..SimSpec::default()
+            },
+        )
+        .expect("synthetic 2-lane plant");
+        assert_eq!(plants.n_hf_speakers, 2);
+        let target = synthetic_target(&cfg);
+        let weights = Weights::default_for(&cfg);
+        let mut tilted = target.clone();
+        for (k, f) in cfg.freqs().iter().enumerate() {
+            if *f < 2_000.0 {
+                tilted.gain_db[k] -= 3.0;
+            } else if *f > 4_000.0 {
+                tilted.gain_db[k] += 6.0;
+            }
+        }
+        let seed = run_joint_calibration(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &JointOptions::from_config(&cfg),
+        )
+        .expect("seed joint");
+        let max_diff = |a: &[Vec<TargetPoint>], b: &[Vec<TargetPoint>]| {
+            a.iter()
+                .zip(b.iter())
+                .map(|(la, lb)| {
+                    la.iter()
+                        .zip(lb.iter())
+                        .map(|(x, y)| (x.mag_db - y.mag_db).abs())
+                        .fold(0.0_f64, f64::max)
+                })
+                .fold(0.0_f64, f64::max)
+        };
+        let (shared_targets, shared_scales) =
+            derive_hf_lane_targets(&plants, &cfg, &xover, &seed.lf, &target, &[], &weights)
+                .unwrap();
+        let lane_targets_in = vec![target.clone(), tilted.clone()];
+        let (mapped_targets, mapped_scales) = derive_hf_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &seed.lf,
+            &target,
+            &lane_targets_in,
+            &weights,
+        )
+        .unwrap();
+        assert_eq!(mapped_targets.len(), 2);
+        assert_eq!(mapped_scales.len(), 2);
+        let lane0_vs_lane1 = max_diff(&mapped_targets[0..1], &mapped_targets[1..2]);
+        assert!(
+            lane0_vs_lane1 > 1.0,
+            "两条 lane 使用不同目标时 HF 残差目标必须不同：max_diff={lane0_vs_lane1}"
+        );
+        let lane0_vs_shared = max_diff(&mapped_targets[0..1], &shared_targets[0..1]);
+        assert!(
+            lane0_vs_shared < 1e-9,
+            "lane0 与共用目标一致时应与旧行为逐点相同：max_diff={lane0_vs_shared}"
+        );
+        let lane1_vs_shared = max_diff(&mapped_targets[1..2], &shared_targets[1..2]);
+        assert!(
+            lane1_vs_shared > 1.0,
+            "lane1 的倾斜目标必须改变该 lane 的 HF 残差目标：max_diff={lane1_vs_shared}"
+        );
+        assert!(
+            mapped_scales.iter().all(|s| s.is_finite() && *s > 0.0),
+            "lane_scales 必须全为有限正数：{mapped_scales:?}"
+        );
+        assert!(
+            (mapped_scales[1] - shared_scales[1]).abs() > 1e-4,
+            "lane1 的倾斜目标必须改变该 lane 的绝对值缩放：{:?} vs {:?}",
+            mapped_scales,
+            shared_scales
+        );
+        // 预算设计入口：逐 lane 目标生效并给出一致结果。
+        let mut req = request_with(60.0, -40.0);
+        req.hf_lane_targets = lane_targets_in.clone();
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("逐 lane 目标预算设计必须有结果");
+        assert_eq!(out.hf_lane_scales.len(), 2);
+        assert!(
+            out.hf_lane_scales.iter().all(|s| s.is_finite() && *s > 0.0),
+            "逐 lane 目标下 lane_scales 必须全为有限正数：{:?}",
+            out.hf_lane_scales
+        );
+        let base = design_single_point_budget(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &request_with(60.0, -40.0),
+        )
+        .expect("单一目标预算设计必须有结果");
+        let scale_diff = out
+            .hf_lane_scales
+            .iter()
+            .zip(base.hf_lane_scales.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            scale_diff > 1e-4,
+            "逐 lane 目标预算设计必须改变至少一条 lane 的 lane_scales：max_diff={scale_diff}"
+        );
+        // 长度不等于 n_hf_speakers 必须拒绝。
+        let mut bad = request_with(60.0, -40.0);
+        bad.hf_lane_targets = vec![target.clone()];
+        assert!(
+            design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &bad).is_err(),
+            "逐 lane 目标数量与 n_hf_speakers 不符必须报错"
+        );
+    }
     #[test]
     fn valid_single_point_budget_returns_decodable_plan_within_budget() {
         let (cfg, xover, plants, target, weights) = fixture();

@@ -6837,6 +6837,136 @@ fn budget_hybrid_subwoofer_follows_layout_sub_group_not_max_channel() {
     assert_single_point_position_reports(design);
 }
 
+/// 预算混合相位：HF 卫星 lane 逐 lane 使用所属项目分组目标曲线（front → L/R，surround → Ls/Rs），
+/// 低音炮不占 HF lane；LF MIMO 与系统质量门仍用单一系统目标（无 all 时 fallback 到主组 front），
+/// 边界在 design.target_mapping 中如实披露。合成夹具上的模型预测，不是实测、不是 Dirac 合格结论。
+#[test]
+fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
+    let project = TempProject::new("budget-hybrid-per-lane-hf-groups");
+    write_five_channel_sub_not_last_measurement(project.path());
+    let group = derivation_41_sub_middle();
+    let layout = group.layout.clone().expect("4.1 derived layout");
+    let front_id = write_curve(
+        project.path(),
+        curve_content("front", &layout, |hz| if hz < 200.0 { -2.0 } else { 0.0 }),
+    );
+    let surround_id = write_curve(
+        project.path(),
+        curve_content(
+            "surround",
+            &layout,
+            |hz| {
+                if hz >= 4_000.0 {
+                    -6.0
+                } else {
+                    0.0
+                }
+            },
+        ),
+    );
+    let sub_id = default_curve_group(project.path(), "sub", &layout);
+    assert_ne!(front_id, surround_id, "front/surround 必须是两条不同曲线");
+    let mut req = budget_request(
+        "demo",
+        curves(&[
+            ("front", &front_id),
+            ("surround", &surround_id),
+            ("sub", &sub_id),
+        ]),
+        120.0,
+    );
+    req.channels = Some(5);
+    let solution =
+        solve_project(project.path(), &req, &group).expect("per-lane HF group target budget solve");
+
+    let plan = Plan::decode(&solution.plan_bytes).expect("5ch ABI v3 decode");
+    assert!(
+        plan.post_fir.is_none(),
+        "预算方案必须保持 ABI v3 无 post_fir"
+    );
+    let design = &solution.solution["design"];
+    let mapping = &design["target_mapping"];
+    assert_eq!(
+        mapping["mode"],
+        json!("per_lane_hf_group_curves"),
+        "必须声明逐 HF lane 分组目标映射：{mapping}"
+    );
+    let lanes = mapping["hf_lanes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("target_mapping.hf_lanes 必须是数组：{mapping}"));
+    assert_eq!(lanes.len(), 4, "4 个 HF 卫星 lane（低音炮不计）：{mapping}");
+    let expected = [
+        (0u16, "front", front_id.as_str()),
+        (1, "front", front_id.as_str()),
+        (2, "surround", surround_id.as_str()),
+        (4, "surround", surround_id.as_str()),
+    ];
+    for (lane_index, (lane, (expected_dac, group_id, curve_id))) in
+        lanes.iter().zip(expected).enumerate()
+    {
+        assert_eq!(lane["hf_lane"], json!(lane_index), "{lane}");
+        assert_eq!(
+            lane["dac"],
+            json!(expected_dac),
+            "HF lane 顺序按非 sub 升序：{lane}"
+        );
+        assert_eq!(lane["group"], json!(group_id), "{lane}");
+        assert_eq!(lane["curve"], json!(curve_id), "{lane}");
+        assert!(
+            lane["target_points_count"].as_u64().unwrap_or(0) > 1,
+            "目标控制点必须实际来自项目分组曲线：{lane}"
+        );
+    }
+    assert!(
+        lanes.iter().all(|lane| lane["dac"] != json!(3)),
+        "低音炮 DAC 3 不承载 HF lane：{mapping}"
+    );
+    let target_source = design["target_source"]
+        .as_str()
+        .unwrap_or_else(|| panic!("design.target_source 必须存在：{design}"));
+    assert!(
+        target_source.starts_with("fallback_project_group_curve:front:"),
+        "无 all 时 LF/系统目标必须 fallback 到主组 front：{target_source}"
+    );
+    assert_eq!(
+        mapping["lf_target_curve"],
+        json!(target_source),
+        "target_mapping 必须披露 LF 目标仍来自单一系统目标：{mapping}"
+    );
+    assert_eq!(
+        mapping["system_gate_target_curve"],
+        json!(target_source),
+        "target_mapping 必须披露系统质量门仍来自单一系统目标：{mapping}"
+    );
+    let boundary = mapping["boundary"]
+        .as_str()
+        .unwrap_or_else(|| panic!("target_mapping.boundary 必须存在：{mapping}"));
+    assert!(
+        boundary.contains("LF MIMO seed/reopt")
+            && boundary.contains("system_metrics/internal gate")
+            && boundary.contains("not full per-input joint target mapping"),
+        "边界必须诚实说明 LF/系统门仍是单一目标、不是完整逐输入联合映射：{boundary}"
+    );
+    assert!(
+        design["met_gate"].is_boolean(),
+        "design.met_gate 必须为布尔：{design}"
+    );
+    let host_latency_samples = design["plan_host_latency_samples"]
+        .as_u64()
+        .expect("design.plan_host_latency_samples 必须存在");
+    assert!(host_latency_samples <= 5760);
+    assert_eq!(
+        design["budget_ledger"]["actual_total_delay_samples"],
+        json!(host_latency_samples),
+        "budget ledger 与 host admission 延迟必须一致"
+    );
+    let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure.contains("逐 lane 映射") && disclosure.contains("target_mapping"),
+        "disclosure 必须说明 HF 逐 lane 映射与边界：{design}"
+    );
+}
+
 /// 多点预算混合相位端到端：2 个 design 测点（权重 1.0/0.5）加权优化 + 1 个 validation
 /// holdout 只披露不参与；合成夹具上的模型预测，不是实测、不是 Dirac 合格结论。
 #[test]
