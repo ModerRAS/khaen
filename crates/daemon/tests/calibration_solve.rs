@@ -6775,7 +6775,84 @@ fn assert_single_point_position_reports(design: &Value) {
         design["multipoint_acoustic_risk_worst"].is_null(),
         "单点路径 multipoint_acoustic_risk_worst 必须保持 null：{design}"
     );
+    assert_position_spread(design, 1, 1, 0);
     assert_dirac_baseline_reference(design);
+}
+
+fn assert_position_spread(
+    design: &Value,
+    expected_total: u64,
+    expected_design: u64,
+    expected_holdout: u64,
+) {
+    let spread = &design["position_spread"];
+    assert_eq!(spread["scope"], json!("all_reported_positions"));
+    assert_eq!(spread["positions_reported"], json!(expected_total));
+    assert_eq!(spread["positions_failed"], json!(0));
+    assert_eq!(spread["design_positions_reported"], json!(expected_design));
+    assert_eq!(
+        spread["holdout_positions_reported"],
+        json!(expected_holdout)
+    );
+    let worst_id = spread["worst_full_rms_position_id"]
+        .as_str()
+        .expect("position_spread.worst_full_rms_position_id 必须是字符串");
+    let worst_db = spread["worst_full_rms_db"]
+        .as_f64()
+        .expect("position_spread.worst_full_rms_db 必须是有限数值");
+    assert!(worst_db.is_finite());
+    let reports = design["position_reports"]
+        .as_array()
+        .expect("position_reports 必须是数组");
+    assert!(
+        reports
+            .iter()
+            .any(|r| r["position_id"].as_str() == Some(worst_id)),
+        "worst_full_rms_position_id={worst_id} 必须在 position_reports 中"
+    );
+    let bands = spread["bands"]
+        .as_array()
+        .expect("position_spread.bands 必须是数组");
+    assert!(!bands.is_empty());
+    let full = bands
+        .iter()
+        .find(|b| {
+            b["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Full"))
+        })
+        .expect("position_spread.bands 必须含 Full 频带");
+    assert_eq!(full["count"], json!(expected_total));
+    assert_eq!(full["design_count"], json!(expected_design));
+    assert_eq!(full["holdout_count"], json!(expected_holdout));
+    let all = &full["rms_complex_err_db"];
+    assert_eq!(all["count"], json!(expected_total));
+    let min = all["min"].as_f64().expect("min");
+    let max = all["max"].as_f64().expect("max");
+    let mean = all["mean"].as_f64().expect("mean");
+    let std = all["std"].as_f64().expect("std");
+    assert!(min <= mean && mean <= max && std >= 0.0);
+    if expected_total == 1 {
+        assert_eq!(std, 0.0, "单测点跨位置 std 必须为 0");
+    }
+    if expected_holdout == 0 {
+        assert!(full["holdout_rms_complex_err_db"].is_null());
+    } else {
+        assert_eq!(
+            full["holdout_rms_complex_err_db"]["count"],
+            json!(expected_holdout)
+        );
+    }
+    let disclosure = design["position_spread_disclosure"]
+        .as_str()
+        .expect("position_spread_disclosure 必须是字符串");
+    assert!(
+        disclosure.contains("模型预测")
+            && disclosure.contains("不是实测")
+            && disclosure.contains("不是 Dirac 合格结论")
+            && disclosure.contains("不改变优化/候选排序/预算/门控"),
+        "position_spread_disclosure 必须完整披露模型预测边界：{disclosure}"
+    );
 }
 
 /// 显式断言逐 HF lane 角色/窗口（顺序 = target_mapping.hf_lanes / gate.lane_gates）。
@@ -7429,6 +7506,20 @@ fn assert_multipoint_position_reports(design: &Value) {
         json!(max_energy > -40.0)
     );
     assert_eq!(all_risk["limits_are_internal_only"], json!(true));
+    let total_positions = design["position_reports"]
+        .as_array()
+        .expect("position_reports 必须是数组")
+        .len() as u64;
+    let design_positions = design["optimization_positions"]
+        .as_array()
+        .expect("optimization_positions 必须是数组")
+        .len() as u64;
+    let holdout_positions = design["validation_positions"]
+        .as_array()
+        .expect("validation_positions 必须是数组")
+        .len() as u64;
+    assert_eq!(total_positions, design_positions + holdout_positions);
+    assert_position_spread(design, total_positions, design_positions, holdout_positions);
     assert_dirac_baseline_reference(design);
 }
 

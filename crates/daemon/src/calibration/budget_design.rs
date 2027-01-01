@@ -52,6 +52,35 @@ const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "多点折中报告与多点候�
 const MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE: &str = "多点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位计算；每个 design 座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗按角色使用（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 四舍五入 samples = 96 / 240 / 720，见 channels[].pre_window_samples 真值），基础 pre_window_samples 字段为 2 ms 默认；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断；单点路径为 null；顶层 multipoint_acoustic_risk_worst 是该报告（仅 design 测点）的最差峰前幅度/能量摘要，position 为报告内下标，-40 dB 仅内部披露；validation/holdout 的最差摘要见 position_acoustic_risk。";
 /// design.position_acoustic_risk（全测点含 validation/holdout）的固定披露文本。
 const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对；单点路径核对 single-point 单测点，多点路径覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；position_mode 标明 single_point/multipoint；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断。";
+/// design.position_spread 的固定披露文本（跨测点模型预测指标聚合，用于看一致性，不是房间实测）。
+const POSITION_SPREAD_DISCLOSURE: &str = "position_spread：对 position_reports 中已成功的逐测点模型预测频带指标做跨测点聚合（count/min/max/mean/std，std 为总体标准差），用于观察皇帝位与其它 design / validation 测点的预测一致性（防单座过拟合/房间环境线索）；仅 design 与 validation 分开/合计统计，validation 仅 post-hoc 不参与优化/排序/门控；单点仅 1 个测点时 std=0；全部为合成/模型预测，不是实测房间声学结论、不是测量不确定度、不是 Dirac 合格结论；不改变优化/候选排序/预算/门控。";
+
+#[derive(Default)]
+struct PositionBandSamples {
+    rms_all: Vec<f64>,
+    rms_design: Vec<f64>,
+    rms_holdout: Vec<f64>,
+    mag_all: Vec<f64>,
+    phase_all: Vec<f64>,
+    spatial_all: Vec<f64>,
+}
+
+fn finite_values_stats(values: &[f64]) -> Value {
+    let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return Value::Null;
+    }
+    let count = finite.len();
+    let mean = finite.iter().sum::<f64>() / count as f64;
+    let variance = finite.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / count as f64;
+    json!({
+        "count": count,
+        "min": finite.iter().copied().fold(f64::INFINITY, f64::min),
+        "max": finite.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        "mean": mean,
+        "std": variance.max(0.0).sqrt(),
+    })
+}
 
 /// design 顶层 `reference_position_definition` 的固定说明文本（display-only 标记口径，
 /// 不改权重策略、优化目标、候选排序或门控）。与 dualrate-cal `metrics::reference_position`
@@ -1317,6 +1346,9 @@ pub(crate) fn design_budget_hybrid(
     let mut holdout_worst_full_rms_db: Option<f64> = None;
     let mut design_positions_reported = 0usize;
     let mut holdout_positions_reported = 0usize;
+    let mut band_samples: BTreeMap<String, PositionBandSamples> = BTreeMap::new();
+    let mut worst_full_rms_position_id: Option<String> = None;
+    let mut worst_full_rms_overall_db: Option<f64> = None;
     match outcome.filter_package.as_ref() {
         Some(pkg) => {
             for input in &position_report_inputs {
@@ -1336,6 +1368,10 @@ pub(crate) fn design_budget_hybrid(
                             .map(|band| band.rms_complex_err_db)
                             .filter(|value| value.is_finite());
                         if let Some(full_rms) = full_rms {
+                            if worst_full_rms_overall_db.is_none_or(|current| full_rms > current) {
+                                worst_full_rms_overall_db = Some(full_rms);
+                                worst_full_rms_position_id = Some(input.position_id.clone());
+                            }
                             let slot = if is_holdout {
                                 &mut holdout_worst_full_rms_db
                             } else {
@@ -1347,6 +1383,26 @@ pub(crate) fn design_budget_hybrid(
                             holdout_positions_reported += 1;
                         } else {
                             design_positions_reported += 1;
+                        }
+                        for band in &bands {
+                            let entry = band_samples.entry(band.name.clone()).or_default();
+                            if band.rms_complex_err_db.is_finite() {
+                                entry.rms_all.push(band.rms_complex_err_db);
+                                if is_holdout {
+                                    entry.rms_holdout.push(band.rms_complex_err_db);
+                                } else {
+                                    entry.rms_design.push(band.rms_complex_err_db);
+                                }
+                            }
+                            if band.avg_mag_dev_mean_db.is_finite() {
+                                entry.mag_all.push(band.avg_mag_dev_mean_db);
+                            }
+                            if band.phase_rms_err_deg.is_finite() {
+                                entry.phase_all.push(band.phase_rms_err_deg);
+                            }
+                            if band.spatial_std_mean_db.is_finite() {
+                                entry.spatial_all.push(band.spatial_std_mean_db);
+                            }
                         }
                         position_reports.push(json!({
                             "position_id": input.position_id,
@@ -1383,6 +1439,34 @@ pub(crate) fn design_budget_hybrid(
         holdout_worst_full_rms_db.map_or(Value::Null, finite_json);
     let design_full_rms_complex_err_db = design_worst_full_rms_db.map_or(Value::Null, finite_json);
     let holdout_risk = holdout_risk_json(design_worst_full_rms_db, holdout_worst_full_rms_db);
+    let position_spread = json!({
+        "scope": "all_reported_positions",
+        "disclosure": POSITION_SPREAD_DISCLOSURE,
+        "positions_reported": position_reports.len(),
+        "positions_failed": position_report_errors.len(),
+        "design_positions_reported": design_positions_reported,
+        "holdout_positions_reported": holdout_positions_reported,
+        "worst_full_rms_position_id": worst_full_rms_position_id
+            .map_or(Value::Null, |id| json!(id)),
+        "worst_full_rms_db": worst_full_rms_overall_db.map_or(Value::Null, finite_json),
+        "bands": band_samples
+            .iter()
+            .map(|(name, samples)| {
+                json!({
+                    "name": name,
+                    "count": samples.rms_all.len(),
+                    "design_count": samples.rms_design.len(),
+                    "holdout_count": samples.rms_holdout.len(),
+                    "rms_complex_err_db": finite_values_stats(&samples.rms_all),
+                    "design_rms_complex_err_db": finite_values_stats(&samples.rms_design),
+                    "holdout_rms_complex_err_db": finite_values_stats(&samples.rms_holdout),
+                    "avg_mag_dev_mean_db": finite_values_stats(&samples.mag_all),
+                    "phase_rms_err_deg": finite_values_stats(&samples.phase_all),
+                    "spatial_std_mean_db": finite_values_stats(&samples.spatial_all),
+                })
+            })
+            .collect::<Vec<Value>>(),
+    });
     let sha256 = sha256_hex(&bytes);
     let graph_id = plan.graph_id_hex();
     let plan_ledger = breakdown.to_ledger(request.sample_rate_hz);
@@ -1871,6 +1955,8 @@ pub(crate) fn design_budget_hybrid(
         "optimization_positions": optimization_positions,
         "validation_positions": validation_positions,
         "position_reports": position_reports,
+        "position_spread": position_spread,
+        "position_spread_disclosure": POSITION_SPREAD_DISCLOSURE,
         "reference_position_id": reference_position_id,
         "reference_position_design_index": reference_design_index,
         "reference_position_definition": REFERENCE_POSITION_DEFINITION,
