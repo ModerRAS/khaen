@@ -288,19 +288,42 @@ struct PreparedSimulation {
     h_ir: Vec<Vec<Vec<f64>>>,
 }
 
-fn prepare_simulation(
+/// 与候选 HF FIR 无关的时域预计算（LF 解、分频、重采样参数与 plant 固定时可在多候选间复用）。
+/// 口径与 [`prepare_simulation`] 相同：LF 支路已下采样→LF FIR→上采样；plant IR 由频域响应逆变换。
+pub struct AcousticRiskPreparedBase {
+    impulse_samples: usize,
+    input_end: usize,
+    lf_before_plant: Vec<Vec<Vec<f64>>>,
+    h_ir: Vec<Vec<Vec<f64>>>,
+}
+
+/// 准备跨候选复用的 LF/plant 时域基线；只依赖 LF 解与 plant，不依赖 HF FIR。
+pub fn prepare_plan_acoustic_risk_base(
+    plants: &PlantSet,
     cfg: &DualRateConfig,
     xover: &Crossover,
     lf: &LfSolution,
-    hf: &HfSolution,
-    plants: &PlantSet,
-    input_end: usize,
+    include_sub_inputs: bool,
     impulse_samples: usize,
-) -> Result<PreparedSimulation> {
+) -> Result<AcousticRiskPreparedBase> {
+    plants.validate(cfg)?;
+    ensure!(!plants.positions.is_empty(), "至少需要一个测量位置");
+    if impulse_samples == 0 || impulse_samples > (1usize << 20) {
+        bail!("impulse_samples 必须落在 1..=1048576");
+    }
+    if lf.filters.len() != plants.n_speakers
+        || lf.filters.iter().any(|r| r.len() != plants.n_inputs)
+    {
+        bail!("LF 解维度与 plant 不符");
+    }
+    let input_end = if include_sub_inputs {
+        plants.n_inputs
+    } else {
+        plants.n_hf_speakers
+    };
     let factor = cfg.lf_factor;
     let taps = cfg.resampler_taps_per_phase;
     let cutoff = cfg.resampler_cutoff_norm;
-    let side = resampler_side_delay_samples(cfg)?;
     let mut x = vec![0.0f64; impulse_samples];
     x[0] = 1.0;
     let lp = xover.process(&x, false);
@@ -316,13 +339,34 @@ fn prepare_simulation(
                 .collect()
         })
         .collect();
-    let mut inputs = Vec::with_capacity(input_end);
+    let mut lf_before_plant = Vec::with_capacity(input_end);
     for input in 0..input_end {
-        let mut lf_before_plant = Vec::with_capacity(lf.filters.len());
+        let mut per_speaker = Vec::with_capacity(lf.filters.len());
         for filter in &lf.filters {
             let w_low = fft_conv(&low, &filter[input]);
-            lf_before_plant.push(up(&w_low, factor, taps, cutoff)?);
+            per_speaker.push(up(&w_low, factor, taps, cutoff)?);
         }
+        lf_before_plant.push(per_speaker);
+    }
+    Ok(AcousticRiskPreparedBase {
+        impulse_samples,
+        input_end,
+        lf_before_plant,
+        h_ir,
+    })
+}
+
+fn assemble_prepared_simulation(
+    base: &AcousticRiskPreparedBase,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    hf: &HfSolution,
+) -> Result<PreparedSimulation> {
+    let side = resampler_side_delay_samples(cfg)?;
+    let mut x = vec![0.0f64; base.impulse_samples];
+    x[0] = 1.0;
+    let mut inputs = Vec::with_capacity(base.input_end);
+    for input in 0..base.input_end {
         let hf_before_plant = if input < hf.fir.len() {
             let hf_sig = fft_conv(&hf.fir[input], &x);
             let hp = xover.process(&hf_sig, true);
@@ -333,11 +377,41 @@ fn prepare_simulation(
             None
         };
         inputs.push(PreparedInput {
-            lf_before_plant,
+            lf_before_plant: base.lf_before_plant[input].clone(),
             hf_before_plant,
         });
     }
-    Ok(PreparedSimulation { inputs, h_ir })
+    Ok(PreparedSimulation {
+        inputs,
+        h_ir: base.h_ir.clone(),
+    })
+}
+
+fn prepare_simulation(
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    hf: &HfSolution,
+    plants: &PlantSet,
+    input_end: usize,
+    impulse_samples: usize,
+) -> Result<PreparedSimulation> {
+    let include_sub_inputs = input_end == plants.n_inputs;
+    let base = prepare_plan_acoustic_risk_base(
+        plants,
+        cfg,
+        xover,
+        lf,
+        include_sub_inputs,
+        impulse_samples,
+    )?;
+    ensure!(
+        base.input_end == input_end,
+        "预计算输入声道数 {} 与请求 {} 不一致",
+        base.input_end,
+        input_end
+    );
+    assemble_prepared_simulation(&base, cfg, xover, hf)
 }
 
 fn simulate_prepared(
@@ -599,7 +673,9 @@ pub fn verify_selected_plan_acoustic_positions(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
 ) -> Result<Vec<AcousticReferenceReport>> {
-    verify_selected_plan_acoustic_positions_impl(plants, cfg, xover, lf, hf, options, true, false)
+    verify_selected_plan_acoustic_positions_impl(
+        plants, cfg, xover, lf, hf, options, true, false, None,
+    )
 }
 
 /// 与 [`verify_selected_plan_acoustic_positions`] 相同，但不把超限当错误，用于多座位风险报告披露。
@@ -611,7 +687,35 @@ pub fn verify_selected_plan_acoustic_positions_for_risk(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
 ) -> Result<Vec<AcousticReferenceReport>> {
-    verify_selected_plan_acoustic_positions_impl(plants, cfg, xover, lf, hf, options, false, true)
+    verify_selected_plan_acoustic_positions_impl(
+        plants, cfg, xover, lf, hf, options, false, true, None,
+    )
+}
+
+/// 与 [`verify_selected_plan_acoustic_positions_for_risk`] 相同，但复用 [`prepare_plan_acoustic_risk_base`]
+/// 预计算的 LF/plant 基线（只对 seed LF 计算一次），每候选仅重建与 HF FIR 相关的支路信号。
+/// 调用方须保证 base、plants、cfg、xover、lf 与候选 HF 对应的同一设计上下文；维度/impulse_samples
+/// 不一致时返回 Err。结果与逐候选重新 prepare_simulation 的同口径计算结果一致。
+pub fn verify_prepared_plan_acoustic_risk_positions(
+    base: &AcousticRiskPreparedBase,
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    hf: &HfSolution,
+    options: &AcousticReferenceCheckOptions,
+) -> Result<Vec<AcousticReferenceReport>> {
+    verify_selected_plan_acoustic_positions_impl(
+        plants,
+        cfg,
+        xover,
+        lf,
+        hf,
+        options,
+        false,
+        true,
+        Some(base),
+    )
 }
 
 fn verify_selected_plan_acoustic_positions_impl(
@@ -623,6 +727,7 @@ fn verify_selected_plan_acoustic_positions_impl(
     options: &AcousticReferenceCheckOptions,
     enforce_limits: bool,
     include_sub_inputs: bool,
+    prepared_base: Option<&AcousticRiskPreparedBase>,
 ) -> Result<Vec<AcousticReferenceReport>> {
     ensure!(!plants.positions.is_empty(), "至少需要一个测量位置");
     plants.validate(cfg)?;
@@ -642,15 +747,44 @@ fn verify_selected_plan_acoustic_positions_impl(
     } else {
         plants.n_hf_speakers
     };
-    let prepared = prepare_simulation(
-        cfg,
-        xover,
-        lf,
-        hf,
-        plants,
-        input_end,
-        options.impulse_samples,
-    )?;
+    let prepared = match prepared_base {
+        Some(base) => {
+            ensure!(
+                base.input_end == input_end,
+                "预计算基线输入声道数 {} 与请求 {input_end} 不一致",
+                base.input_end
+            );
+            ensure!(
+                base.impulse_samples == options.impulse_samples,
+                "预计算基线 impulse_samples {} 与请求 {} 不一致",
+                base.impulse_samples,
+                options.impulse_samples
+            );
+            ensure!(
+                base.lf_before_plant.len() == input_end
+                    && base
+                        .lf_before_plant
+                        .iter()
+                        .all(|r| r.len() == plants.n_speakers),
+                "预计算基线 LF 维度不匹配"
+            );
+            ensure!(
+                base.h_ir.len() == plants.positions.len()
+                    && base.h_ir.iter().all(|r| r.len() == plants.n_speakers),
+                "预计算基线 plant IR 维度不匹配"
+            );
+            assemble_prepared_simulation(base, cfg, xover, hf)?
+        }
+        None => prepare_simulation(
+            cfg,
+            xover,
+            lf,
+            hf,
+            plants,
+            input_end,
+            options.impulse_samples,
+        )?,
+    };
     let mut reports = Vec::with_capacity(plants.positions.len());
     for position in 0..plants.positions.len() {
         let mut selected = plants.clone();

@@ -61,7 +61,8 @@ use crate::multipoint_compromise::{
     MultipointCompromiseReport, COMPROMISE_FULL_BAND_HZ,
 };
 use crate::selected_plan_time_domain::{
-    acoustic_risk_within_internal_line, verify_selected_plan_acoustic_positions_for_risk,
+    acoustic_risk_within_internal_line, prepare_plan_acoustic_risk_base,
+    verify_prepared_plan_acoustic_risk_positions, verify_selected_plan_acoustic_positions_for_risk,
     worst_acoustic_risk, AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
 };
 
@@ -1298,6 +1299,27 @@ fn design_single_point_budget_impl(
     let mut candidate_acoustic_worst: Vec<Option<AcousticRiskWorst>> = vec![None; flat.len()];
     let mut multipoint_ranking_enabled = plants.n_positions() >= 2;
     let mut multipoint_ranking_note: Option<String> = None;
+    let mut risk_base: Option<crate::selected_plan_time_domain::AcousticRiskPreparedBase> = None;
+    if multipoint_ranking_enabled {
+        // 种子 LF 与 plant 固定、候选只改 HF FIR：LF/plant 时域预计算跨候选复用一次，
+        // 每候选仅重建 HF 支路，结果与逐候选重新预计算同口径（fail-closed：基线失败则整组回退旧得分）。
+        match prepare_plan_acoustic_risk_base(
+            plants,
+            cfg,
+            xover,
+            &seed_joint.lf,
+            true,
+            AcousticReferenceCheckOptions::for_config(cfg).impulse_samples,
+        ) {
+            Ok(base) => risk_base = Some(base),
+            Err(error) => {
+                multipoint_ranking_enabled = false;
+                multipoint_ranking_note = Some(format!(
+                    "多点候选排序未启用：种子 LF/plant 声学时域预计算失败（{error}），全部候选回退旧的最差 HF lane 得分排序"
+                ));
+            }
+        }
+    }
     if multipoint_ranking_enabled {
         for (i, f) in flat.iter().enumerate() {
             if !(f.within_budget && f.peak_consistent) {
@@ -1375,7 +1397,11 @@ fn design_single_point_budget_impl(
                 // 不是 Dirac 认证，也不改变 met_gate）。
                 let risk_options =
                     multipoint_acoustic_risk_options(&candidate_cfg, plants.n_inputs, &roles);
-                let risk_reports = verify_selected_plan_acoustic_positions_for_risk(
+                let base = risk_base
+                    .as_ref()
+                    .context("多点候选排序缺少种子 LF/plant 声学时域预计算基线")?;
+                let risk_reports = verify_prepared_plan_acoustic_risk_positions(
+                    base,
                     plants,
                     &candidate_cfg,
                     xover,
@@ -3573,6 +3599,58 @@ mod tests {
                     c.selected
                 ))
                 .collect::<Vec<_>>()
+        );
+        // 跨候选择 LF/plant 预计算基线复用必须与逐候选重新预计算的声学时域风险逐字段一致。
+        let lf = out.lf.as_ref().expect("多点设计必须产出 LF 解");
+        let hf = &out.hf.as_ref().expect("多点设计必须产出 HF 结果").solution;
+        let risk_options = AcousticReferenceCheckOptions::for_config(&out.config);
+        let base = prepare_plan_acoustic_risk_base(
+            &plants,
+            &out.config,
+            &xover,
+            lf,
+            true,
+            risk_options.impulse_samples,
+        )
+        .expect("准备 LF/plant 风险预计算基线");
+        let direct = verify_selected_plan_acoustic_positions_for_risk(
+            &plants,
+            &out.config,
+            &xover,
+            lf,
+            hf,
+            &risk_options,
+        )
+        .expect("逐候选重新预计算的声学风险");
+        let reused = verify_prepared_plan_acoustic_risk_positions(
+            &base,
+            &plants,
+            &out.config,
+            &xover,
+            lf,
+            hf,
+            &risk_options,
+        )
+        .expect("复用 LF/plant 基线的声学风险");
+        assert_eq!(
+            format!("{direct:?}"),
+            format!("{reused:?}"),
+            "复用 LF/plant 基线必须与逐候选重新预计算得到相同的声学时域风险报告"
+        );
+        let mut mismatch = risk_options.clone();
+        mismatch.impulse_samples += 1;
+        assert!(
+            verify_prepared_plan_acoustic_risk_positions(
+                &base,
+                &plants,
+                &out.config,
+                &xover,
+                lf,
+                hf,
+                &mismatch,
+            )
+            .is_err(),
+            "预计算基线 impulse_samples 不匹配必须 fail-closed 返回 Err"
         );
     }
 
