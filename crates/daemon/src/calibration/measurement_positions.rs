@@ -99,6 +99,8 @@ pub const E_MEASURE_POSITIONS_NOT_FOUND: &str = "E_MEASURE_POSITIONS_NOT_FOUND";
 pub const E_MEASURE_POSITIONS_POSITION_NOT_FOUND: &str = "E_MEASURE_POSITIONS_POSITION_NOT_FOUND";
 /// 删除会清空索引全部采集时拒绝（409；不写盘、不删文件）。
 pub const E_MEASURE_POSITIONS_LAST_CAPTURES: &str = "E_MEASURE_POSITIONS_LAST_CAPTURES";
+/// 更新测点元数据会使已保存布局计划失效（如没有 design 测点）时拒绝（409；不写盘）。
+pub const E_MEASURE_POSITIONS_LAYOUT_CONFLICT: &str = "E_MEASURE_POSITIONS_LAYOUT_CONFLICT";
 
 /// 一个测点的汇总（仅来自索引里已持久化的字段）。
 #[derive(Debug, Clone, PartialEq)]
@@ -423,6 +425,64 @@ pub fn validate_layout_plan(payload: &Value) -> Result<Value, CalibrationError> 
     }))
 }
 
+/// 若布局计划包含同一 position_id，返回同口径更新 label/role/weight 后的计划副本（未校验）；
+/// 未包含该 position_id 时返回 None（布局计划保持不动）。
+fn patch_layout_plan_position(
+    plan: &Value,
+    position_id: &str,
+    label_patch: &Option<Option<String>>,
+    role_patch: &Option<Option<String>>,
+    weight_patch: &Option<Option<f64>>,
+) -> Option<Value> {
+    let mut updated = plan.clone();
+    let positions = updated.get_mut("positions")?.as_array_mut()?;
+    let mut matched = false;
+    for entry in positions {
+        let Some(entry_object) = entry.as_object_mut() else {
+            continue;
+        };
+        if entry_object.get("position_id").and_then(Value::as_str) != Some(position_id) {
+            continue;
+        }
+        matched = true;
+        if let Some(label) = label_patch {
+            match label {
+                Some(value) => {
+                    entry_object.insert("label".to_string(), json!(value));
+                }
+                None => {
+                    entry_object.remove("label");
+                }
+            }
+        }
+        if let Some(role) = role_patch {
+            match role {
+                Some(value) => {
+                    entry_object.insert("role".to_string(), json!(value));
+                }
+                None => {
+                    entry_object.remove("role");
+                }
+            }
+        }
+        if let Some(weight) = weight_patch {
+            match weight {
+                Some(value) => {
+                    entry_object.insert("weight".to_string(), json!(value));
+                }
+                None => {
+                    entry_object.remove("weight");
+                }
+            }
+        }
+    }
+    if matched {
+        Some(updated)
+    } else {
+        None
+    }
+}
+
 fn layout_plan_path(project_dir: &Path) -> std::path::PathBuf {
     project_dir
         .join(PROJECT_MEASUREMENT_DIR)
@@ -553,7 +613,9 @@ pub(crate) async fn get_measurement_positions(
 ///
 /// 请求体 `{ "position_id": "<id>", "label"?: string|null, "role"?: "design"|"validation"|null, "weight"?: number|null }`；
 /// 只改 `measurement.json` 中该 `position_id` 的全部采集的元数据字段（null 清除字段，未出现字段不变），
-/// 不删除/修改采集文件与布局计划；至少给出一个可更新字段。原子写回，返回更新后的测点列表。
+/// 至少给出一个可更新字段；若已保存布局计划中存在同一 position_id，则同口径更新其 label/role/weight
+/// 并重新校验（会使布局计划失效时 409 `E_MEASURE_POSITIONS_LAYOUT_CONFLICT` 且不写盘）；不删除/修改采集文件。
+/// 先原子写回索引，再原子写回布局计划（布局写失败时回滚索引并报错），返回更新后的测点列表、layout 与 `layout_updated`。
 pub(crate) async fn patch_measurement_positions(
     State(state): State<Arc<DaemonState>>,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
@@ -767,6 +829,38 @@ fn patch_measurement_positions_inner(
         .with_detail("project", json!(project))
         .with_detail("position_id", json!(position_id)));
     }
+    // 已保存布局计划里若有同一 position_id，则同口径更新其 label/role/weight 并重新校验，
+    // 避免测点元数据与布局计划分叉导致后续测量校验冲突；校验失败在任何写盘之前拒绝。
+    let layout_path = layout_plan_path(&project_dir);
+    let layout_plan_before = load_layout_plan(&project_dir, &project)?;
+    let layout_plan_after = match &layout_plan_before {
+        Some(plan) => match patch_layout_plan_position(
+            plan,
+            &position_id,
+            &label_patch,
+            &role_patch,
+            &weight_patch,
+        ) {
+            Some(candidate) => {
+                let validated = validate_layout_plan(&candidate).map_err(|error| {
+                    CalibrationError::new(
+                        StatusCode::CONFLICT,
+                        E_MEASURE_POSITIONS_LAYOUT_CONFLICT,
+                        format!(
+                            "changing measurement position {position_id:?} would make the saved layout plan invalid: {}",
+                            error.message()
+                        ),
+                    )
+                    .with_detail("project", json!(project))
+                    .with_detail("position_id", json!(position_id))
+                })?;
+                Some(validated)
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let layout_updated = layout_plan_after.is_some();
     let encoded = serde_json::to_vec_pretty(&raw).map_err(|error| {
         CalibrationError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -785,6 +879,35 @@ fn patch_measurement_positions_inner(
         )
         .with_detail("project", json!(project))
     })?;
+    if let Some(layout_plan) = &layout_plan_after {
+        let layout_bytes = serde_json::to_vec_pretty(layout_plan).map_err(|error| {
+            CalibrationError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL_ERROR,
+                format!("cannot encode layout plan: {error}"),
+            )
+        })?;
+        if let Err(error) = write_atomic(&layout_path, &layout_bytes, 0o644) {
+            let rollback = write_atomic(&index_path, &bytes, 0o600);
+            let message = match rollback {
+                Ok(()) => format!(
+                    "cannot persist layout plan {}: {error}; measurement index was rolled back",
+                    layout_path.display()
+                ),
+                Err(rollback_error) => format!(
+                    "cannot persist layout plan {}: {error}; rolling back measurement index also failed: {rollback_error}",
+                    layout_path.display()
+                ),
+            };
+            return Err(CalibrationError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL_ERROR,
+                message,
+            )
+            .with_detail("project", json!(project))
+            .with_detail("position_id", json!(position_id)));
+        }
+    }
     let updated_index = parse_measurement_index(&raw).map_err(|error| {
         invalid_index(
             &project,
@@ -795,10 +918,12 @@ fn patch_measurement_positions_inner(
     let mut response = build_positions_body(&updated_index);
     if let Some(object) = response.as_object_mut() {
         object.insert("updated_captures".to_string(), json!(updated));
-        object.insert(
-            "layout".to_string(),
-            load_layout_plan(&project_dir, &project)?.unwrap_or(Value::Null),
-        );
+        object.insert("layout_updated".to_string(), json!(layout_updated));
+        let layout_response = match layout_plan_after {
+            Some(layout) => layout,
+            None => load_layout_plan(&project_dir, &project)?.unwrap_or(Value::Null),
+        };
+        object.insert("layout".to_string(), layout_response);
     }
     Ok(response)
 }
@@ -1645,6 +1770,121 @@ mod tests {
             stored, original,
             "rejected patches must not change stored index"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_syncs_matching_layout_plan_metadata_and_ignores_unplanned_position() {
+        let temp = TempDir::new("patch-layout");
+        let state = test_state(temp.path());
+        let original = index(
+            "demo",
+            vec![
+                with_position(capture(0), "front", Some("Old"), Some("design"), Some(1.0)),
+                with_position(capture(1), "side", Some("Side"), Some("design"), Some(1.0)),
+            ],
+        );
+        write_index(temp.path(), "demo", &original);
+        let layout_path = layout_plan_path(&project_root(temp.path(), "demo"));
+        fs::create_dir_all(layout_path.parent().expect("layout parent")).expect("measurement dir");
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "layout_id": "living",
+            "positions": [
+                {"position_id": "front", "label": "Old", "role": "design", "weight": 1.0, "physical_point_id": "front"},
+                {"position_id": "rear", "label": "Rear", "role": "design", "weight": 0.5, "physical_point_id": "rear"}
+            ]
+        });
+        fs::write(
+            &layout_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        let (status, body) = patch_positions(
+            &state,
+            &[("project", "demo")],
+            &json!({
+                "position_id": "front",
+                "label": "  Front Left  ",
+                "role": "validation",
+                "weight": 0.75,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "patch failed: {body}");
+        assert_eq!(body["layout_updated"], json!(true));
+        let layout_positions = body["layout"]["positions"]
+            .as_array()
+            .expect("layout positions");
+        let front = layout_positions
+            .iter()
+            .find(|p| p["position_id"] == "front")
+            .expect("layout front");
+        assert_eq!(front["label"], json!("Front Left"));
+        assert_eq!(front["role"], json!("validation"));
+        assert_eq!(front["weight"], json!(0.75));
+        let rear = layout_positions
+            .iter()
+            .find(|p| p["position_id"] == "rear")
+            .expect("layout rear");
+        assert_eq!(rear["label"], json!("Rear"));
+        assert_eq!(rear["role"], json!("design"));
+        assert_eq!(rear["weight"], json!(0.5));
+        let stored_layout: Value =
+            serde_json::from_slice(&fs::read(&layout_path).expect("read layout"))
+                .expect("layout json");
+        assert_eq!(stored_layout["positions"], body["layout"]["positions"]);
+
+        let (status, body) = patch_positions(
+            &state,
+            &[("project", "demo")],
+            &json!({ "position_id": "side", "label": "Side Right" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "unplanned patch failed: {body}");
+        assert_eq!(body["layout_updated"], json!(false));
+        assert_eq!(body["layout"]["positions"], stored_layout["positions"]);
+    }
+
+    #[tokio::test]
+    async fn patch_rejects_layout_conflict_without_writing_either_file() {
+        let temp = TempDir::new("patch-layout-conflict");
+        let state = test_state(temp.path());
+        let original = index(
+            "demo",
+            vec![with_position(
+                capture(0),
+                "front",
+                Some("Front"),
+                Some("design"),
+                Some(1.0),
+            )],
+        );
+        write_index(temp.path(), "demo", &original);
+        let measurement_dir = project_root(temp.path(), "demo").join(PROJECT_MEASUREMENT_DIR);
+        let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
+        let layout_path = measurement_dir.join(LAYOUT_PLAN_FILE);
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "front", "label": "Front", "role": "design", "weight": 1.0, "physical_point_id": "front"}
+            ]
+        });
+        let plan_bytes = serde_json::to_vec_pretty(&plan).expect("plan json");
+        fs::write(&layout_path, &plan_bytes).expect("write plan");
+        let index_bytes = fs::read(&index_path).expect("read index bytes");
+        let (status, body) = patch_positions(
+            &state,
+            &[("project", "demo")],
+            &json!({ "position_id": "front", "role": "validation" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "patch resp: {body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!(E_MEASURE_POSITIONS_LAYOUT_CONFLICT)
+        );
+        assert_eq!(fs::read(&index_path).expect("index bytes"), index_bytes);
+        assert_eq!(fs::read(&layout_path).expect("layout bytes"), plan_bytes);
     }
 
     async fn delete_positions(
