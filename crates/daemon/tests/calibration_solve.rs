@@ -6769,6 +6769,10 @@ fn assert_single_point_position_reports(design: &Value) {
         design["multipoint_acoustic_risk"].is_null(),
         "单点路径 multipoint_acoustic_risk 必须保持 null：{design}"
     );
+    assert!(
+        design["multipoint_acoustic_risk_worst"].is_null(),
+        "单点路径 multipoint_acoustic_risk_worst 必须保持 null：{design}"
+    );
     assert_dirac_baseline_reference(design);
 }
 
@@ -7229,6 +7233,58 @@ fn assert_multipoint_position_reports(design: &Value) {
             .is_finite());
         assert_eq!(risk["limit_pre_peak_db"], json!(-40.0));
     }
+    let design_only_worst = &design["multipoint_acoustic_risk_worst"];
+    let mut max_peak = f64::NEG_INFINITY;
+    let mut max_peak_position = 0usize;
+    let mut max_peak_input = 0u64;
+    let mut max_peak_role = String::new();
+    let mut max_energy = f64::NEG_INFINITY;
+    for (position, risk) in acoustic_risk.iter().enumerate() {
+        for channel in risk["channels"].as_array().expect("channels") {
+            let peak = channel["pre_peak_db"].as_f64().expect("pre_peak_db");
+            let energy = channel["pre_energy_db"].as_f64().expect("pre_energy_db");
+            if peak > max_peak {
+                max_peak = peak;
+                max_peak_position = position;
+                max_peak_input = channel["input"].as_u64().expect("input");
+                max_peak_role = channel["role"].as_str().expect("role").to_string();
+            }
+            if energy > max_energy {
+                max_energy = energy;
+            }
+        }
+    }
+    assert_eq!(
+        design_only_worst["worst_pre_peak_db"]
+            .as_f64()
+            .expect("worst_pre_peak_db"),
+        max_peak,
+        "multipoint_acoustic_risk_worst 必须等于 design 报告最差峰前幅度"
+    );
+    assert_eq!(
+        design_only_worst["worst_pre_peak_position"],
+        json!(max_peak_position)
+    );
+    assert_eq!(
+        design_only_worst["worst_pre_peak_input"],
+        json!(max_peak_input)
+    );
+    assert_eq!(
+        design_only_worst["worst_pre_peak_role"],
+        json!(max_peak_role)
+    );
+    assert_eq!(
+        design_only_worst["worst_pre_energy_db"]
+            .as_f64()
+            .expect("worst_pre_energy_db"),
+        max_energy
+    );
+    assert_eq!(design_only_worst["limit_pre_peak_db"], json!(-40.0));
+    assert_eq!(design_only_worst["limit_pre_energy_db"], json!(-40.0));
+    assert_eq!(
+        design_only_worst["worst_pre_peak_exceeds_internal_limit"],
+        json!(max_peak > -40.0)
+    );
     let hard_risk_disclosure = design["multipoint_acoustic_risk_disclosure"]
         .as_str()
         .expect("multipoint_acoustic_risk_disclosure 必须是字符串");
@@ -7240,7 +7296,9 @@ fn assert_multipoint_position_reports(design: &Value) {
             && hard_risk_disclosure.contains("未按单只扬声器隔离输出")
             && hard_risk_disclosure.contains("96")
             && hard_risk_disclosure.contains("240")
-            && hard_risk_disclosure.contains("720"),
+            && hard_risk_disclosure.contains("720")
+            && hard_risk_disclosure.contains("multipoint_acoustic_risk_worst")
+            && hard_risk_disclosure.contains("validation/holdout"),
         "multipoint_acoustic_risk_disclosure 必须完整披露风险口径与限制：{hard_risk_disclosure}"
     );
     let all_risk = &design["position_acoustic_risk"];
