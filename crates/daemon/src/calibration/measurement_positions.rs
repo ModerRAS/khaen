@@ -904,6 +904,18 @@ fn delete_measurement_positions_inner(
         .get("captures")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid_index(&project, &index_path, "captures array missing"))?;
+    // 后续删除 artifact 时用规范化的测量目录作为边界，防止父目录符号链接指向目录外。
+    let canonical_measurement_dir = fs::canonicalize(&measurement_dir).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!(
+                "cannot resolve measurement directory {}: {error}",
+                measurement_dir.display()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })?;
     let mut kept: Vec<Value> = Vec::with_capacity(captures.len());
     let mut removed_artifacts: BTreeSet<String> = BTreeSet::new();
     let mut removed_captures = 0usize;
@@ -988,18 +1000,10 @@ fn delete_measurement_positions_inner(
             continue;
         };
         let path = measurement_dir.join(&relative);
-        if !path.starts_with(&measurement_dir) {
-            file_removal_errors.push(format!(
-                "artifact path {artifact:?} escapes measurement directory (not deleted)"
-            ));
-            continue;
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => removed_files += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing_files += 1,
-            Err(error) => {
-                file_removal_errors.push(format!("cannot remove {artifact:?}: {error}"));
-            }
+        match remove_measurement_artifact(&path, &canonical_measurement_dir, artifact) {
+            ArtifactRemoval::Removed => removed_files += 1,
+            ArtifactRemoval::Missing => missing_files += 1,
+            ArtifactRemoval::Rejected(reason) => file_removal_errors.push(reason),
         }
     }
     let mut response = build_positions_body(&updated_index);
@@ -1020,6 +1024,75 @@ fn delete_measurement_positions_inner(
     Ok(response)
 }
 
+/// 单个 artifact 文件的删除结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArtifactRemoval {
+    /// 普通文件已删除。
+    Removed,
+    /// 文件（或其父目录）已不存在。
+    Missing,
+    /// 未删除并在响应 `file_removal_errors` 中如实说明。
+    Rejected(String),
+}
+
+/// 只删除确实位于测量目录内的普通文件：
+/// - 符号链接文件本身一律拒绝（不跟随、不删除链接）；
+/// - 父目录经规范化后必须仍位于规范化测量目录内（阻止父目录符号链接越界）；
+/// - 非普通文件（目录/设备等）拒绝；不存在的文件计为 Missing。
+fn remove_measurement_artifact(
+    path: &Path,
+    canonical_root: &Path,
+    artifact: &str,
+) -> ArtifactRemoval {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ArtifactRemoval::Missing
+        }
+        Err(error) => {
+            return ArtifactRemoval::Rejected(format!(
+                "cannot inspect artifact {artifact:?}: {error}"
+            ))
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return ArtifactRemoval::Rejected(format!(
+            "artifact {artifact:?} is a symbolic link and was not deleted"
+        ));
+    }
+    if !metadata.file_type().is_file() {
+        return ArtifactRemoval::Rejected(format!(
+            "artifact {artifact:?} is not a regular file and was not deleted"
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return ArtifactRemoval::Rejected(format!(
+            "artifact {artifact:?} has no parent directory (not deleted)"
+        ));
+    };
+    let canonical_parent = match fs::canonicalize(parent) {
+        Ok(parent) => parent,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ArtifactRemoval::Missing
+        }
+        Err(error) => {
+            return ArtifactRemoval::Rejected(format!(
+                "cannot resolve artifact directory for {artifact:?}: {error}"
+            ))
+        }
+    };
+    if !canonical_parent.starts_with(canonical_root) {
+        return ArtifactRemoval::Rejected(format!(
+            "artifact {artifact:?} resolves outside the measurement directory through a symbolic link and was not deleted"
+        ));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => ArtifactRemoval::Removed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ArtifactRemoval::Missing,
+        Err(error) => ArtifactRemoval::Rejected(format!("cannot remove {artifact:?}: {error}")),
+    }
+}
+
 /// 仅允许相对测量目录的普通路径段（拒绝绝对路径、..、. 与空段）的 artifact 路径。
 fn safe_measurement_artifact_path(artifact: &str) -> Option<PathBuf> {
     if artifact.is_empty() {
@@ -1029,10 +1102,16 @@ fn safe_measurement_artifact_path(artifact: &str) -> Option<PathBuf> {
     if path.is_absolute() {
         return None;
     }
+    // 逐段按 / 与 \ 切分后再校验：`Path::components` 会静默折叠中间的 `.` 与重复分隔符，
+    // 这里显式拒绝空段、`.`、`..` 与任何前缀/根组件，与函数文档一致。
     let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) if !part.is_empty() => out.push(part),
+    for segment in artifact.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        let mut components = Path::new(segment).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => out.push(segment),
             _ => return None,
         }
     }
@@ -1710,6 +1789,66 @@ mod tests {
             body["error"]["code"],
             json!(E_MEASURE_POSITIONS_POSITION_NOT_FOUND)
         );
+    }
+
+    #[test]
+    fn artifact_path_validation_rejects_escapes_and_symlink_dirs_are_outside_root() {
+        assert_eq!(
+            safe_measurement_artifact_path("captures/ch0.wav"),
+            Some(PathBuf::from("captures/ch0.wav"))
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape.wav",
+            "captures/../../escape.wav",
+            "/abs.wav",
+            "captures/./ch0.wav",
+            "captures/../ch0.wav",
+        ] {
+            assert_eq!(safe_measurement_artifact_path(bad), None, "{bad:?}");
+        }
+        let root = Path::new("C:\\state\\projects\\demo\\measurement");
+        assert!(root.join("captures").starts_with(root));
+        assert!(!root.parent().unwrap().join("outside").starts_with(root));
+    }
+
+    #[test]
+    fn artifact_removal_only_accepts_regular_files_inside_measurement_root() {
+        let temp = TempDir::new("artifact");
+        let root = fs::canonicalize(temp.path()).expect("canonical root");
+        fs::create_dir_all(root.join("captures")).expect("captures dir");
+        let file = root.join("captures/ch0.wav");
+        fs::write(&file, b"wav").expect("write artifact");
+        assert_eq!(
+            remove_measurement_artifact(&file, &root, "captures/ch0.wav"),
+            ArtifactRemoval::Removed
+        );
+        assert!(!file.exists());
+        assert_eq!(
+            remove_measurement_artifact(
+                &root.join("captures/missing.wav"),
+                &root,
+                "captures/missing.wav"
+            ),
+            ArtifactRemoval::Missing
+        );
+        let unrelated_root = root.join("other");
+        fs::create_dir_all(&unrelated_root).expect("other dir");
+        let outside = unrelated_root.join("ch0.wav");
+        fs::write(&outside, b"wav").expect("write outside");
+        assert!(matches!(
+            remove_measurement_artifact(&outside, &root.join("captures"), "other/ch0.wav"),
+            ArtifactRemoval::Rejected(_)
+        ));
+        assert!(outside.exists());
+        let directory = root.join("captures/dir.wav");
+        fs::create_dir(&directory).expect("artifact dir");
+        assert!(matches!(
+            remove_measurement_artifact(&directory, &root, "captures/dir.wav"),
+            ArtifactRemoval::Rejected(_)
+        ));
     }
 
     #[test]
