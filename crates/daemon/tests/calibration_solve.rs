@@ -6680,14 +6680,16 @@ fn assert_single_point_position_reports(design: &Value) {
         .as_str()
         .expect("multipoint_compromise_disclosure 必须是字符串");
     assert!(
-        compromise_disclosure.contains("display-only")
+        compromise_disclosure.contains("多点折中报告与多点候选排序")
             && compromise_disclosure.contains("模型预测")
             && compromise_disclosure.contains("design 位置")
             && compromise_disclosure.contains("validation/holdout")
             && compromise_disclosure.contains("position_reports")
             && compromise_disclosure.contains("reference_position")
             && compromise_disclosure.contains("emphasis")
-            && compromise_disclosure.contains("不参与优化目标、候选排序、内部质量门或资格判断")
+            && compromise_disclosure.contains("多设计位置候选排序")
+            && compromise_disclosure.contains("内部质量门仍为第一排序条件")
+            && compromise_disclosure.contains("不改变内部质量门/资格判断")
             && compromise_disclosure.contains("不是 Dirac 合格结论")
             && compromise_disclosure.contains("不是实测"),
         "multipoint_compromise_disclosure 必须完整说明只读口径与限制：{compromise_disclosure}"
@@ -7087,14 +7089,16 @@ fn assert_multipoint_position_reports(design: &Value) {
         .as_str()
         .expect("multipoint_compromise_disclosure 必须是字符串");
     assert!(
-        compromise_disclosure.contains("display-only")
+        compromise_disclosure.contains("多点折中报告与多点候选排序")
             && compromise_disclosure.contains("模型预测")
             && compromise_disclosure.contains("design 位置")
             && compromise_disclosure.contains("validation/holdout")
             && compromise_disclosure.contains("position_reports")
             && compromise_disclosure.contains("reference_position")
             && compromise_disclosure.contains("emphasis")
-            && compromise_disclosure.contains("不参与优化目标、候选排序、内部质量门或资格判断")
+            && compromise_disclosure.contains("多设计位置候选排序")
+            && compromise_disclosure.contains("内部质量门仍为第一排序条件")
+            && compromise_disclosure.contains("不改变内部质量门/资格判断")
             && compromise_disclosure.contains("不是 Dirac 合格结论")
             && compromise_disclosure.contains("不是实测"),
         "multipoint_compromise_disclosure 必须完整说明只读口径与限制：{compromise_disclosure}"

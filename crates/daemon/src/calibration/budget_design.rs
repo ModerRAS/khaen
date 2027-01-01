@@ -42,8 +42,8 @@ use khaen_dualrate_cal::single_point_budget::{
     SinglePointBudgetRequest, SinglePointCandidate, SinglePointStatus,
 };
 
-/// design.multipoint_compromise 的固定说明文本（display-only，不改优化/门控/资格判断）。
-const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "display-only 多点折中报告：由最终导出 FIR（与 plan_bytes 同一最终 LF/HF）的模型预测 TotalResponse 计算；仅包含参与优化的 design 位置（validation/holdout 测点不进入该报告，仍在 position_reports 中按四频带逐座位披露）；reference_position 为权重最大的 design 位置（reference_position(design PlantSet)）；emphasis 权重（reference/other_weighted_average/worst_other）仅用于报告中的显式加权折中代价，不参与优化目标、候选排序、内部质量门或资格判断，也不是 Dirac 合格结论；该报告是模型预测（可为合成数据），不是实测；单点路径为 null。";
+/// design.multipoint_compromise 与多设计位置候选排序的固定说明文本（不改变内部质量门/资格判断）。
+const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "多点折中报告与多点候选排序：最终 design.multipoint_compromise 由最终导出 FIR（与 plan_bytes 同一最终 LF/HF）的模型预测 TotalResponse 计算；仅包含参与优化的 design 位置（validation/holdout 测点不进入该报告，仍在 position_reports 中按四频带逐座位披露）；reference_position 为权重最大的 design 位置（reference_position(design PlantSet)）；emphasis 权重（reference/other_weighted_average/worst_other）同时用于最终报告和多设计位置候选排序：候选排序以“种子 LF + 候选实际 HF FIR”的模型预测逐座位折中代价替代单点 HF 设计得分，内部质量门仍为第一排序条件，实际总延迟/策略顺序并列规则不变，单设计位置或评分失败时回退旧得分；不改变内部质量门/资格判断，也不是 Dirac 合格结论；该报告是模型预测（可为合成数据），不是实测；单点路径为 null。";
 
 /// design 顶层 `reference_position_definition` 的固定说明文本（display-only 标记口径，
 /// 不改权重策略、优化目标、候选排序或门控）。与 dualrate-cal `metrics::reference_position`

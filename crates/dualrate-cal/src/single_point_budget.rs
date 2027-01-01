@@ -19,6 +19,10 @@
 //! 多点 PlantSet 时：LF MIMO 与 `system_metrics` 按 `PlantSet::position_weights()` 跨位置加权；
 //! HF 支路原始 IR 只取参考听位（`build_branches` 用 `reference_position`），HF 残差幅度目标
 //! 由 `robust_hf_target_points` 按跨位置功率平均后以参考听位归零。
+//! 多设计位置时候选排序以“种子 LF + 候选实际 HF FIR”的模型预测逐座位折中代价为主分值
+//! （与最终 `multipoint_compromise` 同一 20 Hz–20 kHz 频带与 reference=2.0/avg=0.5/worst=0.25
+//! 权重；内部质量门仍优先；单设计位置或评分失败回退旧的最差 HF lane 得分）；最终导出后用最终
+//! LF/HF 重算报告，两者都只是模型预测，不是实测或 Dirac 合格结论。
 //! 提供逐 HF lane 目标曲线（`request.hf_lane_targets`）时，HF 残差目标、lane_scales、
 //! `system_metrics`/内部质量门/候选排序，以及 LF MIMO 联合校准种子/重解与固定预算 HF 下的
 //! LF 重优化均按各 lane 分组目标评估（卫星输入逐 lane）；提供逐 sub lane 目标曲线
@@ -62,9 +66,10 @@ pub const DEFAULT_HF_TAPS: usize = 2048;
 pub const DEFAULT_DELAY_FRACTION: f64 = 0.0625;
 /// 默认相位预算比例（已验证策略 0.75）。
 pub const DEFAULT_PHASE_BUDGET_FRACTION: f64 = 0.75;
-/// 多点折中报告（`SinglePointBudgetOutcome::multipoint_compromise`）的固定显式权重。
-/// 仅用于报告/审计中的加权折中代价展示，**不参与**优化目标、候选排序、内部质量门或资格判断；
-/// 参考位（皇帝位）主锚优先，其他测点以加权平均与最差非参考位约束单座过拟合。
+/// 多点折中的固定显式权重：用于最终报告/审计，也用于多设计位置下的候选排序
+/// （以“种子 LF + 候选实际 HF FIR”的模型预测折中代价替代单点 HF 设计得分；
+/// 参考位/皇帝位主锚优先，其他测点以加权平均与最差非参考位约束单座过拟合）。
+/// 内部质量门仍是排序首要条件；不改门限，也不构成声学/Dirac 合格结论。
 pub const MULTIPOINT_COMPROMISE_REPORT_EMPHASIS: CompromiseEmphasis = CompromiseEmphasis {
     reference: 2.0,
     other_weighted_average: 0.5,
@@ -325,7 +330,14 @@ pub struct SinglePointCandidateReport {
     pub feasible: bool,
     pub met_gate: bool,
     pub within_budget: bool,
+    /// 原设计器最差 HF lane 得分（保持既有字段语义，用于追溯）。
     pub score: f64,
+    /// 候选排序实际使用的分值：单设计位置或未启用多点折中排序时等于 `score`；
+    /// 多设计位置折中排序成功时为其模型预测折中代价（越低越好）。
+    pub objective_score: f64,
+    /// 多设计位置候选排序使用的多点折中代价（dB，越低越好；仅在评分成功的候选上出现）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multipoint_compromise_cost_db: Option<f64>,
     pub system_target_delay_samples: Option<u32>,
     pub actual_total_delay_samples: Option<usize>,
     pub actual_total_delay_ms: Option<f64>,
@@ -377,8 +389,9 @@ pub struct SinglePointBudgetOutcome {
     pub lf_mimo_enabled: bool,
     /// 多点（>=2 位置）时按最终导出 LF/HF 的模型预测 TotalResponse 计算的逐座位折中报告，
     /// 含逐座位幅度/相位/复误差、参考位、其他加权平均、最差非参考位与显式权重代价。
-    /// 只读披露：权重见 `MULTIPOINT_COMPROMISE_REPORT_EMPHASIS`，不参与优化目标/候选排序/
-    /// 内部质量门/资格判断；仅覆盖参与优化的 design 位置（validate/holdout 见 position_reports）。
+    /// 权重见 `MULTIPOINT_COMPROMISE_REPORT_EMPHASIS`；多设计位置时候选排序也使用同一权重
+    /// 公式的种子 LF + 候选 HF 预测代价；不改变内部质量门/资格判断；
+    /// 仅覆盖参与优化的 design 位置（validate/holdout 见 position_reports）。
     /// 单点（1 位置）或评估失败时为 None（失败原因追加到 `notes`，不使合法预算设计失败）。
     pub multipoint_compromise: Option<MultipointCompromiseReport>,
     pub notes: Vec<String>,
@@ -1159,20 +1172,123 @@ fn design_single_point_budget_impl(
         }
     }
 
-    // 预算内排序：过门优先，其次最差 lane 得分低，再其次实际延迟低，最后策略靠前。
+    // 多设计位置时：用种子 LF + 候选实际 HF FIR 计算逐座位折中代价（与最终导出后
+    // multipoint_compromise 同一公式/权重/20 Hz–20 kHz 频带）作为候选排序主分值；
+    // 单设计位置或任一候选评分失败时回退旧的最差 HF lane 得分，并如实披露。
+    let mut multipoint_scores: Vec<Option<f64>> = vec![None; flat.len()];
+    let mut multipoint_ranking_enabled = plants.n_positions() >= 2;
+    let mut multipoint_ranking_note: Option<String> = None;
+    if multipoint_ranking_enabled {
+        for (i, f) in flat.iter().enumerate() {
+            if !(f.within_budget && f.peak_consistent) {
+                continue;
+            }
+            let Some(sol) = evals[f.strategy_index].solution.as_ref() else {
+                multipoint_ranking_enabled = false;
+                multipoint_ranking_note = Some(
+                    "多点候选排序未启用：候选策略缺少预算解，回退旧的最差 HF lane 得分排序"
+                        .to_string(),
+                );
+                break;
+            };
+            let candidate_spec = &evals[f.strategy_index].candidate;
+            let result: Result<f64> = (|| {
+                let mut candidate_solution = sol.clone();
+                let selected = candidate_solution
+                    .candidates
+                    .get(f.candidate_index_in_solution)
+                    .cloned()
+                    .context("多点候选排序：候选下标越界")?;
+                candidate_solution.selected = selected;
+                let selected_d = f.candidate.system_target_delay_samples as usize;
+                let mut candidate_cfg = cfg.clone();
+                candidate_cfg.target_delay = selected_d;
+                candidate_cfg.hf_taps = candidate_spec.taps;
+                let roles = effective_hf_lane_roles(
+                    &request.hf_lane_roles,
+                    plants.n_hf_speakers,
+                    candidate_spec.role,
+                );
+                let assembled = assemble_budget_hf(
+                    candidate_solution,
+                    f.candidate_index_in_solution,
+                    &lane_scales,
+                    &branches,
+                    selected_d,
+                    other_stages_samples,
+                    request.pre_ringing_threshold_db,
+                    &roles,
+                    plants.n_hf_speakers,
+                )?;
+                let total = total_response(
+                    plants,
+                    &seed_joint.lf,
+                    &assembled.hf_solution,
+                    xover,
+                    &candidate_cfg,
+                )?;
+                let input_targets = input_targets_with_lane_and_sub_targets(
+                    plants,
+                    &candidate_cfg,
+                    xover,
+                    target,
+                    &request.hf_lane_targets,
+                    &request.sub_lane_targets,
+                )?;
+                let report = evaluate_multipoint_compromise_with_input_targets(
+                    &candidate_cfg,
+                    plants,
+                    &total,
+                    &input_targets,
+                    COMPROMISE_FULL_BAND_HZ,
+                    &MULTIPOINT_COMPROMISE_REPORT_EMPHASIS,
+                )?;
+                if !report.weighted_cost_db.is_finite() {
+                    bail!("多点折中代价非有限");
+                }
+                Ok(report.weighted_cost_db)
+            })();
+            match result {
+                Ok(cost) => multipoint_scores[i] = Some(cost),
+                Err(error) => {
+                    multipoint_ranking_enabled = false;
+                    multipoint_ranking_note = Some(format!(
+                        "多点候选排序未启用：候选 {i} 折中代价计算失败（{error}），全部候选回退旧的最差 HF lane 得分排序"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    if multipoint_ranking_enabled && multipoint_ranking_note.is_none() {
+        multipoint_ranking_note = Some(
+            "多点候选排序：按种子 LF + 候选实际 HF FIR 的模型预测 TotalResponse 计算逐座位折中代价（20 Hz–20 kHz，权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25）替代单点 HF 设计得分；内部质量门仍为第一排序条件，实际总延迟/策略顺序并列规则不变；最终导出后仍用最终 LF/HF 重算 multipoint_compromise；均为合成/模型预测，不是实测、不是 Dirac 合格结论。"
+                .to_string(),
+        );
+    }
+
+    // 预算内排序：过门优先，其次候选排序分值低（多点时用折中代价，回退时为旧最差 lane 得分），
+    // 再其次实际延迟低，最后策略靠前。
     let mut order: Vec<usize> = (0..flat.len())
         .filter(|&i| flat[i].within_budget && flat[i].peak_consistent)
         .collect();
+    let objective_score = |i: usize| -> f64 {
+        if multipoint_ranking_enabled {
+            multipoint_scores[i].unwrap_or(flat[i].score)
+        } else {
+            flat[i].score
+        }
+    };
     order.sort_by(|&a, &b| {
         let ka = (
             !flat[a].met_gate,
-            flat[a].score,
+            objective_score(a),
             flat[a].actual_samples,
             flat[a].strategy_index,
         );
         let kb = (
             !flat[b].met_gate,
-            flat[b].score,
+            objective_score(b),
             flat[b].actual_samples,
             flat[b].strategy_index,
         );
@@ -1214,6 +1330,8 @@ fn design_single_point_budget_impl(
             met_gate: f.met_gate,
             within_budget: f.within_budget,
             score: f.score,
+            objective_score: objective_score(i),
+            multipoint_compromise_cost_db: multipoint_scores[i],
             system_target_delay_samples: Some(f.candidate.system_target_delay_samples),
             actual_total_delay_samples: Some(f.actual_samples),
             actual_total_delay_ms: Some(f.actual_samples as f64 / cfg.fs * 1000.0),
@@ -1713,6 +1831,9 @@ fn design_single_point_budget_impl(
     ));
     all_notes.push(hf_refine_note);
     all_notes.push(role_window_note);
+    if let Some(note) = multipoint_ranking_note {
+        all_notes.push(note);
+    }
     all_notes.push(
         "best-effort 时内部质量门未过仍返回方案：调用方必须向用户如实披露 met_gate=false 与未达标指标。"
             .to_string(),
@@ -1725,7 +1846,7 @@ fn design_single_point_budget_impl(
     }
     if multipoint_compromise.is_some() {
         all_notes.push(
-            "multipoint_compromise：由最终导出 LF/HF 的模型预测 TotalResponse 计算，仅含参与优化的 design 位置（validation/holdout 仍在 position_reports）；reference 为权重最大的 design 位置；报告权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25 仅用于报告展示，不参与优化目标/候选排序/内部质量门/资格判断；模型预测且可为合成数据，不是实测、不是 Dirac 合格结论。"
+            "multipoint_compromise：由最终导出 LF/HF 的模型预测 TotalResponse 计算，仅含参与优化的 design 位置（validation/holdout 仍在 position_reports）；reference 为权重最大的 design 位置；报告权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25；多设计位置时候选排序使用同一权重公式的种子 LF/候选 HF 预测折中代价（最终报告仍以最终导出 LF/HF 重算），不改变内部质量门/资格判断；模型预测且可为合成数据，不是实测、不是 Dirac 合格结论。"
                 .to_string(),
         );
     }
@@ -2829,12 +2950,30 @@ mod tests {
             serde_json::to_value(&recomputed).unwrap(),
             "outcome.multipoint_compromise 必须与最终导出 LF/HF 重算逐字段一致"
         );
+        let selected = out
+            .candidates
+            .iter()
+            .find(|c| c.selected)
+            .expect("必须有一个 selected 候选");
+        let cost = selected
+            .multipoint_compromise_cost_db
+            .expect("多设计位置候选必须记录折中代价");
+        assert!(cost.is_finite());
+        assert!((selected.objective_score - cost).abs() <= 1e-12);
         assert!(
             out.notes.iter().any(|n| {
-                n.contains("multipoint_compromise")
-                    && n.contains("不参与优化目标/候选排序/内部质量门/资格判断")
+                n.contains("多点候选排序")
+                    && n.contains("reference=2.0 / other_weighted_average=0.5 / worst_other=0.25")
+                    && n.contains("不是实测、不是 Dirac 合格结论")
             }),
-            "notes 必须说明折中报告权重仅用于展示：{:?}",
+            "notes 必须说明多点候选排序口径与模型预测边界：{:?}",
+            out.notes
+        );
+        assert!(
+            out.notes.iter().any(|n| {
+                n.contains("multipoint_compromise") && n.contains("不改变内部质量门/资格判断")
+            }),
+            "notes 必须说明最终折中报告不改变质量门/资格：{:?}",
             out.notes
         );
         println!(
@@ -2867,6 +3006,81 @@ mod tests {
                 pos.magnitude_samples
             );
         }
+    }
+
+    #[test]
+    fn multipoint_candidate_ranking_uses_compromise_cost() {
+        let (cfg, xover, plants, target, weights) = multi_fixture();
+        let mut req = request_with(120.0, -40.0);
+        req.candidates = vec![
+            SinglePointCandidate::relaxed_delay(),
+            SinglePointCandidate {
+                label: "taps4096-d0.25-p0.75".to_string(),
+                taps: 4096,
+                delay_fraction: 0.25,
+                phase_budget_fraction: DEFAULT_PHASE_BUDGET_FRACTION,
+                role: ChannelRole::Main,
+                lf_taps: None,
+            },
+        ];
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("多点双候选预算设计必须有结果");
+        let eligible: Vec<_> = out
+            .candidates
+            .iter()
+            .filter(|c| c.within_budget && !c.reason.contains("FIR 实际峰"))
+            .collect();
+        assert!(
+            eligible.len() >= 2,
+            "夹具必须产生至少两个预算内且峰一致的候选：{:?}",
+            out.candidates
+        );
+        for c in &eligible {
+            let cost = c
+                .multipoint_compromise_cost_db
+                .unwrap_or_else(|| panic!("候选 {} 缺少折中代价", c.label));
+            assert!(cost.is_finite());
+            assert!((c.objective_score - cost).abs() <= 1e-12);
+        }
+        let selected = out
+            .candidates
+            .iter()
+            .find(|c| c.selected)
+            .expect("必须选出候选");
+        assert!(selected.within_budget);
+        for c in &eligible {
+            if !selected.met_gate && c.met_gate {
+                panic!("内部质量门优先于折中代价：未过门候选不应压过过门候选");
+            }
+            if c.met_gate == selected.met_gate {
+                assert!(
+                    selected.objective_score <= c.objective_score + 1e-12,
+                    "选中候选 {} objective_score={} 不应大于同门状态的 {} objective_score={}",
+                    selected.label,
+                    selected.objective_score,
+                    c.label,
+                    c.objective_score
+                );
+            }
+        }
+        println!(
+            "multipoint_candidate_ranking: selected={} met_gate={} objective={:.6} designer_score={:.6} candidates={:?}",
+            selected.label,
+            selected.met_gate,
+            selected.objective_score,
+            selected.score,
+            out.candidates
+                .iter()
+                .map(|c| (
+                    c.label.clone(),
+                    c.met_gate,
+                    c.within_budget,
+                    c.score,
+                    c.objective_score,
+                    c.selected
+                ))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
