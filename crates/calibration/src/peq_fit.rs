@@ -17,8 +17,8 @@
 //! （flat/tilt10/target 读取）、positions（多点 plan 与质量门）、timebase（phase basis）、
 //! job（StageCtx artifact 发布）。
 //!
-//! 写域：本文件 + crates/calibration/tests/T64/ + crates/calibration/tests/user_target.rs
-//! + rt-stack/evidence/T64/。未改公共 lib.rs/mod.rs/CLI。
+//! 写域：本文件 + crates/calibration/tests/peq_fit_cases/ + crates/calibration/tests/user_target.rs
+//! + PEQ 拟合证据目录。未改公共 lib.rs/mod.rs/CLI。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -4563,7 +4563,7 @@ fn curve_from_ir(ir: &[f64]) -> Vec<CurvePoint> {
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（tests/T64 通过 include! 进入本模块的 #[cfg(test)] 子模块）
+// 私有测试（tests/peq_fit_cases 通过 include! 进入本模块的 #[cfg(test)] 子模块）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

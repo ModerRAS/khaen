@@ -21,7 +21,7 @@
 //!
 //! 设备引擎 seam（可注入，离线可测）：
 //! - StageAudioEngine：FakeEngine（离线合成，测试/干跑）、ToolsEngine（板端 smoke：
-//!   ALSA arecord/aplay 子进程，S24_3LE raw；与 calibrate/BOARD-T1-T5-RUNBOOK.md 同一套
+//!   ALSA arecord/aplay 子进程，S24_3LE raw；与板端 bring-up runbook 同一套
 //!   板端既定工具链）。
 //! - 生产实时路径（新 host 内 ALSA 写/读线程 + SPSC）由 host 侧接线，本模块**不冒充**；
 //!   板端 smoke 通过后该 seam 由 host 注入 in-process engine 即可替换（EngineKind）。
@@ -29,7 +29,7 @@
 //! 边界（NOT_RUN）：本机（Windows）不开真实声卡/不上板；真实 MOTU/UMIK 板上 smoke 标 NOT_RUN，
 //! 待授权板窗（rt-stack/evidence/cursor-fix-stage-backend/README.md 与 board-window-runbook）。
 //! 不碰 RT 图、不抢设备 owner（owner 交接由 JobManager + SafeOutputController 负责）、
-//! 不启动 Camilla/旧 C 流程。写域：本文件 + tests/T67。
+//! 不启动 Camilla/旧 C 流程。写域：本文件 + tests/stage_backend。
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -1837,7 +1837,7 @@ impl StageAudioEngine for FakeEngine {
 
 /// ALSA 工具子进程引擎（arecord 采集 + aplay 播放）。
 ///
-/// 说明：这是**板端 smoke 桥接路径**，与 calibrate/BOARD-T1-T5-RUNBOOK.md 的既定板端工具链
+/// 说明：这是**板端 smoke 桥接路径**，与板端 bring-up runbook 的既定工具链
 /// （arecord/aplay + S24_3LE raw）一致；生产实时路径（新 host 内 ALSA 线程 + SPSC）属
 /// host 实时路径接线，由 StageAudioEngine seam 注入替换。不启动 Camilla/旧 C 进程。
 #[derive(Debug, Clone)]
@@ -5422,6 +5422,6 @@ mod rt60_integration_tests {
     ));
 }
 
-// NOT_RUN(port): 原 `#[cfg(test)] mod t76_tests { include!("tests/T76/host_plan_remeasure.rs"); }` 未迁入。
+// NOT_RUN(port): 原 host plan 重测私有测试模块（host_plan_remeasure）未迁入。
 // 本测试测的是 remeasure host-plan 路径（旧 Plan ABI compile/apply 产物解析）；该路径在本 spike 中
 // 按任务卡 stub 成 E_STAGE_NOT_WIRED，测试需在 ABI v3 编译链路落地后随实现一起回迁。

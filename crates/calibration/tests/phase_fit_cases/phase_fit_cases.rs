@@ -1,14 +1,14 @@
-// T65（delay/polarity 实测估计 / 整数样本契约 / FIR 执行 phase 方向）私有测试。
+// 相位拟合（delay/polarity 实测估计 / 整数样本契约 / FIR 执行 phase 方向）私有测试。
 //
 // 本文件经 crates/calibration/src/phase_fit.rs 末尾的
-//   #[cfg(test)] mod t65_tests { include!("../tests/T65/phase_fit_cases.rs"); }
+//   #[cfg(test)] mod phase_fit_tests { include!("../tests/phase_fit_cases/phase_fit_cases.rs"); }
 // 编进 lib 单测（cargo 不自动发现 tests/<子目录>；公共注册属 integrator，不要重复注册）。
 // 运行：cargo test -p khaen-calibration phase_fit
 //
-// 离线：不打开 ALSA / 不碰板端；全部为解析合成复响应夹具（T49 口径 X=|X|e^{+jφ}，
+// 离线：不打开 ALSA / 不碰板端；全部为解析合成复响应夹具（测量域口径 X=|X|e^{+jφ}，
 // 残余到达延迟 τ 贡献 +2πfτ/fs）。覆盖：相对整数契约（D=round(max t − t)、min=0、D=0=最晚）、
-// 极性实测/margin、未知不猜（极性歧义/质量门/搜索边界/超 200ms 上限）、T63 质量门、
-// 参考测点解析、CommonD0 只扣一次（aligned/absolute + 不匹配拒绝）、T40 FIR 执行方向
+// 极性实测/margin、未知不猜（极性歧义/质量门/搜索边界/超 200ms 上限）、design scope 质量门、
+// 参考测点解析、CommonD0 只扣一次（aligned/absolute + 不匹配拒绝）、整数延迟 FIR 执行方向
 // （正确方向 conj(H) 对齐 / 错误方向必须失败）、确定性 JSON 与 artifact 写盘、证据样例。
 
 use std::fs;
@@ -39,7 +39,7 @@ fn phase_participants() -> Vec<String> {
 
 fn phase_positions(design: usize, holdout: usize) -> Vec<MultipointPosition> {
     let mut positions = Vec::new();
-    // 听音位多点 plan：麦克风朝向必须是 90deg（ACCEPTANCE §0.1.2；T63 plan 校验）。
+    // 听音位多点 plan：麦克风朝向必须是 90deg（ACCEPTANCE §0.1.2；design scope plan 校验）。
     for index in 0..design {
         positions.push(
             MultipointPosition::design(format!("D{index}"), 1.0)
@@ -100,7 +100,7 @@ fn phase_zero_phase(_frequency: f64) -> f64 {
     0.0
 }
 
-/// 合成 T49 口径原始点：X = pol·mag(f)·exp(+j(2π f(d0+τ)/fs + phase0(f)))。
+/// 合成测量域口径原始点：X = pol·mag(f)·exp(+j(2π f(d0+τ)/fs + phase0(f)))。
 fn phase_raw_points_on(
     grid: &[f64],
     fs: u32,
@@ -422,7 +422,7 @@ fn phase_fit_unknown_polarity_never_guessed() {
 }
 
 // ---------------------------------------------------------------------------
-// 4) T63 design scope 质量门：缺/受阻/stale/错 scope 都不继续
+// 4) design scope 质量门：缺/受阻/stale/错 scope 都不继续
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -837,7 +837,7 @@ fn phase_fit_fir_execution_direction_is_correct() {
     let reference_residual = phase_residual_delay(&reference_compensated, &options);
     for (channel_index, channel) in T65_PARTICIPANTS.iter().enumerate() {
         let design = &output.firs[channel_index].design;
-        // T40 系数本身：h[n]=sign·delta[n-D]，最小因果支撑 D+1。
+        // 整数延迟 FIR 系数本身：h[n]=sign·delta[n-D]，最小因果支撑 D+1。
         let delay = output.ops[channel_index].delay_samples as usize;
         assert_eq!(design.taps, delay + 1);
         assert_eq!(
@@ -1091,7 +1091,7 @@ fn phase_fit_band_insufficient_rejects() {
 }
 
 // ---------------------------------------------------------------------------
-// 16) 与 T63 质量报告极性交叉核对（矛盾 -> 拒绝；一致 -> 报告标记）
+// 16) 与 design scope 质量报告极性交叉核对（矛盾 -> 拒绝；一致 -> 报告标记）
 // ---------------------------------------------------------------------------
 
 fn phase_quality_with_polarity(
@@ -1138,7 +1138,7 @@ fn phase_fit_t63_polarity_cross_check() {
         reference_position: None,
         ..PhaseFitOptions::default()
     };
-    // T63 生产极性 -1 与实测 +1 矛盾 -> 拒绝（不静默采用任一方）。
+    // design scope 质量报告的生产极性 -1 与实测 +1 矛盾 -> 拒绝（不静默采用任一方）。
     let conflict = phase_quality_with_polarity(&plan, &label, "FL", -1);
     let error = phase_fit_with_quality(&plan, &responses, &conflict, strict.clone())
         .expect_err("polarity conflict");
@@ -1220,7 +1220,7 @@ fn phase_fit_channel_index_mapping() {
 }
 
 // ---------------------------------------------------------------------------
-// 19) 证据样例（KHAEN_T65_EVIDENCE_DIR 设置时写 evidence/T65 JSON）
+// 19) 证据样例（设置 KHAEN_T65_EVIDENCE_DIR 时写证据 JSON）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1286,7 +1286,7 @@ fn phase_dft(signal: &[f64], fs: f64, frequency: f64) -> (f64, f64) {
     (re, im)
 }
 
-/// T49 口径测量响应：X_meas(f) = conj(Y(f)/X(f)) = conj(Y)·X/|X|²。
+/// 测量域口径测量响应：X_meas(f) = conj(Y(f)/X(f)) = conj(Y)·X/|X|²。
 fn phase_measured_response(
     signal: &[f64],
     reference: &[f64],
@@ -1372,7 +1372,7 @@ fn phase_fit_time_domain_convolution_matches_measured_domain_conj() {
     // FL 比 FR 早 25 samples；FR 是参考（D=0）。
     assert_eq!(phase_channel(&output, "FL").delay_samples, 25);
     assert_eq!(phase_channel(&output, "FR").delay_samples, 0);
-    // 时域卷积 h 后的测量响应 == 测量域乘 conj(H)（证明 FIR 方向与 T49 共轭域一致）。
+    // 时域卷积 h 后的测量响应 == 测量域乘 conj(H)（证明 FIR 方向与测量域共轭域一致）。
     for (channel_index, channel) in ["FL", "FR"].iter().enumerate() {
         let design = &output.firs[channel_index].design;
         let convolved = khaen_designer::phase::convolve_linear(

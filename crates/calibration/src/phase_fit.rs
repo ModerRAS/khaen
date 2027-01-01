@@ -82,8 +82,8 @@
 //! - 不打开 ALSA/不碰 CueMix/服务/模式/S1；不 git commit；不改 Cargo.toml/lib.rs/public_registration.rs/CLI，
 //!   不新增依赖（只用 std + 既有 crate）。
 //!
-//! 私有测试：`tests/T65/phase_fit_cases.rs` 由本文件末尾 `#[cfg(test)] mod t65_tests { include!(...) }`
-//! 编译执行（cargo 不自动发现 tests/<Txx>/；公共注册属 integrator，不改 public_registration.rs）。
+//! 私有测试：`tests/phase_fit_cases/phase_fit_cases.rs` 由本文件末尾 `#[cfg(test)] mod phase_fit_tests { include!(...) }`
+//! 编译执行（cargo 不自动发现 tests/<子目录>/；公共注册属 integrator，不改 public_registration.rs）。
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -2542,7 +2542,7 @@ impl PhaseFitArtifacts {
 }
 
 // ---------------------------------------------------------------------------
-// 私有测试（include! tests/T65；integrator 不要再注册进 public_registration.rs）
+// 私有测试（include! tests/phase_fit_cases；integrator 不要再注册进 public_registration.rs）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

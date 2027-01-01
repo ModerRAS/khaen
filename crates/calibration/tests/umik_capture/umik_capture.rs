@@ -1,14 +1,14 @@
-// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration/tests/T62/umik_capture.rs —— 原样迁入；
+// NOTE(port): legacy/pre-rewrite rt-stack/crates/calibration 的 UMIK 采集私有测试（umik_capture.rs）—— 原样迁入；
 // 仅 import 适配（v1 core/rt-host 类型改走 crate::legacy_* 契约替身）。
-// T62（UMIK 独立 USB ADC 采集）私有测试：raw / repeat / timebase / 设备分离。
+// UMIK 独立 USB ADC 采集私有测试：raw / repeat / timebase / 设备分离。
 //
 // 本文件经 crates/calibration/src/capture.rs 末尾的
-//   #[cfg(test)] mod t62_tests { include!("../tests/T62/umik_capture.rs"); }
+//   #[cfg(test)] mod umik_capture_tests { include!("../tests/umik_capture/umik_capture.rs"); }
 // 编进 lib 单测（cargo 不自动发现 tests/<子目录>；公共注册属 integrator，不要重复注册）。
 // 运行：cargo test -p khaen-calibration umik_capture
 //
 // 离线：不打开 ALSA / 不碰板端；用合成 UMIK/MOTU 采集块验证 raw 解码、repeat onset、
-// render frame 与 capture sample 的 clock 拟合（repeat-interval + T19 交叉复核）、
+// render frame 与 capture sample 的 clock 拟合（repeat-interval + clock 模型交叉复核）、
 // 以及漂移与公共相位基准不混设备的正/负向规则。
 
 use super::*;
@@ -471,7 +471,7 @@ fn umik_capture_capture_file_is_sha256_bound_and_path_checked() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. repeat grid（T61 timeline 消费）
+// 3. repeat grid（sweep timeline 消费）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -951,7 +951,7 @@ fn umik_capture_finalize_rejects_wrong_purpose_or_stream_role() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. T48 diag / 报告 JSON / 峰值噪声底
+// 6. timebase 诊断 / 报告 JSON / 峰值噪声底
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1079,7 +1079,7 @@ fn umik_capture_calibration_stays_incomplete_until_t67_sign_self_test() {
         None,
     )
     .expect("finalize");
-    // T67 符号自测未执行：如实 INCOMPLETE，不得声称 ±3 dB（calibration-spec/MICS.md §UMIK-1/§MA1）。
+    // 麦克风校准符号自测未执行：如实 INCOMPLETE，不得声称 ±3 dB（calibration-spec/MICS.md §UMIK-1/§MA1）。
     assert_eq!(
         report.mic_calibration.sign_self_test,
         SignSelfTestStatus::NotRun
@@ -1103,7 +1103,7 @@ fn umik_capture_calibration_stays_incomplete_until_t67_sign_self_test() {
 /// 契约样例：带显著漂移与 MOTU auxiliary electrical reference 的声学报告 JSON。
 ///
 /// 仅当 `KHAEN_T62_EVIDENCE_DIR` 设置时才落盘（证据生成用）；普通 CI 无环境变量，只做离线断言、
-/// 不写任何文件。样例给 T63/T64/T49/T66 看 schema（含时间轴/时钟/auxiliary 隔离字段）。
+/// 不写任何文件。样例供多点、PEQ、相位分析与编译/应用链路看 schema（含时间轴/时钟/auxiliary 隔离字段）。
 #[test]
 fn umik_capture_writes_evidence_example_when_requested() {
     let timeline = umik_timeline(3, 5.0);
@@ -1182,7 +1182,7 @@ fn umik_capture_peak_noise_floor_and_gate_are_reported() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. MOTU 电学 reference（T22 双工格式解码）
+// 7. MOTU 电学 reference（双工格式解码）
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1203,7 +1203,7 @@ fn umik_capture_electrical_reference_uses_t22_duplex_decode() {
     for frame in 0..frames {
         let value = if frame % 2 == 0 { 0.5f32 } else { -0.5 };
         bytes.extend_from_slice(&value.to_le_bytes());
-        // 第二通道超界：必须由 T22 sanitize/clamp 并计入 clipped。
+        // 第二通道超界：必须由双工格式解码 sanitize/clamp 并计入 clipped。
         bytes.extend_from_slice(&2.0f32.to_le_bytes());
     }
     capture
@@ -1214,7 +1214,7 @@ fn umik_capture_electrical_reference_uses_t22_duplex_decode() {
     assert_eq!(stream.reference_channel, Some(0));
     assert_eq!(stream.samples[0], 0.5);
     assert_eq!(stream.samples[1], -0.5);
-    // T22 FormatStats 的 clipped 覆盖整个双工 period（含未选中的第二通道）。
+    // FormatStats 的 clipped 覆盖整个双工 period（含未选中的第二通道）。
     assert_eq!(stream.clipped_samples, frames as u64);
     assert_eq!(stream.raw.len(), frames * 4); // 选中通道 F32 dense raw
 
@@ -1272,7 +1272,7 @@ fn umik_reference_config_mismatch(format: FormatConfig) -> CaptureError {
 }
 
 // ---------------------------------------------------------------------------
-// 5. T62 onset-fix：20 Hz 起扫 + 房间低频滚降（真实 T3 NoOnsets 回归）
+// 5. onset 修复：20 Hz 起扫 + 房间低频滚降（真实 NoOnsets 回归）
 // ---------------------------------------------------------------------------
 
 /// 合成房间低频滚降：二阶高通 150 Hz（12 dB/oct），复现实测房间 20–50 Hz 陡降
@@ -1533,7 +1533,7 @@ fn umik_capture_onset_fix_rejects_noise_misalignment_and_isolated_pop() {
 /// 真实失败采集离线复算（不碰设备、不发声）：KHAEN_T62_REAL_RAW 指向 14:30 窗口
 /// job-wrap2 的 cap-111114.raw（sha256 665522f1…；stereo S24_3LE、729600 帧）。
 ///
-/// 该采集旧检测器在 seed≈1.19 s 时返回 None（真实 T3 NoOnsets）；新检测器必须检出 2 个
+/// 该采集旧检测器在 seed≈1.19 s 时返回 None（真实 NoOnsets 场景）；新检测器必须检出 2 个
 /// repeat，且起点落在插桩互相关实测的 2.717 s / 8.218 s 附近（±10 ms）。
 #[test]
 #[ignore = "需要真实采集夹具：KHAEN_T62_REAL_RAW=<14:30 wrap2 cap-111114.raw>"]

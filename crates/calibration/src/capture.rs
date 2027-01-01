@@ -50,7 +50,7 @@
 //! | AcousticRoom | UMIK repeat grid | UMIK direct onset | 允许，但只能是 auxiliary：独立设备/通道，记录峰值/削波，不参与 UMIK 的 drift 或公共相位基准 |
 //! | ElectricalLoopback | MOTU electrical loopback | MOTU electrical loopback | 就是主 reference（另 channel），UMIK 不参与 |
 //!
-//! 硬规则（ReferencePlan::validate 实现，负向用例见 tests/T62）：
+//! 硬规则（ReferencePlan::validate 实现，负向用例见 UMIK 采集测试 tests/umik_capture）：
 //! 1. drift source 与 common phase reference 必须属于同一设备时钟域（同时 UMIK 或同时 MOTU）；
 //! 2. 声学会话两者都必须是 UMIK（UMIK 是唯一声学 ADC）；MOTU 电学 reference 只能是 auxiliary；
 //! 3. 电学环回会话两者都必须是 MOTU（不与 UMIK 混）；
@@ -65,10 +65,10 @@
 //! - 不做 Farina 反卷积、不做绝对传播延迟（公共时轴/相位重建）、不做 SNR 带限统计
 //!   （quality gate）、不做拟合/求解/应用。
 //! - onset 只用于 repeat drift/relative timing（阈值插值法），不是绝对到达时刻；报告显式记录方法。
-//! - 无真实 UMIK/MOTU 采集、无板端、无 RT deadline 证据（见 evidence/T62/MANIFEST.md 未测项）。
+//! - 无真实 UMIK/MOTU 采集、无板端、无 RT deadline 证据（见 UMIK 采集证据清单未测项）。
 //!
-//! 测试注册：私有测试在 crates/calibration/tests/T62/umik_capture.rs，由本文件末尾
-//! #[cfg(test)] mod t62_tests { include!(...) } 编进 lib 单测；不要再注册进
+//! 测试注册：私有测试在 crates/calibration/tests/umik_capture/umik_capture.rs，由本文件末尾
+//! #[cfg(test)] mod umik_capture_tests { include!(...) } 编进 lib 单测；不要再注册进
 //! tests/public_registration.rs（会重复执行）。运行：cargo test -p khaen-calibration umik_capture。
 
 use std::fmt;
