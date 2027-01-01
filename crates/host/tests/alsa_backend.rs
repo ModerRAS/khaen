@@ -430,7 +430,7 @@ fn playout_completes_block_across_short_writes() {
 
 #[test]
 fn handles_motu_ultralite_topology() {
-    // 目标设备是 MOTU UltraLite-mk5：48 kHz、22 通道、128 帧块（T70a 的真实拓扑）。
+    // 目标设备是 MOTU UltraLite-mk5：48 kHz、22 通道、128 帧块（现场真实拓扑）。
     let config = DeviceConfig {
         device: DeviceId::new("hw:CARD=UltraLite-mk5,DEV=0"),
         sample_rate: 48_000,

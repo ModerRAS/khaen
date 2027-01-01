@@ -1,4 +1,4 @@
-//! 单进程运行时门禁（T70d）：假包源 → SPSC → Aes67Input → SlotEngine → 假 PCM 设备。
+//! 单进程运行时门禁：假包源 → SPSC → Aes67Input → SlotEngine → 假 PCM 设备。
 //!
 //! 覆盖：
 //! - 假包源注入 RTP 包 → 输入块逐样本正确（L24 解码）与声道映射；
@@ -552,10 +552,10 @@ fn additional_inputs_must_match_primary_width_block_and_rate() {
     );
 }
 
-/// T343 + D-049：欠载只补零、**不消费还没到达的媒体**；缺数据用 1 ms 淡出而不是硬切。
+/// D-049：欠载只补零、**不消费还没到达的媒体**；缺数据用 1 ms 淡出而不是硬切。
 ///
 /// 旧语义（欠载时把播放游标推前一整块）在这里表现为：紧随其后的正常包（媒体帧 4..8，正好
-/// 接在已到位媒体的后面）被判 late。T343 之后游标停在 4，这个包必须被接受并原样播出。
+/// 接在已到位媒体的后面）被判 late。现在游标停在 4，这个包必须被接受并原样播出。
 #[test]
 fn underrun_fades_out_without_consuming_unarrived_media() {
     let (mut runtime, handle) = runtime_for(1, 4);
@@ -897,7 +897,7 @@ fn silence_policy_outputs_zeros_until_plan_applied() {
     assert_eq!(runtime.status().graph.version, Some(1));
 }
 
-/// 启动 plan 的 worker 入口（T404）：与单线程入口对同一 FIR fold 方案逐位相同。
+/// 启动 plan 的 worker 入口：与单线程入口对同一 FIR fold 方案逐位相同。
 /// 同时覆盖空闲超过短自旋窗后 worker 已 park、下一块由主线程 unpark 的往返，
 /// 以及停在 parked 状态时 Drop 能 unpark 并 join 回收。
 #[test]
@@ -1659,7 +1659,7 @@ fn wave(count: usize) -> Vec<i32> {
     out
 }
 // ===========================================================================
-// h) 设备缺失/掉线：延迟打开 + fail-closed + 重开恢复（T42o）
+// h) 设备缺失/掉线：延迟打开 + fail-closed + 重开恢复
 // ===========================================================================
 
 #[derive(Clone, Default)]

@@ -104,7 +104,7 @@ fn valid_post_fir_is_admitted_and_counted_in_budget() {
 
 #[test]
 fn declared_latency_is_a_lower_bound_and_budget_uses_worst_peak() {
-    // lane 1 的峰晚于声明 D（T403 实测 budget +1..2、低频/超低 +68..123 同型）：接受，
+    // lane 1 的峰晚于声明 D（实测 budget +1..2、低频/超低 +68..123 同型）：接受，
     // 延迟预算按最晚峰 8 计；声明 D 只是对齐目标。
     let plan = v4_plan(post_fir(4, vec![(0, wave(4, 9)), (1, wave(8, 12))]));
     let admission = admit(&plan, &AdmissionLimits::default());

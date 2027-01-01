@@ -1,7 +1,7 @@
-//! T22 矩阵低速率域（48 kHz -> 3 kHz -> 48 kHz）主机验收测试。
+//! 矩阵低速率域（48 kHz -> 3 kHz -> 48 kHz）主机验收测试。
 //!
 //! 覆盖：
-//! 1. `decimation == interpolation == 1` 的 identity 矩阵仍逐位直通（T21 回归）；
+//! 1. `decimation == interpolation == 1` 的 identity 矩阵仍逐位直通（回归）；
 //! 2. `decimation == interpolation == 16`（48000 / 16 = 3 kHz）单位对角矩阵 + `taps == 1`：
 //!    冲激响应峰值位置与 `PlanGraph::estimated_latency_samples()` 一致（±2 样本），100 Hz
 //!    通带正弦幅度保持（容差 1e-3），未激励 lane 无泄漏；

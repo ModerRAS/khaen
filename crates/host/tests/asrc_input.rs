@@ -1,4 +1,4 @@
-//! AES67 输入 ASRC 集成测试（T41）：真实 [Aes67Input] 路径 + 合成发送端时钟偏差。
+//! AES67 输入 ASRC 集成测试：真实 [Aes67Input] 路径 + 合成发送端时钟偏差。
 //!
 //! 覆盖：
 //! - 发送端 ±200 ppm 漂移下 ASRC 路径无欠载、fill 稳定在目标、`ppm_estimate` 收敛 ±5 ppm、

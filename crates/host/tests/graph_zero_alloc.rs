@@ -167,7 +167,7 @@ fn graph_process_performs_no_heap_allocation() {
     };
     let mut graph =
         PlanGraph::compile(&plan, &config, &AdmissionLimits::default()).expect("compile graph");
-    // T56：图侧派发快照是真实探测值；Auto 在本机有 SIMD 时必须接优化入口（partitioned 与
+    // 图侧派发快照是真实探测值；Auto 在本机有 SIMD 时必须接优化入口（partitioned 与
     // direct 两条 lane 路径都在本图里）。
     let backend = graph.simd_backend();
     assert_eq!(graph.kernel_choice(), KernelChoice::Auto);

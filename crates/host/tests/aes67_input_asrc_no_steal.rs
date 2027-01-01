@@ -1,6 +1,6 @@
-//! T347：**ASRC 路径**上的「不偷媒体 + 等长补位」语义（与 T343 原路径同口径）。
+//! **ASRC 路径**上的「不偷媒体 + 等长补位」语义（与原路径同口径）。
 //!
-//! 背景（真机 2026-12-12，0.2.9）：T343 把「欠载不偷媒体」做进 `KHAEN_ASRC=off` 的原路径，
+//! 背景（真机 2026-12-12，0.2.9）：「欠载不偷媒体」已做进 `KHAEN_ASRC=off` 的原路径，
 //! 现场 fixed 10 ms、5 分钟实测 underruns 0 / late 0 / `silence_inserted = hole_concealed`
 //! = 30880 帧 / `media_credit = 0` / `ring_low_water = 96`。但**生产配置是 `KHAEN_ASRC=poly`**，
 //! 而 ASRC 路径仍按 `input_frames_next()` 一次取足一块并 `advance_read(need)`：把还没到达的
@@ -13,7 +13,7 @@
 //! 1. 连续欠载不推进媒体游标、不产生 late 连锁、不重锚（欠载之后接着媒体时间轴喂的包全部
 //!    被接受）；
 //! 2. 丢 1 包（96 帧空洞）⇒ `hole_concealed_frames = 96`、`media_credit_frames = 0`、0 欠载；
-//! 3. **同一到达序列 + 10 ms 缓冲 ⇒ underruns = 0**（造流器与 T343 现场序列测试同一份，
+//! 3. **同一到达序列 + 10 ms 缓冲 ⇒ underruns = 0**（造流器与原路径现场序列测试同一份，
 //!    `tests/support/`）；
 //! 4. 生产默认目标（ASRC 2 块 ≈ 5.33 ms）下即使偶发欠载也不许出现 late 连锁/重锚/溢出。
 
@@ -222,13 +222,13 @@ fn asrc_underruns_keep_the_media_cursor_and_cause_no_late_chain() {
 /// `hole_concealed_frames = 96`、`media_credit_frames = 0`、0 欠载、0 late。
 ///
 /// 为什么必须是 96 而不是「跳过去」：跳过会让媒体时间轴白跑 96 帧（白送 2 ms 延迟），
-/// 丢包一多缓冲就被抽干 —— T343 的 5 分钟现场形态仿真里正是这条把 underruns 从 0 推到 ~100/min。
+/// 丢包一多缓冲就被抽干 —— 5 分钟现场形态仿真里正是这条把 underruns 从 0 推到 ~100/min。
 #[test]
 fn lost_packet_hole_is_concealed_with_equal_silence_on_the_asrc_path() {
     let mut input = asrc_input(BLOCK);
     let mut out = vec![0.0f32; input.samples_per_block()];
     // 喂 0..5（帧 0..576），先取一块；再喂 7..11（帧 672..1056），丢掉第 6 包
-    // （帧 576..672 = 96 帧空洞）—— 与 T343 原路径测试的造流顺序完全一致。
+    // （帧 576..672 = 96 帧空洞）—— 与原路径测试的造流顺序完全一致。
     for index in 0..6u16 {
         feed_ok(&mut input, index, u32::from(index) * PTIME_FRAMES as u32);
     }
@@ -298,13 +298,13 @@ struct FieldRun {
     max_split: usize,
 }
 
-/// 用现场到达形态跑 5 分钟（500 pps、0.12% 丢包，造流器与 T343 现场序列测试同一份）。
+/// 用现场到达形态跑 5 分钟（500 pps、0.12% 丢包，造流器与原路径现场序列测试同一份）。
 ///
 /// 每块先把到达时刻 <= 块时刻的包喂进抖动环，再 fill_block —— 模拟真实块线程
 ///（先抽干收包队列、再取一块），因此块粒度的收包排队（最多一块 = 2.667 ms）也在模型里。
 ///
 /// `target_fill`：ASRC 路径的缓冲深度由 `target_fill_frames` 决定（配置里的
-/// `jitter_target_frames` 只影响原路径的预填门，T41 起 ASRC 固定 2 块）；10 ms 缓冲 = 480 帧。
+/// `jitter_target_frames` 只影响原路径的预填门，ASRC 固定 2 块）；10 ms 缓冲 = 480 帧。
 fn run_field_shape(interp: Interpolation, target_fill: usize) -> FieldRun {
     // 5 分钟 × 500 pps。
     const PACKETS: u64 = 150_000;
@@ -501,7 +501,7 @@ fn run_field_shape(interp: Interpolation, target_fill: usize) -> FieldRun {
 /// max gap 6.538 ms / 0.12% 丢包 ⇒ **ASRC 开启下同样 0 underrun / 0 starvation /
 /// 低水位 > 0 / late 与 gap 连锁全 0**。
 ///
-/// 这就是 T343 那条发送端算术判据在**生产配置（`KHAEN_ASRC=poly`）**下的版本：
+/// 这就是发送端算术判据在**生产配置（`KHAEN_ASRC=poly`）**下的版本：
 /// max 到达空洞 6.54 ms < 缓冲 ≈ 10 ms ⇒ 只要消费者不偷媒体，环在任何时刻都不该被读空。
 #[test]
 fn field_arrival_shape_never_starves_a_fixed_10ms_buffer_with_asrc() {
@@ -543,7 +543,7 @@ fn field_arrival_shape_never_starves_a_fixed_10ms_buffer_with_asrc() {
 ///（到达延迟过程有界 ⇒ 累计迟到 ≤ 4.538 ms，asrc 的 fill 环把水位稳在目标上），但**不把
 /// 「0 欠载」写成判据**：那取决于到达模型与缓冲深度，不是本任务改的东西。
 ///
-/// 这里钉的是「T347 到底修了什么」的边界：修的是「欠载不再偷媒体」（不许 late 连锁 / 重锚 /
+/// 这里钉的是修复边界：修的是「欠载不再偷媒体」（不许 late 连锁 / 重锚 /
 /// 溢出 / 净欠账与静音对不上），**不是**缓冲深度。
 #[test]
 fn asrc_default_target_keeps_the_field_shape_from_any_late_chain() {

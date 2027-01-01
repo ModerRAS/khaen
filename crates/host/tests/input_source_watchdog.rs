@@ -15,7 +15,7 @@ fn ms(value: u64) -> u64 {
 // clippy::assertions_on_constants 判红）：
 // - ≥ 10× 实测最大到达间隔（N150：两路 RTP 最大 6 ms / 3 ms，tcpdump 60 s）；
 // - > 一次重锚 + 预热代价（实测 10–32 ms，4–12 个 Warmup 块）；
-// - 早于 T52 的 250 ms（旧容忍只剩统计口径，两个数字不能互相打架）。
+// - 早于旧容忍的 250 ms（旧容忍只剩统计口径，两个数字不能互相打架）。
 const _: () = assert!(STREAM_ABSENT_MS >= 10 * 6);
 const _: () = assert!(STREAM_ABSENT_MS > 32);
 const _: () = assert!(STREAM_ABSENT_MS < 250);

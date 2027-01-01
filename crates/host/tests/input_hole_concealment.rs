@@ -1,4 +1,4 @@
-//! 输入缺失不是故障（D-048/D-049，2026-12-13 产品口径；本文件取代 T52 的过渡断言）。
+//! 输入缺失不是故障（D-048/D-049，2026-12-13 产品口径；本文件取代早先的过渡断言）。
 //!
 //! 现场口径（用户原话）：卡就卡了，真没接到、缓冲区也没有了，就补零就行了。本文件锁住：
 //!
@@ -335,7 +335,7 @@ fn source0(runtime: &Runtime<FakePcm>) -> InputSourceStatus {
 
 // 收包侧判据阈值的**编译期**校验（改小会直接编译失败；取值理由见
 // runtime::STREAM_ABSENT_MS 文档）：≥10× 实测最大到达间隔 6 ms、> 一次重锚+预热 32 ms、
-// 早于 T52 的 250 ms。
+// 早于旧容忍的 250 ms。
 const _: () = assert!(STREAM_ABSENT_MS >= 10 * 6);
 const _: () = assert!(STREAM_ABSENT_MS > 32);
 const _: () = assert!(STREAM_ABSENT_MS < 250);
@@ -343,7 +343,7 @@ const _: () = assert!(STREAM_ABSENT_MS < 250);
 #[test]
 fn policy_numbers_are_pinned_to_product_definition() {
     assert_eq!(STREAM_ABSENT_MS, 200);
-    // T52 的两个数字只留统计口径：250 ms 折算仍是 48 kHz/128 帧 = 94 块。
+    // 旧容忍的两个数字只留统计口径：250 ms 折算仍是 48 kHz/128 帧 = 94 块。
     assert_eq!(SafetyPolicy::INPUT_HOLE_TOLERANCE_MS, 250);
     assert_eq!(
         SafetyPolicy::input_hole_tolerance_blocks(48_000, 128),
@@ -450,7 +450,7 @@ fn source_silent_beyond_threshold_is_reported_not_faulted() {
     let _first = run_filled_block(&mut runtime, &handle, 0, 0, 1_000, 1);
     assert_eq!(runtime.status().state, RuntimeState::Running);
 
-    // 连续 94 块（T52 的旧锁存点）没有数据：仍然 running、没有 pending。
+    // 连续 94 块（旧锁存点）没有数据：仍然 running、没有 pending。
     run_holes(&mut runtime, 94);
     let status = runtime.status();
     assert_eq!(status.state, RuntimeState::Running);

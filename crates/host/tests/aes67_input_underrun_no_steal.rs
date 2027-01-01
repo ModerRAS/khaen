@@ -1,4 +1,4 @@
-//! T343：欠载不再偷媒体 —— 媒体时间轴与输出时间轴解耦。
+//! 欠载不再偷媒体 —— 媒体时间轴与输出时间轴解耦。
 //!
 //! 背景（现场线级取证 + 发送端算术）：到达间隔 p50 2.001 / p95 3.111 / p99 3.451 / max 6.538 ms，
 //! 没有任何 >8 ms 的洞；固定缓冲 10.67 ms ⇒ **只要消费者不消费还没到达的媒体，环在任何时刻都
@@ -22,7 +22,7 @@ use khaen_host::aes67_input::{
     Aes67Input, Aes67InputConfig, BlockStatus, FeedOutcome, PLC_FADE_MS,
 };
 
-// 到达形态模型（造流器）在 `tests/support/`：T347 的 ASRC 场景复用**同一份**，保证两条路径
+// 到达形态模型（造流器）在 `tests/support/`：ASRC 场景复用**同一份**，保证两条路径
 // 跑的是同一条到达序列（`tests/` 下每个文件是独立测试 crate，不能直接 use 别的文件）。
 mod support;
 

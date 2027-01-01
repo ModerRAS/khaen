@@ -444,7 +444,7 @@ fn prepare_rejects_plan_that_does_not_match_runtime_config() {
 #[test]
 fn prepare_maps_structural_compile_errors_to_admission_rejected() {
     let mut state = state();
-    // 非有限系数永远是结构非法（不随 T22 的抽取/插值支持而改变）：准入不查有限性，
+    // 非有限系数永远是结构非法（不随抽取/插值支持而改变）：准入不查有限性，
     // 编译期 protection 段拒 → 映射为 admission_rejected。
     let mut plan = identity_plan();
     if let Some(protection) = &mut plan.protection {

@@ -181,7 +181,7 @@ fn post_fir_sits_between_matrix_and_protection() {
 
 #[test]
 fn budget_latency_uses_worst_lane_peak_and_aligns_earlier_lane() {
-    // lane0 峰=D=4；lane1 峰=9（晚于声明 D，模拟 T403 低频/超低 lane 的峰偏移）。
+    // lane0 峰=D=4；lane1 峰=9（晚于声明 D，模拟低频/超低 lane 的峰偏移）。
     let plan = make_plan(
         64,
         section(4, vec![(0, wave(4, 12)), (1, wave(9, 16))]),

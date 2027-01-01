@@ -1,4 +1,4 @@
-//! AES67 输入后端测试（T70b）：全部合成数据，Windows 本机可跑，不碰真实 socket/组播。
+//! AES67 输入后端测试：全部合成数据，Windows 本机可跑，不碰真实 socket/组播。
 //!
 //! 覆盖：
 //! - L24（24-bit 大端线性）逐样本解码正确（含满量程边界）；
@@ -457,9 +457,9 @@ fn wrong_output_length_is_reported_without_panic() {
 
 #[test]
 fn config_validation_works_fail_closed() {
-    // T308 把"配置错误"从一个 `BadConfig(&str)` 细分成 4 个带数字的变体
+    // "配置错误"已从一个 `BadConfig(&str)` 细分成 4 个带数字的变体
     // （槽位越界/长度不符/重复槽位/其它），本测试断言的是"非法配置被拒绝（fail-closed）"，
-    // 因此接受任意一个输入配置错误变体；具体数字口径由 T308 自己的测试覆盖。
+    // 因此接受任意一个输入配置错误变体；具体数字口径由专门的错误文案测试覆盖。
     fn assert_invalid(mutate: impl FnOnce(&mut Aes67InputConfig)) {
         let mut input_config = config(2, 2, 128);
         mutate(&mut input_config);
@@ -613,7 +613,7 @@ fn late_duplicate_and_overflow_are_counted_not_fatal() {
 
 /// 播放游标跑过 RTP 时间轴 → 连续 late → 自愈重锚。
 ///
-/// T343 之后「游标跑过时间轴」不能再用欠载制造（欠载不再推游标），这里用**真的播完**两轮
+/// 「游标跑过时间轴」不能再用欠载制造（欠载不再推游标），这里用**真的播完**两轮
 /// 媒体把游标推到重锚阈值（4 块 = 16 帧）之外。
 #[test]
 fn late_playhead_far_ahead_reanchors_and_accepts_packet() {

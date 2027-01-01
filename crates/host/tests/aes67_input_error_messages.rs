@@ -1,6 +1,6 @@
 //! AES67 输入配置错误的**完整文案**：原因里必须出现「实际填的值 / 合法区间 / 上限值」。
 //!
-//! 现场问题（T320c）：界面上只看到 `channels must be in 1..=MAX_RTP_CHANNELS` 这种
+//! 现场问题：界面上只看到 `channels must be in 1..=MAX_RTP_CHANNELS` 这种
 //! **把常量名当文案**的原话——用户既不知道自己填了什么、也不知道合法上限是多少。
 //! 这里按**整条字符串**钉死（不是 `contains`），与采集侧 `capture_error_messages.rs`、
 //! 输入侧 `aes67_message_text.rs` 同一口径：措辞 + 实际值 + 合法区间一起锁住，

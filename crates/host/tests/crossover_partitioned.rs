@@ -1,4 +1,4 @@
-//! crossover 段分区卷积（UPOLS）验收测试（T39b）。
+//! crossover 段分区卷积（UPOLS）验收测试。
 //!
 //! 覆盖点：
 //! 1. 2048 / 4096 taps 分区 lane 与 direct 内核逐块对拍（确定性随机信号，相对 L2 <= 1e-5）；
@@ -13,7 +13,7 @@
 //! 7. 22 lane × 2048 taps 默认尺寸（bench 同款形状）与 direct 内核逐 lane 对拍；
 //! 8. taps 超 direct 上限（4097）的稳定错误码 TapsTooLong。
 //!
-//! T56（host 接 SIMD 派发）追加覆盖点：
+//! host 接 SIMD 派发追加覆盖点：
 //!
 //! 9. 内核派发口径：`KernelChoice::Scalar` 的图与标量参考内核逐位一致（bit-exact 口径保留），
 //!    `Auto` / `Optimized` 的图走核心优化入口；本机有 SIMD 后端时 direct 路径的输出不再与
@@ -186,7 +186,7 @@ fn compile_graph(plan: &Plan, channels: usize, block_frames: usize) -> PlanGraph
     .expect("compile graph")
 }
 
-/// 按显式内核选择编译图（T56：`Scalar` = bit-exact 口径，`Auto`/`Optimized` = SIMD 派发）。
+/// 按显式内核选择编译图（`Scalar` = bit-exact 口径，`Auto`/`Optimized` = SIMD 派发）。
 fn compile_graph_with_kernel(
     plan: &Plan,
     channels: usize,
@@ -834,7 +834,7 @@ fn optimized_matches_scalar_within_core_tolerance_on_both_paths() {
 }
 
 // ===========================================================================
-// 10. 图侧派发快照（T56 ③）：真实探测值 + 选择解析，供 status / bench 读取
+// 10. 图侧派发快照：真实探测值 + 选择解析，供 status / bench 读取
 // ===========================================================================
 
 #[test]

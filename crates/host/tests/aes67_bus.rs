@@ -111,7 +111,7 @@ fn stream(
     }
 }
 
-/// 显式关掉输入事件探针（T319）：测试不依赖进程环境变量，零分配门禁覆盖的就是关闭态。
+/// 显式关掉输入事件探针：测试不依赖进程环境变量，零分配门禁覆盖的就是关闭态。
 fn make_bus(streams: Vec<Aes67InputConfig>) -> Aes67InputBus {
     Aes67InputBus::new_with_asrc_and_probe(streams, None, false).expect("bus")
 }
@@ -236,7 +236,7 @@ fn bus_rejects_bad_config_and_bounds_fail_closed() {
             None,
         )
         .expect_err("width mismatch"),
-        // T308：错误带数字（流下标 + 两个宽度），不再是模糊的一句话。
+        // 错误带数字（流下标 + 两个宽度），不再是模糊的一句话。
         BusError::StreamWidthMismatch {
             index: 1,
             got: 4,
@@ -310,7 +310,7 @@ fn bus_feed_and_fill_do_not_allocate_after_construction() {
     bus.feed_packet(0, &packet_a).expect("a");
     bus.feed_packet(1, &packet_b).expect("b");
 
-    // T319：探针关闭态也必须零分配（关闭时热路径只多一次 bool 判断）。
+    // 探针关闭态也必须零分配（关闭时热路径只多一次 bool 判断）。
     assert!(!bus.probe_enabled(), "本测试覆盖的必须是探针关闭态");
 
     // **第一次 fill_block 也在计量窗口内**（回归覆盖 eeb5415：诊断开关曾在该路径里
@@ -322,7 +322,7 @@ fn bus_feed_and_fill_do_not_allocate_after_construction() {
     assert_eq!(allocation_count(), before, "RT feed/fill must not allocate");
 }
 
-/// T319：探针**开启**时 feed/fill 同样零分配（事件环在构造期一次分配，热路径只写预分配槽位）。
+/// 探针**开启**时 feed/fill 同样零分配（事件环在构造期一次分配，热路径只写预分配槽位）。
 #[test]
 fn bus_feed_and_fill_with_probe_on_do_not_allocate() {
     let mut bus = Aes67InputBus::new_with_asrc_and_probe(
