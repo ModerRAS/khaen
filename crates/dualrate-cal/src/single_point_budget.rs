@@ -60,8 +60,8 @@ use crate::multipoint_compromise::{
     MultipointCompromiseReport, COMPROMISE_FULL_BAND_HZ,
 };
 use crate::selected_plan_time_domain::{
-    verify_selected_plan_acoustic_positions_for_risk, AcousticReferenceCheckOptions,
-    AcousticReferenceReport,
+    verify_selected_plan_acoustic_positions_for_risk, worst_acoustic_risk,
+    AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
 };
 
 /// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
@@ -406,6 +406,9 @@ pub struct SinglePointBudgetOutcome {
     /// 未按单只扬声器隔离输出（sub 输入为 LF 汇总响应，不单独隔离某只超低音输出）。
     /// 单设计位置或计算失败时为 None（失败原因写 notes，不使合法设计失败）。
     pub multipoint_acoustic_risk: Option<Vec<AcousticReferenceReport>>,
+    /// `multipoint_acoustic_risk` 的最差峰前幅度/能量摘要（索引为报告内位置顺序）；
+    /// 只披露，不参与候选排序/预算/内部质量门/资格判断；风险报告未生成时为 None。
+    pub multipoint_acoustic_risk_worst: Option<AcousticRiskWorst>,
     pub notes: Vec<String>,
 }
 
@@ -1054,6 +1057,7 @@ fn design_single_point_budget_impl(
                 lf_mimo_enabled: true,
                 multipoint_compromise: None,
                 multipoint_acoustic_risk: None,
+                multipoint_acoustic_risk_worst: None,
                 notes,
             }
         };
@@ -1806,6 +1810,7 @@ fn design_single_point_budget_impl(
     }
     // ---- 多座位声学时域风险报告（仅披露，不参与门控/预算/资格）：最终导出 LF/HF + plant IR。
     let mut multipoint_acoustic_risk: Option<Vec<AcousticReferenceReport>> = None;
+    let mut multipoint_acoustic_risk_worst: Option<AcousticRiskWorst> = None;
     let mut multipoint_acoustic_risk_note: Option<String> = None;
     if plants.n_positions() >= 2 {
         let mut risk_options = AcousticReferenceCheckOptions::for_config(&adjusted);
@@ -1836,7 +1841,10 @@ fn design_single_point_budget_impl(
             &hf_solution,
             &risk_options,
         ) {
-            Ok(reports) => multipoint_acoustic_risk = Some(reports),
+            Ok(reports) => {
+                multipoint_acoustic_risk_worst = worst_acoustic_risk(&reports);
+                multipoint_acoustic_risk = Some(reports);
+            }
             Err(error) => {
                 multipoint_acoustic_risk_note = Some(format!(
                     "multipoint_acoustic_risk 未生成：按最终导出 LF/HF + plant 的模型预测时域风险核对失败（{error:#}）；该失败不改变预算设计结果/门控，字段保持 null"
@@ -1969,7 +1977,7 @@ fn design_single_point_budget_impl(
     }
     if multipoint_acoustic_risk.is_some() {
         all_notes.push(
-            "multipoint_acoustic_risk：按最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位核对；每个座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗使用其角色窗口（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 对应 96/240/720 samples），并记录 channels[].pre_window_samples 真值与 channels[].role（HF lane 为 main/support，sub 输入为 sub）；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断。"
+            "multipoint_acoustic_risk：按最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位核对；每个座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗使用其角色窗口（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 对应 96/240/720 samples），并记录 channels[].pre_window_samples 真值与 channels[].role（HF lane 为 main/support，sub 输入为 sub）；最差峰前幅度/能量摘要见 multipoint_acoustic_risk_worst（索引为报告内位置顺序，仅披露）；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断。"
                 .to_string(),
         );
     }
@@ -2005,6 +2013,7 @@ fn design_single_point_budget_impl(
         lf_mimo_enabled: true,
         multipoint_compromise,
         multipoint_acoustic_risk,
+        multipoint_acoustic_risk_worst,
         notes: all_notes,
     })
 }
@@ -3141,11 +3150,56 @@ mod tests {
                 }
             }
         }
+        let worst = out
+            .multipoint_acoustic_risk_worst
+            .as_ref()
+            .expect("多设计位置风险报告必须带最差摘要");
+        let mut max_peak = (f64::NEG_INFINITY, 0usize, 0usize, String::new());
+        let mut max_energy = (f64::NEG_INFINITY, 0usize, 0usize, String::new());
+        for (position, risk) in risks.iter().enumerate() {
+            for channel in &risk.channels {
+                if channel.pre_peak_db > max_peak.0 {
+                    max_peak = (
+                        channel.pre_peak_db,
+                        position,
+                        channel.input,
+                        channel.role.clone(),
+                    );
+                }
+                if channel.pre_energy_db > max_energy.0 {
+                    max_energy = (
+                        channel.pre_energy_db,
+                        position,
+                        channel.input,
+                        channel.role.clone(),
+                    );
+                }
+            }
+        }
+        assert_eq!(worst.worst_pre_peak_db, max_peak.0);
+        assert_eq!(worst.worst_pre_peak_position, max_peak.1);
+        assert_eq!(worst.worst_pre_peak_input, max_peak.2);
+        assert_eq!(worst.worst_pre_peak_role, max_peak.3);
+        assert_eq!(worst.worst_pre_energy_db, max_energy.0);
+        assert_eq!(worst.worst_pre_energy_position, max_energy.1);
+        assert_eq!(worst.worst_pre_energy_input, max_energy.2);
+        assert_eq!(worst.worst_pre_energy_role, max_energy.3);
+        assert_eq!(worst.limit_pre_peak_db, -40.0);
+        assert_eq!(worst.limit_pre_energy_db, -40.0);
+        assert_eq!(
+            worst.worst_pre_peak_exceeds_internal_limit,
+            max_peak.0 > -40.0
+        );
+        assert_eq!(
+            worst.worst_pre_energy_exceeds_internal_limit,
+            max_energy.0 > -40.0
+        );
         assert!(
             out.notes.iter().any(|n| {
                 n.contains("multipoint_acoustic_risk")
                     && n.contains("sub 输入使用 15 ms 窗")
                     && n.contains("未按单只扬声器隔离输出")
+                    && n.contains("multipoint_acoustic_risk_worst")
             }),
             "notes 必须披露声学时域风险口径与 sub 15 ms 汇总响应：{:?}",
             out.notes

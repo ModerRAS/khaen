@@ -38,7 +38,8 @@ use khaen_dualrate_cal::metrics::{
 };
 use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
 use khaen_dualrate_cal::selected_plan_time_domain::{
-    verify_selected_plan_acoustic_positions_for_risk, AcousticReferenceCheckOptions,
+    verify_selected_plan_acoustic_positions_for_risk, worst_acoustic_risk,
+    AcousticReferenceCheckOptions,
 };
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
@@ -1766,51 +1767,13 @@ pub(crate) fn design_budget_hybrid(
                     });
                 match computed {
                     Ok(reports) => {
-                        let mut worst_pre_peak_db = f64::NEG_INFINITY;
-                        let mut worst_pre_peak_position_id = Value::Null;
-                        let mut worst_pre_peak_input = Value::Null;
-                        let mut worst_pre_peak_role = Value::Null;
-                        let mut worst_pre_energy_db = f64::NEG_INFINITY;
-                        let mut worst_pre_energy_position_id = Value::Null;
-                        let mut worst_pre_energy_input = Value::Null;
-                        let mut worst_pre_energy_role = Value::Null;
-                        let mut limit_pre_peak_db = Value::Null;
-                        let mut limit_pre_energy_db = Value::Null;
-                        for (index, report) in reports.iter().enumerate() {
-                            if index == 0 {
-                                limit_pre_peak_db = json!(report.limit_pre_peak_db);
-                                limit_pre_energy_db = json!(report.limit_pre_energy_db);
-                            }
-                            let meta = position_report_inputs.get(index);
-                            for channel in &report.channels {
-                                if channel.pre_peak_db > worst_pre_peak_db {
-                                    worst_pre_peak_db = channel.pre_peak_db;
-                                    worst_pre_peak_position_id =
-                                        meta.map(|m| json!(m.position_id)).unwrap_or(Value::Null);
-                                    worst_pre_peak_input = json!(channel.input);
-                                    worst_pre_peak_role = json!(channel.role);
-                                }
-                                if channel.pre_energy_db > worst_pre_energy_db {
-                                    worst_pre_energy_db = channel.pre_energy_db;
-                                    worst_pre_energy_position_id =
-                                        meta.map(|m| json!(m.position_id)).unwrap_or(Value::Null);
-                                    worst_pre_energy_input = json!(channel.input);
-                                    worst_pre_energy_role = json!(channel.role);
-                                }
-                            }
-                        }
-                        let worst_pre_peak_exceeds_internal_limit = limit_pre_peak_db
-                            .as_f64()
-                            .zip(worst_pre_peak_db.is_finite().then_some(worst_pre_peak_db))
-                            .map(|(limit, worst)| worst > limit);
-                        let worst_pre_energy_exceeds_internal_limit = limit_pre_energy_db
-                            .as_f64()
-                            .zip(
-                                worst_pre_energy_db
-                                    .is_finite()
-                                    .then_some(worst_pre_energy_db),
-                            )
-                            .map(|(limit, worst)| worst > limit);
+                        let worst = worst_acoustic_risk(&reports);
+                        let worst_position_id = |position: usize| {
+                            position_report_inputs
+                                .get(position)
+                                .map(|m| json!(m.position_id))
+                                .unwrap_or(Value::Null)
+                        };
                         let positions: Vec<Value> = reports
                             .iter()
                             .enumerate()
@@ -1837,18 +1800,18 @@ pub(crate) fn design_budget_hybrid(
                             "position_mode": position_mode,
                             "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
                             "position_count": reports.len(),
-                            "worst_pre_peak_db": worst_pre_peak_db.is_finite().then_some(worst_pre_peak_db),
-                            "worst_pre_peak_position_id": worst_pre_peak_position_id,
-                            "worst_pre_peak_input": worst_pre_peak_input,
-                            "worst_pre_peak_role": worst_pre_peak_role,
-                            "worst_pre_energy_db": worst_pre_energy_db.is_finite().then_some(worst_pre_energy_db),
-                            "worst_pre_energy_position_id": worst_pre_energy_position_id,
-                            "worst_pre_energy_input": worst_pre_energy_input,
-                            "worst_pre_energy_role": worst_pre_energy_role,
-                            "limit_pre_peak_db": limit_pre_peak_db,
-                            "limit_pre_energy_db": limit_pre_energy_db,
-                            "worst_pre_peak_exceeds_internal_limit": worst_pre_peak_exceeds_internal_limit,
-                            "worst_pre_energy_exceeds_internal_limit": worst_pre_energy_exceeds_internal_limit,
+                            "worst_pre_peak_db": worst.as_ref().map(|w| w.worst_pre_peak_db),
+                            "worst_pre_peak_position_id": worst.as_ref().map(|w| worst_position_id(w.worst_pre_peak_position)),
+                            "worst_pre_peak_input": worst.as_ref().map(|w| w.worst_pre_peak_input),
+                            "worst_pre_peak_role": worst.as_ref().map(|w| w.worst_pre_peak_role.clone()),
+                            "worst_pre_energy_db": worst.as_ref().map(|w| w.worst_pre_energy_db),
+                            "worst_pre_energy_position_id": worst.as_ref().map(|w| worst_position_id(w.worst_pre_energy_position)),
+                            "worst_pre_energy_input": worst.as_ref().map(|w| w.worst_pre_energy_input),
+                            "worst_pre_energy_role": worst.as_ref().map(|w| w.worst_pre_energy_role.clone()),
+                            "limit_pre_peak_db": worst.as_ref().map(|w| w.limit_pre_peak_db),
+                            "limit_pre_energy_db": worst.as_ref().map(|w| w.limit_pre_energy_db),
+                            "worst_pre_peak_exceeds_internal_limit": worst.as_ref().map(|w| w.worst_pre_peak_exceeds_internal_limit),
+                            "worst_pre_energy_exceeds_internal_limit": worst.as_ref().map(|w| w.worst_pre_energy_exceeds_internal_limit),
                             "limits_are_internal_only": true,
                             "positions": positions,
                         })

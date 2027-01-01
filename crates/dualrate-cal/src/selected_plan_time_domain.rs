@@ -128,6 +128,88 @@ pub struct AcousticReferenceReport {
     pub channels: Vec<TimeDomainChannelReport>,
 }
 
+/// 多个测点声学时域风险报告的最差峰前幅度/能量摘要（仅披露，不参与门控/排序/资格）。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AcousticRiskWorst {
+    /// 全部报告全部输入声道中最大的峰前瞬时幅度（dB）。
+    pub worst_pre_peak_db: f64,
+    /// 该最大值在输入 reports 切片中的下标（不是 PlantSet 参考位编号）。
+    pub worst_pre_peak_position: usize,
+    /// 对应输入声道 index。
+    pub worst_pre_peak_input: usize,
+    /// 对应输入声道角色标签（main/support/sub/unspecified 等）。
+    pub worst_pre_peak_role: String,
+    /// 全部报告全部输入声道中最大的峰前能量（dB）。
+    pub worst_pre_energy_db: f64,
+    pub worst_pre_energy_position: usize,
+    pub worst_pre_energy_input: usize,
+    pub worst_pre_energy_role: String,
+    /// 报告所用内部峰前幅度/能量上限（dB，仅内部工程阈值，不是 Dirac 标准）。
+    pub limit_pre_peak_db: f64,
+    pub limit_pre_energy_db: f64,
+    pub worst_pre_peak_exceeds_internal_limit: bool,
+    pub worst_pre_energy_exceeds_internal_limit: bool,
+}
+
+/// 从逐测点风险报告汇总最差峰前幅度/能量及其位置/输入/角色。
+/// 空报告、空声道或无非有限数值时返回 None；只做汇总，不改变报告或门控。
+pub fn worst_acoustic_risk(reports: &[AcousticReferenceReport]) -> Option<AcousticRiskWorst> {
+    let mut peak: Option<(f64, usize, usize, String)> = None;
+    let mut energy: Option<(f64, usize, usize, String)> = None;
+    let mut limits: Option<(f64, f64)> = None;
+    for (position, report) in reports.iter().enumerate() {
+        if limits.is_none()
+            && report.limit_pre_peak_db.is_finite()
+            && report.limit_pre_energy_db.is_finite()
+        {
+            limits = Some((report.limit_pre_peak_db, report.limit_pre_energy_db));
+        }
+        for channel in &report.channels {
+            if channel.pre_peak_db.is_finite()
+                && peak
+                    .as_ref()
+                    .is_none_or(|(worst, _, _, _)| channel.pre_peak_db > *worst)
+            {
+                peak = Some((
+                    channel.pre_peak_db,
+                    position,
+                    channel.input,
+                    channel.role.clone(),
+                ));
+            }
+            if channel.pre_energy_db.is_finite()
+                && energy
+                    .as_ref()
+                    .is_none_or(|(worst, _, _, _)| channel.pre_energy_db > *worst)
+            {
+                energy = Some((
+                    channel.pre_energy_db,
+                    position,
+                    channel.input,
+                    channel.role.clone(),
+                ));
+            }
+        }
+    }
+    let (peak_db, peak_position, peak_input, peak_role) = peak?;
+    let (energy_db, energy_position, energy_input, energy_role) = energy?;
+    let (limit_peak, limit_energy) = limits?;
+    Some(AcousticRiskWorst {
+        worst_pre_peak_db: peak_db,
+        worst_pre_peak_position: peak_position,
+        worst_pre_peak_input: peak_input,
+        worst_pre_peak_role: peak_role,
+        worst_pre_energy_db: energy_db,
+        worst_pre_energy_position: energy_position,
+        worst_pre_energy_input: energy_input,
+        worst_pre_energy_role: energy_role,
+        limit_pre_peak_db: limit_peak,
+        limit_pre_energy_db: limit_energy,
+        worst_pre_peak_exceeds_internal_limit: peak_db > limit_peak,
+        worst_pre_energy_exceeds_internal_limit: energy_db > limit_energy,
+    })
+}
+
 fn down(x: &[f64], factor: usize, taps: usize, cutoff: f64) -> Result<Vec<f64>> {
     let xf: Vec<f32> = x.iter().map(|v| *v as f32).collect();
     let mut r =
@@ -516,5 +598,86 @@ mod tests {
         let mut y = vec![0.0; 16];
         y[4] = f64::NAN;
         assert!(waveform_metrics(&y, 4, 2).is_err());
+    }
+
+    fn test_channel(
+        input: usize,
+        role: &str,
+        pre_peak_db: f64,
+        pre_energy_db: f64,
+    ) -> TimeDomainChannelReport {
+        TimeDomainChannelReport {
+            input,
+            pre_window_samples: 96,
+            role: role.to_string(),
+            output_samples: 1024,
+            total_peak_sample: 600,
+            lf_only_peak_sample: 600,
+            hf_only_peak_sample: 600,
+            expected_peak_sample: 600,
+            pre_peak_db,
+            pre_energy_db,
+            pre_energy_abs_db: -80.0,
+            total_energy_abs_db: -20.0,
+        }
+    }
+
+    fn test_report(
+        reference_position: usize,
+        channels: Vec<TimeDomainChannelReport>,
+    ) -> AcousticReferenceReport {
+        AcousticReferenceReport {
+            reference_position,
+            expected_peak_sample: 600,
+            resampler_side_delay_samples: 255,
+            pre_window_samples: 96,
+            max_pre_peak_db: channels
+                .iter()
+                .map(|c| c.pre_peak_db)
+                .fold(f64::NEG_INFINITY, f64::max),
+            max_pre_energy_db: channels
+                .iter()
+                .map(|c| c.pre_energy_db)
+                .fold(f64::NEG_INFINITY, f64::max),
+            limit_pre_peak_db: INTERNAL_PRE_PEAK_LIMIT_DB,
+            limit_pre_energy_db: INTERNAL_PRE_ENERGY_LIMIT_DB,
+            channels,
+        }
+    }
+
+    #[test]
+    fn worst_acoustic_risk_summarizes_positions_inputs_and_roles() {
+        let reports = vec![
+            test_report(
+                0,
+                vec![
+                    test_channel(0, "main", -50.0, -48.0),
+                    test_channel(1, "sub", -42.0, -41.0),
+                ],
+            ),
+            test_report(
+                1,
+                vec![
+                    test_channel(0, "support", -39.0, -38.0),
+                    test_channel(1, "sub", -44.0, -40.5),
+                ],
+            ),
+        ];
+        let worst =
+            worst_acoustic_risk(&reports).expect("non-empty reports must yield worst summary");
+        assert_eq!(worst.worst_pre_peak_db, -39.0);
+        assert_eq!(worst.worst_pre_peak_position, 1);
+        assert_eq!(worst.worst_pre_peak_input, 0);
+        assert_eq!(worst.worst_pre_peak_role, "support");
+        assert_eq!(worst.worst_pre_energy_db, -38.0);
+        assert_eq!(worst.worst_pre_energy_position, 1);
+        assert_eq!(worst.worst_pre_energy_input, 0);
+        assert_eq!(worst.worst_pre_energy_role, "support");
+        assert_eq!(worst.limit_pre_peak_db, INTERNAL_PRE_PEAK_LIMIT_DB);
+        assert_eq!(worst.limit_pre_energy_db, INTERNAL_PRE_ENERGY_LIMIT_DB);
+        assert!(worst.worst_pre_peak_exceeds_internal_limit);
+        assert!(worst.worst_pre_energy_exceeds_internal_limit);
+        assert!(worst_acoustic_risk(&[]).is_none());
+        assert!(worst_acoustic_risk(&[test_report(0, Vec::new())]).is_none());
     }
 }
