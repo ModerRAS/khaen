@@ -22,7 +22,7 @@ use crate::job::{
     CHECKPOINT_FILE_NAME,
 };
 
-const POSITIONS_SESSION: &str = "t63-session-2026-11-17";
+const POSITIONS_SESSION: &str = "positions-session-2026-11-17";
 // 听音位麦克风朝向（ACCEPTANCE §0.1.2：多声道听音位 90°；与本 crate capture 常量同值）。
 const POSITIONS_MIC_ORIENTATION: &str = "90deg";
 const POSITIONS_PHASE_REF: &str =
@@ -1119,7 +1119,7 @@ impl SafeOutputController for PositionsSafety {
     }
 
     fn restore_last_good(&self) -> Result<String, SafetyError> {
-        Ok("t63-last-good".to_string())
+        Ok("positions-last-good".to_string())
     }
 
     fn activate_safe_mute(&self) -> Result<(), SafetyError> {
@@ -1127,7 +1127,7 @@ impl SafeOutputController for PositionsSafety {
     }
 
     fn last_good_version(&self) -> Option<String> {
-        Some("t63-last-good".to_string())
+        Some("positions-last-good".to_string())
     }
 }
 
@@ -1164,7 +1164,7 @@ fn positions_job_root(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let number = COUNTER.fetch_add(1, Ordering::SeqCst);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/t63-job-tests")
+        .join("../../target/positions-job-tests")
         .join(format!("{tag}-{}-{number}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();

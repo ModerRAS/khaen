@@ -111,7 +111,7 @@ pub const PHASE_OPS_ARTIFACT_PATH: &str = "phase/ops.json";
 /// 工具名（report provenance）。
 pub const PHASE_FIT_TOOL_NAME: &str = "khaen-phase-fit";
 /// 工具版本（report provenance；实现版本冻结）。
-pub const PHASE_FIT_TOOL_VERSION: &str = "t65-1";
+pub const PHASE_FIT_TOOL_VERSION: &str = "phase-fit-1";
 
 /// CONTRACT 延迟上限（ms；channelmap v2 `delay_ms` 0..200）。
 pub const MAX_CONTRACT_DELAY_MS: f64 = 200.0;
@@ -1369,7 +1369,7 @@ fn coefficient_sha256(design: &PhaseDesign) -> String {
 ///
 /// FIR 是标准 DTFT 的 H(ω)=Σh[n]e^{-jωn}；本栈测量复响应是 `de_phase_analysis` 口径（延迟贡献 +jωτ），
 /// 即其**共轭域**，所以必须乘 conj(H)。方向写反（乘 H）会把相对错位放大而不是抵消，
-/// 见 `t65_phase_fit_fir_execution_direction_is_correct` 负向用例。
+/// 见 `phase_fit_fir_execution_direction_is_correct` 负向用例。
 pub fn apply_measured_domain_fir(
     points: &[PhaseFitPoint],
     design: &PhaseDesign,

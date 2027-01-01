@@ -39,7 +39,7 @@ fn plan() -> MultipointPlan {
             .with_mic_orientation("90deg"),
     ];
     MultipointPlan::new(
-        "t99-session",
+        "user-target-session",
         "4.1.2",
         FS,
         vec!["FL".to_string()],

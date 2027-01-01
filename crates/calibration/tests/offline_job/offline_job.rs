@@ -1,7 +1,7 @@
 // NOTE(port): offline_job 私有集成测试（`crate::offline_job` 生产 backend）。
 //
 // 注册方式：由 crates/calibration/src/offline_job.rs 末尾挂入 lib 单测。
-// 运行：cargo test -p khaen-calibration t70h_
+// 运行：cargo test -p khaen-calibration offline_job
 //
 // 覆盖：JobManager 全链路（成功/FAIL 判定/INCOMPLETE/取消/失败稳定码/断点 resume/不跳步）、
 // 两段 WAV 已知电平的数值断言、两次运行逐字节确定性、设计 JSON 编译路径。
@@ -719,7 +719,7 @@ fn single_point_offline_plan_and_names_are_frozen() {
 
 fn temp_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "khaen-t70h-{tag}-{}-{}",
+        "khaen-offline-{tag}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

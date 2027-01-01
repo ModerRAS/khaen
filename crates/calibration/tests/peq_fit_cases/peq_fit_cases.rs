@@ -53,7 +53,7 @@ fn plan_6_3(fs: u32) -> MultipointPlan {
         );
     }
     MultipointPlan::new(
-        "t64-session",
+        "peq-fit-session",
         "4.1.2",
         fs,
         vec!["FL".to_string(), "FR".to_string()],
@@ -871,8 +871,8 @@ fn peq_fit_is_deterministic_and_artifacts_bind_report_hash() {
     // 写盘（直接目录）并读回核对字节/hash。
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/t64-artifacts")
-        .join(format!("t64-peq-fit-{}-{}", std::process::id(), counter));
+        .join("../../target/peq-fit-artifacts")
+        .join(format!("peq-fit-{}-{}", std::process::id(), counter));
     if dir.exists() {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1146,7 +1146,7 @@ fn peq_fit_report_keeps_holdout_rules_separate_from_design_pass() {
 
 #[test]
 fn peq_fit_writes_evidence_examples_when_requested() {
-    let Ok(dir) = std::env::var("KHAEN_T64_EVIDENCE_DIR") else {
+    let Ok(dir) = std::env::var("KHAEN_PEQ_FIT_EVIDENCE_DIR") else {
         return;
     };
     let fs = 48_000;

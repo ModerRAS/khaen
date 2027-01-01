@@ -24,7 +24,7 @@ fn outputs(count: usize) -> Vec<SweepOutput> {
 }
 
 fn short_config(output_count: usize, repeats: u32) -> SweepConfig {
-    let mut config = SweepConfig::loopback("t61-session", outputs(output_count));
+    let mut config = SweepConfig::loopback("loopback-session", outputs(output_count));
     config.block_frames = 64;
     config.stimulus = SweepStimulus::log_sweep(100.0, 1_000.0, 0.05, -12.0, 2.0, repeats, 0.2);
     config.pre_seconds = 0.2;
@@ -57,7 +57,7 @@ fn run_complete(
 }
 
 #[test]
-fn public_api_loopback_sweep_matches_t1_contract() {
+fn public_api_loopback_sweep_matches_contract() {
     let config = short_config(2, 1);
     assert_eq!(config.k_main_trim_db, 0.0);
     assert_eq!(config.trim_policy, TrimPolicy::RecordOnly);
@@ -110,7 +110,7 @@ fn public_api_loopback_sweep_matches_t1_contract() {
 }
 
 #[test]
-fn public_api_timeline_matches_t48_t49_render_frame_contract() {
+fn public_api_timeline_matches_render_frame_contract() {
     let mut config = short_config(2, 3);
     config.stimulus = SweepStimulus::log_sweep(20.0, 20_000.0, 0.05, -12.0, 2.0, 3, 0.2);
     let timeline = compile_timeline(&config).expect("timeline");
@@ -146,7 +146,7 @@ fn public_api_timeline_matches_t48_t49_render_frame_contract() {
 
 #[test]
 fn public_api_acoustic_defaults_and_gap_rule() {
-    let mut acoustic = SweepConfig::acoustic("t61-acoustic", outputs(1));
+    let mut acoustic = SweepConfig::acoustic("acoustic-session", outputs(1));
     acoustic.block_frames = 64;
     acoustic.stimulus = SweepStimulus::log_sweep(100.0, 1_000.0, 0.05, -30.0, 2.0, 1, 0.5);
     acoustic.pre_seconds = 0.2;
@@ -163,7 +163,7 @@ fn public_api_acoustic_defaults_and_gap_rule() {
 
 #[test]
 fn public_api_trim_compensation_is_explicit_and_bounded() {
-    let mut acoustic = SweepConfig::acoustic("t61-trim", outputs(1));
+    let mut acoustic = SweepConfig::acoustic("acoustic-trim", outputs(1));
     acoustic.block_frames = 64;
     acoustic.stimulus = SweepStimulus::log_sweep(100.0, 1_000.0, 0.05, -30.0, 2.0, 1, 0.5);
     acoustic.pre_seconds = 0.2;

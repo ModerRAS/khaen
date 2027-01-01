@@ -26,7 +26,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn temp_path(tag: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir();
     let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    base.join(format!("khaen-t67-{tag}-{}-{id}", std::process::id()))
+    base.join(format!(
+        "khaen-stage-backend-{tag}-{}-{id}",
+        std::process::id()
+    ))
 }
 
 fn hex64() -> String {
@@ -63,7 +66,7 @@ fn loopback_config() -> StageBackendConfig {
 fn full_request(level_dbfs: f32) -> JobRequest {
     JobRequest {
         kind: JobKind::Full,
-        label: "t67-stage-backend".to_string(),
+        label: "stage-backend".to_string(),
         layout: "4.1.2".to_string(),
         sample_rate: 48_000,
         design_points: 6,
@@ -239,7 +242,7 @@ fn fake_acoustic_measurement_passes_protection_and_produces_evidence() {
     let output = run_acoustic_measurement(
         &config,
         &mut engine,
-        "t67-acoustic-1",
+        "acoustic-1",
         "4.1.2",
         STAGE_DEFAULT_DRIVE_LEVEL_DBFS,
         &cancel,
@@ -272,7 +275,7 @@ fn fake_loopback_measurement_uses_motu_reference_channel() {
     let output = run_loopback_measurement(
         &config,
         &mut engine,
-        "t67-loopback-1",
+        "loopback-1",
         "4.1.2",
         -12.0,
         &cancel,
@@ -298,30 +301,27 @@ fn clip_xrun_snr_timeout_and_unavailable_map_to_stable_codes() {
         force_clip: true,
         ..FakeEngineConfig::default()
     });
-    let failure = run_acoustic_measurement(
-        &config, &mut clip, "t67-clip", "4.1.2", -50.0, &cancel, true,
-    )
-    .unwrap_err();
+    let failure =
+        run_acoustic_measurement(&config, &mut clip, "clip", "4.1.2", -50.0, &cancel, true)
+            .unwrap_err();
     assert_eq!(failure.code, E_CAPTURE_CLIP);
 
     let mut xrun = FakeEngine::new(FakeEngineConfig {
         xruns: 1,
         ..FakeEngineConfig::default()
     });
-    let failure = run_acoustic_measurement(
-        &config, &mut xrun, "t67-xrun", "4.1.2", -50.0, &cancel, true,
-    )
-    .unwrap_err();
+    let failure =
+        run_acoustic_measurement(&config, &mut xrun, "xrun", "4.1.2", -50.0, &cancel, true)
+            .unwrap_err();
     assert_eq!(failure.code, E_CAPTURE_XRUN);
 
     let mut noisy = FakeEngine::new(FakeEngineConfig {
         noise_dbfs: -20.0,
         ..FakeEngineConfig::default()
     });
-    let failure = run_acoustic_measurement(
-        &config, &mut noisy, "t67-snr", "4.1.2", -50.0, &cancel, true,
-    )
-    .unwrap_err();
+    let failure =
+        run_acoustic_measurement(&config, &mut noisy, "snr", "4.1.2", -50.0, &cancel, true)
+            .unwrap_err();
     assert_eq!(failure.code, E_SNR_BELOW_MIN);
 
     let mut timeout = FakeEngine::new(FakeEngineConfig {
@@ -331,7 +331,7 @@ fn clip_xrun_snr_timeout_and_unavailable_map_to_stable_codes() {
     let failure = run_acoustic_measurement(
         &config,
         &mut timeout,
-        "t67-timeout",
+        "timeout",
         "4.1.2",
         -50.0,
         &cancel,
@@ -347,7 +347,7 @@ fn clip_xrun_snr_timeout_and_unavailable_map_to_stable_codes() {
     let failure = run_acoustic_measurement(
         &config,
         &mut unavailable,
-        "t67-unavailable",
+        "unavailable",
         "4.1.2",
         -50.0,
         &cancel,
@@ -366,7 +366,7 @@ fn cancel_before_playback_maps_to_cancelled_stage_failure() {
     let failure = run_acoustic_measurement(
         &config,
         &mut engine,
-        "t67-cancel",
+        "cancel",
         "4.1.2",
         -50.0,
         &cancel,
@@ -385,16 +385,9 @@ fn hot_level_unverified_is_rejected_before_any_device_access() {
     let config = acoustic_config();
     let mut engine = fast_clean_engine();
     let cancel = CancelToken::new();
-    let failure = run_acoustic_measurement(
-        &config,
-        &mut engine,
-        "t67-hot",
-        "4.1.2",
-        -20.0,
-        &cancel,
-        true,
-    )
-    .unwrap_err();
+    let failure =
+        run_acoustic_measurement(&config, &mut engine, "hot", "4.1.2", -20.0, &cancel, true)
+            .unwrap_err();
     assert_eq!(failure.code, E_LEVEL_NOT_AUTHORIZED);
 }
 
@@ -406,7 +399,7 @@ fn snr_estimate_uses_pre_silence_noise_floor() {
     let output = run_acoustic_measurement(
         &config,
         &mut engine,
-        "t67-snr-estimate",
+        "snr-estimate",
         "4.1.2",
         -50.0,
         &cancel,

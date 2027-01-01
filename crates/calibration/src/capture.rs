@@ -280,7 +280,7 @@ pub const RESIDUAL_PHASE_MIN_REPEATS: u32 = 5;
 /// 残余相位 15 度判定的替代跨度：>=60 s（ACCEPTANCE §0.2.4）。
 pub const RESIDUAL_PHASE_MIN_SPAN_SECONDS: f64 = 60.0;
 /// 交叉复核最少点数（PpmEstimator::MIN_FIT_SAMPLES 同为 4）。
-pub const T19_CROSS_CHECK_MIN_POINTS: usize = 4;
+pub const CROSS_CHECK_MIN_POINTS: usize = 4;
 /// 一个采集会话最多 repeat 数（与 MAX_REPEATS 对齐）。
 pub const MAX_REPEATS_PER_SLOT: u32 = 10;
 /// 一个采集会话最多 slot 数（core-v1 §3.3 MAX_OUTPUT_ROLES）。
@@ -2310,7 +2310,7 @@ pub struct ClockFit {
     /// 残余相位可用性声明。
     pub residual_phase_claim: ResidualPhaseClaim,
     /// PpmEstimator 交叉复核（>=4 个有效 onset 且 epoch_start 已知时）。
-    pub t19_cross_check: Option<PpmEstimate>,
+    pub cross_check: Option<PpmEstimate>,
 }
 
 /// 采集时基报告（render frame 与 capture sample 映射 + repeat + clock）。
@@ -2503,10 +2503,10 @@ impl CaptureTimebase {
         out.push_str(",\"required_sigma_ppm\":");
         push_json_number(&mut out, self.clock.residual_phase_claim.required_sigma_ppm);
         out.push('}');
-        if let Some(estimate) = &self.clock.t19_cross_check {
+        if let Some(estimate) = &self.clock.cross_check {
             let _ = write!(
                 out,
-                ",\"t19_cross_check\":{{\"frame_ppm_ppb\":{},\"frame_sigma_ppb\":{},\"frame_residual_rms_ns\":{},\"samples\":{},\"frame_valid\":{},\"significant\":{}}}",
+                ",\"cross_check\":{{\"frame_ppm_ppb\":{},\"frame_sigma_ppb\":{},\"frame_residual_rms_ns\":{},\"samples\":{},\"frame_valid\":{},\"significant\":{}}}",
                 estimate.frame_ppm_ppb,
                 estimate.frame_sigma_ppb,
                 estimate.frame_residual_rms_ns,
@@ -2515,7 +2515,7 @@ impl CaptureTimebase {
                 estimate.significant
             );
         } else {
-            out.push_str(",\"t19_cross_check\":null");
+            out.push_str(",\"cross_check\":null");
         }
         let _ = write!(
             out,
@@ -3004,7 +3004,7 @@ fn compute_clock_fit(
             sigma_ppm: None,
             required_sigma_ppm: RESIDUAL_PHASE_SIGMA_MAX_PPM,
         },
-        t19_cross_check: None,
+        cross_check: None,
     };
 
     if interval_ppm.is_empty() {
@@ -3103,8 +3103,7 @@ fn clock_cross_check_observations(
     epoch_start_mono_ns: u64,
     sample_rate_hz: u32,
 ) -> Option<Vec<ClockObservation>> {
-    if onsets.len() < T19_CROSS_CHECK_MIN_POINTS || sample_rate_hz == 0 || epoch_start_mono_ns == 0
-    {
+    if onsets.len() < CROSS_CHECK_MIN_POINTS || sample_rate_hz == 0 || epoch_start_mono_ns == 0 {
         return None;
     }
     let mut observations = Vec::with_capacity(onsets.len());
@@ -3312,7 +3311,7 @@ pub fn estimate_capture_timebase(
         for observation in observations {
             estimator.push(observation);
         }
-        clock.t19_cross_check = estimator.fit(stream.sample_rate_hz);
+        clock.cross_check = estimator.fit(stream.sample_rate_hz);
     }
 
     Ok(CaptureTimebase {

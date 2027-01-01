@@ -88,8 +88,7 @@
 //! 平面设备格式（ALSA v1 固定 RW_INTERLEAVED）、噪声整形（v1 只有 TPDF）、
 //! 设备打开/恢复、SPSC 发布、文件 WAV 解析。
 //!
-//! 源码级自证：无 allocation/syscall/锁 token（测试
-//! t22_module_has_no_allocation_or_syscall_tokens）。
+//! 源码级自证：无 allocation/syscall/锁 token（由测试检查本模块源码的 token 列表）。
 
 // NOTE(port): 本模块原样迁自 legacy/pre-rewrite rt-stack/crates/rt-host/src/format.rs。
 // 仅改两处 import：v1 `khaen_core::abi`（ABI_VERSION/sample_format/KhaenHwParamsV1）与

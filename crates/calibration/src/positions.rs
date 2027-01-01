@@ -49,7 +49,7 @@
 //! - 无真实 UMIK/MOTU/板端数据：单测全部为合成度量夹具（见 tests/positions_contract）；evidence/positions 记录
 //!   NOT_RUN 项；
 //! - 不注册公共 mod/CLI、不改 Cargo.toml/lib.rs/tests/public_registration.rs；测试用本文件末尾
-//!   #[cfg(test)] mod t63_tests { include!(...) } 自注册（模块自注册 纪律）。
+//!   #[cfg(test)] mod positions_contract_tests { include!(...) } 自注册（模块自注册 纪律）。
 
 #![forbid(unsafe_code)]
 

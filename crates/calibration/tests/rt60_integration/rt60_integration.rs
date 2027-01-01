@@ -3,7 +3,7 @@
 //
 // 注册方式：crates/calibration/src/stage_backend.rs 末尾
 //   （原 include! 注册已随迁入展开；现由本文件直接注册）
-// 运行：cargo test -p khaen-calibration t75
+// 运行：cargo test -p khaen-calibration rt60
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn temp_path(tag: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir();
     let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    base.join(format!("khaen-t75-{tag}-{}-{id}", std::process::id()))
+    base.join(format!("khaen-rt60-{tag}-{}-{id}", std::process::id()))
 }
 
 fn hex64() -> String {
@@ -48,7 +48,7 @@ fn acoustic_config() -> StageBackendConfig {
 fn full_request() -> JobRequest {
     JobRequest {
         kind: JobKind::Full,
-        label: "t75-rt60".to_string(),
+        label: "rt60".to_string(),
         layout: "4.1.2".to_string(),
         sample_rate: 48_000,
         design_points: 6,

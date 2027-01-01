@@ -4121,7 +4121,7 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let number = COUNTER.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!(
-            "khaen-caljob-t60-{}-{}-{}",
+            "khaen-caljob-{}-{}-{}",
             std::process::id(),
             tag,
             number

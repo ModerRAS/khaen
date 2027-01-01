@@ -56,7 +56,7 @@ pub const FIT_TARGET_FIR_ARTIFACT_PATH: &str = "fit/target-fir.json";
 /// 工具名（写进 khaen-modal-peq/v1 tool.name）。
 pub const FIT_TOOL_NAME: &str = "khaen-peq-fit";
 /// 工具版本。
-pub const FIT_TOOL_VERSION: &str = "t64-1";
+pub const FIT_TOOL_VERSION: &str = "peq-fit-1";
 
 /// 参考归一化频率（需求 1 AC1：FR 与 target 均 1 kHz 归一）。
 pub const REFERENCE_FREQ_HZ: f64 = 1_000.0;
@@ -133,7 +133,7 @@ pub const TARGET_FIR_NEGATIVE_LIMIT_DB: f64 = -40.0;
 pub const TARGET_FIR_DEVIATION_WARN_DB: f64 = 1.0;
 
 /// 单段模态 cut 上限（spec 5.2：单段 gain >= -24，但模态 cut 生产端按 12 dB 上限收敛）。
-pub const T41_MODAL_MAX_CUT_DB: f64 = 12.0;
+pub const MODAL_MAX_CUT_DB: f64 = 12.0;
 /// 2a 逐段回退的最大次数。
 pub const MAX_RULE_2A_ADJUSTMENTS: usize = 16;
 /// 2a 回退单步（dB）。
@@ -2926,7 +2926,7 @@ fn level_rule_2a_peak_over(
             let limit = if band.band_type.is_shelf() {
                 -WIDE_SINGLE_GAIN_LIMIT_DB
             } else {
-                -T41_MODAL_MAX_CUT_DB
+                -MODAL_MAX_CUT_DB
             };
             if band.gain_db <= limit + 1e-9 {
                 continue;

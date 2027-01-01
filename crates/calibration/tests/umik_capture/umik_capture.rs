@@ -20,9 +20,9 @@ use crate::legacy_format::{DitherCfg, KhaenHwParamsV1};
 const FS: u32 = 48_000;
 const EPOCH_START_NS: u64 = 1_000_000_000;
 const CAPTURE_OFFSET_SAMPLES: f64 = 1234.75;
-const T62_CAL_SHA: &str = "abababababababababababababababababababababababababababababababab";
+const UMIK_CAL_SHA: &str = "abababababababababababababababababababababababababababababababab";
 // 合成 cal 文件名（不在测试里加载真实麦校准数据；报告只登记名字+sha256）。
-const T62_CAL_FILE: &str = "calibration-spec/mics/t62-synthetic-90deg.txt";
+const UMIK_CAL_FILE: &str = "calibration-spec/mics/t62-synthetic-90deg.txt";
 
 // ---------------------------------------------------------------------------
 // 合成时间轴 / 采集流
@@ -33,39 +33,39 @@ fn umik_outputs() -> Vec<SweepOutput> {
 }
 
 fn umik_timeline(repeats: u32, seconds: f64) -> SweepTimeline {
-    let mut config = SweepConfig::acoustic("t62-session", umik_outputs());
+    let mut config = SweepConfig::acoustic("umik-session", umik_outputs());
     config.sample_rate = FS;
     config.block_frames = 128;
     config.playback_channels = 8;
     config.stimulus = SweepStimulus::log_sweep(20.0, 20_000.0, seconds, -30.0, 10.0, repeats, 0.5);
     config.pre_seconds = 0.5;
     config.post_seconds = 0.2;
-    compile_timeline(&config).expect("t62 timeline")
+    compile_timeline(&config).expect("umik timeline")
 }
 
 fn umik_grid(timeline: &SweepTimeline) -> RepeatGrid {
-    RepeatGrid::from_timeline(timeline).expect("t62 repeat grid")
+    RepeatGrid::from_timeline(timeline).expect("umik repeat grid")
 }
 
 /// onset-fix 回归夹具时间轴：2 s 前置静音（真实采集 seed≈1.19 s + pre 1.5 s 形态），
 /// 保证采集开头有足够的噪声窗给 onset 包的稳健噪声底。
 fn umik_onset_fix_timeline(repeats: u32) -> SweepTimeline {
-    let mut config = SweepConfig::acoustic("t62-session", umik_outputs());
+    let mut config = SweepConfig::acoustic("umik-session", umik_outputs());
     config.sample_rate = FS;
     config.block_frames = 128;
     config.playback_channels = 8;
     config.stimulus = SweepStimulus::log_sweep(20.0, 20_000.0, 5.0, -30.0, 10.0, repeats, 0.5);
     config.pre_seconds = 2.0;
     config.post_seconds = 0.2;
-    compile_timeline(&config).expect("t62 onset-fix timeline")
+    compile_timeline(&config).expect("umik onset-fix timeline")
 }
 
 fn umik_umik_device(format: SampleFormat) -> UmikDeviceConfig {
     let mut device = UmikDeviceConfig::umik1(
         "hw:UMIK1,0",
         "718-7696",
-        T62_CAL_FILE,
-        T62_CAL_SHA,
+        UMIK_CAL_FILE,
+        UMIK_CAL_SHA,
         UMIK_ORIENTATION_VERTICAL,
     );
     device.sample_format = format;
@@ -306,7 +306,7 @@ fn umik_capture_config_rejects_bad_device_declarations() {
 #[test]
 fn umik_capture_config_requires_session_epoch_graph_and_chunk_bounds() {
     let device = umik_umik_device(SampleFormat::S24_3LE);
-    let mut config = UmikCaptureConfig::new("t62-session", device);
+    let mut config = UmikCaptureConfig::new("umik-session", device);
     config.graph_id = "0".repeat(64);
     assert_eq!(config.validate().unwrap_err().code(), "E_CAPTURE_CONFIG");
     config.graph_id = PLACEHOLDER_GRAPH_ID.to_string();
@@ -327,7 +327,7 @@ fn umik_capture_config_requires_session_epoch_graph_and_chunk_bounds() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn umik_capture_decodes_s24_s32_f32_raw_with_t22_semantics() {
+fn umik_capture_decodes_s24_s32_f32_raw_with_legacy_format_semantics() {
     let values = [0.0f32, 0.5, -0.5, 0.25, -0.0, 0.125];
     let device = umik_umik_device(SampleFormat::S24_3LE);
     for (format, tolerance) in [
@@ -335,7 +335,7 @@ fn umik_capture_decodes_s24_s32_f32_raw_with_t22_semantics() {
         (SampleFormat::S32LE, 1.0e-9f32),
         (SampleFormat::F32LE, 0.0f32),
     ] {
-        let mut config = UmikCaptureConfig::new("t62-decode", device.clone());
+        let mut config = UmikCaptureConfig::new("umik-decode", device.clone());
         config.device.sample_format = format;
         config.chunk_frames = 64;
         let mut capture = UmikCapture::new(config).expect("capture");
@@ -391,7 +391,7 @@ fn umik_capture_block_discipline_rejects_bad_bytes_stamps_and_overrun() {
         "E_CAPTURE_STAMP"
     );
 
-    let mut limited = UmikCaptureConfig::new("t62-limited", umik_umik_device(SampleFormat::S24_3LE));
+    let mut limited = UmikCaptureConfig::new("umik-limited", umik_umik_device(SampleFormat::S24_3LE));
     limited.chunk_frames = 64;
     limited.expected_total_frames = Some(3);
     let mut capture = UmikCapture::new(limited).expect("limited capture");
@@ -407,14 +407,14 @@ fn umik_capture_block_discipline_rejects_bad_bytes_stamps_and_overrun() {
 }
 
 fn umik_umik_config_for_decode() -> UmikCaptureConfig {
-    let mut config = UmikCaptureConfig::new("t62-decode", umik_umik_device(SampleFormat::S24_3LE));
+    let mut config = UmikCaptureConfig::new("umik-decode", umik_umik_device(SampleFormat::S24_3LE));
     config.chunk_frames = 64;
     config
 }
 
 #[test]
 fn umik_capture_peak_and_clip_gate_follow_acceptance_clip_rule() {
-    let mut config = UmikCaptureConfig::new("t62-clip", umik_umik_device(SampleFormat::F32LE));
+    let mut config = UmikCaptureConfig::new("umik-clip", umik_umik_device(SampleFormat::F32LE));
     config.chunk_frames = 128;
     let mut capture = UmikCapture::new(config).expect("clip capture");
     let values = [2.0f32, f32::NAN, -3.0, 0.1];
@@ -443,7 +443,7 @@ fn umik_capture_peak_and_clip_gate_follow_acceptance_clip_rule() {
 
 #[test]
 fn umik_capture_capture_file_is_sha256_bound_and_path_checked() {
-    let mut config = UmikCaptureConfig::new("t62-file", umik_umik_device(SampleFormat::S24_3LE));
+    let mut config = UmikCaptureConfig::new("umik-file", umik_umik_device(SampleFormat::S24_3LE));
     config.chunk_frames = 64;
     let mut capture = UmikCapture::new(config).expect("file capture");
     let mut bytes = Vec::new();
@@ -475,7 +475,7 @@ fn umik_capture_capture_file_is_sha256_bound_and_path_checked() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn umik_capture_repeat_grid_matches_t61_timeline_contract() {
+fn umik_capture_repeat_grid_matches_timeline_contract() {
     let timeline = umik_timeline(3, 0.5);
     let grid = umik_grid(&timeline);
     assert_eq!(grid.repeats, 3);
@@ -515,7 +515,7 @@ fn umik_capture_repeat_grid_matches_t61_timeline_contract() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn umik_capture_timebase_recovers_injected_ppm_and_t19_cross_check() {
+fn umik_capture_timebase_recovers_injected_ppm_and_cross_check() {
     let timeline = umik_timeline(3, 5.0);
     let grid = umik_grid(&timeline);
     let injected_ppm = 12.84;
@@ -565,7 +565,7 @@ fn umik_capture_timebase_recovers_injected_ppm_and_t19_cross_check() {
 
     let cross = timebase
         .clock
-        .t19_cross_check
+        .cross_check
         .expect("PpmEstimator cross check");
     assert!(cross.frame_valid);
     assert!(cross.frame_ppm_ppb > 0);
@@ -803,8 +803,8 @@ fn umik_capture_finalize_acoustic_keeps_aux_reference_isolated() {
     let mic = report.stream.mic.as_ref().expect("mic report");
     assert_eq!(mic.info.serial, "718-7696");
     assert_eq!(mic.info.orientation, UMIK_ORIENTATION_VERTICAL);
-    assert_eq!(mic.cal_file, T62_CAL_FILE);
-    assert_eq!(mic.info.cal_sha256, T62_CAL_SHA);
+    assert_eq!(mic.cal_file, UMIK_CAL_FILE);
+    assert_eq!(mic.info.cal_sha256, UMIK_CAL_SHA);
     let auxiliary_summary = report.auxiliary_reference.as_ref().expect("aux summary");
     assert_eq!(auxiliary_summary.role, CaptureStreamRole::MotuElectrical);
     assert_eq!(auxiliary_summary.device, "hw:motu,0");
@@ -955,7 +955,7 @@ fn umik_capture_finalize_rejects_wrong_purpose_or_stream_role() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn umik_capture_timebase_diags_match_t48_ingest_schema() {
+fn umik_capture_timebase_diags_match_ingest_schema() {
     let timeline = umik_timeline(3, 0.5);
     let grid = umik_grid(&timeline);
     let device = umik_umik_device(SampleFormat::S24_3LE);
@@ -1047,8 +1047,8 @@ fn umik_capture_report_records_cal_file() {
     )
     .expect("finalize");
     let mic = report.stream.mic.as_ref().expect("mic report");
-    assert_eq!(mic.cal_file, T62_CAL_FILE);
-    assert_eq!(mic.info.cal_sha256, T62_CAL_SHA);
+    assert_eq!(mic.cal_file, UMIK_CAL_FILE);
+    assert_eq!(mic.info.cal_sha256, UMIK_CAL_SHA);
     let json = report.to_json();
     // ACCEPTANCE §0.1.2：报告 mic{model, serial, cal_file, sha256, orientation} 五字段齐全。
     for expected in [
@@ -1063,7 +1063,7 @@ fn umik_capture_report_records_cal_file() {
 }
 
 #[test]
-fn umik_capture_calibration_stays_incomplete_until_t67_sign_self_test() {
+fn umik_capture_calibration_stays_incomplete_until_sign_self_test() {
     let timeline = umik_timeline(2, 0.5);
     let grid = umik_grid(&timeline);
     let device = umik_umik_device(SampleFormat::S24_3LE);
@@ -1102,7 +1102,7 @@ fn umik_capture_calibration_stays_incomplete_until_t67_sign_self_test() {
 
 /// 契约样例：带显著漂移与 MOTU auxiliary electrical reference 的声学报告 JSON。
 ///
-/// 仅当 `KHAEN_T62_EVIDENCE_DIR` 设置时才落盘（证据生成用）；普通 CI 无环境变量，只做离线断言、
+/// 仅当 `KHAEN_UMIK_EVIDENCE_DIR` 设置时才落盘（证据生成用）；普通 CI 无环境变量，只做离线断言、
 /// 不写任何文件。样例供多点、PEQ、相位分析与编译/应用链路看 schema（含时间轴/时钟/auxiliary 隔离字段）。
 #[test]
 fn umik_capture_writes_evidence_example_when_requested() {
@@ -1138,7 +1138,7 @@ fn umik_capture_writes_evidence_example_when_requested() {
     assert!((ppm - injected_ppm).abs() <= 2.0, "example ppm {ppm}");
     assert!(report.timebase.clock.drift_significant);
     assert!(report.timebase.clock.residual_phase_claim.applicable);
-    if let Some(dir) = std::env::var_os("KHAEN_T62_EVIDENCE_DIR") {
+    if let Some(dir) = std::env::var_os("KHAEN_UMIK_EVIDENCE_DIR") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("create evidence dir");
         let path = dir.join("capture-report-example.json");
@@ -1186,14 +1186,14 @@ fn umik_capture_peak_noise_floor_and_gate_are_reported() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn umik_capture_electrical_reference_uses_t22_duplex_decode() {
+fn umik_capture_electrical_reference_uses_legacy_duplex_decode() {
     let format = umik_hw_format(sample_format::F32_INTERLEAVED, 2, 2, 128);
     let mut config = ElectricalReferenceConfig::new(
         ElectricalReferenceChannel::new("hw:motu,0", 0, SampleFormat::F32LE),
         format,
     )
     .expect("reference config");
-    config.session_id = "t62-reference".to_string();
+    config.session_id = "umik-reference".to_string();
     config.epoch_id = 1;
     config.graph_id = PLACEHOLDER_GRAPH_ID.to_string();
     config.epoch_start_mono_ns = EPOCH_START_NS;
@@ -1224,7 +1224,7 @@ fn umik_capture_electrical_reference_uses_t22_duplex_decode() {
         umik_hw_format(sample_format::S24_3LE_INTERLEAVED, 2, 2, 128),
     )
     .expect("config");
-    bad_config.session_id = "t62-reference".to_string();
+    bad_config.session_id = "umik-reference".to_string();
     bad_config.epoch_id = 1;
     bad_config.graph_id = PLACEHOLDER_GRAPH_ID.to_string();
     bad_config.epoch_start_mono_ns = EPOCH_START_NS;
@@ -1277,9 +1277,9 @@ fn umik_reference_config_mismatch(format: FormatConfig) -> CaptureError {
 
 /// 合成房间低频滚降：二阶高通 150 Hz（12 dB/oct），复现实测房间 20–50 Hz 陡降
 /// （20 Hz 段比峰值低 >20 dB，旧 0.3x 阈值必然漏检）。
-const T62_ROOM_HP_HZ: f64 = 150.0;
+const UMIK_ROOM_HP_HZ: f64 = 150.0;
 /// 注入的额外到达延迟（样本；1152 = 24 ms @48k，对应实测 lag +0.024 s 形态）。
-const T62_INJECTED_LAG_SAMPLES: f64 = 1_152.0;
+const UMIK_INJECTED_LAG_SAMPLES: f64 = 1_152.0;
 
 fn umik_test_noise(seed: &mut u32) -> f64 {
     // 4 个均匀数近高斯（std = sqrt(4/12) = 0.577），归一化到 std=1。
@@ -1329,7 +1329,7 @@ fn umik_room_shaped_samples(
             }
         }
     }
-    let highpass = Biquad::highpass(T62_ROOM_HP_HZ, FS as f64);
+    let highpass = Biquad::highpass(UMIK_ROOM_HP_HZ, FS as f64);
     let mut state = BiquadState::default();
     for sample in samples.iter_mut() {
         *sample = highpass.step(&mut state, *sample);
@@ -1419,7 +1419,7 @@ fn umik_capture_onset_fix_detects_20hz_start_with_room_lf_rolloff() {
     let timeline = umik_onset_fix_timeline(3);
     let grid = umik_grid(&timeline);
     let injected_ppm = 12.84;
-    let (samples, truth) = umik_room_shaped_samples(&grid, injected_ppm, T62_INJECTED_LAG_SAMPLES);
+    let (samples, truth) = umik_room_shaped_samples(&grid, injected_ppm, UMIK_INJECTED_LAG_SAMPLES);
     assert_eq!(truth.len(), grid.repeat_count());
 
     // 夹具自证：20 Hz 起始后前 0.7 s 幅度低于整遍峰值的 0.3 倍（旧检测器失败条件）。
@@ -1472,7 +1472,7 @@ fn umik_capture_onset_fix_detects_20hz_start_with_room_lf_rolloff() {
             expected
         );
     }
-    let expected_lag = CAPTURE_OFFSET_SAMPLES + T62_INJECTED_LAG_SAMPLES;
+    let expected_lag = CAPTURE_OFFSET_SAMPLES + UMIK_INJECTED_LAG_SAMPLES;
     for slot in &timebase.slots {
         let lag = slot.lag_samples.expect("lag");
         assert!(
@@ -1530,15 +1530,15 @@ fn umik_capture_onset_fix_rejects_noise_misalignment_and_isolated_pop() {
     assert_eq!(popped_error.code(), "E_CAPTURE_NO_ONSETS");
 }
 
-/// 真实失败采集离线复算（不碰设备、不发声）：KHAEN_T62_REAL_RAW 指向 14:30 窗口
+/// 真实失败采集离线复算（不碰设备、不发声）：KHAEN_UMIK_REAL_RAW 指向 14:30 窗口
 /// job-wrap2 的 cap-111114.raw（sha256 665522f1…；stereo S24_3LE、729600 帧）。
 ///
 /// 该采集旧检测器在 seed≈1.19 s 时返回 None（真实 NoOnsets 场景）；新检测器必须检出 2 个
 /// repeat，且起点落在插桩互相关实测的 2.717 s / 8.218 s 附近（±10 ms）。
 #[test]
-#[ignore = "需要真实采集夹具：KHAEN_T62_REAL_RAW=<14:30 wrap2 cap-111114.raw>"]
+#[ignore = "需要真实采集夹具：KHAEN_UMIK_REAL_RAW=<14:30 wrap2 cap-111114.raw>"]
 fn umik_capture_onset_fix_real_failing_capture_offline() {
-    let Some(path) = std::env::var_os("KHAEN_T62_REAL_RAW") else {
+    let Some(path) = std::env::var_os("KHAEN_UMIK_REAL_RAW") else {
         return;
     };
     let bytes = std::fs::read(&path).expect("read real raw");
@@ -1659,7 +1659,7 @@ fn umik_capture_onset_fix_config_is_configurable_and_validated() {
 fn umik_capture_onset_fix_detects_delayed_lf_start_with_wider_forward_window() {
     let timeline = umik_onset_fix_timeline(3);
     let grid = umik_grid(&timeline);
-    let (room, truth) = umik_room_shaped_samples(&grid, 0.0, T62_INJECTED_LAG_SAMPLES);
+    let (room, truth) = umik_room_shaped_samples(&grid, 0.0, UMIK_INJECTED_LAG_SAMPLES);
     let delayed = umik_delayed_lf_samples(&room, &grid, &truth);
     let stream = umik_encode_umik(&grid, &delayed, SampleFormat::S24_3LE, 1024);
 

@@ -19,19 +19,19 @@ use crate::positions::{
     POSITION_QUALITY_SCHEMA,
 };
 
-const T65_FS: u32 = 48_000;
-const T65_D0: i64 = 137;
-const T65_SESSION: &str = "t65-session-2026-11-17";
-const T65_PHASE_REF: &str =
+const PHASE_FIT_FS: u32 = 48_000;
+const PHASE_FIT_D0: i64 = 137;
+const PHASE_FIT_SESSION: &str = "phase-fit-session-2026-11-17";
+const PHASE_FIT_PHASE_REF: &str =
     "aligned_segment(已去粗延迟); absolute_phase_deg = phase_deg - 360*f*delay_samples/fs";
-const T65_PARTICIPANTS: [&str; 5] = ["FL", "FR", "SL", "SR", "SUB1"];
+const PHASE_FIT_PARTICIPANTS: [&str; 5] = ["FL", "FR", "SL", "SR", "SUB1"];
 
 // ---------------------------------------------------------------------------
 // 夹具
 // ---------------------------------------------------------------------------
 
 fn phase_participants() -> Vec<String> {
-    T65_PARTICIPANTS
+    PHASE_FIT_PARTICIPANTS
         .iter()
         .map(|name| name.to_string())
         .collect()
@@ -58,7 +58,13 @@ fn phase_positions(design: usize, holdout: usize) -> Vec<MultipointPosition> {
 }
 
 fn phase_plan(design: usize, holdout: usize) -> MultipointPlan {
-    phase_plan_with(design, holdout, T65_D0, T65_PHASE_REF, phase_participants())
+    phase_plan_with(
+        design,
+        holdout,
+        PHASE_FIT_D0,
+        PHASE_FIT_PHASE_REF,
+        phase_participants(),
+    )
 }
 
 fn phase_plan_with(
@@ -69,9 +75,9 @@ fn phase_plan_with(
     participants: Vec<String>,
 ) -> MultipointPlan {
     MultipointPlan::new(
-        T65_SESSION,
+        PHASE_FIT_SESSION,
         "4.1.2",
-        T65_FS,
+        PHASE_FIT_FS,
         participants,
         CommonD0::new(common_d0).unwrap(),
         phase_ref,
@@ -319,7 +325,7 @@ fn phase_fit_estimates_relative_delays_and_integer_contract() {
         (margin - 10.0).abs() < 0.2,
         "tie margin {margin} should be ~10"
     );
-    for (channel_index, channel) in T65_PARTICIPANTS.iter().enumerate() {
+    for (channel_index, channel) in PHASE_FIT_PARTICIPANTS.iter().enumerate() {
         let report = phase_channel(&output, channel);
         assert_eq!(report.delay_samples, expected[channel_index], "{channel} D");
         assert!(
@@ -358,7 +364,7 @@ fn phase_fit_polarity_detects_invert_and_compensates() {
     let output = phase_fit_case(&plan, &responses, phase_options(None)).expect("fit must succeed");
     phase_assert_ok(&output);
     let expected = phase_expected_delays(&taus);
-    for (channel_index, channel) in T65_PARTICIPANTS.iter().enumerate() {
+    for (channel_index, channel) in PHASE_FIT_PARTICIPANTS.iter().enumerate() {
         let report = phase_channel(&output, channel);
         assert_eq!(report.delay_samples, expected[channel_index]);
         assert_eq!(report.measured_polarity_sign, polarities[channel_index]);
@@ -528,7 +534,7 @@ fn phase_fit_reference_position_must_be_explicit_and_relative_delays_invariant()
     assert_eq!(output0.report.reference_channel, "SUB1");
     assert_eq!(output1.report.reference_channel, "SUB1");
     let expected = phase_expected_delays(&taus0);
-    for (channel_index, channel) in T65_PARTICIPANTS.iter().enumerate() {
+    for (channel_index, channel) in PHASE_FIT_PARTICIPANTS.iter().enumerate() {
         assert_eq!(
             phase_channel(&output0, channel).delay_samples,
             expected[channel_index]
@@ -600,7 +606,7 @@ fn phase_fit_channel_bands_override_and_validation() {
     phase_assert_ok(&output);
     assert_eq!(output.report.reference_channel, "FL");
     let expected = phase_expected_delays(&taus);
-    for (channel_index, channel) in T65_PARTICIPANTS.iter().enumerate() {
+    for (channel_index, channel) in PHASE_FIT_PARTICIPANTS.iter().enumerate() {
         assert_eq!(
             phase_channel(&output, channel).delay_samples,
             expected[channel_index]
@@ -632,19 +638,20 @@ fn phase_fit_common_d0_removed_exactly_once() {
     let simple_grid = vec![
         100.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0, 16_000.0,
     ];
-    let d0 = CommonD0::new(T65_D0).unwrap();
+    let d0 = CommonD0::new(PHASE_FIT_D0).unwrap();
     let raw = phase_raw_points_on(
         &simple_grid,
-        T65_FS,
-        T65_D0,
+        PHASE_FIT_FS,
+        PHASE_FIT_D0,
         0.0,
         1,
         &phase_flat_magnitude,
         &phase_zero_phase,
     );
-    let removed = DePhasedResponse::from_aligned_segment("D0", "FL", T65_FS, raw, d0).unwrap();
+    let removed =
+        DePhasedResponse::from_aligned_segment("D0", "FL", PHASE_FIT_FS, raw, d0).unwrap();
     assert_eq!(removed.basis(), PhaseBasis::AlignedSegment);
-    assert_eq!(removed.delay_removed_samples(), T65_D0 as f64);
+    assert_eq!(removed.delay_removed_samples(), PHASE_FIT_D0 as f64);
     for point in removed.points() {
         assert!(
             point.phase_deg().abs() < 1e-9,
@@ -654,16 +661,17 @@ fn phase_fit_common_d0_removed_exactly_once() {
     }
     let raw = phase_raw_points_on(
         &simple_grid,
-        T65_FS,
-        T65_D0,
+        PHASE_FIT_FS,
+        PHASE_FIT_D0,
         3.25,
         1,
         &phase_flat_magnitude,
         &phase_zero_phase,
     );
-    let removed = DePhasedResponse::from_aligned_segment("D0", "FL", T65_FS, raw, d0).unwrap();
+    let removed =
+        DePhasedResponse::from_aligned_segment("D0", "FL", PHASE_FIT_FS, raw, d0).unwrap();
     for (point, frequency) in removed.points().iter().zip(simple_grid.iter()) {
-        let expected = phase_wrap_deg(360.0 * frequency * 3.25 / T65_FS as f64);
+        let expected = phase_wrap_deg(360.0 * frequency * 3.25 / PHASE_FIT_FS as f64);
         assert!(
             (phase_wrap_deg(point.phase_deg()) - expected).abs() < 1e-6,
             "residual phase must be exactly +360*f*tau/fs at {frequency} Hz",
@@ -808,7 +816,7 @@ fn phase_wrong_direction_apply(points: &[PhaseFitPoint], design: &PhaseDesign) -
 }
 
 fn phase_residual_delay(points: &[PhaseFitPoint], options: &PhaseFitOptions) -> f64 {
-    estimate_delay(points, T65_FS as f64, DEFAULT_DELAY_BAND_HZ, options)
+    estimate_delay(points, PHASE_FIT_FS as f64, DEFAULT_DELAY_BAND_HZ, options)
         .expect("residual delay estimate")
         .delay_samples
 }
@@ -823,7 +831,7 @@ fn phase_fit_fir_execution_direction_is_correct() {
     let options = phase_options(None);
     let output = phase_fit_case(&plan, &responses, options.clone()).expect("fit must succeed");
     phase_assert_ok(&output);
-    let reference_index = T65_PARTICIPANTS
+    let reference_index = PHASE_FIT_PARTICIPANTS
         .iter()
         .position(|channel| *channel == output.report.reference_channel)
         .unwrap();
@@ -835,7 +843,7 @@ fn phase_fit_fir_execution_direction_is_correct() {
     let reference_compensated =
         apply_measured_domain_fir(reference_response.points(), &reference_fir.design);
     let reference_residual = phase_residual_delay(&reference_compensated, &options);
-    for (channel_index, channel) in T65_PARTICIPANTS.iter().enumerate() {
+    for (channel_index, channel) in PHASE_FIT_PARTICIPANTS.iter().enumerate() {
         let design = &output.firs[channel_index].design;
         // 整数延迟 FIR 系数本身：h[n]=sign·delta[n-D]，最小因果支撑 D+1。
         let delay = output.ops[channel_index].delay_samples as usize;
@@ -894,7 +902,7 @@ fn phase_fit_fractional_residual_and_sign_convention() {
     phase_assert_ok(&output);
     let expected_d = phase_expected_delays(&taus);
     assert_eq!(expected_d, vec![0, 1, 0, 1, 0]);
-    for (channel_index, channel) in T65_PARTICIPANTS.iter().enumerate() {
+    for (channel_index, channel) in PHASE_FIT_PARTICIPANTS.iter().enumerate() {
         let report = phase_channel(&output, channel);
         assert_eq!(report.delay_samples, expected_d[channel_index]);
         let true_raw = 100.8 - taus[channel_index];
@@ -1019,12 +1027,12 @@ fn phase_fit_rejects_bad_options_and_points() {
         assert_eq!(error.code(), "E_PHF_CONFIG");
     }
     // 响应点：空/非有限/非递增/越 fs/2。
-    let error = DePhasedResponse::from_absolute("D0", "FL", T65_FS, Vec::new()).unwrap_err();
+    let error = DePhasedResponse::from_absolute("D0", "FL", PHASE_FIT_FS, Vec::new()).unwrap_err();
     assert_eq!(error.code(), "E_PHF_RESPONSE");
     let error = DePhasedResponse::from_absolute(
         "D0",
         "FL",
-        T65_FS,
+        PHASE_FIT_FS,
         vec![PhaseFitPoint::new(100.0, f64::NAN, 0.0)],
     )
     .unwrap_err();
@@ -1032,7 +1040,7 @@ fn phase_fit_rejects_bad_options_and_points() {
     let error = DePhasedResponse::from_absolute(
         "D0",
         "FL",
-        T65_FS,
+        PHASE_FIT_FS,
         vec![
             PhaseFitPoint::new(1_000.0, 1.0, 0.0),
             PhaseFitPoint::new(100.0, 1.0, 0.0),
@@ -1043,8 +1051,8 @@ fn phase_fit_rejects_bad_options_and_points() {
     let error = DePhasedResponse::from_absolute(
         "D0",
         "FL",
-        T65_FS,
-        vec![PhaseFitPoint::new(T65_FS as f64 / 2.0, 1.0, 0.0)],
+        PHASE_FIT_FS,
+        vec![PhaseFitPoint::new(PHASE_FIT_FS as f64 / 2.0, 1.0, 0.0)],
     )
     .unwrap_err();
     assert_eq!(error.code(), "E_PHF_RESPONSE");
@@ -1129,7 +1137,7 @@ fn phase_quality_with_polarity(
 }
 
 #[test]
-fn phase_fit_t63_polarity_cross_check() {
+fn phase_fit_polarity_cross_check() {
     let plan = phase_plan(1, 1);
     let label = phase_design_label(&plan, 0);
     let taus = [10.0, 20.0, 30.0, 40.0, 50.0];
@@ -1160,7 +1168,13 @@ fn phase_fit_t63_polarity_cross_check() {
 
 #[test]
 fn phase_fit_single_channel_plan() {
-    let plan = phase_plan_with(1, 1, T65_D0, T65_PHASE_REF, vec!["FL".to_string()]);
+    let plan = phase_plan_with(
+        1,
+        1,
+        PHASE_FIT_D0,
+        PHASE_FIT_PHASE_REF,
+        vec!["FL".to_string()],
+    );
     let label = phase_design_label(&plan, 0);
     let responses = phase_responses(&plan, &label, &[120.0], &[1]);
     let output = phase_fit_case(&plan, &responses, phase_options(None)).expect("single channel");
@@ -1220,12 +1234,12 @@ fn phase_fit_channel_index_mapping() {
 }
 
 // ---------------------------------------------------------------------------
-// 19) 证据样例（设置 KHAEN_T65_EVIDENCE_DIR 时写证据 JSON）
+// 19) 证据样例（设置 KHAEN_PHASE_FIT_EVIDENCE_DIR 时写证据 JSON）
 // ---------------------------------------------------------------------------
 
 #[test]
 fn phase_fit_writes_evidence_examples_when_requested() {
-    let evidence_dir = match std::env::var("KHAEN_T65_EVIDENCE_DIR") {
+    let evidence_dir = match std::env::var("KHAEN_PHASE_FIT_EVIDENCE_DIR") {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
         _ => return,
     };
@@ -1326,7 +1340,7 @@ fn phase_fit_time_domain_convolution_matches_measured_domain_conj() {
         let unit = ((state >> 11) as f64) / ((1_u64 << 53) as f64);
         *value = unit - 0.5;
     }
-    let fs = T65_FS as f64;
+    let fs = PHASE_FIT_FS as f64;
     let mut grid = Vec::new();
     let ratio = 2.0_f64.powf(1.0 / 48.0);
     let mut frequency = 200.0_f64;
@@ -1363,8 +1377,13 @@ fn phase_fit_time_domain_convolution_matches_measured_domain_conj() {
         .iter()
         .enumerate()
         .map(|(index, points)| {
-            DePhasedResponse::from_absolute(&label, ["FL", "FR"][index], T65_FS, points.clone())
-                .unwrap()
+            DePhasedResponse::from_absolute(
+                &label,
+                ["FL", "FR"][index],
+                PHASE_FIT_FS,
+                points.clone(),
+            )
+            .unwrap()
         })
         .collect();
     let output = phase_fit_case(&plan, &responses, phase_options(None)).expect("time-domain fit");
