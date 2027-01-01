@@ -759,6 +759,40 @@ struct AssembledBudgetHf {
     worst_pre_energy: Option<f64>,
 }
 
+/// 候选排序评价用的轻量 HF 组装：只按 lane_scales 缩放选中候选的 FIR 系数，
+/// 不克隆整份 `CommonDelaySolution`、不构造逐 lane 门/诊断/预算报告（评价结果变量随后丢弃）。
+fn assemble_candidate_hf_solution(
+    solution: &CommonDelaySolution,
+    selected_candidate_idx: usize,
+    lane_scales: &[f64],
+) -> Result<HfSolution> {
+    let selected = solution
+        .candidates
+        .get(selected_candidate_idx)
+        .context("多点候选排序：候选下标越界")?;
+    let n_hf = selected.lanes.len();
+    let mut fir: Vec<Vec<f64>> = Vec::with_capacity(n_hf);
+    for (s, lane_candidate) in selected.lanes.iter().enumerate() {
+        let mut design = lane_candidate.design.clone();
+        let scale = *lane_scales.get(s).context("多点候选排序：缺少 lane 增益")?;
+        scale_mixed_phase_design(scale, &mut design);
+        if design.coeffs.len() != lane_candidate.taps {
+            bail!(
+                "HF 预算 lane {s} 返回 {} taps，期望 {}",
+                design.coeffs.len(),
+                lane_candidate.taps
+            );
+        }
+        fir.push(design.coeffs.clone());
+    }
+    Ok(HfSolution {
+        mode: HfMode::Fir,
+        phase: PhaseMode::Mixed,
+        fir,
+        peq: vec![Vec::new(); n_hf],
+    })
+}
+
 /// 组装预算 HF 结果（应用 lane_scales、检查 lane 峰值与声明 D_sys 一致、计算门/警告）。
 /// `solution.selected` 必须已指向要导出的 lane 候选；`selected_candidate_idx` 是同一候选在
 /// `solution.candidates` 中的下标（保证选中解与候选报告按同一增益缩放）。
@@ -1335,13 +1369,6 @@ fn design_single_point_budget_impl(
             };
             let candidate_spec = &evals[f.strategy_index].candidate;
             let result: Result<(f64, f64, f64, AcousticRiskWorst)> = (|| {
-                let mut candidate_solution = sol.clone();
-                let selected = candidate_solution
-                    .candidates
-                    .get(f.candidate_index_in_solution)
-                    .cloned()
-                    .context("多点候选排序：候选下标越界")?;
-                candidate_solution.selected = selected;
                 let selected_d = f.candidate.system_target_delay_samples as usize;
                 let mut candidate_cfg = cfg.clone();
                 candidate_cfg.target_delay = selected_d;
@@ -1351,24 +1378,13 @@ fn design_single_point_budget_impl(
                     plants.n_hf_speakers,
                     candidate_spec.role,
                 );
-                let assembled = assemble_budget_hf(
-                    candidate_solution,
+                let assembled = assemble_candidate_hf_solution(
+                    sol,
                     f.candidate_index_in_solution,
                     &lane_scales,
-                    &branches,
-                    selected_d,
-                    other_stages_samples,
-                    request.pre_ringing_threshold_db,
-                    &roles,
-                    plants.n_hf_speakers,
                 )?;
-                let total = total_response(
-                    plants,
-                    &seed_joint.lf,
-                    &assembled.hf_solution,
-                    xover,
-                    &candidate_cfg,
-                )?;
+                let total =
+                    total_response(plants, &seed_joint.lf, &assembled, xover, &candidate_cfg)?;
                 let input_targets = input_targets_with_lane_and_sub_targets(
                     plants,
                     &candidate_cfg,
@@ -1406,7 +1422,7 @@ fn design_single_point_budget_impl(
                     &candidate_cfg,
                     xover,
                     &seed_joint.lf,
-                    &assembled.hf_solution,
+                    &assembled,
                     &risk_options,
                 )?;
                 let acoustic_worst =
