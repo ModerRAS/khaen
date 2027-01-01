@@ -91,7 +91,7 @@ echo "==> build ${TARGET} on ${HOST} with RUSTFLAGS='${CPU_FLAGS}'"
 export RUSTFLAGS="${CPU_FLAGS}${RUSTFLAGS:+ ${RUSTFLAGS}}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 
-# 发布件只允许三个可执行文件（用户 2026-12-13 裁决，T98-01）：
+# 发布件只允许三个可执行文件（用户 2026-12-13 裁决）：
 #   khaen          统一入口（产品命令 + dev 命名空间）
 #   khaen-daemon   控制面
 #   khaen-rt-host  数据面
@@ -130,7 +130,7 @@ done
 shopt -u nullglob
 if (( ${#strays[@]} )); then
   echo "release build produced non-product executables in ${BIN_DIR}: ${strays[*]}" >&2
-  echo "发布件只允许 ${RELEASE_BINS[*]}；研发期工具不进发布件（T98-01）" >&2
+  echo "发布件只允许 ${RELEASE_BINS[*]}；研发期工具不进发布件" >&2
   exit 1
 fi
 

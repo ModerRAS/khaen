@@ -443,7 +443,7 @@ strays_from_scan() {
   done <<< "${scan}"
 }
 
-# systemctl is-enabled 的结论归类（T47）：只有 "enabled" 才真的会开机自启。
+# systemctl is-enabled 的结论归类：只有 "enabled" 才真的会开机自启。
 #
 # 为什么要归类而不是字符串比较：is-enabled 的输出去掉换行/空格后还有一堆取值
 # （disabled/enabled-runtime/static/masked/indirect/...），直接 grep "enabled" 会把
@@ -592,7 +592,7 @@ self_test() {
   eq 'strays 全是主进程 -> 空串' \
     "$(strays_from_scan '1696835|1797109816|/opt/khaen/releases/0.2.15/bin/khaen-daemon|/opt/khaen/current/bin/khaen-daemon' '1696835')" ''
 
-  # --- E（T47 回归样本）：rt-host 必须真的开机自启。is-enabled 的取值要归类，
+  # --- E（回归样本）：rt-host 必须真的开机自启。is-enabled 的取值要归类，
   # 不能拿 grep "enabled" 判——enabled-runtime 只到本次关机，真实断电重启后没有引擎。
   eq 'is-enabled enabled'       "$(unit_enable_verdict 'enabled')"            'ok'
   eq 'is-enabled 带换行空格'    "$(unit_enable_verdict $' enabled\n')"     'ok'
@@ -828,7 +828,7 @@ else
   note "安装时刻读不到（stat 失败）：下面的「启动晚于安装」会判 FAIL，请先排查而不是放宽容差"
 fi
 
-# 发布件布局：/opt/khaen/current/bin 只允许三个可执行（T98-01 / D-040）。
+# 发布件布局：/opt/khaen/current/bin 只允许三个可执行（D-040）。
 BIN_LIST="$(remote "ls -1 ${DEVICE_ROOT}/current/bin 2>/dev/null" 2>/dev/null)"
 ACTUAL_BINS="$(printf '%s\n' "${BIN_LIST}" | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ *$//')"
 EXPECT_BINS="khaen khaen-daemon khaen-rt-host"
@@ -1004,7 +1004,7 @@ for name in khaen-daemon khaen-rt-host; do
 done
 
 # ---------------------------------------------------------------------------
-# rt-host 开机自启（T47）：装了但没 enable 的现场，真实断电/重启后数据面根本不会起来
+# rt-host 开机自启：装了但没 enable 的现场，真实断电/重启后数据面根本不会起来
 # —— 控制面在跑、网页能开、用户听到的却是静音（2026-12-13 用户实测，只能靠 restart 救回来）。
 # 判据：systemctl is-enabled 必须是 enabled（enabled-runtime 只到本次关机，不算）。
 # ---------------------------------------------------------------------------

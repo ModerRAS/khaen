@@ -80,7 +80,7 @@ jobs:
       # 新增 crate、加 bin 或改 normal 依赖后忘了改 CRATES.md，这一步会红（见 docs/CRATES.md §3）。
       - name: Crate docs wiring check
         run: python3 tools/check_crates_docs.py
-      # RT 路径静态契约门禁（2026-12-12 T321 接进 CI）：ABI 布局、F-/D- 规则扫描、RT 模块清单覆盖。
+      # RT 路径静态契约门禁（2026-12-12 接进 CI）：ABI 布局、F-/D- 规则扫描、RT 模块清单覆盖。
       # root 必须限定：扫整棵 crates 会命中 crates/rt-check/fixtures/**/negative/（故意反例，12 条）。
       # coverage 读 crates/rt-check/rt-modules.txt：host/rt-host 下一个 .rs 未归类（或清单失效）即失败。
       - name: RT contract checks
@@ -288,7 +288,7 @@ jobs:
       - name: Build
         run: pnpm build
 
-  # WebUI 真实浏览器 E2E（2026-12-12 T322 建；判据见 D-031：几何可见性/不遮挡/不重叠/文本不截断）。
+  # WebUI 真实浏览器 E2E（2026-12-12 建；判据见 D-031：几何可见性/不遮挡/不重叠/文本不截断）。
   # 为什么单独一个 job：它要装三个浏览器 + 跑 200+ 组合，比 check 慢得多，失败也不该阻塞 Rust 门禁。
   e2e:
     name: WebUI 浏览器 E2E（Playwright）
@@ -334,13 +334,13 @@ jobs:
           KHAEN_ACCEPT_EVIDENCE: .tmp/acceptance-evidence
         run: bash scripts/e2e.sh
       # 四步校准第 4 步「对比」的 mock 用例（自带 mock-auth-server + vite dev，端口 8941/8942），
-      # 不并在 scripts/e2e.sh 的默认栈里（它要真 daemon），单独跑一条。T425 起三引擎（5×3=15 条）。
+      # 不并在 scripts/e2e.sh 的默认栈里（它要真 daemon），单独跑一条。三引擎（5×3=15 条）。
       - name: Run E2E (calibration compare step, mock backend)
         working-directory: e2e
         run: npx playwright test --config=playwright.compare.config.ts tests/compare-step.spec.ts
       # prototype-v2 逐页验收 + 四步校准主链路（mock-auth-server 8931 + vite dev 8932，纯内存不碰设备）。
-      # T415 起进 CI：此前只在本地跑，T401 改合并 apply 后夹具过期（unmocked 404）久未发现。
-      # T425 起三引擎（8×3=24 条）；acceptance 配置给 mock 开 KHAEN_MOCK_EVENTS_SSE=1（Firefox EventSource 需要）。
+      # 进 CI：此前只在本地跑，合并 apply 后夹具过期（unmocked 404）久未发现。
+      # 三引擎（8×3=24 条）；acceptance 配置给 mock 开 KHAEN_MOCK_EVENTS_SSE=1（Firefox EventSource 需要）。
       - name: Run E2E (prototype-v2 acceptance, mock backend)
         working-directory: e2e
         env:
@@ -348,8 +348,8 @@ jobs:
         run: npx playwright test --config=playwright.acceptance.config.ts
       # WebUI 控件动态巡检（mock-auth-server 8801 + vite dev 8802，纯内存不碰设备）：
       # 逐页点击全部可见控件，查写请求 401/403、缺 CSRF、错误被吞、点了没反应（DEAD）。
-      # T416 起进 CI：此前只在本地跑过（2026-12-14，121 控件 0 FAIL/DEAD）。
-      # T426 起扩到 webkit（Safari 内核）；**每条命令只跑一个引擎、各自起全新 mock**：
+      # 进 CI：此前只在本地跑过（2026-12-14，121 控件 0 FAIL/DEAD）。
+      # 扩到 webkit（Safari 内核）；**每条命令只跑一个引擎、各自起全新 mock**：
       # 巡检走页面「初始化密码」用的是本次随机口令，而 mock 只在进程启动时回到未配置态；
       # 同一进程里先跑 chromium 再跑 webkit 会因口令已配置/不匹配而登录超时（本地实测 1 passed + 1 failed）。
       # 证据落 test-results/control-tour：chromium=control-tour.json，webkit=control-tour-webkit.json。
@@ -365,7 +365,7 @@ jobs:
       # 栈参数：KHAEN_RT_TARGET=process、KHAEN_MEASURE_BACKEND=fake（不出声）、KHAEN_SPEAKER_TEST=off、允许重启/引擎对话框。
       # 已知边界：process 目标无软件总音量 → volume 写用例显式 skip（真实写回读由 write-path/device-smoke 负责）；
       # 无 journalctl 的机器 /api/system/logs 503 logs_unavailable 由 tour 单列，不算 5xx。
-      # T428 起进 CI；T429 起扩到 webkit/firefox。**必须逐引擎单独调用**（每次起全新临时栈，且证据目录带引擎后缀）；
+      # 进 CI 并扩到 webkit/firefox。**必须逐引擎单独调用**（每次起全新临时栈，且证据目录带引擎后缀）；
       # 不要一次跑三 project 共用栈/证据：校准用例会写测量/求解状态，文件也会互相覆盖。
       - name: Run E2E (real-daemon WebUI audit, local temp stack)
         working-directory: e2e

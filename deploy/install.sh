@@ -54,7 +54,7 @@ fi
 #   1. unit 文件就位：从 release 的 deploy/ 取。内容相同也照装一遍（install 幂等，mode 也一致）。
 #      发布件不带 unit 的旧版本跳过——不能 enable 一个不存在的 unit。
 #   2. systemctl daemon-reload：unit 内容换过就必须重载，否则 is-enabled / 运行态会跟文件对不上。
-#   3. enable 两个 unit（开机自启）。为什么必须 enable（T47，2026-12-13 用户实测）：家用产品断电/
+#   3. enable 两个 unit（开机自启）。为什么必须 enable（2026-12-13 用户实测）：家用产品断电/
 #      重启后引擎必须自己起来；只装不启用时重启后只有控制面在跑，数据面永远不启动，只能人工救。
 #      但 rt-host **只 enable、不 start**：它独占 ALSA 设备，出声需要窗口与明确许可。控制面也不在这里
 #      启动——重启留在调用方，受 --no-restart 控制。

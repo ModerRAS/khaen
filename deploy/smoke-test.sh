@@ -33,7 +33,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 JAR="$(mktemp)"
 trap 'rm -f "${JAR}"' EXIT
 
-# 发布件布局断言（T98-01）：/opt/khaen/current/bin 只允许 khaen / khaen-daemon / khaen-rt-host。
+# 发布件布局断言：/opt/khaen/current/bin 只允许 khaen / khaen-daemon / khaen-rt-host。
 # 目录不存在 = 不是从设备安装目录跑的：默认 SKIP（KHAEN_REQUIRE_RELEASE=1 时算失败）。
 BIN_DIR="${KHAEN_BIN_DIR:-/opt/khaen/current/bin}"
 echo "==> release layout: ${BIN_DIR} 只允许三个可执行"
@@ -53,7 +53,7 @@ if [[ -d "${BIN_DIR}" ]]; then
   for binary in khaen khaen-daemon khaen-rt-host; do
     [[ -x "${BIN_DIR}/${binary}" ]] || echo "WARN: ${BIN_DIR}/${binary} 没有可执行权限（期望 755）"
   done
-  echo "release: $(printf '%s ' "${FOUND[@]}")（三个可执行，符合 T98-01）"
+  echo "release: $(printf '%s ' "${FOUND[@]}")（三个可执行，符合发布件布局）"
 elif [[ "${KHAEN_REQUIRE_RELEASE:-0}" == "1" ]]; then
   fail "发布件目录不存在：${BIN_DIR}（KHAEN_REQUIRE_RELEASE=1 要求必须在安装目录里跑）"
 else

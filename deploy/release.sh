@@ -449,7 +449,7 @@ echo "==> 重启数据面：systemctl restart $UNIT"
 systemctl restart "$UNIT"
 echo 'STEP_OK restart'
 
-echo "==> 等 ${WAIT}s（rt-host 启动 + 方案重推 + T42 静音看门狗）"
+echo "==> 等 ${WAIT}s（rt-host 启动 + 方案重推 + 静音看门狗）"
 sleep "$WAIT"
 echo 'STEP_OK waited'
 
@@ -1167,7 +1167,7 @@ deploy_device() {
   else
     note "静音状态（program_mute）：${program_mute:-<读不到>}（脚本默认**不**解除静音）"
     printf '       提示：rt-host 每次启动都按 KHAEN_START_MUTED=1 fail-closed 静音（安全设计），\n'
-    printf '             T42 看门狗会按 model.json 里用户的持久意图恢复；若用户期望出声而这里仍是 true：\n'
+    printf '             静音看门狗会按 model.json 里用户的持久意图恢复；若用户期望出声而这里仍是 true：\n'
     printf '             - 确认在出声窗口并已获许可后，加 --unmute 重跑本脚本，或人工执行：\n'
     printf '               ssh %s %s\n' "${SSH_TARGET}" "${DEVICE_ROOT}/current/bin/khaen volume unmute"
     printf '             - 解除静音是出声前置动作（工作区 AGENTS §5.1），所以脚本默认不做。\n'

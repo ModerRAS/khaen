@@ -83,7 +83,7 @@ export function buildRealChannelsDocument(kind = 'wired') {
     not_wired: [
       {
         path: 'channels.hot_reconfigure',
-        reason: 'hot reconfiguration (M3b/T52) is not wired; PUT /api/channels commit returns 501'
+        reason: 'hot reconfiguration is not wired; PUT /api/channels commit returns 501'
       }
     ]
   }

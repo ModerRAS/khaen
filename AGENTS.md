@@ -31,7 +31,7 @@ git commit -m "<前缀>: <一句话>" -- <同样路径 1> <同样路径 2> ...
 - 不提交证据/临时文件：`evidence/`、`tmp/`、`*.pcap`、`*.wav`、`target/`、`dist/` 已被 `.gitignore` 挡住，也不要强行 `-f`。
 - 提交前 `git status --short` 自检：只出现自己的路径；`git show --name-only HEAD` 复核。
 - `index.lock` 冲突（多 agent 并发）：等 1 秒重试，**不要删锁文件**。
-- 提交信息前缀用任务号：`T21:`、`T25b:`、`T70a:` …… 一句话说清做了什么。
+- 提交信息前缀用功能前缀（如 `calibration:`、`docs:`、`fix:`），一句话说清做了什么；不要使用任务工单号。
 
 ## 4. 门禁（提交前必须全绿）
 

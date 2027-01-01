@@ -27,7 +27,7 @@
 # 为什么必须等静音恢复（2026-12-13 三次手工装机里两次出问题）
 # ---------------------------------------------------------------------------
 # rt-host 每次（重新）启动都按 KHAEN_START_MUTED=1 **fail-closed 静音**（安全设计，不改）。
-# 0.2.18+ 的 daemon 静音恢复看门狗（T42，docs/API.md §14）会先等 plan_watch.in_sync=true
+# 0.2.18+ 的 daemon 静音恢复看门狗（docs/API.md §14）会先等 plan_watch.in_sync=true
 # （方案重推完成，<1 s），再按 model.json 里持久化的用户意图 desired_mute 恢复 mute；
 # 期望出声时失败最多重试 3 次，仍失败记 failed 并退避；遇到设备缺失/安全故障/进程内引擎
 # 目标时记 **blocked** 且**绝不**解除静音。
@@ -52,7 +52,7 @@
 #    ssh <=1 次（没密码时读控制 socket 的静音等待）。verify-deploy.sh 自己的连接另计。
 # 3. **参数/依赖问题用退出码 2**，设备侧问题用 1；被 || true 吞掉就等于没有门禁。
 # 4. 本脚本不碰声卡/CueMix/ALSA 音量：唯一设备侧写操作是 install.sh（写 /opt、/etc、systemd）
-#    与 systemctl restart khaen-rt-host；重启后按用户持久意图恢复静音是 T42 的产品行为，
+#    与 systemctl restart khaen-rt-host；重启后按用户持久意图恢复静音是该看门狗的产品行为，
 #    不是脚本自己解除静音。
 #
 # 退出码：
@@ -891,7 +891,7 @@ wait_mute_restore_via_socket() {
 }
 
 wait_mute_restore() {
-  section "步骤 7/$STEP_TOTAL 等静音恢复（T42：重启 rt-host 后 fail-closed 静音需要恢复）"
+  section "步骤 7/$STEP_TOTAL 等静音恢复（重启 rt-host 后 fail-closed 静音需要恢复）"
   if ((RESTART_RT_HOST == 0)); then
     step_skip 7 "给了 --no-restart-rt-host：没有重启就没有「重启后恢复」可等，静音状态未核对（SKIP 不是通过）"
     return 0
