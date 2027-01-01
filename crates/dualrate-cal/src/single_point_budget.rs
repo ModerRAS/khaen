@@ -1281,7 +1281,7 @@ fn design_single_point_budget_impl(
                 break;
             };
             let candidate_spec = &evals[f.strategy_index].candidate;
-            let result: Result<(f64, Option<AcousticRiskWorst>)> = (|| {
+            let result: Result<(f64, AcousticRiskWorst)> = (|| {
                 let mut candidate_solution = sol.clone();
                 let selected = candidate_solution
                     .candidates
@@ -1337,26 +1337,8 @@ fn design_single_point_budget_impl(
                 }
                 // 候选评价同时核对逐座位声学时域风险（种子 LF + 候选 HF + plant；仅内部 -40 dB 候选评价，
                 // 不是 Dirac 认证，也不改变 met_gate）。
-                let mut risk_options = AcousticReferenceCheckOptions::for_config(&candidate_cfg);
-                let role_window = |role: ChannelRole| -> usize {
-                    ((role.dirac_pre_ringing_window_ms() / 1000.0 * candidate_cfg.fs).round()
-                        as usize)
-                        .max(1)
-                };
-                let mut risk_windows: Vec<usize> =
-                    roles.iter().map(|&role| role_window(role)).collect();
-                while risk_windows.len() < plants.n_inputs {
-                    risk_windows.push(role_window(ChannelRole::Sub));
-                }
-                risk_options.channel_pre_window_samples = risk_windows;
-                let mut risk_labels: Vec<String> = roles
-                    .iter()
-                    .map(|&role| channel_role_label(role).to_string())
-                    .collect();
-                while risk_labels.len() < plants.n_inputs {
-                    risk_labels.push(channel_role_label(ChannelRole::Sub).to_string());
-                }
-                risk_options.channel_role_labels = risk_labels;
+                let risk_options =
+                    multipoint_acoustic_risk_options(&candidate_cfg, plants.n_inputs, &roles);
                 let risk_reports = verify_selected_plan_acoustic_positions_for_risk(
                     plants,
                     &candidate_cfg,
@@ -1365,13 +1347,14 @@ fn design_single_point_budget_impl(
                     &assembled.hf_solution,
                     &risk_options,
                 )?;
-                let acoustic_worst = worst_acoustic_risk(&risk_reports);
+                let acoustic_worst =
+                    worst_acoustic_risk(&risk_reports).context("多点候选声学风险最差摘要为空")?;
                 Ok((report.weighted_cost_db, acoustic_worst))
             })();
             match result {
                 Ok((cost, acoustic_worst)) => {
                     multipoint_scores[i] = Some(cost);
-                    candidate_acoustic_worst[i] = acoustic_worst;
+                    candidate_acoustic_worst[i] = Some(acoustic_worst);
                 }
                 Err(error) => {
                     multipoint_ranking_enabled = false;
