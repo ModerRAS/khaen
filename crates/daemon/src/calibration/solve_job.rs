@@ -3942,7 +3942,7 @@ pub fn solve_project_with_stimulus(
         json!("the analysis quality gate runs again inside this step (same function as the analysis step): a failing gate is a structured failure and nothing is fitted"),
         json!("the plan is written to <project>/plan/plan.bin and sealed by <project>/manifest.sha256 together with <project>/solution/solution.json; the job's own artifacts directory does not get a second copy (one plan, one path: apply reads <project>/plan/plan.bin)"),
         json!("solution.json carries no wall-clock timestamp, so the same inputs produce byte-identical plan.bin and solution.json (reproducible sha256)"),
-        json!("require_design_quality is declared false: the measure-only chain has no T63 design-scope quality report yet; the analysis quality gate stands in for it"),
+        json!("require_design_quality is declared false: the measure-only chain has no design-scope quality report yet; the analysis quality gate stands in for it"),
         json!("inputs.stimulus is the effective declaration: the fields inputs.stimulus did not set were derived from the measurement tool receipt, and stimulus_source.fields records where every field came from (explicit request, measurement receipt, or the analysis default with its reason)"),
     ];
     solution_notes.extend(stimulus.notes().iter().map(|note| json!(note)));

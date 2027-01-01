@@ -420,7 +420,7 @@ impl StimulusSpec {
             return Err(AnalysisError::new(
                 E_ANALYSIS_STIMULUS,
                 format!(
-                    "stimulus fade_ms {} is outside [0, 500] (10 ms is the T61 default; band-limited sweeps use 5 cycles of the lowest band frequency, e.g. 250 ms at 20 Hz)",
+                    "stimulus fade_ms {} is outside [0, 500] (10 ms is the default; band-limited sweeps use 5 cycles of the lowest band frequency, e.g. 250 ms at 20 Hz)",
                     self.fade_ms
                 ),
             ));
@@ -2767,7 +2767,7 @@ fn report_json(
         .collect();
     let mut notes: Vec<Value> = vec![
         json!("IR extraction, quality gating and the coverage decision all run in the daemon (D-037); rt-host only plays and captures."),
-        json!("The effective stimulus is resolved per channel (T371): a per-capture declaration in the measurement index (captures[].level_dbfs / captures[].sweep) wins, then the request stimulus, then the analysis defaults; channels[].stimulus is the value actually used, channels[].stimulus_source.fields.<field> says which of the three each field came from, and no field is ever invented. A per-capture pre_seconds already includes the device settle, so the analysis never adds settle again. The top-level stimulus_frames block describes the request declaration; each channel's IR window and direct-sound check follow that channel's own channels[].stimulus."),
+        json!("The effective stimulus is resolved per channel: a per-capture declaration in the measurement index (captures[].level_dbfs / captures[].sweep) wins, then the request stimulus, then the analysis defaults; channels[].stimulus is the value actually used, channels[].stimulus_source.fields.<field> says which of the three each field came from, and no field is ever invented. A per-capture pre_seconds already includes the device settle, so the analysis never adds settle again. The top-level stimulus_frames block describes the request declaration; each channel's IR window and direct-sound check follow that channel's own channels[].stimulus."),
         json!("Only the first sweep repeat is analysed; repeats are not averaged here."),
         json!("A failing quality gate is not an error: the analysis succeeded and the report says why the data is not good enough."),
         json!("Sound pressure uses the UMIK convention SPL = dBFS + 112.2 + SensFactor (SensFactor = -0.011) from khaen_calibration::measure; the daemon reuses that single copy of the constants. spl_rms_db is the active-part rms of the analysed window, not the whole-segment rms, which the leading silence pulls down by about 10 dB."),

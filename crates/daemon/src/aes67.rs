@@ -77,7 +77,7 @@ pub const INPUT_BUFFER_DEFAULT_MODE: &str = "adaptive";
 /// 已经不是"当前缓冲状态"，不能当实时值展示。
 pub const INPUT_BUFFERS_STALE_MS: u64 = 30_000;
 /// 状态文件没有 `input_buffers`（旧 rt-host / 段缺失）时的原因。
-const INPUT_BUFFERS_ABSENT_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report input_buffers: the running rt-host predates the T311/T311b per-stream buffer snapshot (or wrote a partial document), so per-stream buffer state is unknown rather than empty";
+const INPUT_BUFFERS_ABSENT_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report input_buffers: the running rt-host predates the per-stream input buffer snapshot (or wrote a partial document), so per-stream buffer state is unknown rather than empty";
 /// `input_buffers` 不是数组时的原因。
 const INPUT_BUFFERS_SHAPE_REASON: &str = "the rt-host status file (khaen-rt-status/v1) reports input_buffers but it is not a JSON array, so no per-stream entry can be read";
 /// `input_buffers` 是空数组时的原因（不是缺数据：这路数据面确实没有 AES67 输入）。
@@ -90,11 +90,11 @@ const INPUT_ALIGNMENT_ABSENT_REASON: &str = "cross-stream alignment needs per-st
 ///
 /// rt-host 会写 `cause`；这句话只描述「字段不在」的诚实情况（升级前写入的
 /// 状态文件、或一条被截断的记录），不是当前数据面的常态。
-pub const INPUT_ADJUSTMENT_CAUSE_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's cause (underrun_raise|deficit_raise|drain_after_stable|floor_guard): the running rt-host predates the T311d adjustment-record fields (or wrote a partial record), so cause is null instead of being inferred from reason";
+pub const INPUT_ADJUSTMENT_CAUSE_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's cause (underrun_raise|deficit_raise|drain_after_stable|floor_guard): the running rt-host predates the adjustment-record fields (or wrote a partial record), so cause is null instead of being inferred from reason";
 /// `adjustments[].deficit_frames` 为 null 的原因（同上：字段缺失，不是当前常态）。
-pub const INPUT_ADJUSTMENT_DEFICIT_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's deficit_frames (the controller's late-evidence bound): the running rt-host predates the T311d adjustment-record fields (or wrote a partial record), so deficit_frames is null instead of being derived";
+pub const INPUT_ADJUSTMENT_DEFICIT_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's deficit_frames (the controller's late-evidence bound): the running rt-host predates the adjustment-record fields (or wrote a partial record), so deficit_frames is null instead of being derived";
 /// `adjustments[].floor_frames` 为 null 的原因（同上：字段缺失，不是当前常态）。
-pub const INPUT_ADJUSTMENT_FLOOR_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's floor_frames (failure memory = the target at the last underrun evidence plus margin): the running rt-host predates the T311d adjustment-record fields (or wrote a partial record), so floor_frames is null instead of being guessed";
+pub const INPUT_ADJUSTMENT_FLOOR_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's floor_frames (failure memory = the target at the last underrun evidence plus margin): the running rt-host predates the adjustment-record fields (or wrote a partial record), so floor_frames is null instead of being guessed";
 /// 数据面为什么必须重启才认缓冲设置（PUT 回执与 docs/API.md §5.6 共用同一段说明）。
 pub const INPUT_BUFFER_RESTART_REASON: &str = "the buffer mode (fixed|adaptive) and latency_ms are read when rt-host builds its AES67 input bus at startup: saving the settings file does not change the running data plane, and multi-stream input hot reconfigure is not implemented (docs/API.md §5.6)";
 

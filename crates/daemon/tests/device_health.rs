@@ -102,7 +102,7 @@ impl ClockSource for FakeClock {
 /// 现场 N150 的 daemon 侧就是这个形状；它**不是**“设备不在”，只是没有意见。
 fn unwired_monitor() -> DeviceMonitor {
     DeviceMonitor::disabled(
-        "T72: KHAEN_DEVICE_ID / KHAEN_RATE_READ / KHAEN_RATE_ASSERT are not configured here",
+        "KHAEN_DEVICE_ID / KHAEN_RATE_READ / KHAEN_RATE_ASSERT are not configured here",
     )
 }
 
@@ -119,7 +119,7 @@ fn wired_streaming_monitor() -> DeviceMonitor {
         SupervisorPolicy::default(),
         Box::new(FakeProbe {
             id: DeviceId::new(format!(
-                "t72-device-health-{}",
+                "device-health-fixture-{}",
                 NEXT_DEVICE.fetch_add(1, Ordering::SeqCst)
             )),
             present: Arc::new(AtomicBool::new(true)),

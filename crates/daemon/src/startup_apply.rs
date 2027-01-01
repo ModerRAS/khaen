@@ -993,7 +993,7 @@ mod tests {
             assert_eq!(
                 fake.ops().iter().filter(|op| *op == "prepare").count(),
                 prepare_before,
-                "T474: startup apply must wait for FLOW_LOCK before compiling/preparing"
+                "startup apply must wait for FLOW_LOCK before compiling/preparing"
             );
             drop(guard);
             let outcome = handle.join().expect("startup apply thread");

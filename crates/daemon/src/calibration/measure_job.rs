@@ -2696,9 +2696,7 @@ fn receipt_stimulus_declarations(
                 level_dbfs = Some(level);
                 source.insert(
                     "level_dbfs".to_string(),
-                    json!(format!(
-                        "{channel_context}.level_dbfs (T369 per-capture level)"
-                    )),
+                    json!(format!("{channel_context}.level_dbfs (per-capture level)")),
                 );
             }
         }
@@ -2713,7 +2711,7 @@ fn receipt_stimulus_declarations(
                 source.insert(
                     "level_dbfs".to_string(),
                     json!(format!(
-                        "{context} levels[channel={channel}] level_dbfs {}{origin} (T370b per-channel level)",
+                        "{context} levels[channel={channel}] level_dbfs {}{origin} (per-channel level)",
                         entry.level_dbfs
                     )),
                 );
@@ -2739,7 +2737,7 @@ fn receipt_stimulus_declarations(
                 Some(Value::Object(inner)) => {
                     let inner_context = format!("{channel_context}.sweep");
                     sweep = sweep_from_object(inner, &inner_context)?;
-                    sweep_context = Some(format!("{inner_context} (T369 per-capture sweep)"));
+                    sweep_context = Some(format!("{inner_context} (per-capture sweep)"));
                 }
                 Some(raw) => {
                     return Err(format!(
@@ -2779,7 +2777,7 @@ fn receipt_stimulus_declarations(
                     source.insert(
                         "pre_seconds".to_string(),
                         json!(format!(
-                            "omitted: {sweep_origin}.pre_seconds is {pre} but {context} has no devices.settle_ms, and sweep.pre_seconds alone would under-declare the playback start by the whole settle time (T368); readers fall back to the request instead of guessing"
+                            "omitted: {sweep_origin}.pre_seconds is {pre} but {context} has no devices.settle_ms, and sweep.pre_seconds alone would under-declare the playback start by the whole settle time; readers fall back to the request instead of guessing"
                         )),
                     );
                 }

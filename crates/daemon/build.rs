@@ -144,7 +144,7 @@ fn write_build_info(manifest_dir: &Path, out_dir: &Path) {
     let target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
 
     let mut generated = String::from(
-        "// 由 crates/daemon/build.rs 生成（构建信息，T46；不要手改）。
+        "// 由 crates/daemon/build.rs 生成（构建信息：版本 / commit / rustc / profile / target；不要手改）。
 ",
     );
     generated.push_str(

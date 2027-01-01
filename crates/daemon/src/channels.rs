@@ -3159,7 +3159,7 @@ mod tests {
         assert_eq!(
             prepare_calls.load(Ordering::SeqCst),
             0,
-            "T475: PUT /api/channels prepare must wait for FLOW_LOCK before calling rt-host channels_prepare"
+            "PUT /api/channels prepare must wait for FLOW_LOCK before calling rt-host channels_prepare"
         );
         drop(guard);
         let response = call.await.expect("join hot reconfig prepare");

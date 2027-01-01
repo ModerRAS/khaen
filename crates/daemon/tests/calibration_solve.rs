@@ -2222,7 +2222,7 @@ async fn solve_apply_commit_failure_leaves_the_job_not_applied() {
     assert_eq!(
         transport.op_count("abort"),
         1,
-        "T466：staged apply commit 被拒后必须 best-effort abort 已签发的 apply 草稿"
+        "staged apply commit 被拒后必须 best-effort abort 已签发的 apply 草稿"
     );
     // 同一个 token 已消费：再 commit 是既有的 409 engine_token_invalid。
     let response = apply_commit(&server, &job_id, &token).await;
@@ -2265,7 +2265,7 @@ async fn legacy_apply_commit_failure_aborts_prepared_draft_and_allows_retry() {
     assert_eq!(
         transport.op_count("abort"),
         1,
-        "T466：legacy apply commit 被拒后必须 best-effort abort 已签发的 apply 草稿"
+        "legacy apply commit 被拒后必须 best-effort abort 已签发的 apply 草稿"
     );
 
     // job 仍如实为 not_applied，没有假回执/假应用时刻。
@@ -3599,7 +3599,7 @@ async fn legacy_merged_rollback_commit_failure_restores_merged_state_and_allows_
             .filter(|op| op.as_str() == "abort")
             .count(),
         1,
-        "T465: a rejected merged legacy rollback commit must best-effort abort the draft",
+        "a rejected merged legacy rollback commit must best-effort abort the draft",
     );
     let after_failure_model: Value = serde_json::from_slice(
         &fs::read(state.path().join("model.json")).expect("model after failure"),
@@ -4303,7 +4303,7 @@ async fn raw_apply_failure_after_merged_apply_keeps_snapshot_and_merged_rollback
     assert_eq!(
         transport.op_count("abort"),
         1,
-        "T466: rejected legacy raw apply must abort its prepared draft even over a merged apply"
+        "rejected legacy raw apply must abort its prepared draft even over a merged apply"
     );
 
     // 失败的 raw apply 没有改变生效现场：model/产物仍是合并后的字节，job 仍 not_applied。
@@ -4331,7 +4331,7 @@ async fn raw_apply_failure_after_merged_apply_keeps_snapshot_and_merged_rollback
     );
     assert!(
         snapshot_dir.join("record.json").exists(),
-        "T467: failed raw apply must keep the merged rollback snapshot (T454/T466)"
+        "failed raw apply must keep the merged rollback snapshot for the later merged rollback"
     );
 
     // 紧接着走 legacy 回滚（脚本耗尽后回到默认成功应答）：必须仍恢复合并前的旧 model/产物。
@@ -4349,11 +4349,11 @@ async fn raw_apply_failure_after_merged_apply_keeps_snapshot_and_merged_rollback
     assert_eq!(
         fs::read(state.path().join("model.json")).expect("restored model"),
         seeded,
-        "T467: merged rollback after failed raw apply must restore the pre-merge model bytes"
+        "merged rollback after failed raw apply must restore the pre-merge model bytes"
     );
     assert!(
         !state.path().join("calibration/apply-plan.json").exists(),
-        "T467: merged rollback after failed raw apply must remove the merged artifact"
+        "merged rollback after failed raw apply must remove the merged artifact"
     );
     assert!(
         !snapshot_dir.exists(),
@@ -4626,7 +4626,7 @@ async fn staged_merged_rollback_commit_failure_restores_merged_state_and_fresh_p
             .filter(|op| op.as_str() == "abort")
             .count(),
         1,
-        "T465: a rejected staged rollback commit must best-effort abort the engine draft",
+        "a rejected staged rollback commit must best-effort abort the engine draft",
     );
     let after_failure_model: Value = serde_json::from_slice(
         &fs::read(state.path().join("model.json")).expect("model after failure"),
@@ -4796,7 +4796,7 @@ async fn raw_legacy_rollback_commit_failure_aborts_prepared_draft_and_allows_ret
             .filter(|op| op.as_str() == "abort")
             .count(),
         1,
-        "T465: a rejected raw legacy rollback commit must best-effort abort the draft"
+        "a rejected raw legacy rollback commit must best-effort abort the draft"
     );
     let job_after_failure = get_job(&server, &job_id).await;
     assert_eq!(
@@ -4859,7 +4859,7 @@ async fn concurrent_merged_apply_and_channel_edit_serialize_without_losing_eithe
     let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
     assert!(
         polled.is_err(),
-        "T471: merged apply unexpectedly completed before the commit gate: {:?}",
+        "merged apply + channel edit FLOW_LOCK: merged apply unexpectedly completed before the commit gate: {:?}",
         polled.map(|response| (response.status, response.body_text()))
     );
     let waiter = std::sync::Arc::clone(&gate);
@@ -4897,7 +4897,7 @@ async fn concurrent_merged_apply_and_channel_edit_serialize_without_losing_eithe
     );
     assert!(
         edit_finished_early.is_none(),
-        "T471: channel edit completed while merged apply still held the flow lock (lost-update window): {edit_finished_early:?}"
+        "channel edit completed while merged apply still held the flow lock (lost-update window): {edit_finished_early:?}"
     );
 
     let final_model: Value =
@@ -4906,16 +4906,16 @@ async fn concurrent_merged_apply_and_channel_edit_serialize_without_losing_eithe
     assert_eq!(
         final_model["version"],
         json!(5),
-        "T471: merged apply + channel edit must serialize into two increments, not overwrite at v4: {final_model}"
+        "merged apply + channel edit must serialize into two increments, not overwrite at v4: {final_model}"
     );
     assert_eq!(
         final_model["channels"][0]["hot"]["level_db"],
         json!(-3.0),
-        "T471: the channel edit must survive the concurrent merged apply: {final_model}"
+        "the channel edit must survive the concurrent merged apply: {final_model}"
     );
     assert!(
         state.path().join("calibration/apply-plan.json").exists(),
-        "T471: the merged calibration artifact must also survive: final model={final_model}"
+        "the merged calibration artifact must also survive: final model={final_model}"
     );
 
     // 确定的顺序：合并先落 v4，通道编辑随后落 v5；旧合并快照已过期，回滚必须 409 且不动盘。
@@ -4955,11 +4955,11 @@ async fn concurrent_merged_apply_and_channel_edit_serialize_without_losing_eithe
     );
     assert!(
         state.path().join("calibration/apply-plan.json").exists(),
-        "T471: refused rollback must leave the merged artifact in place"
+        "refused rollback must leave the merged artifact in place"
     );
     assert!(
         snapshot_dir.exists(),
-        "T471: refused rollback must keep the snapshot"
+        "refused rollback must keep the snapshot"
     );
     let after = get_job(&server, &job_id).await;
     assert_eq!(after["job"]["apply_state"], json!("not_applied"), "{after}");
@@ -4994,7 +4994,7 @@ async fn concurrent_merged_apply_and_aes67_input_sync_serialize_without_losing_e
     let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
     assert!(
         polled.is_err(),
-        "T472: merged apply unexpectedly completed before the commit gate: {:?}",
+        "AES67 input change vs merged apply FLOW_LOCK: merged apply unexpectedly completed before the commit gate: {:?}",
         polled.map(|response| (response.status, response.body_text()))
     );
     let waiter = std::sync::Arc::clone(&gate);
@@ -5047,7 +5047,7 @@ async fn concurrent_merged_apply_and_aes67_input_sync_serialize_without_losing_e
     );
     assert!(
         !put_finished_early.is_some(),
-        "T472: PUT /api/aes67/input must wait for the merged apply FLOW_LOCK; it finished early: {:?}",
+        "PUT /api/aes67/input must wait for the merged apply FLOW_LOCK; it finished early: {:?}",
         put_finished_early
     );
     let put_body = put.json();
@@ -5307,7 +5307,7 @@ async fn concurrent_merged_apply_blocks_system_lifecycle_endpoints() {
     let polled = tokio::time::timeout(Duration::from_millis(80), &mut merged_fut).await;
     assert!(
         polled.is_err(),
-        "T477: merged apply unexpectedly completed before the commit gate: {:?}",
+        "system endpoint FLOW_LOCK: merged apply unexpectedly completed before the commit gate: {:?}",
         polled.map(|response| (response.status, response.body_text()))
     );
     let waiter = Arc::clone(&gate);
@@ -5345,25 +5345,25 @@ async fn concurrent_merged_apply_blocks_system_lifecycle_endpoints() {
     assert_eq!(
         merged.status,
         200,
-        "T477: merged apply failed after gate release: {}",
+        "merged apply failed after gate release: {}",
         merged.body_text()
     );
     assert!(
         engine_early.is_none() && restart_early.is_none() && early_calls.is_empty(),
-        "T477: system endpoint(s) executed inside merged apply FLOW_LOCK: engine={engine_early:?} restart={restart_early:?} calls={early_calls:?}"
+        "system endpoint(s) executed inside merged apply FLOW_LOCK: engine={engine_early:?} restart={restart_early:?} calls={early_calls:?}"
     );
     let engine = engine_fut.await;
     assert_eq!(
         engine.status,
         200,
-        "T477: engine control failed after FLOW_LOCK was released: {}",
+        "engine control failed after FLOW_LOCK was released: {}",
         engine.body_text()
     );
     let restart = restart_fut.await;
     assert_eq!(
         restart.status,
         200,
-        "T477: restart failed after FLOW_LOCK was released: {}",
+        "restart failed after FLOW_LOCK was released: {}",
         restart.body_text()
     );
     let mut final_calls = probe.recorded();
@@ -5374,12 +5374,16 @@ async fn concurrent_merged_apply_blocks_system_lifecycle_endpoints() {
             "restart:khaen-rt-host".to_string(),
             "stop:khaen-rt-host".to_string()
         ],
-        "T477: both system operations must run once after the merged apply completes"
+        "both system operations must run once after the merged apply completes"
     );
     let after: Value =
         serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
             .expect("model after JSON");
-    assert_eq!(after["version"], json!(4), "T477: {after}");
+    assert_eq!(
+        after["version"],
+        json!(4),
+        "model after system endpoints: {after}"
+    );
     assert_eq!(after["cells"].as_array().map(Vec::len), Some(4), "{after}");
 }
 
@@ -5436,17 +5440,14 @@ async fn aes67_apply_restart_holds_flow_lock_against_merged_apply() {
     let entered = tokio::select! {
         response = &mut put_fut => {
             panic!(
-                "T477: AES67 PUT completed before its restart gate: {} {}",
+                "AES67 PUT completed before its restart gate: {} {}",
                 response.status,
                 response.body_text()
             );
         }
         entered = waiter => entered.expect("restart gate waiter must not panic"),
     };
-    assert!(
-        entered,
-        "T477: AES67 apply did not reach restart while gate held"
-    );
+    assert!(entered, "AES67 apply did not reach restart while gate held");
     let after_sync_model: Value = serde_json::from_slice(
         &fs::read(state.path().join("model.json")).expect("model after sync"),
     )
@@ -5469,7 +5470,7 @@ async fn aes67_apply_restart_holds_flow_lock_against_merged_apply() {
     assert_eq!(
         put.status,
         200,
-        "T477: AES67 apply failed after restart gate release: {}",
+        "AES67 apply failed after restart gate release: {}",
         put.body_text()
     );
     let merged = if merged_early.is_some() {
@@ -5479,13 +5480,13 @@ async fn aes67_apply_restart_holds_flow_lock_against_merged_apply() {
     };
     assert!(
         merged_early.is_none(),
-        "T477: merged apply finished while AES67 apply restart still held FLOW_LOCK: {merged_early:?}"
+        "merged apply finished while AES67 apply restart still held FLOW_LOCK: {merged_early:?}"
     );
     let merged = merged.expect("merged future must remain pending until gate release");
     assert_eq!(
         merged.status,
         422,
-        "T477: stale merged plan must be rejected only after AES67 apply (incl. restart) finishes: {}",
+        "stale merged plan must be rejected only after AES67 apply (incl. restart) finishes: {}",
         merged.body_text()
     );
     // M1-07：最终合并编译复核把底层 compile/admission 拒绝包装为稳定码，
@@ -5510,17 +5511,17 @@ async fn aes67_apply_restart_holds_flow_lock_against_merged_apply() {
     assert_eq!(
         final_model["version"].as_u64(),
         Some(version_after_sync),
-        "T477: refused merged apply must not overwrite the AES67 sync result: {final_model}"
+        "refused merged apply must not overwrite the AES67 sync result: {final_model}"
     );
     assert_eq!(
         final_model["cells"].as_array().map(Vec::len),
         Some(4),
-        "T477: AES67 sync result must keep its four model cells: {final_model}"
+        "AES67 sync result must keep its four model cells: {final_model}"
     );
     assert_eq!(
         probe.recorded(),
         vec!["restart:khaen-rt-host".to_string()],
-        "T477: AES67 apply must restart rt-host exactly once"
+        "AES67 apply must restart rt-host exactly once"
     );
 }
 
@@ -5553,7 +5554,7 @@ async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
     let polled = tokio::time::timeout(Duration::from_millis(80), &mut merged_fut).await;
     assert!(
         polled.is_err(),
-        "T476: merged apply unexpectedly completed before the commit gate: {:?}",
+        "legacy control draft FLOW_LOCK: merged apply unexpectedly completed before the commit gate: {:?}",
         polled.map(|response| (response.status, response.body_text()))
     );
     let waiter = std::sync::Arc::clone(&gate);
@@ -5575,7 +5576,7 @@ async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
             "prepare",
             "POST",
             "/api/prepare",
-            r#"{"plan_path":"/tmp/khaen-t476-legacy.plan","plan_sha256":"deadbeef"}"#,
+            r#"{"plan_path":"/tmp/khaen-legacy-control.plan","plan_sha256":"deadbeef"}"#,
         ),
         (
             "commit",
@@ -5608,13 +5609,13 @@ async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
     gate.release();
     assert!(
         early.is_empty(),
-        "T476: legacy control draft endpoint(s) completed while merged apply still held FLOW_LOCK: {early:?}"
+        "legacy control draft endpoint(s) completed while merged apply still held FLOW_LOCK: {early:?}"
     );
     let merged = merged_fut.await;
     assert_eq!(
         merged.status,
         200,
-        "T476: merged apply failed after gate release: {}",
+        "merged apply failed after gate release: {}",
         merged.body_text()
     );
     let mut completed = Vec::new();
@@ -5622,7 +5623,7 @@ async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
         assert_eq!(
             response.status,
             200,
-            "T476: legacy {name} failed after FLOW_LOCK was released: {}",
+            "legacy {name} failed after FLOW_LOCK was released: {}",
             response.body_text()
         );
         completed.push(name);
@@ -5631,7 +5632,7 @@ async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
     assert_eq!(
         completed,
         vec!["abort", "commit", "format", "prepare", "rollback", "surface"],
-        "T476: every locked legacy control draft endpoint must complete after merged apply"
+        "every locked legacy control draft endpoint must complete after merged apply"
     );
     let after: Value =
         serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
@@ -5639,7 +5640,7 @@ async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
     assert_eq!(
         after["version"],
         json!(4),
-        "T476: merged apply result must survive: {after}"
+        "merged apply result must survive: {after}"
     );
     assert_eq!(after["cells"].as_array().map(Vec::len), Some(4), "{after}");
 }
@@ -5670,7 +5671,7 @@ async fn concurrent_merged_apply_and_volume_mute_serialize_without_losing_model_
     let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
     assert!(
         polled.is_err(),
-        "T473: merged apply unexpectedly completed before the commit gate: {:?}",
+        "volume/mute vs merged apply FLOW_LOCK: merged apply unexpectedly completed before the commit gate: {:?}",
         polled.map(|response| (response.status, response.body_text()))
     );
     let waiter = std::sync::Arc::clone(&gate);
@@ -5726,11 +5727,11 @@ async fn concurrent_merged_apply_and_volume_mute_serialize_without_losing_model_
     );
     assert!(
         volume_finished_early.is_none(),
-        "T473: volume write completed while merged apply still held the flow lock (lost-update window): {volume_finished_early:?}"
+        "volume write completed while merged apply still held the flow lock (lost-update window): {volume_finished_early:?}"
     );
     assert!(
         mute_finished_early.is_none(),
-        "T473: mute write completed while merged apply still held the flow lock (lost-update window): {mute_finished_early:?}"
+        "mute write completed while merged apply still held the flow lock (lost-update window): {mute_finished_early:?}"
     );
 
     let final_model: Value =
@@ -5739,22 +5740,22 @@ async fn concurrent_merged_apply_and_volume_mute_serialize_without_losing_model_
     assert_eq!(
         final_model["version"],
         json!(4),
-        "T473: volume/mute must not bump the plan version: {final_model}"
+        "volume/mute must not bump the plan version: {final_model}"
     );
     assert_eq!(
         final_model["master_volume_db"],
         json!(-12.0),
-        "T473: the volume write must survive the concurrent merged apply: {final_model}"
+        "the volume write must survive the concurrent merged apply: {final_model}"
     );
     assert_eq!(
         final_model["desired_mute"],
         json!(true),
-        "T473: the mute intent must survive the concurrent merged apply: {final_model}"
+        "the mute intent must survive the concurrent merged apply: {final_model}"
     );
     assert_eq!(
         final_model["cells"].as_array().map(Vec::len),
         Some(4),
-        "T473: merged routing cells must survive: {final_model}"
+        "merged routing cells must survive: {final_model}"
     );
     let artifact_path = state.path().join("calibration/apply-plan.json");
     let artifact_before = fs::read(&artifact_path).expect("merged artifact must exist");
@@ -5853,7 +5854,7 @@ async fn concurrent_merged_apply_and_audio_profile_commit_serialize_without_losi
     let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
     assert!(
         polled.is_err(),
-        "T473 profile: merged apply unexpectedly completed before the commit gate: {:?}",
+        "audio-profile commit vs merged apply FLOW_LOCK: merged apply unexpectedly completed before the commit gate: {:?}",
         polled.map(|response| (response.status, response.body_text()))
     );
     let waiter = std::sync::Arc::clone(&gate);
@@ -5891,7 +5892,7 @@ async fn concurrent_merged_apply_and_audio_profile_commit_serialize_without_losi
     );
     assert!(
         commit_finished_early.is_none(),
-        "T473: audio-profile commit completed while merged apply still held the flow lock (lost-update window): {commit_finished_early:?}"
+        "audio-profile commit completed while merged apply still held the flow lock (lost-update window): {commit_finished_early:?}"
     );
     assert_eq!(
         committed.json()["revision"],
@@ -5916,22 +5917,22 @@ async fn concurrent_merged_apply_and_audio_profile_commit_serialize_without_losi
     assert_eq!(
         final_model["version"],
         json!(4),
-        "T473 profile: profile commit must not bump the plan version: {final_model}"
+        "audio-profile commit must not bump the plan version: {final_model}"
     );
     assert_eq!(
         final_model["channels"][2]["role"],
         Value::Null,
-        "T473: the profile role sync (C -> None) must survive the concurrent merged apply: {final_model}"
+        "the profile role sync (C -> None) must survive the concurrent merged apply: {final_model}"
     );
     assert_eq!(
         final_model["channels"][3]["role"],
         Value::Null,
-        "T473: the profile role sync (Sub -> None) must survive the concurrent merged apply: {final_model}"
+        "the profile role sync (Sub -> None) must survive the concurrent merged apply: {final_model}"
     );
     assert_eq!(
         final_model["cells"].as_array().map(Vec::len),
         Some(4),
-        "T473 profile: merged routing cells must survive: {final_model}"
+        "audio-profile commit: merged routing cells must survive: {final_model}"
     );
     let artifact_path = state.path().join("calibration/apply-plan.json");
     let artifact_before = fs::read(&artifact_path).expect("merged artifact must exist");

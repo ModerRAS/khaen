@@ -2322,7 +2322,7 @@ mod tests {
             assert_eq!(
                 engine.count_op("prepare"),
                 prepare_before,
-                "T474: plan_watch repush must wait for FLOW_LOCK before preparing"
+                "plan_watch repush must wait for FLOW_LOCK before preparing"
             );
             drop(guard);
             let repushed = handle
