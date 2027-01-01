@@ -1,4 +1,4 @@
-//! T19 / D-034 第 2 步：按组目标曲线（calibration/targets.rs）的 REST 端到端测试。
+//! D-034 第 2 步：按组目标曲线（calibration/targets.rs）的 REST 端到端测试。
 //!
 //! 覆盖：
 //! - 组由布局派生（读已保存 audio profile 的已启用输出行）：5.1.2 的 all/front/surround/
@@ -657,7 +657,7 @@ async fn delete_removes_the_file_and_refuses_while_referenced() {
     assert_error(&malformed, 400, "invalid_request");
 }
 
-/// T442：删除版本链末端的当前版本时，直接前驱（superseded_by 指向它的旧版本）被提升回当前；
+/// 删除版本链末端的当前版本时，直接前驱（superseded_by 指向它的旧版本）被提升回当前；
 /// base_id 依赖仍挡删除，且 details.referenced_by 只列真正的阻碍者（不把旧版本的前向指针算进去）。
 #[tokio::test(flavor = "current_thread")]
 async fn delete_current_version_promotes_its_predecessor() {
@@ -780,7 +780,7 @@ async fn delete_current_version_promotes_its_predecessor() {
     assert!(curve_files(dir.path()).is_empty());
 }
 
-/// T442：删除一个自身已被取代、且仍有旧版本指向它的历史版本仍必须 409；先把前驱删掉后可按链顺序清理。
+/// 删除一个自身已被取代、且仍有旧版本指向它的历史版本仍必须 409；先把前驱删掉后可按链顺序清理。
 #[tokio::test(flavor = "current_thread")]
 async fn delete_a_superseded_middle_version_is_refused_while_a_predecessor_points_to_it() {
     let (server, dir) = spawn_with_layout(&[(0, "L"), (1, "R")]).await;
@@ -888,7 +888,7 @@ async fn write_endpoints_require_a_session_and_csrf() {
 }
 
 // ---------------------------------------------------------------------------
-// T27 / serde_json float_roundtrip：曲线点用**算出来的浮点**时必须逐位回读
+// serde_json float_roundtrip：曲线点用**算出来的浮点**时必须逐位回读
 // ---------------------------------------------------------------------------
 //
 // 背景：曲线的 id = content 规范序列化后的 sha256，read_curve_file() 每次读回都重算一遍
@@ -1013,7 +1013,7 @@ fn computed_curve() -> ComputedCurve {
 
 /// 回归：曲线点用**算出来的浮点**时，落盘 -> 真实读回 -> 重算内容 sha256 必须与写入时逐位一致。
 ///
-/// 这条测试是 T27 的验收点：只要解析比写入少 1 ulp，content_sha256 就会变成另一个 sha，
+/// 这条测试正是该行为的验收点：只要解析比写入少 1 ulp，content_sha256 就会变成另一个 sha，
 /// read_curve_file() 判 id 不符 -> GET 500 E_TARGET_CURVE_STORE（"保存成功但读不回来"）。
 /// 它同时覆盖回执点、文件内点、以及 designer 报告值（覆盖端点）这三处参与 sha 的 f64。
 #[tokio::test(flavor = "current_thread")]

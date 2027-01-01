@@ -1,4 +1,4 @@
-//! 注入用的假 MOTU CueMix 控制面（T57）：**不碰真实网络/设备**。
+//! 注入用的假 MOTU CueMix 控制面：**不碰真实网络/设备**。
 //!
 //! 实现 `khaen_daemon::motu::MotuControl`，可编排：
 //! - 检测结果（ready / not_detected(reason) / unreachable / 任意 [DeviceDetection]）；

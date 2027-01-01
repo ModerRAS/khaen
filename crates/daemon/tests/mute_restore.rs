@@ -1,4 +1,4 @@
-//! T42 用户静音意图恢复：`/api/mute` 与 `PUT /api/volume {muted}` 持久化**用户意图**，
+//! 用户静音意图恢复：`/api/mute` 与 `PUT /api/volume {muted}` 持久化**用户意图**，
 //! rt-host（重新）启动后由看门狗在**方案重推完成**（`plan_watch.in_sync`）且安全门放行之后
 //! 恢复；设备缺失/安全故障时保持 fail-closed。
 //!
@@ -61,7 +61,7 @@ async fn set_desired(server: &support::TestServer, mute: bool) -> Value {
 
 /// 直接写配置里的开关（等价“用户以前写过这个值”）。
 ///
-/// T47 起 `POST /api/mute {mute:false}` 在设备不健康时会**正当拒绝**（409
+/// `POST /api/mute {mute:false}` 在设备不健康时会**正当拒绝**（409
 /// E_MUTE_BLOCKED_BY_DEVICE，且不发任何请求），所以“设备坏着但配置里写着要出声”这种前置条件
 /// 只能从持久化路径构造。入口拒绝行为由 `tests/mute_recovery.rs` 覆盖。
 fn seed_switch(server: &support::TestServer, mute: bool) {
@@ -222,7 +222,7 @@ async fn an_unconfigured_rate_supervisor_does_not_block_the_restore() {
     seed_model(&server);
     mark_plan_in_sync(&server);
     // "配置里写着要出声"从持久化路径构造（与 tests/mute_restore.rs 的其它前置条件同一做法）：
-    // 本用例只关心 restore 判据。（T72 起 /api/mute 的设备健康门也不再因 rate_asserted=false
+    // 本用例只关心 restore 判据。（/api/mute 的设备健康门也不再因 rate_asserted=false
     // 拒绝 —— 未接线的速率监督器不是硬件判据，见 tests/device_health.rs。）
     seed_switch(&server, false);
     transport.simulate_engine_restart_muted();
@@ -566,7 +566,7 @@ async fn an_engine_restart_without_a_persisted_switch_defaults_to_audible() {
     seed_model(&server);
     mark_plan_in_sync(&server);
 
-    // T47（用户原话「直接把是否静音写到配置里，到下一次启动的时候直接读」）：
+    // 用户原话「直接把是否静音写到配置里，到下一次启动的时候直接读」：
     // 配置里还没有开关（老版本升级上来从没写过）→ 产品默认“有声音”，过完方案门 + 安全门后
     // 下发一次 unmute，状态里标 restore_basis=default。
     transport.simulate_engine_restart_muted();

@@ -1,4 +1,4 @@
-//! T97/D-038：measure-only job（single_point_measure）端到端测试。
+//! D-038：measure-only job（single_point_measure）端到端测试。
 //!
 //! 覆盖：
 //! - 成功：validate -> sweep_capture -> bundle；测量工具适配器（FakeMeasure，不出声/不碰设备）
@@ -531,7 +531,7 @@ async fn measure_without_saved_mic_profile_is_rejected_before_queueing() {
     );
 }
 
-/// T372b/D-050 的闭环字段（target_spl_db / levels / bands / probe）必须能穿过 REST 白名单。
+/// D-050 的闭环字段（target_spl_db / levels / bands / probe）必须能穿过 REST 白名单。
 ///
 /// 为什么单独有这条：解析函数 `parse_measure_inputs` 早已支持这四个字段，但 handler 里的
 /// `reject_unknown_fields` 白名单一度没跟上——单测直接调 parser 所以全绿，真机 REST 却一律

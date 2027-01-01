@@ -1,9 +1,9 @@
-//! T55 M4 后端端到端测试：/api/channels（两阶段 + 数据映射）与 /api/plan/upload|history。
+//! M4 后端端到端测试：/api/channels（两阶段 + 数据映射）与 /api/plan/upload|history。
 //!
 //! 真实 TCP 打真实 axum 服务；rt-host status 用脚本化假传输（与生产同一份行协议编解码）。
 //! 覆盖：上传校验（认证/CSRF/sha256/解码/超限/幂等）、history 分页与 commit 关联、channels 的
 //! routing 映射与 null 原因、方案路由（mapping/dac_map）由 channels_commit 之外生效的如实上报、
-//! token 语义与认证守卫。T61 起热重配的真接通（转发/透传/回滚）见 tests/channels_hot.rs；
+//! token 语义与认证守卫。热重配的真接通（转发/透传/回滚）见 tests/channels_hot.rs；
 //! 真机热重配属 NOT_RUN。
 
 mod support;
@@ -301,7 +301,7 @@ async fn channels_maps_the_running_plan_routing_and_reports_real_gaps() {
         body["output"]["dac_map"],
         json!([0, Value::Null, 1, Value::Null])
     );
-    // input：T61 起来自 channels_status.current 的 AES67 真实配置；source/sdp 仍无数据源。
+    // input：来自 channels_status.current 的 AES67 真实配置；source/sdp 仍无数据源。
     assert_eq!(body["input"]["channels"], Value::from(2));
     assert_eq!(body["input"]["map"], json!([0, 1]));
     assert!(body["input"]["source"].is_null());

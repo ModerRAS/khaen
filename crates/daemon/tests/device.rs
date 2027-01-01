@@ -255,7 +255,7 @@ async fn safety_latch_mutes_engine_through_daemon_poll() {
     let state = DaemonState::new(config)
         .expect("state")
         .with_device(monitor)
-        // 本用例验证 daemon 轮询把进程内引擎静音（T70c 语义）：显式选 process 目标。
+        // 本用例验证 daemon 轮询把进程内引擎静音：显式选 process 目标。
         .with_host_link(khaen_daemon::host_link::HostLink::process());
     assert_eq!(state.control().status_json()["mute"], Value::Bool(false));
 

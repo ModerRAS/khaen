@@ -605,7 +605,7 @@ async fn channels_exposes_speaker_and_input_roles_without_breaking_the_shape() {
     assert_eq!(input_roles[0]["role"], json!("L"));
 }
 // ---------------------------------------------------------------------------
-// T330：commit 把 profile 角色同步进通道模型（消除「重启后布局退回旧值」）
+// commit 把 profile 角色同步进通道模型（消除「重启后布局退回旧值」）
 // ---------------------------------------------------------------------------
 
 /// 22 路 DAC 的 model.json 形状（每行角色显式给，便于断言）。

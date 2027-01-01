@@ -189,7 +189,7 @@ pub fn channels_commit_document() -> Value {
 #[derive(Debug, Default)]
 pub struct FakeTransport {
     state: Mutex<FakeState>,
-    /// T471：可选的单次“到点阻塞”闸门，按 op 名匹配；只由并发测试显式安装。
+    /// 可选的单次“到点阻塞”闸门，按 op 名匹配；只由并发测试显式安装。
     gate: Mutex<Option<(String, Arc<OpGate>)>>,
 }
 
@@ -203,7 +203,7 @@ struct FakeState {
     master_volume_db: Option<f64>,
     /// 假 rt-host 的用户静音（program_mute）：`mute` op 改它，status 回读它。
     program_mute: Option<bool>,
-    /// 让后续 `mute` op 一律返回业务错误（T42 恢复失败/有限重试测试用；status 读取不受影响）。
+    /// 让后续 `mute` op 一律返回业务错误（恢复失败/有限重试测试用；status 读取不受影响）。
     mute_failure: Option<(String, String)>,
     /// 假 rt-host 的生效块号（`master_volume`/`mute` 每次 +1）。
     applied_block: u64,
@@ -215,7 +215,7 @@ impl FakeTransport {
         Arc::new(Self::default())
     }
 
-    /// T471：安装一次性闸门——下一次匹配 `op` 的请求会阻塞在 `gate.arrive_and_wait()`，
+    /// 安装一次性闸门——下一次匹配 `op` 的请求会阻塞在 `gate.arrive_and_wait()`，
     /// 直到测试线程调用 `gate.release()`。用来确定性地让“合并 apply 正持有流程锁”的窗口
     /// 覆盖到另一个写请求（而不是靠调度运气）。默认不安装，所有既有测试行为不变。
     pub fn gate_next_op(&self, op: &str, gate: Arc<OpGate>) {
@@ -251,7 +251,7 @@ impl FakeTransport {
         transport
     }
 
-    /// T472：在同一测试里更新 channels_status 文档（模拟 rt-host 重配后内容通道数变化）。
+    /// 在同一测试里更新 channels_status 文档（模拟 rt-host 重配后内容通道数变化）。
     pub fn set_channels_status(&self, channels_status: Value) {
         self.state.lock().expect("fake transport").channels_status = Some(channels_status);
     }
@@ -319,7 +319,7 @@ impl FakeTransport {
     }
 
     /// 模拟 rt-host 重启后的 fail-closed 静音（`KHAEN_START_MUTED=1`）：用户静音标志回到
-    /// true、生效块号清零；之后 `status` 回读 `mute=true`（T42 恢复路径的起点）。
+    /// true、生效块号清零；之后 `status` 回读 `mute=true`（恢复路径的起点）。
     pub fn simulate_engine_restart_muted(&self) {
         let mut state = self.state.lock().expect("fake transport");
         state.master_volume_db = Some(0.0);
@@ -332,7 +332,7 @@ impl FakeTransport {
         self.state.lock().expect("fake transport").program_mute = Some(mute);
     }
 
-    /// 让后续 `mute` op 一律返回业务错误（T42 恢复失败的有限重试测试用）。
+    /// 让后续 `mute` op 一律返回业务错误（恢复失败的有限重试测试用）。
     pub fn fail_mute_requests(&self, code: &str, message: &str) {
         self.state.lock().expect("fake transport").mute_failure =
             Some((code.to_string(), message.to_string()));
@@ -393,7 +393,7 @@ impl Transport for FakeTransport {
     }
 }
 
-/// T471：测试用单次闸门。`arrive_and_wait` 由服务器线程调用；`wait_until_reached`/`release` 由测试线程调用。
+/// 测试用单次闸门。`arrive_and_wait` 由服务器线程调用；`wait_until_reached`/`release` 由测试线程调用。
 #[derive(Debug, Default)]
 pub struct OpGate {
     state: Mutex<GateState>,
@@ -471,7 +471,7 @@ fn default_reply(op: &str, request: &Value, state: &mut FakeState) -> WireReply 
             })
         }
         "mute" => {
-            // T42：恢复失败测试注入的业务错误（status 读取走别的分支，不受影响）。
+            // 恢复失败测试注入的业务错误（status 读取走别的分支，不受影响）。
             if let Some((code, message)) = state.mute_failure.clone() {
                 return WireReply::Failure {
                     code: code.clone(),
@@ -554,7 +554,7 @@ fn default_reply(op: &str, request: &Value, state: &mut FakeState) -> WireReply 
             "device_restart_required": true,
             "note": "fake transport: control-plane format only",
         }),
-        // M3b 热重配（T61）：默认应答与 rt-host reconfigure 模块同形。
+        // M3b 热重配：默认应答与 rt-host reconfigure 模块同形。
         "channels_status" => state
             .channels_status
             .clone()
@@ -568,7 +568,7 @@ fn default_reply(op: &str, request: &Value, state: &mut FakeState) -> WireReply 
             "aborted_token": request.get("token").cloned().unwrap_or(Value::Null),
             "note": "fake transport: channels draft discarded",
         }),
-        // T71 通道识别测试音（与 crates/rt-host/src/control/test_tone.rs 的回执同形）：
+        // 通道识别测试音（与 crates/rt-host/src/control/test_tone.rs 的回执同形）：
         // 把请求字段原样当回执（forwarded 字段可在 calls() 里逐字断言）。
         "test_tone" => json!({
             "ok": true,

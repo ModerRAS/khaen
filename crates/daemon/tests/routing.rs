@@ -1,4 +1,4 @@
-//! T92：GET /api/routing 只读路由矩阵 —— 端到端测试（真实 TCP 打真实 axum 服务）。
+//! GET /api/routing 只读路由矩阵 —— 端到端测试（真实 TCP 打真实 axum 服务）。
 //!
 //! 覆盖：① 未登录 401；② 登录后 200 且响应含 `ok`/`rows`/`columns`/`crosspoints`/`reasons`/`source`；
 //! ③ 没有任何数据源时 `reasons` 有说明且 `crosspoints` 为空；④ channels status 不可用时回退
@@ -269,7 +269,7 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
     assert_eq!(stored["cells"][0]["in_channel"], json!("s:bus/0"));
 }
 // ---------------------------------------------------------------------------
-// ⑥ 交点滤波（T308）：PUT 原样落盘、GET 原样回显；非法值 400（真实 HTTP）
+// ⑥ 交点滤波：PUT 原样落盘、GET 原样回显；非法值 400（真实 HTTP）
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "current_thread")]
@@ -367,7 +367,7 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
 }
 
 // ---------------------------------------------------------------------------
-// ⑦ 非法 in_channel 的错误文案锁定稳定 id 的**斜杠**形态（T318c）
+// ⑦ 非法 in_channel 的错误文案锁定稳定 id 的**斜杠**形态
 // ---------------------------------------------------------------------------
 
 /// 0.2.4 之前 daemon 曾把稳定 id 写成 `s:<stream_key>:<ch>`（冒号）；统一成斜杠后，

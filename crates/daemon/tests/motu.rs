@@ -1,4 +1,4 @@
-//! T57 MOTU 控制面端到端测试：真实 TCP 打真实 axum 服务 + 注入假 CueMix 控制面（禁真实网络）。
+//! MOTU 控制面端到端测试：真实 TCP 打真实 axum 服务 + 注入假 CueMix 控制面（禁真实网络）。
 //!
 //! 覆盖：检测（未检测/检测但控制网不通/正常）、GET /api/motu 现状与降级、两阶段音量
 //! （prepare 不写设备 / commit 单键写 + 回读 / 双通道两个单键写 / token 幂等与替换）、
@@ -41,7 +41,7 @@ fn close(left: f64, right: f64) -> bool {
 #[tokio::test(flavor = "current_thread")]
 async fn plain_test_servers_never_wire_a_real_device() {
     // 默认测试服务注入 FakeCueMix(no_motu_card)：即使这台机器接着 MOTU，测试也不会写设备属性
-    // （T57 的设备写入只在 spawn_with_motu 显式注入假设备时发生）。
+    // （设备写入只在 spawn_with_motu 显式注入假设备时发生）。
     let server = support::spawn().await;
     let body = request(&server, "GET", "/api/motu").await.json();
     assert_eq!(body["detected"], json!(false));
@@ -290,7 +290,7 @@ async fn volume_commit_of_both_channels_is_two_single_key_writes() {
     assert!(close(fake.fader(0), 0.5));
     assert!(close(fake.fader(1), 0.5));
 
-    // PUT 与 POST 同语义（T54 描述用 PUT，T57 定稿 POST；两者都支持）。
+    // PUT 与 POST 同语义（早期描述用 PUT，后定稿 POST；两者都支持）。
     let response = request_json(&server, "PUT", VOLUME, r#"{"channel":2,"linear":0.25}"#).await;
     assert_eq!(response.status, 200, "{}", response.body_text());
     let token = token_of(&response);

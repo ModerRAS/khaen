@@ -8,7 +8,7 @@
 //!    target/predicted 为 null + 稳定原因码，available=false；
 //! 3. 布局不可派生：没有 audio profile / 通道模型时三条都给 null + layout_unavailable
 //!    （200，不猜 2.0、不 500）；
-//! 4. 工程不存在/还没测过 -> **200** available=false + reasons.project=project_missing（T379：
+//! 4. 工程不存在/还没测过 -> **200** available=false + reasons.project=project_missing（
 //!    "数据还没有"不再用 404，与其它缺失态同形；见 docs/API.md §7.4）；
 //!    组不在当前布局里 -> 404 E_COMPARE_GROUP_NOT_FOUND（这是请求写错，不是缺数据）；
 //! 5. 参数校验：缺 group / 未知参数 -> 400 invalid_request；
@@ -636,7 +636,7 @@ async fn an_underivable_layout_is_reported_instead_of_guessed() {
 // 4) 工程/组不存在
 // ---------------------------------------------------------------------------
 
-/// 工程目录不存在 = 第 1 步测量还没跑：**200 + available:false + project_missing**（T379）。
+/// 工程目录不存在 = 第 1 步测量还没跑：**200 + available:false + project_missing**。
 ///
 /// 改造前这里是 404 E_COMPARE_PROJECT_NOT_FOUND：前端只能把它当"请求失败"记一条 console error，
 /// 也拿不到 reasons；而且 404 与"端点不存在"无法区分。

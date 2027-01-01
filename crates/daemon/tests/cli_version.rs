@@ -1,4 +1,4 @@
-//! T34：`khaen-daemon --version` / `-V` / `--help` 必须**打印后 exit 0**，绝不启动服务。
+//! `khaen-daemon --version` / `-V` / `--help` 必须**打印后 exit 0**，绝不启动服务。
 //!
 //! 为什么在子进程级别测：`--version` 不被识别时进程会继续启动（起线程、绑监听端口、永不退出），
 //! 函数级单测看不见这种缺陷——只有真的拉起这个二进制、给它一个截止时间，才能证明"它会退出、
@@ -84,7 +84,7 @@ fn help_flag_prints_usage_and_exits_zero() {
 
 #[test]
 fn unknown_argument_exits_two_instead_of_starting_the_service() {
-    // fail-closed：打错一个字符就静默启动服务（还去抢 80 端口）是 T34 要根除的行为。
+    // fail-closed：打错一个字符就静默启动服务（还去抢 80 端口）正是要根除的行为。
     let (code, _, stderr) = run_with_deadline(&["--config"], TIMEOUT)
         .expect("不认识的参数导致进程一直不退出：它启动服务了");
     assert_eq!(code, 2, "stderr={stderr}");

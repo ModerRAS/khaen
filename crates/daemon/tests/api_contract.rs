@@ -522,7 +522,7 @@ async fn plan_inspect_reports_ok_decoded_admission_graph_budget() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn plan_inspect_accepts_abi_v4_post_fir_plan() {
-    // T403b：/api/plan/inspect 必须支持 ABI v4（post_fir=每 lane δ@D 延迟占位，D=4）；
+    // /api/plan/inspect 必须支持 ABI v4（post_fir=每 lane δ@D 延迟占位，D=4）；
     // 解码→准入→图编译全链路，预算报 post_fir 延迟 4。
     let server = support::spawn().await;
     let plan = post_fir_identity_plan(4);

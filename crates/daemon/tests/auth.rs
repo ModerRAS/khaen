@@ -1,4 +1,4 @@
-//! M1 认证端到端测试（PLAN §4.1/§4.2 / T34）：真实 TCP -> 真实 axum -> 临时状态目录的 auth.json。
+//! M1 认证端到端测试（PLAN §4.1/§4.2）：真实 TCP -> 真实 axum -> 临时状态目录的 auth.json。
 //!
 //! 覆盖：
 //! - 公开端点（status/setup/login/healthz）与受保护 /api 的 401；

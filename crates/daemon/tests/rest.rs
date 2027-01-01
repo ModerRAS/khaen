@@ -96,7 +96,7 @@ async fn spawn() -> (TestServer, Arc<DaemonState>) {
         .with_bind(addr)
         // 测试固定注入一个不存在的 rt-host 状态文件：/api/status 必须可预测地退化。
         .with_rt_status_file(state_dir.path().join("rt-host-status.json"))
-        // T70f-b：这些用例验证进程内引擎的真实数值行为，显式选 process 目标（响应带 target 标记）；
+        // 这些用例验证进程内引擎的真实数值行为，显式选 process 目标（响应带 target 标记）；
         // rt-host 转发语义由 tests/host_link.rs 覆盖。
         .with_host_link(khaen_daemon::host_link::HostLink::process()),
     );
@@ -377,7 +377,7 @@ async fn status_reports_v1_aggregate_and_degrades_without_rt_host() {
         assert!(body["reasons"][path].is_string(), "缺原因: {path}");
     }
     // not_wired 至少含控制通道条目（元素 {path, reason}）：本测试显式用 process 目标，
-    // 所以控制通道如实标注为 host_link.control（不再写死 T70f 未实现）。
+    // 所以控制通道如实标注为 host_link.control（不再写死未实现）。
     let not_wired = body["not_wired"].as_array().expect("not_wired 必须是数组");
     let control = not_wired
         .iter()
@@ -1382,7 +1382,7 @@ async fn aes67_input_settings_save_and_read_back() {
     );
 }
 
-/// T294：`mode` / `latency_ms` 走同一份 host 校验——写进能被回读，越界与非法值必须 400。
+/// `mode` / `latency_ms` 走同一份 host 校验——写进能被回读，越界与非法值必须 400。
 #[tokio::test]
 async fn aes67_input_settings_accept_mode_and_latency_ms() {
     let (server, _state) = spawn().await;

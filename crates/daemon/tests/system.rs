@@ -1,4 +1,4 @@
-//! T46 系统页后端端到端测试：真实 TCP 打真实 axum 服务，系统采集用注入的假 SystemProbe。
+//! 系统页后端端到端测试：真实 TCP 打真实 axum 服务，系统采集用注入的假 SystemProbe。
 //!
 //! 覆盖：/healthz release 版本、/api/system/info 的三口径/服务/设备/host_link/restart/reasons、
 //! 采集失败全 null + 原因、/api/system/logs 的参数校验与 503 logs_unavailable、
@@ -472,7 +472,7 @@ async fn password_change_reuses_auth_semantics_and_rotates_the_session() {
         Value::String("invalid_credentials".into())
     );
 
-    // 新密码短：400 invalid_password（T47 契约的稳定码）。
+    // 新密码短：400 invalid_password（契约的稳定码）。
     let response = support::request_json(
         &server,
         "POST",
@@ -563,7 +563,7 @@ async fn engine_control_is_disabled_by_default_and_rejects_unknown_actions() {
 }
 
 // ---------------------------------------------------------------------------
-// /api/system/info 的 engine 能力块（T26：点了之前就知道能不能点）
+// /api/system/info 的 engine 能力块（点了之前就知道能不能点）
 // ---------------------------------------------------------------------------
 
 /// "env 开"的引擎门禁：用 `engine_policy_from_value(Some("1"))` 注入——它正是

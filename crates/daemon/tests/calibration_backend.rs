@@ -1,4 +1,4 @@
-//! T70h-b 校准**生产后端** REST 端到端测试：真实 `JobManagerCalibration` + 真实 TCP/axum，
+//! 校准**生产后端** REST 端到端测试：真实 `JobManagerCalibration` + 真实 TCP/axum，
 //! 全离线（合成 WAV + ABI v3 方案，不打开设备、不出声）。
 //!
 //! 与 tests/calibration_jobs.rs（注入 fake 服务）互补：这里注入的是生产实现
@@ -26,7 +26,7 @@
 //!   这是控制面既定约束，不是校准后端 bug。
 //! - `tokio::time` 未启用（daemon 的 tokio features 无 time）：轮询用 spawn_blocking + std sleep。
 //!
-//! NOT_RUN：真机 UMIK/MOTU 采集 job（T70f-c）、rt-host 目标下的真实 apply（会重开 PCM/出声，需设备窗口）。
+//! NOT_RUN：真机 UMIK/MOTU 采集 job、rt-host 目标下的真实 apply（会重开 PCM/出声，需设备窗口）。
 
 mod support;
 
@@ -387,8 +387,8 @@ async fn happy_path_reports_verdict_evidence_and_wired_capabilities() {
     assert_eq!(record["kind"], json!("single_point_offline"));
     assert_eq!(record["status"], json!("succeeded"));
     assert_eq!(record["verdict"], json!("PASS"));
-    // T390：终态也要报「最后一个进入过的阶段」（与 steps 同一套名字），不再恒 null。
-    // 缺陷来源：T389 §5 P2（0.2.43 真机 GET 详情里 step=null，而 steps 三段全 succeeded）；
+    // 终态也要报「最后一个进入过的阶段」（与 steps 同一套名字），不再恒 null。
+    // 缺陷来源：真机报告 §5 P2（0.2.43 真机 GET 详情里 step=null，而 steps 三段全 succeeded）；
     // 根因是 khaen-calibration 在**任何终态**都把 snapshot.stage 置 None，所以在记录侧补口，
     // 不改共享 crate 的终态语义。名字从 steps 数组取，不另写一份阶段表。
     let steps = record["steps"].as_array().expect("steps");

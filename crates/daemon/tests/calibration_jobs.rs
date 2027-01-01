@@ -1,4 +1,4 @@
-//! T36 校准 job REST 端到端测试：真实 TCP + 真实 axum 服务。
+//! 校准 job REST 端到端测试：真实 TCP + 真实 axum 服务。
 //!
 //! 两种服务：
 //! - 默认 NotWired：列表 200 available=false，job 相关接口 503 not_wired；

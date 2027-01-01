@@ -1,4 +1,4 @@
-//! T61：daemon /api/channels 接 rt-host M3b 热重配 —— 端到端测试。
+//! daemon /api/channels 接 rt-host M3b 热重配 —— 端到端测试。
 //!
 //! 真实 TCP 打真实 axum 服务；rt-host 用脚本化假传输（与生产同一份行协议编解码）。
 //! 覆盖：GET 真实 channels_status 形态/降级、PUT prepare 转发字段逐字、

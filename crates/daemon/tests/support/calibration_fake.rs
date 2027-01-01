@@ -1,4 +1,4 @@
-//! 校准服务的测试替身：REST 层端到端测试注入它（不依赖 T70h-b 生产 backend）。
+//! 校准服务的测试替身：REST 层端到端测试注入它（不依赖生产 backend）。
 //!
 //! 只实现 REST 层需要的行为，语义尽量贴近真实后端契约：
 //! - start_job 原子互斥（已有 active job → 409 switch_busy）；

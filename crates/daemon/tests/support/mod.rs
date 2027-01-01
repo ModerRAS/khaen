@@ -11,7 +11,7 @@
 
 pub mod calibration_fake;
 pub mod host_link_fake;
-/// 注入用的假 MOTU CueMix 控制面（T57；禁真实网络/设备）。
+/// 注入用的假 MOTU CueMix 控制面（禁真实网络/设备）。
 pub mod motu_fake;
 pub mod plan_fixture;
 
@@ -47,7 +47,7 @@ pub fn default_test_motu() -> Arc<dyn MotuControl> {
 
 /// 进程内目标（仅测试/离线演示）：控制 op 作用于 daemon 进程内引擎，响应标 `target: daemon-process`。
 ///
-/// 默认测试服务都用它——旧 REST 测试的语义（真跑进程内引擎）保持不变，同时按 T70f-b 的契约
+/// 默认测试服务都用它——旧 REST 测试的语义（真跑进程内引擎）保持不变，同时按控制通道的契约
 /// 显式标注目标；rt-host 转发语义由注入假传输的测试单独覆盖。
 pub fn process_link() -> Arc<HostLink> {
     HostLink::process()
@@ -209,7 +209,7 @@ pub async fn spawn_with_link(link: Arc<HostLink>, rt_status_file: Option<PathBuf
     server
 }
 
-/// 临时状态目录 + 注入控制通道 + 注入设备监督器与静音审计（T47；自动登录）。
+/// 临时状态目录 + 注入控制通道 + 注入设备监督器与静音审计（自动登录）。
 ///
 /// 为什么单独一个入口：解除静音要先过**设备健康门**（会读设备监督器与 rt-host 自报状态），
 /// 测试必须能塞一份“设备在总线上但锁存已经陈旧”的真实监督器，以及一件可注入的审计 sink。
@@ -251,9 +251,9 @@ pub async fn spawn_with_device(
     server
 }
 
-/// 用临时状态目录 + 注入系统采集/构建信息/重启能力启动服务（T46 系统页测试；自动 setup/login）。
+/// 用临时状态目录 + 注入系统采集/构建信息/重启能力启动服务（系统页测试；自动 setup/login）。
 ///
-/// 引擎启停能力（T26）沿用 DaemonState 的默认取值：与生产一致，由 `engine_policy_from_env()`
+/// 引擎启停能力沿用 DaemonState 的默认取值：与生产一致，由 `engine_policy_from_env()`
 /// 解析 `KHAEN_ALLOW_ENGINE_CONTROL`。需要钉住某一侧的场景用 [`spawn_with_system_and_engine`]。
 pub async fn spawn_with_system(
     probe: Arc<dyn SystemProbe>,
@@ -264,7 +264,7 @@ pub async fn spawn_with_system(
     spawn_with_system_and_engine(probe, build, restart, engine).await
 }
 
-/// 同 [`spawn_with_system`]，但显式注入引擎启停能力（T26：info.engine 与 /api/system/engine
+/// 同 [`spawn_with_system`]，但显式注入引擎启停能力（info.engine 与 /api/system/engine
 /// 是同一份策略，测试要分别覆盖“开”和“关”两侧，不能靠进程环境——并行测试会互相干扰）。
 pub async fn spawn_with_system_and_engine(
     probe: Arc<dyn SystemProbe>,
@@ -291,7 +291,7 @@ pub async fn spawn_at_with_system(
     spawn_at_with_system_and_engine(state_dir, probe, build, restart, engine).await
 }
 
-/// 同 [`spawn_at_with_system`]，但显式注入引擎启停能力（T26）。
+/// 同 [`spawn_at_with_system`]，但显式注入引擎启停能力。
 pub async fn spawn_at_with_system_and_engine(
     state_dir: &Path,
     probe: Arc<dyn SystemProbe>,
@@ -352,7 +352,7 @@ pub async fn spawn_at_with_service_and_link(
     .await
 }
 
-/// T477：同 [`spawn_at_with_service_and_link`]，但注入系统采集/重启/引擎策略（默认值会碰本机 systemctl）。
+/// 同 [`spawn_at_with_service_and_link`]，但注入系统采集/重启/引擎策略（默认值会碰本机 systemctl）。
 /// 用于把 `/api/system/engine`、`/api/system/restart` 与合并校准流程放在同一个真实 router 上验并发。
 pub async fn spawn_at_with_service_link_and_system(
     state_dir: &Path,
@@ -433,7 +433,7 @@ pub async fn spawn_at_with_service_and_rt_status_file(
     .await
 }
 
-/// 用临时状态目录 + 注入 MOTU 控制面启动服务（T57；自动 setup/login）。
+/// 用临时状态目录 + 注入 MOTU 控制面启动服务（自动 setup/login）。
 pub async fn spawn_with_motu(motu: Arc<dyn MotuControl>) -> TestServer {
     let dir = Arc::new(TempStateDir::new("motu"));
     let mut server = spawn_at_with_motu(dir.path(), motu).await;
@@ -455,7 +455,7 @@ pub async fn spawn_at_with_motu(state_dir: &Path, motu: Arc<dyn MotuControl>) ->
     .await
 }
 
-/// 用临时状态目录 + 注入控制通道 + 测试音运行时启动服务（T71；自动 setup/login）。
+/// 用临时状态目录 + 注入控制通道 + 测试音运行时启动服务（自动 setup/login）。
 pub async fn spawn_with_speaker_test(
     link: Arc<HostLink>,
     runtime: SpeakerTestRuntime,
@@ -555,7 +555,7 @@ pub async fn spawn_at_with_engine_and_link(
     .await
 }
 
-/// 同 spawn_custom，但可注入测试音运行时（T71：KHAEN_SPEAKER_TEST 配置 + 假墙钟）。
+/// 同 spawn_custom，但可注入测试音运行时（KHAEN_SPEAKER_TEST 配置 + 假墙钟）。
 #[allow(clippy::too_many_arguments)]
 async fn spawn_custom_with_speaker_test(
     state_dir: &Path,
@@ -601,7 +601,7 @@ async fn spawn_custom_with_speaker_test(
     }
 }
 
-/// 一键自动更新（T48）：注入构建版本与已装配好的更新中心（假更新源/假执行器/假磁盘，绝不真装），
+/// 一键自动更新：注入构建版本与已装配好的更新中心（假更新源/假执行器/假磁盘，绝不真装），
 /// 自动 setup/login。
 ///
 /// 为什么在这里注入：更新中心与 daemon 状态同生命周期，且 job 线程/启动对账都要它的 Arc；

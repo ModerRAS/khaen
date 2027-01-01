@@ -1,4 +1,4 @@
-//! T36 校准产物下载端到端测试（白名单 / manifest sha256 校验 / Content-Type）。
+//! 校准产物下载端到端测试（白名单 / manifest sha256 校验 / Content-Type）。
 //!
 //! 产物清单来自注入的 fake 服务（对应未来 backend 的 artifacts.manifest.json）；daemon 负责
 //! 白名单、重新计算 sha256 与 media type，字节永远不经过控制面。

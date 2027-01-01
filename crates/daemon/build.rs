@@ -85,14 +85,14 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("webui_assets_table.rs"), table).expect("写 webui_assets_table.rs");
 
-    // T46 构建信息：release 版本 / commit / rustc / profile / target。
+    // 构建信息：release 版本 / commit / rustc / profile / target。
     // 只读环境变量与 git；缺失时如实生成原因，不编造发布信息（由 src/system/build_info.rs 使用）。
     println!("cargo:rerun-if-env-changed=KHAEN_BUILD_VERSION");
     println!("cargo:rerun-if-env-changed=KHAEN_BUILD_COMMIT");
     write_build_info(&manifest_dir, &out_dir);
 }
 
-/// 生成 `$OUT_DIR/build_info.rs`：构建期版本事实（T46）。
+/// 生成 `$OUT_DIR/build_info.rs`：构建期版本事实。
 ///
 /// - release 版本：`KHAEN_BUILD_VERSION`（release workflow 注入）；缺失时 `None` + 原因。
 /// - commit：`KHAEN_BUILD_COMMIT` 优先，否则构建期 `git rev-parse HEAD`；都拿不到时 `None` + 原因。

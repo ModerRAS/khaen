@@ -1,4 +1,4 @@
-//! T72 设备健康门与速率判据的真机回归（`/api/mute`、`PUT /api/volume {muted:false}`）。
+//! 设备健康门与速率判据的真机回归（`/api/mute`、`PUT /api/volume {muted:false}`）。
 //!
 //! 现场（N150，0.2.24，2026-12-13）：用户在网页点「解除静音」被 409 拒，回复是
 //! `409 E_MUTE_BLOCKED_BY_DEVICE` + `details.device.faults = ["rt-host reports
@@ -9,7 +9,7 @@
 //! `NoDeviceDriver`：state 恒 absent、device_rate 恒 null、rate_asserted 恒 false），
 //! 于是那条“速率不匹配”是**假故障**，用户永远解除不了静音。
 //!
-//! 本文件锁住 T72 的语义（判据实现在 `crate::lib.rs::rate_fault`，纯函数单测在同文件的
+//! 本文件锁住这些语义（判据实现在 `crate::lib.rs::rate_fault`，纯函数单测在同文件的
 //! `rate_criteria_tests`）：
 //! 1. **未知/未配置 ≠ 不匹配**：`device_rate=null` 不产生 fault、不阻塞解除静音；
 //! 2. **真不匹配照样 fail-closed**：`device_rate=44100` vs `plan_rate=48000` → 409，且 faults

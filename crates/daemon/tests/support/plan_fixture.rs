@@ -1,7 +1,7 @@
 //! 方案文件测试夹具：apply/rollback 需要真实、可准入的方案文件。
 //!
 //! 与 tests/rest.rs 里的夹具同形（identity 全直通方案，图执行测试的判据见
-//! crates/host/tests/graph_executor.rs）；T36 的 apply/rollback 端到端测试复用它，
+//! crates/host/tests/graph_executor.rs）；apply/rollback 的端到端测试复用它，
 //! 保证 daemon 的 prepare→commit 走的是真实控制面而不是 mock。
 
 use std::path::PathBuf;

@@ -553,7 +553,7 @@ fn test_clock_is_injected_not_ambient() {
     assert!(now > 0);
 }
 
-// T478：起测试音（`POST /api/speaker-test`）从转发 `test_tone` 起必须持有 FLOW_LOCK，
+// 起测试音（`POST /api/speaker-test`）从转发 `test_tone` 起必须持有 FLOW_LOCK，
 // 直至 rt-host 回执返回；音量等 model 写入口必须等测试音结束。/stop 不取锁，仍即时。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn speaker_test_tone_start_serializes_with_flow_lock_while_stop_stays_immediate() {

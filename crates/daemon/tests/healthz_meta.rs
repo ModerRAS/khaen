@@ -60,7 +60,7 @@ async fn api_meta_reports_real_version_and_capability_constants() {
     assert_eq!(body["surfaces"], serde_json::json!(WIRED_SURFACES));
 
     let not_wired = body["not_wired"].as_array().expect("not_wired 必须是数组");
-    // 控制面能力（逐项照常量）+ 校准 job 后端（默认未接线）+ 测试音（默认未启用；T71）。
+    // 控制面能力（逐项照常量）+ 校准 job 后端（默认未接线）+ 测试音（默认未启用）。
     assert_eq!(
         not_wired.len(),
         NOT_WIRED_OPS.len() + NOT_WIRED_SURFACES.len() + 2,
@@ -77,7 +77,7 @@ async fn api_meta_reports_real_version_and_capability_constants() {
         assert_eq!(entry["surface"], Value::String((*surface).to_string()));
         assert_eq!(entry["reason"], Value::String((*reason).to_string()));
     }
-    // T71：测试音能力（KHAEN_SPEAKER_TEST 默认关闭 -> not_wired 条目）。
+    // 测试音能力（KHAEN_SPEAKER_TEST 默认关闭 -> not_wired 条目）。
     let speaker_test_entry = not_wired.last().expect("not_wired 非空");
     assert_eq!(
         speaker_test_entry["op"],
@@ -105,7 +105,7 @@ async fn api_meta_reports_real_version_and_capability_constants() {
     assert!(body["calibration"]["reason"]
         .as_str()
         .is_some_and(|reason| !reason.is_empty()));
-    // meta.host_link：当前控制通道实况（T70f-b）。默认测试服务是 process 目标（进程内引擎），
+    // meta.host_link：当前控制通道实况。默认测试服务是 process 目标（进程内引擎），
     // 如实标 daemon-process + socket=null + 原因；能力清单 not_wired 语义不变（上面已逐项对齐）。
     assert_eq!(
         body["host_link"]["target"],

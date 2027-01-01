@@ -537,7 +537,7 @@ async fn calibration_apply_with_fir_lanes_is_refused_before_prepare_on_old_rt_ho
     );
 }
 
-/// T403 `mixed_phase_design --coeffs` 的 CSV 解析（`n,coeff`，跳过表头；与 plan-builder 示例同口径）。
+/// `mixed_phase_design --coeffs` 的 CSV 解析（`n,coeff`，跳过表头；与 plan-builder 示例同口径）。
 fn parse_fir_coeff_csv(text: &str) -> Vec<f32> {
     let mut coeffs: Vec<f32> = Vec::new();
     for (line_index, line) in text.lines().enumerate() {
@@ -567,13 +567,13 @@ fn parse_fir_coeff_csv(text: &str) -> Vec<f32> {
     coeffs
 }
 
-/// 真实 T403 工程的离线端到端（默认不跑；不依赖仓库内 fixture）：
+/// 真实工程的离线端到端（默认不跑；不依赖仓库内 fixture）：
 ///
 /// `KHAEN_T403_SOLUTION=<projects/full-1215-1004/solution/solution.json>`
 /// `KHAEN_T403_FIR="0=<coeff_ch0.csv>;2=<coeff_ch2.csv>;5=<coeff_ch5.csv>"`
 /// 可选 `KHAEN_T403_LANES`（默认 22）、`KHAEN_T403_LATENCY`（默认 480）。
 ///
-/// 用真实 solution.json（58 段 PEQ）+ 真实 T403 系数（3 条 FIR + 19 条 δ@D）拼出产物，
+/// 用真实 solution.json（58 段 PEQ）+ 真实系数（3 条 FIR + 19 条 δ@D）拼出产物，
 /// 经 daemon 的合并 apply 编译成 ABI v4 plan，逐项核对 22 lane 覆盖/峰位/延迟/落盘/GET。
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "real-data T403 replay: set KHAEN_T403_SOLUTION and KHAEN_T403_FIR to local project files"]
@@ -885,7 +885,7 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
 }
 
 /// Real-data HTTP e2e (default ignored): apply the artifact produced by the real
-/// `full-1215-1004` solve + T403 FIR round through `POST /api/model/calibration`
+/// `full-1215-1004` solve + FIR round through `POST /api/model/calibration`
 /// (artifact bytes, one-shot merged apply) against a copy of the real 22-lane model.json.
 ///
 /// Env: `KHAEN_T403_ARTIFACT=<apply-plan-with-fir.json>`

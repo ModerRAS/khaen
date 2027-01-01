@@ -1,6 +1,6 @@
 //! 真实 dualrate-cal 4.1.2 13-lane 分支 FIR 方案经 daemon `/api/plan/upload` → prepare → commit。
 //!
-//! 这是 T403/分支 FIR 生产链路的“daemon 能收并下发”验证：plan 是 ABI v3、`post_fir=None`，
+//! 这是分支 FIR 生产链路的“daemon 能收并下发”验证：plan 是 ABI v3、`post_fir=None`，
 //! 13 lane（7 LF + 6 HF），22 DAC 路由只写 7 个 DAC。真实 plan 数据不进仓库，测试默认 ignore；
 //! 运行时设置 `KHAEN_DUALRATE_PLAN` 指向 dualrate.plan（建议 `evidence/demo-412-device22/dualrate.plan`）。
 //! 使用 fake rt-host（不连设备、不出声）。

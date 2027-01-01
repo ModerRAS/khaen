@@ -1,4 +1,4 @@
-//! T311c：/api/aes67/input-buffers（恒 200）+ PUT /api/aes67/input 的缓冲设置回执。
+//! /api/aes67/input-buffers（恒 200）+ PUT /api/aes67/input 的缓冲设置回执。
 //!
 //! 真 TCP + 真 axum 路由（support::spawn_*），只注入 rt-host 状态文件路径，不 mock 数据：
 //! 能拿到就逐流给出真值，拿不到一律 null + 具体原因（不填 0、不编数值）。
@@ -92,7 +92,7 @@ async fn input_buffers_endpoint_reports_per_stream_live_state() {
     assert_eq!(streams[0]["probe"]["samples"], json!(120));
     assert_eq!(streams[0]["adjustments_count"], json!(1));
     assert_eq!(streams[0]["adjustments"][0]["reason"], json!("raise"));
-    // T311d：三列「为什么调」由 rt-host 落盘，daemon 原样透传（不从 reason 反推）。
+    // 三列「为什么调」由 rt-host 落盘，daemon 原样透传（不从 reason 反推）。
     assert_eq!(
         streams[0]["adjustments"][0]["cause"],
         json!("underrun_raise")

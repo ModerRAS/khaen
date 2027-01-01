@@ -1,4 +1,4 @@
-//! T70f-b daemon → rt-host 控制通道代理的端到端测试（真实 TCP 打真实 axum 服务）。
+//! daemon → rt-host 控制通道代理的端到端测试（真实 TCP 打真实 axum 服务）。
 //!
 //! 覆盖：
 //! - 每个控制 op 的转发形状（请求字段逐字、响应原样透传、既有 X-KHAEN-* / Cache-Control 头）；
@@ -70,7 +70,7 @@ async fn forwards_every_control_op_to_rt_host_and_returns_its_response() {
     assert_eq!(body["muted"], json!(true));
     assert_eq!(body["applied_block"], json!(11));
     assert_eq!(body["idempotent"], json!(false));
-    // T42：用户静音意图的落盘结果如实回报（这里没有 model.json，所以 persisted=false + 原因），
+    // 用户静音意图的落盘结果如实回报（这里没有 model.json，所以 persisted=false + 原因），
     // 不谎报“已保存”。
     assert_eq!(body["persisted"], json!(false));
     assert!(
@@ -569,7 +569,7 @@ async fn meta_reports_the_live_host_link_capability() {
     );
     assert_eq!(meta["host_link"]["error"], Value::Null);
     // 能力清单语义不变（仍逐项来自契约常量 + 校准后端）。
-    // +1 校准后端（默认未接线）+1 测试音（T71：KHAEN_SPEAKER_TEST 默认关闭）。
+    // +1 校准后端（默认未接线）+1 测试音（KHAEN_SPEAKER_TEST 默认关闭）。
     assert_eq!(
         meta["not_wired"].as_array().map(Vec::len),
         Some(
@@ -651,7 +651,7 @@ async fn forwarded_ops_still_require_session_and_csrf() {
 }
 
 // ---------------------------------------------------------------------------
-// T403b / ABI v4 版本门：旧 rt-host 不得收到 v4 prepare（fail-closed；当前方案保持不变）
+// ABI v4 版本门：旧 rt-host 不得收到 v4 prepare（fail-closed；当前方案保持不变）
 // ---------------------------------------------------------------------------
 
 /// 旧 rt-host 的 status 不报 `plan_abi_max`：v4 prepare 必须在 daemon 侧被拒，不转发。
