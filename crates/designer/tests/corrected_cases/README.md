@@ -49,7 +49,7 @@ khaen-designer lib 的单元测试（模块路径 corrected::corrected_tests::*�
 | corrected_phase_wrap_handling | §1.2/§6.6：连续相位拟合、wrap 后比较（不是未展开直接相减） |
 | corrected_fft_and_cg_report | LS 计划可复算：n_fft/bins/ridge/CG 迭代/相对残差/收敛 |
 | corrected_normative_grid_verification | §1.2 normative 网格 N>=max(8192,8L) 下的完整验证 |
-| corrected_budget_facts_profile_caps | §7.2：regular/extended 上限与 f32 内存事实（准入归 T56） |
+| corrected_budget_facts_profile_caps | §7.2：regular/extended 上限与 f32 内存事实（准入不在本模块范围） |
 | corrected_narrow_band_grid_infeasible | §3.6 判据 8/§2.5：网格可判性不足 -> E_FIR_BUDGET/INFEASIBLE |
 | corrected_summary_lines_contain_required_facts | 报告摘要字段（证据日志用） |
 | corrected_explicit_complex_target_design_path_accepted_finite_deterministic | 对外使用路径（双速率校准同路径）：`phase_ref=absolute` 显式复目标（幅度 shelf + 总相位 `−360·f·D/fs + wave10`）经目标导入层 → `design`/`design_strict`/`verify`；accepted/passed、系数有限、两次设计逐位一致；不改算法 |

@@ -120,8 +120,8 @@ const STALE = {
 const MISSING_REASONS = {
   'daemon.version': 'daemon did not report its version',
   'daemon.uptime_s': 'daemon did not report uptime',
-  'host_link.connected': 'control link (T70f) not wired',
-  'host_link.status_age_ms': 'control link (T70f) not wired',
+  'host_link.connected': 'control link not wired (mock mode=none)',
+  'host_link.status_age_ms': 'control link not wired (mock mode=none)',
   'state.value': 'rt-host did not report its run state',
   'plan.graph_id': 'no plan applied',
   'plan.sha256': 'no plan applied',

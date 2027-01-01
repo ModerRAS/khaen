@@ -1010,7 +1010,7 @@ export function createMockAuthServer(options = {}) {
   function m4Unavailable(res) {
     sendError(res, 501, 'not_wired', channelsSeed.reason, {
       reason: channelsSeed.reason,
-      task: 'T55'
+      task: 'channels'
     })
   }
 
@@ -3081,10 +3081,10 @@ export function createMockAuthServer(options = {}) {
     let step7
     let step8
     if (calibrationUnavailable) {
-      const reason = 'calibration job backend not wired (T70h-b)'
-      step6 = calibrationGate(6, 'analysis', 'blocked', reason, 'T70h-b')
-      step7 = calibrationGate(7, 'design', 'blocked', reason, 'T70h-b')
-      step8 = calibrationGate(8, 'review_apply', 'blocked', reason, 'T70h-b')
+      const reason = 'calibration job backend not wired'
+      step6 = calibrationGate(6, 'analysis', 'blocked', reason, 'calibration')
+      step7 = calibrationGate(7, 'design', 'blocked', reason, 'calibration')
+      step8 = calibrationGate(8, 'review_apply', 'blocked', reason, 'calibration')
       reasons.job = reason
     } else if (job === null) {
       step6 = calibrationGate(6, 'analysis', 'blocked', 'no analysis job yet')
@@ -3520,7 +3520,7 @@ export function createMockAuthServer(options = {}) {
     // 其它 job/apply/artifact 接口 503 not_wired（向导配置与 state 的真实部分照常可用）。
     const isJobListGet = segments.length === 1 && segments[0] === 'jobs' && method === 'GET'
     if (calibrationUnavailable && segments[0] === 'jobs' && !isJobListGet) {
-      sendError(res, 503, 'not_wired', 'calibration job backend not wired (T70h-b)')
+      sendError(res, 503, 'not_wired', 'calibration job backend not wired')
       return true
     }
 
@@ -3595,7 +3595,7 @@ export function createMockAuthServer(options = {}) {
           ok: true,
           schema: 'khaen-calibration-jobs/v1',
           available: !calibrationUnavailable,
-          reason: calibrationUnavailable ? 'calibration job backend not wired (T70h-b)' : null,
+          reason: calibrationUnavailable ? 'calibration job backend not wired' : null,
           engine: null,
           active_job_id: activeJob() === null ? null : activeJob().id,
           jobs: page.map(serializeJob),
@@ -3879,7 +3879,7 @@ export function createMockAuthServer(options = {}) {
       }
       if (segments.length === 2 && segments[1] === 'apply' && method === 'POST') {
         if (calibrationUnavailable) {
-          sendError(res, 503, 'not_wired', 'calibration job backend not wired (T70h-b)')
+          sendError(res, 503, 'not_wired', 'calibration job backend not wired')
           return true
         }
         const job = latestJob()

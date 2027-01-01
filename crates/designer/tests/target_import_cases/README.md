@@ -9,7 +9,7 @@
   ```
   cargo test -p khaen-designer targets
   ```
-  过滤词 `targets` 命中模块路径 `targets::targets_tests::t11_...`，当前 **60 tests / 0 failed**。
+  过滤词 `targets` 命中模块路径 `targets::targets_tests::...`，当前 **60 tests / 0 failed**。
 - 覆盖：CSV+sidecar 与单 JSON 两种形式、28 个 E_TGT_* 拒收码与 §6.9.1 唯一码优先级、单位/采样率/
   归一化（none/ref_1k/peak）/reference_gain_db/boost、phase_ref none/absolute/delay_removed、
   unwrap unwrapped/auto、target_delay_samples 整数与 200 ms 界、log-f 插值、hold/reject 端点与
@@ -19,9 +19,9 @@
   不是用被测实现自证；tilt10 参考值取自 spec §6.8。
 - 临时文件：两个文件读写测试用 `CARGO_MANIFEST_DIR/tests/target_import_cases/tmp-*`（不用 %TEMP%：本机 TEMP 指向内存盘 R:\Temp，
   测试进程无写权限），测试结束删除。
-- F-23 终审修复（2026-11-17，Cursor v0.9）：`t11_targets_phase_fs2_ruling` 覆盖 `E_TGT_PHASE_REAL`
+- F-23 终审修复（2026-11-17，Cursor v0.9）：`targets_phase_fs2_ruling` 覆盖 `E_TGT_PHASE_REAL`
   唯一静态可判子条件 fs/2（实系数 FIR 在 Nyquist 的响应必为实数 H(fs/2)=Σh[n](−1)^n，非 0/180°
-  相位不可实现；Lead 裁决把该频点 phase 目标整体拒收）；新增 `t11_targets_phase_real_ownership`
+  相位不可实现；Lead 裁决把该频点 phase 目标整体拒收）；新增 `targets_phase_real_ownership`
   断言 f<fs/2 的任意有限相位静态层不判（不猜测、不误拒）并核对 spec §6.6/§6.9 责任层归属
   （corrected 设计层 + 报告层，含测试互引）非空。
 - 未测：板端/ALSA/CueMix/真实测量/校准应用/复测/holdout；未与 corrected/报告/PEQ拟合联调（接口按 spec §6 提供）。

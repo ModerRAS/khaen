@@ -46,7 +46,7 @@ export function buildControlSeed(fixture) {
     wired,
     reason: wired
       ? null
-      : 'rt-host control channel is unavailable (mock fixture: host_link.mode=none); T70f-b cannot proxy control ops',
+      : 'rt-host control channel is unavailable (mock fixture: host_link.mode=none); control link not wired (mock mode=none), cannot proxy control ops',
     muted: false,
     mode: 'aes67',
     format: { sample_rate: 48000, block_size: 128, channels: 22 },

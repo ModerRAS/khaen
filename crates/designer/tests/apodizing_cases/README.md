@@ -1,7 +1,7 @@
 # apodizing_cases —— apodizing 低前振铃族私有测试
 
 - 归属：apodizing 低前振铃族；依赖集成基线与规范参考已通过。
-- 测试文件：`apodizing_cases.rs`（39 个 `#[test]`，函数名统一 `t35_*`）。
+- 测试文件：`apodizing_cases.rs`（39 个 `#[test]`，函数名按行为语义命名、不带工单前缀）。
 - 运行：
 
 ```
@@ -51,6 +51,6 @@ mod apodizing_tests {
 
 ## 明确未覆盖（NOT_RUN）
 
-- 不生成 WAV/manifest（khaen-fir/v1 与 20/20k Endpoint 落盘归 T55）；
+- 不生成 WAV/manifest（khaen-fir/v1 与 20/20k Endpoint 落盘不在本模块范围）；
 - 不做 target 文件导入、不做 P/G 融合/运行准入、不做 RT/板端；
 - 未与独立响应验证报告器集成（接口已按 spec 提供）。

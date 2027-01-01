@@ -1,7 +1,7 @@
 # modal_peq_cases —— modal PEQ 私有测试
 
 - 归属：modal PEQ 设计；写域仅本模块实现、对应测试与证据。
-- 测试文件：\`modal_peq_cases.rs\`（32 个 #[test]，函数名统一 \`t41_*\`）。
+- 测试文件：\`modal_peq_cases.rs\`（32 个 #[test]，函数名按行为语义命名、不带工单前缀）。
 - 运行：
 
 \`\`\`

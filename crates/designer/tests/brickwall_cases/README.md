@@ -2,7 +2,7 @@
 
 - 归属：有限 brickwall 近似族；写域仅本家族实现（crates/designer/src/brickwall.rs）
   + 对应测试与证据。
-- 测试文件：brickwall_cases.rs（31 个 #[test]，函数名统一 t36_*）。
+- 测试文件：brickwall_cases.rs（31 个 #[test]，函数名按行为语义命名、不带工单前缀）。
 - 运行：
 
     cd rt-stack

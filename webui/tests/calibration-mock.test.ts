@@ -605,7 +605,7 @@ test('mock calibration fixtures: unavailable reports available=false and 503 not
     assert.equal(state.steps[0].status, 'passed')
     assert.equal(state.steps[1].status, 'not_available')
     assert.equal(state.steps[5].status, 'blocked')
-    assert.equal(state.steps[5].task, 'T70h-b')
+    assert.equal(state.steps[5].task, 'calibration')
   }, { calibrationFixture: 'unavailable' })
 })
 
