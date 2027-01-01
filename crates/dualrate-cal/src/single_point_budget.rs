@@ -1313,19 +1313,61 @@ fn design_single_point_budget_impl(
         &request.hf_lane_targets,
         weights,
     )?;
+    // 各候选策略互相独立（只读共享 cfg/branches/lane_targets/roles），可并行搜索；
+    // 结果与错误仍按候选声明顺序收集/返回，与串行逐一 `?` 的语义一致。
     let mut evals: Vec<StrategyEval> = Vec::with_capacity(candidates.len());
-    for (idx, c) in candidates.iter().enumerate() {
-        evals.push(search_strategy(
-            cfg,
-            &branches,
-            &lane_targets,
-            idx,
-            c,
-            request.total_latency_budget_ms,
-            request.other_stages_delay_ms,
-            request.pre_ringing_threshold_db,
-            &request.hf_lane_roles,
-        )?);
+    if candidates.len() <= 1 {
+        if let Some((idx, c)) = candidates.iter().enumerate().next() {
+            evals.push(search_strategy(
+                cfg,
+                &branches,
+                &lane_targets,
+                idx,
+                c,
+                request.total_latency_budget_ms,
+                request.other_stages_delay_ms,
+                request.pre_ringing_threshold_db,
+                &request.hf_lane_roles,
+            )?);
+        }
+    } else {
+        let outcomes: Vec<Result<StrategyEval>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(candidates.len());
+            for (idx, c) in candidates.iter().enumerate() {
+                let total_ms = request.total_latency_budget_ms;
+                let other_ms = request.other_stages_delay_ms;
+                let threshold_db = request.pre_ringing_threshold_db;
+                let roles = &request.hf_lane_roles;
+                let branches_ref = &branches;
+                let lane_targets_ref = &lane_targets;
+                handles.push((
+                    idx,
+                    scope.spawn(move || {
+                        search_strategy(
+                            cfg,
+                            branches_ref,
+                            lane_targets_ref,
+                            idx,
+                            c,
+                            total_ms,
+                            other_ms,
+                            threshold_db,
+                            roles,
+                        )
+                    }),
+                ));
+            }
+            handles
+                .into_iter()
+                .map(|(idx, handle)| match handle.join() {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow!("候选策略 {idx} 搜索线程 panic")),
+                })
+                .collect()
+        });
+        for outcome in outcomes {
+            evals.push(outcome?);
+        }
     }
 
     // 扁平化所有 (策略 × 声明 D_sys) 候选，并计算真实占用与内部门状态。
