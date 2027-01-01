@@ -6,7 +6,8 @@
 //! **不进入优化**，只在 design JSON 中作为 holdout 如实披露。单点结果不会冒充多点。
 //! 产出方案后，用同一最终滤波包（FilterPackage 的 config/crossover/lf/hf/target）对每个输入位置
 //! （design 与 validation，单点路径 1 条 single-point）逐一构造单位置 PlantSet 做模型预测
-//! （`total_response` + `evaluate_system` 四频带），写入 `design.position_reports`；validation
+//! （`total_response` + `evaluate_system_with_lane_targets` 四频带；提供逐 HF lane 分组目标时
+//! HF 卫星输入按各 lane 分组目标、sub 输入按单一系统目标评估），写入 `design.position_reports`；validation
 //! 位置仅 post-hoc holdout 评估、不参与优化，逐位置指标不是实测、不是 Dirac 合格结论。
 //! 调用 `design_single_point_budget_with_hf_refine` 产出 ABI v3 方案字节与结构化诊断；
 //! 外层 HF/LF 迭代由库内复合判据（Full 不劣化 + 分带守卫 + 内部质量门不降级）决定是否采用。
@@ -29,7 +30,7 @@ use khaen_designer::mixed_phase_budget::ChannelRole;
 use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::export::{FilterPackage, PlanExportOptions};
 use khaen_dualrate_cal::measured_plant::{plant_from_measured_irs, MeasuredPositionIrs};
-use khaen_dualrate_cal::metrics::{evaluate_system, BandMetrics};
+use khaen_dualrate_cal::metrics::{evaluate_system_with_lane_targets, BandMetrics};
 use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
@@ -446,12 +447,15 @@ fn band_metrics_json(band: &BandMetrics) -> Value {
 
 /// 用同一最终滤波包对一个测点做逐座位响应模型预测：
 /// 单位置 PlantSet（weight=1.0、同一扬声器顺序与 n_hf_speakers、pkg.config）
-/// → `total_response` → `evaluate_system`（四频带）。不是实测，不是二次优化。
+/// → `total_response` → `evaluate_system_with_lane_targets`（四频带；HF 卫星按逐 lane 分组
+/// 目标、sub 按单一系统目标；空的 `hf_lane_targets` 走 `evaluate_system` 旧路径）。
+/// 不是实测，不是二次优化。
 fn evaluate_position_bands(
     pkg: &FilterPackage,
     position_id: &str,
     speaker_ir: &[Vec<f64>],
     n_hf_speakers: usize,
+    hf_lane_targets: &[TargetCurve],
 ) -> Result<Vec<BandMetrics>, String> {
     let positions = [MeasuredPositionIrs {
         name: position_id.to_string(),
@@ -463,7 +467,8 @@ fn evaluate_position_bands(
         .map_err(|e| format!("构造单位置 PlantSet 失败：{e}"))?;
     let total = total_response(&plants, &pkg.lf, &pkg.hf, &pkg.crossover, &pkg.config)
         .map_err(|e| format!("计算总响应失败：{e}"))?;
-    Ok(evaluate_system(&pkg.config, &plants, &total, &pkg.target))
+    evaluate_system_with_lane_targets(&pkg.config, &plants, &total, &pkg.target, hf_lane_targets)
+        .map_err(|e| format!("评估系统指标失败：{e}"))
 }
 
 /// holdout 风险披露阈值（dB，内部工程口径，仅用于风险报告，不改变优化/内部质量门，
@@ -916,6 +921,7 @@ pub(crate) fn design_budget_hybrid(
             "mode": "single_system_target",
             "hf_lanes": [],
             "lf_target_curve": target_source,
+            "system_metrics_target_mapping": "single_system_target",
             "system_gate_target_curve": target_source,
             "boundary": "all HF lanes, LF MIMO seed/reopt and system_metrics/internal gate use the single system target curve; no per-group target mapping",
         })
@@ -924,8 +930,9 @@ pub(crate) fn design_budget_hybrid(
             "mode": "per_lane_hf_group_curves",
             "hf_lanes": hf_lane_target_meta,
             "lf_target_curve": target_source,
-            "system_gate_target_curve": target_source,
-            "boundary": "HF lanes use per-lane declared group target curves; LF MIMO seed/reopt and system_metrics/internal gate still use single system target curve; not full per-input joint target mapping",
+            "system_metrics_target_mapping": "per_lane_hf_group_curves + single_target_for_sub_and_lf",
+            "system_gate_target_curve": "per_lane_hf_group_curves + single_target_for_sub_and_lf",
+            "boundary": "HF satellite lanes use per-lane declared group target curves; system_metrics/evaluate_system_with_lane_targets/internal gate and position_reports evaluate HF inputs per lane against their group target curves and sub inputs against the single system target curve (C_LP); LF MIMO seed/reopt still use the single system target curve; not full per-input/per-group LF joint target mapping",
         })
     };
     let weights = Weights::default_for(&cfg);
@@ -1126,6 +1133,7 @@ pub(crate) fn design_budget_hybrid(
                     &input.position_id,
                     &input.speaker_ir,
                     n_hf_speakers,
+                    &hf_lane_targets_curves,
                 ) {
                     Ok(bands) => {
                         let full_rms = bands
@@ -1287,6 +1295,17 @@ pub(crate) fn design_budget_hybrid(
         SinglePointStatus::BestEffortGateFailed => "best_effort_gate_failed",
         SinglePointStatus::BudgetInsufficient => "budget_insufficient",
     };
+    let target_mapping_disclosure = if hf_lane_targets_curves.is_empty() {
+        format!(
+            "所有 HF 卫星 lane、LF MIMO 种子/重解与系统质量门（system_metrics/evaluate_system/逐座位评估）均使用项目单一全频目标（来源：{target_source}）；未提供逐 lane 分组目标，项目按组目标未逐组映射（见 target_mapping，非完整逐输入联合目标）；HF 预算目标由该单一系统目标与 LF 残差推导覆盖 20–20k；本次外层 HF/LF 迭代 {} 次（由库内 Full 不劣化 + 分带守卫 + 内部质量门不降级复合判据决定是否采用，详见 hf_refine_notes）；该判据仅内部候选比较，不是 Dirac 合格结论",
+            outcome.hf_refine_iterations
+        )
+    } else {
+        format!(
+            "LF MIMO 种子/重解的目标曲线仍为项目单一全频目标（来源：{target_source}）；HF 卫星 lane 已按所属项目分组曲线逐 lane 映射（见 target_mapping）；system_metrics/evaluate_system_with_lane_targets/内部质量门与逐座位 position_reports 评估对 HF 卫星输入按各 lane 分组目标、对 sub/LF 输入按该单一系统目标（C_LP）评估；项目按组目标未逐组映射到 LF 全部输入（HF 卫星 lane 已逐 lane 映射；非完整逐输入联合目标）；HF 预算目标由各 lane 的分组目标（未提供逐 lane 目标时用该单一系统目标）与 LF 残差推导覆盖 20–20k；本次外层 HF/LF 迭代 {} 次（由库内 Full 不劣化 + 分带守卫 + 内部质量门不降级复合判据决定是否采用，详见 hf_refine_notes）；该判据仅内部候选比较，不是 Dirac 合格结论",
+            outcome.hf_refine_iterations
+        )
+    };
     let disclosure = vec![
         "延迟账本为显式预算预测，不是设备实测".to_string(),
         format!(
@@ -1308,10 +1327,7 @@ pub(crate) fn design_budget_hybrid(
         format!(
             "低音炮按 Bass Control 独立 LF-only：subwoofer_dacs={subwoofers:?}（count={subwoofer_count}，source={subwoofer_source}）；speaker_order=非低音炮通道升序+低音炮通道升序（低音炮全部排最后），n_hf_speakers={n_hf_speakers}={n_speakers}-{subwoofer_count}；多个低音炮是各自独立 DAC lane 的 LF-only 扬声器，不做联合/合并假设"
         ),
-        format!(
-            "LF MIMO 与系统质量门的目标曲线为项目单一全频目标（来源：{target_source}）；项目按组目标未逐组映射到 LF/系统门（HF 卫星 lane 已按所属项目分组曲线逐 lane 映射，见 target_mapping，非完整逐输入联合目标）；HF 预算目标由各 lane 的分组目标（未提供逐 lane 目标时用该单一系统目标）与 LF 残差推导覆盖 20–20k；本次外层 HF/LF 迭代 {} 次（由库内 Full 不劣化 + 分带守卫 + 内部质量门不降级复合判据决定是否采用，详见 hf_refine_notes）；该判据仅内部候选比较，不是 Dirac 合格结论",
-            outcome.hf_refine_iterations
-        ),
+        target_mapping_disclosure,
         if outcome.met_gate {
             "内部质量门通过（仅内部指标，不等同 Dirac 合格结论）".to_string()
         } else {
@@ -1392,7 +1408,7 @@ pub(crate) fn design_budget_hybrid(
         "validation_positions": validation_positions,
         "position_reports": position_reports,
         "position_report_summary": {
-            "source": "final FilterPackage (config/crossover/lf/hf/target) -> per-position single-position PlantSet (weight=1.0, same speaker order & n_hf_speakers) -> total_response + evaluate_system (4 bands); model prediction, NOT measured, NOT Dirac qualification",
+            "source": "final FilterPackage (config/crossover/lf/hf/target) -> per-position single-position PlantSet (weight=1.0, same speaker order & n_hf_speakers) -> total_response + evaluate_system_with_lane_targets (4 bands; HF inputs per-lane group targets when provided, sub/LF single system target, empty falls back to evaluate_system); model prediction, NOT measured, NOT Dirac qualification",
             "worst_case_band": "Full 25-16k (matched by band name prefix Full)",
             "worst_case_definition": "max over positions of metrics[band=Full 25-16k].rms_complex_err_db; null when no finite value",
             "design_positions_reported": design_positions_reported,

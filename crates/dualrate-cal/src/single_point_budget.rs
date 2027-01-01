@@ -19,6 +19,9 @@
 //! 多点 PlantSet 时：LF MIMO 与 `system_metrics` 按 `PlantSet::position_weights()` 跨位置加权；
 //! HF 支路原始 IR 只取参考听位（`build_branches` 用 `reference_position`），HF 残差幅度目标
 //! 由 `robust_hf_target_points` 按跨位置功率平均后以参考听位归零。
+//! 提供逐 HF lane 目标曲线（`request.hf_lane_targets`）时，HF 残差目标、lane_scales 与
+//! `system_metrics`/内部质量门/候选排序按各 lane 分组目标评估（sub 与 LF MIMO 种子/重解
+//! 仍使用调用方传入的单一 `target`）；未提供时全部沿用单一系统目标旧行为。
 //! 这是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不做设备写入。
 
 use anyhow::{bail, Context, Result};
@@ -37,7 +40,7 @@ use crate::hf_mixed_phase::{
 };
 use crate::joint::{optimize_lf_with_fixed_hf, run_joint_calibration, JointOptions};
 use crate::linalg::Fft;
-use crate::metrics::{evaluate_system, reference_position, BandMetrics};
+use crate::metrics::{evaluate_system_with_lane_targets, reference_position, BandMetrics};
 use crate::model::{
     DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, Weights,
 };
@@ -110,8 +113,8 @@ pub struct SinglePointBudgetRequest {
     pub plan_options: PlanExportOptions,
     /// 可选逐 HF lane 目标曲线（长度必须等于 `n_hf_speakers`）。空 = 所有卫星 lane 共用
     /// `target`（旧行为）；非空时第 s 条 lane 的 HF 残差目标 `T_full − C_LP·H·W_LF` 用
-    /// `hf_lane_targets[s]` 推导。只影响 HF 幅度残差目标与 lane_scales；LF MIMO 种子/重解与
-    /// `evaluate_system`/内部质量门仍使用调用方传入的单一 `target` 系统目标。
+    /// `hf_lane_targets[s]` 推导，且 `system_metrics`/内部质量门/候选排序按逐 lane 目标评估
+    /// （sub 输入仍用单一 `target`·C_LP）。LF MIMO 种子/重解仍使用调用方传入的单一 `target`。
     pub hf_lane_targets: Vec<TargetCurve>,
 }
 
@@ -1156,7 +1159,14 @@ fn design_single_point_budget_impl(
     )
     .context("固定预算 HF 下重优化 LF MIMO 失败")?;
     let mut lf = refined.lf;
-    let mut system_metrics = evaluate_system(&adjusted, plants, &refined.total, target);
+    let mut system_metrics = evaluate_system_with_lane_targets(
+        &adjusted,
+        plants,
+        &refined.total,
+        target,
+        &request.hf_lane_targets,
+    )
+    .context("按逐 HF lane 目标评估最终系统指标失败")?;
 
     // ---- 可选 1 次外层 HF/LF 迭代 ----
     // 第一次 optimize_lf_with_fixed_hf 已用最终 D_sys 重解 LF；若启用，则用这份最终 LF 重推
@@ -1268,12 +1278,17 @@ fn design_single_point_budget_impl(
                                                         );
                                                     }
                                                     Ok(refined2) => {
-                                                        let new_metrics = evaluate_system(
-                                                            &adjusted,
-                                                            plants,
-                                                            &refined2.total,
-                                                            target,
-                                                        );
+                                                        let new_metrics =
+                                                            evaluate_system_with_lane_targets(
+                                                                &adjusted,
+                                                                plants,
+                                                                &refined2.total,
+                                                                target,
+                                                                &request.hf_lane_targets,
+                                                            )
+                                                            .context(
+                                                                "按逐 HF lane 目标评估重设计后的系统指标失败",
+                                                            )?;
                                                         let old_err = full_band_rms_complex_err_db(
                                                             &system_metrics,
                                                         );
@@ -1433,7 +1448,7 @@ fn design_single_point_budget_impl(
 
     let mut all_notes = notes;
     all_notes.push(format!(
-        "已应用逐 lane HF 绝对增益 lane_scales（1 kHz |W_t|，线性幅度）：{:?}；HF FIR 系数与 lane 元数据已按此乘算，system_metrics 用 evaluate_system 重算。",
+        "已应用逐 lane HF 绝对增益 lane_scales（1 kHz |W_t|，线性幅度）：{:?}；HF FIR 系数与 lane 元数据已按此乘算，system_metrics 已按最终 HF FIR 重算（提供逐 lane 目标时 HF 卫星输入按各自 lane 目标、sub 输入按单一系统目标；未提供时沿用单一系统目标）。",
         hf_lane_scales
     ));
     all_notes.push(hf_refine_note);
@@ -1475,6 +1490,7 @@ fn design_single_point_budget_impl(
 mod tests {
     use super::*;
     use crate::linalg::Cx;
+    use crate::metrics::evaluate_system;
     use crate::sim::{synthetic_plants, synthetic_target, SimSpec};
     use khaen_core::plan::Plan;
 
@@ -1811,6 +1827,107 @@ mod tests {
             &request_with(60.0, -40.0),
         )
         .expect("单一目标预算设计必须有结果");
+        // system_metrics 必须按逐 lane HF 目标评估：与同一最终滤波包 + 逐 lane 目标重算一致，
+        // 且不同于旧单一目标评估；未提供逐 lane 目标（base）仍与旧 evaluate_system 一致。
+        let pkg = out
+            .filter_package
+            .as_ref()
+            .expect("逐 lane 目标结果必须含滤波包");
+        let total =
+            crate::model::total_response(&plants, &pkg.lf, &pkg.hf, &pkg.crossover, &pkg.config)
+                .expect("逐 lane 结果滤波包总响应");
+        let expected = evaluate_system_with_lane_targets(
+            &pkg.config,
+            &plants,
+            &total,
+            &pkg.target,
+            &lane_targets_in,
+        )
+        .expect("逐 lane 目标系统指标必须可评估");
+        assert_eq!(out.system_metrics.len(), expected.len());
+        for (a, b) in out.system_metrics.iter().zip(expected.iter()) {
+            assert_eq!(a.name, b.name);
+            for (label, x, y) in [
+                (
+                    "rms_complex_err_db",
+                    a.rms_complex_err_db,
+                    b.rms_complex_err_db,
+                ),
+                (
+                    "avg_mag_dev_mean_db",
+                    a.avg_mag_dev_mean_db,
+                    b.avg_mag_dev_mean_db,
+                ),
+                (
+                    "phase_rms_err_deg",
+                    a.phase_rms_err_deg,
+                    b.phase_rms_err_deg,
+                ),
+                (
+                    "mag_mean_abs_dev_db",
+                    a.mag_mean_abs_dev_db,
+                    b.mag_mean_abs_dev_db,
+                ),
+                (
+                    "mean_group_delay_ms",
+                    a.mean_group_delay_ms,
+                    b.mean_group_delay_ms,
+                ),
+            ] {
+                assert!(
+                    (x - y).abs() < 1e-9,
+                    "system_metrics[{}].{label} 必须等于逐 lane 目标重算：{x} vs {y}",
+                    a.name
+                );
+            }
+        }
+        let single_on_out = evaluate_system(&pkg.config, &plants, &total, &pkg.target);
+        println!(
+            "per-lane design system_metrics vs single-target on same final filters: HF rms {:.6} vs {:.6} dB; HF avg_mag {:.6} vs {:.6} dB; Full rms {:.6} vs {:.6} dB; Full avg_mag {:.6} vs {:.6} dB; lane_scales={:?}",
+            out.system_metrics[2].rms_complex_err_db,
+            single_on_out[2].rms_complex_err_db,
+            out.system_metrics[2].avg_mag_dev_mean_db,
+            single_on_out[2].avg_mag_dev_mean_db,
+            out.system_metrics[3].rms_complex_err_db,
+            single_on_out[3].rms_complex_err_db,
+            out.system_metrics[3].avg_mag_dev_mean_db,
+            single_on_out[3].avg_mag_dev_mean_db,
+            out.hf_lane_scales
+        );
+        let hf_metric_delta = (out.system_metrics[2].avg_mag_dev_mean_db
+            - single_on_out[2].avg_mag_dev_mean_db)
+            .abs()
+            .max(
+                (out.system_metrics[2].rms_complex_err_db - single_on_out[2].rms_complex_err_db)
+                    .abs(),
+            );
+        assert!(
+            hf_metric_delta > 1e-3,
+            "逐 lane 目标下 system_metrics 必须不同于单一目标评估：delta={hf_metric_delta}"
+        );
+        let base_pkg = base
+            .filter_package
+            .as_ref()
+            .expect("单一目标结果必须含滤波包");
+        let base_total = crate::model::total_response(
+            &plants,
+            &base_pkg.lf,
+            &base_pkg.hf,
+            &base_pkg.crossover,
+            &base_pkg.config,
+        )
+        .expect("单一目标结果滤波包总响应");
+        let base_single = evaluate_system(&base_pkg.config, &plants, &base_total, &base_pkg.target);
+        for (a, b) in base.system_metrics.iter().zip(base_single.iter()) {
+            assert_eq!(a.name, b.name);
+            assert!(
+                (a.rms_complex_err_db - b.rms_complex_err_db).abs() < 1e-9
+                    && (a.avg_mag_dev_mean_db - b.avg_mag_dev_mean_db).abs() < 1e-9,
+                "空 hf_lane_targets 必须保持旧 evaluate_system 数值：{:?} vs {:?}",
+                a,
+                b
+            );
+        }
         let scale_diff = out
             .hf_lane_scales
             .iter()

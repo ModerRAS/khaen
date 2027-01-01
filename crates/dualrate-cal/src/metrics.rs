@@ -17,6 +17,7 @@ use std::f64::consts::PI;
 
 use serde::Serialize;
 
+use crate::linalg::Cx;
 use crate::model::{input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse};
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -107,11 +108,26 @@ pub fn evaluate_band(
     band: (f64, f64),
     name: &str,
 ) -> BandMetrics {
+    let targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
+    evaluate_band_with_input_targets(cfg, plants, total, &targets, band, name)
+}
+
+/// 单频带指标核心：`targets[i][k]` 是已经算好的逐输入目标复响应（卫星为其目标曲线，
+/// Sub 为单一系统目标 `T·C_LP`）。`evaluate_band` / `evaluate_system` 与
+/// `evaluate_system_with_lane_targets` 共用同一套指标逻辑，保证逐 lane 目标与单目标口径一致。
+fn evaluate_band_with_input_targets(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    targets: &[Vec<Cx>],
+    band: (f64, f64),
+    name: &str,
+) -> BandMetrics {
     let freqs = &total.freqs;
     let idx = band_indices(cfg, band);
-    // 逐输入系统目标：卫星（i < n_hf）为 T；Sub（i >= n_hf，只 LF）为 T_sub = T·C_LP。
-    // Sub 无 HF 目标；其只 LF 的职责在 LF / 交越 / Full 低频段评估。
-    let targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
+    // 逐输入系统目标由调用方给定：卫星（i < n_hf）为其目标曲线（逐 lane 或单一 T）；
+    // Sub（i >= n_hf，只 LF）为 T_sub = T·C_LP。Sub 无 HF 目标；其只 LF 的职责存在于
+    // LF / 交越 / Full 低频段评估。
     let pweights = plants.position_weights();
     let n_p = plants.n_positions();
     let n_i = plants.n_inputs;
@@ -302,6 +318,77 @@ pub fn evaluate_system(
         .collect()
 }
 
+/// 对四频带统一评估，HF 卫星输入可用各自的逐 lane 目标曲线。
+///
+/// - `hf_lane_targets` 为空：与 [`evaluate_system`] 完全等价（返回 `Ok`，旧行为逐字段不变）。
+/// - 非空：长度必须等于 `plants.n_hf_speakers`；第 i 个 HF 卫星输入（`i < n_hf_speakers`）
+///   的目标复响应为 `hf_lane_targets[i].complex(cfg)`；低音炮输入（`i >= n_hf_speakers`，
+///   只有 LF 支路）仍用单一系统目标 `target.complex(cfg) · total.c_lp`（旧口径）。
+/// - 目标曲线 `gain_db` 长度必须等于 `cfg.bins()`（不匹配返回 `Err`，不 panic）。
+///
+/// 四频带（LF / Xover / HF / Full）的误差、幅度、相位、空间 std 与群延迟全部按上述逐输入
+/// 目标评估；LF MIMO 种子/重解仍使用调用方传入的单一 `target`。
+pub fn evaluate_system_with_lane_targets(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+) -> anyhow::Result<Vec<BandMetrics>> {
+    if hf_lane_targets.is_empty() {
+        return Ok(evaluate_system(cfg, plants, total, target));
+    }
+    let bins = cfg.bins();
+    if hf_lane_targets.len() != plants.n_hf_speakers {
+        anyhow::bail!(
+            "逐 HF lane 目标曲线数量 {} 必须等于 HF 卫星数 n_hf_speakers={}",
+            hf_lane_targets.len(),
+            plants.n_hf_speakers
+        );
+    }
+    if target.gain_db.len() != bins {
+        anyhow::bail!(
+            "单一系统目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+            target.gain_db.len()
+        );
+    }
+    for (lane, curve) in hf_lane_targets.iter().enumerate() {
+        if curve.gain_db.len() != bins {
+            anyhow::bail!(
+                "HF lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+                curve.gain_db.len()
+            );
+        }
+    }
+    if total.c_lp.len() < bins {
+        anyhow::bail!(
+            "TotalResponse.c_lp 长度 {} 小于频点数 cfg.bins()={bins}",
+            total.c_lp.len()
+        );
+    }
+    let n_hf = plants.n_hf_speakers;
+    let n_i = plants.n_inputs;
+    let base = target.complex(cfg);
+    let mut targets: Vec<Vec<Cx>> = Vec::with_capacity(n_i);
+    for i in 0..n_i {
+        if i < n_hf {
+            targets.push(hf_lane_targets[i].complex(cfg));
+        } else {
+            targets.push(
+                (0..bins)
+                    .map(|k| base[k] * total.c_lp[k])
+                    .collect::<Vec<Cx>>(),
+            );
+        }
+    }
+    Ok(STANDARD_BANDS
+        .iter()
+        .map(|(name, band)| {
+            evaluate_band_with_input_targets(cfg, plants, total, &targets, *band, name)
+        })
+        .collect())
+}
+
 /// 两位置（或任意两组）声场的一致性：位置 a 与位置 b 的幅度 dB 差的均值/最大值。
 pub fn inter_position_diff_db(
     cfg: &DualRateConfig,
@@ -439,6 +526,239 @@ mod tests {
         assert!((u[1] - 3.0).abs() < 1e-12);
         assert!((u[2] - (3.0 + (2.0 * PI - 6.0))).abs() < 1e-12);
         assert!((u[3] - (u[2] + 3.0)).abs() < 1e-12);
+    }
+
+    /// 2 只 HF 卫星 + 1 只 Sub（只 LF）的三输入 plant，用于验证逐 lane 目标与旧单目标路径的
+    /// 逐字段等价性（含 sub 用 T·C_LP 的口径）。合成夹具，非实测。
+    fn two_hf_plus_sub(cfg: &DualRateConfig) -> PlantSet {
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let n_s = 3usize;
+        let mut h = vec![vec![Cx::new(0.0, 0.0); bins]; n_s];
+        for k in 0..bins {
+            let f = freqs[k];
+            for s in 0..n_s {
+                let delay = 100.0 + 30.0 * s as f64;
+                h[s][k] = Cx::from_polar(0.5, -2.0 * PI * f * delay / cfg.fs);
+            }
+        }
+        PlantSet {
+            positions: vec![PositionPlant {
+                name: "P0".into(),
+                weight: 1.0,
+                h,
+            }],
+            n_speakers: n_s,
+            n_inputs: n_s,
+            n_hf_speakers: 2,
+            freqs,
+            fs: cfg.fs,
+        }
+    }
+
+    fn assert_band_eq(a: &BandMetrics, b: &BandMetrics, label: &str) {
+        let fields = [
+            (
+                "rms_complex_err_db",
+                a.rms_complex_err_db,
+                b.rms_complex_err_db,
+            ),
+            (
+                "ref_rms_complex_err_db",
+                a.ref_rms_complex_err_db,
+                b.ref_rms_complex_err_db,
+            ),
+            (
+                "avg_mag_dev_mean_db",
+                a.avg_mag_dev_mean_db,
+                b.avg_mag_dev_mean_db,
+            ),
+            (
+                "avg_mag_dev_max_db",
+                a.avg_mag_dev_max_db,
+                b.avg_mag_dev_max_db,
+            ),
+            (
+                "mag_mean_abs_dev_db",
+                a.mag_mean_abs_dev_db,
+                b.mag_mean_abs_dev_db,
+            ),
+            (
+                "mag_max_abs_dev_db",
+                a.mag_max_abs_dev_db,
+                b.mag_max_abs_dev_db,
+            ),
+            (
+                "phase_rms_err_deg",
+                a.phase_rms_err_deg,
+                b.phase_rms_err_deg,
+            ),
+            (
+                "spatial_std_mean_db",
+                a.spatial_std_mean_db,
+                b.spatial_std_mean_db,
+            ),
+            (
+                "spatial_std_max_db",
+                a.spatial_std_max_db,
+                b.spatial_std_max_db,
+            ),
+            (
+                "mean_group_delay_ms",
+                a.mean_group_delay_ms,
+                b.mean_group_delay_ms,
+            ),
+            (
+                "max_group_delay_ms",
+                a.max_group_delay_ms,
+                b.max_group_delay_ms,
+            ),
+        ];
+        assert_eq!(a.name, b.name, "{label}: name");
+        assert_eq!(a.f_lo_hz, b.f_lo_hz, "{label}: f_lo_hz");
+        assert_eq!(a.f_hi_hz, b.f_hi_hz, "{label}: f_hi_hz");
+        for (field, x, y) in fields {
+            assert_eq!(x, y, "{label}: {field}");
+        }
+    }
+
+    #[test]
+    fn lane_targets_empty_and_shared_match_evaluate_system_fieldwise() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let plants = two_hf_plus_sub(&cfg);
+        let lf = LfSolution::identity(&cfg, 3, 3);
+        let hf = HfSolution::identity(&cfg, 2);
+        let tr = total_response(&plants, &lf, &hf, &xover, &cfg).unwrap();
+        let target = TargetCurve::flat(&cfg.freqs(), 0.0, cfg.target_delay);
+        let single = evaluate_system(&cfg, &plants, &tr, &target);
+        let empty = evaluate_system_with_lane_targets(&cfg, &plants, &tr, &target, &[])
+            .expect("空逐 lane 目标必须 Ok");
+        for (a, b) in single.iter().zip(empty.iter()) {
+            assert_band_eq(a, b, "empty lane targets vs evaluate_system");
+        }
+        // 两条 HF lane 目标都与单一 target 相同：四频带（含 sub 的 T·C_LP）逐字段等于旧路径。
+        let shared = evaluate_system_with_lane_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &target,
+            &[target.clone(), target.clone()],
+        )
+        .expect("逐 lane 目标与单目标相同时必须 Ok");
+        for (a, b) in single.iter().zip(shared.iter()) {
+            assert_band_eq(a, b, "shared lane targets vs evaluate_system");
+        }
+        // 空 slice 保持旧行为：即使 target gain_db 长度不匹配也不报错（旧 evaluate_system 不 panic）。
+        let short = TargetCurve {
+            gain_db: vec![0.0; 3],
+            delay_samples: 0,
+        };
+        assert!(evaluate_system_with_lane_targets(&cfg, &plants, &tr, &short, &[]).is_ok());
+    }
+
+    #[test]
+    fn per_lane_targets_change_hf_and_full_metrics() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let plants = one_plant(&cfg);
+        let lf = LfSolution::identity(&cfg, 2, 2);
+        let hf = HfSolution::identity(&cfg, 2);
+        let tr = total_response(&plants, &lf, &hf, &xover, &cfg).unwrap();
+        let target = TargetCurve::flat(&cfg.freqs(), 0.0, cfg.target_delay);
+        let mut tilted = target.clone();
+        for (k, f) in cfg.freqs().iter().enumerate() {
+            if *f < 500.0 {
+                tilted.gain_db[k] -= 3.0;
+            } else if *f > 2_000.0 {
+                tilted.gain_db[k] += 6.0;
+            }
+        }
+        let single = evaluate_system(&cfg, &plants, &tr, &target);
+        let lanes = [target.clone(), tilted.clone()];
+        let per_lane = evaluate_system_with_lane_targets(&cfg, &plants, &tr, &target, &lanes)
+            .expect("逐 lane 目标评估必须 Ok");
+        assert_eq!(per_lane.len(), 4);
+        let hf_mag_diff = (per_lane[2].avg_mag_dev_mean_db - single[2].avg_mag_dev_mean_db).abs();
+        let hf_rms_diff = (per_lane[2].rms_complex_err_db - single[2].rms_complex_err_db).abs();
+        println!(
+            "per-lane vs single: HF rms {:.6} -> {:.6} dB (delta {:.6}); HF avg_mag {:.6} -> {:.6} dB (delta {:.6}); Full rms {:.6} -> {:.6} dB; Full avg_mag {:.6} -> {:.6} dB",
+            single[2].rms_complex_err_db,
+            per_lane[2].rms_complex_err_db,
+            hf_rms_diff,
+            single[2].avg_mag_dev_mean_db,
+            per_lane[2].avg_mag_dev_mean_db,
+            hf_mag_diff,
+            single[3].rms_complex_err_db,
+            per_lane[3].rms_complex_err_db,
+            single[3].avg_mag_dev_mean_db,
+            per_lane[3].avg_mag_dev_mean_db
+        );
+        assert!(
+            hf_mag_diff > 0.05 || hf_rms_diff > 1e-3,
+            "lane1 目标 +6/-3 dB 必须改变 HF 指标：avg_mag_diff={hf_mag_diff}, rms_diff={hf_rms_diff}"
+        );
+        // 交换 lane 对应关系后结果必须不同，证明按 lane 使用各自目标而非统一平均。
+        let swapped = evaluate_system_with_lane_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &target,
+            &[tilted, target.clone()],
+        )
+        .expect("交换 lane 目标评估必须 Ok");
+        let swap_diff = (swapped[2].rms_complex_err_db - per_lane[2].rms_complex_err_db).abs();
+        assert!(
+            swap_diff > 1e-6,
+            "交换两条 lane 的目标后 HF 指标必须变化：diff={swap_diff}"
+        );
+    }
+
+    #[test]
+    fn lane_target_length_and_gain_errors() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let plants = one_plant(&cfg);
+        let lf = LfSolution::identity(&cfg, 2, 2);
+        let hf = HfSolution::identity(&cfg, 2);
+        let tr = total_response(&plants, &lf, &hf, &xover, &cfg).unwrap();
+        let target = TargetCurve::flat(&cfg.freqs(), 0.0, cfg.target_delay);
+        let err = evaluate_system_with_lane_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &target,
+            std::slice::from_ref(&target),
+        )
+        .expect_err("lane 数不等于 n_hf_speakers 必须 Err");
+        assert!(err.to_string().contains("n_hf_speakers"), "{err}");
+        let too_many = vec![target.clone(); 3];
+        assert!(evaluate_system_with_lane_targets(&cfg, &plants, &tr, &target, &too_many).is_err());
+        let short_lane = TargetCurve {
+            gain_db: vec![0.0; 3],
+            delay_samples: 0,
+        };
+        let err = evaluate_system_with_lane_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &target,
+            &[target.clone(), short_lane],
+        )
+        .expect_err("lane 目标 gain_db 长度不等于 bins 必须 Err");
+        assert!(err.to_string().contains("gain_db"), "{err}");
+        let short_base = TargetCurve {
+            gain_db: vec![0.0; 3],
+            delay_samples: 0,
+        };
+        assert!(evaluate_system_with_lane_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &short_base,
+            &[target.clone(), target.clone()],
+        )
+        .is_err());
     }
 
     #[test]

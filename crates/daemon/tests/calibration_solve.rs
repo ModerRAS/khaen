@@ -6838,7 +6838,8 @@ fn budget_hybrid_subwoofer_follows_layout_sub_group_not_max_channel() {
 }
 
 /// 预算混合相位：HF 卫星 lane 逐 lane 使用所属项目分组目标曲线（front → L/R，surround → Ls/Rs），
-/// 低音炮不占 HF lane；LF MIMO 与系统质量门仍用单一系统目标（无 all 时 fallback 到主组 front），
+/// 低音炮不占 HF lane；system_metrics/内部质量门/position_reports 的 HF 输入也按逐 lane 目标
+/// 评估（sub/LF 与 LF MIMO 种子/重解仍用单一系统目标，无 all 时 fallback 到主组 front），
 /// 边界在 design.target_mapping 中如实披露。合成夹具上的模型预测，不是实测、不是 Dirac 合格结论。
 #[test]
 fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
@@ -6934,18 +6935,25 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
         "target_mapping 必须披露 LF 目标仍来自单一系统目标：{mapping}"
     );
     assert_eq!(
-        mapping["system_gate_target_curve"],
-        json!(target_source),
-        "target_mapping 必须披露系统质量门仍来自单一系统目标：{mapping}"
+        mapping["system_metrics_target_mapping"],
+        json!("per_lane_hf_group_curves + single_target_for_sub_and_lf"),
+        "target_mapping 必须披露系统指标/内部质量门按逐 HF lane 目标 + sub/LF 单一目标评估：{mapping}"
+    );
+    assert_eq!(
+        mapping["system_gate_target_curve"], mapping["system_metrics_target_mapping"],
+        "系统质量门目标映射必须与 system_metrics 口径一致：{mapping}"
     );
     let boundary = mapping["boundary"]
         .as_str()
         .unwrap_or_else(|| panic!("target_mapping.boundary 必须存在：{mapping}"));
     assert!(
-        boundary.contains("LF MIMO seed/reopt")
-            && boundary.contains("system_metrics/internal gate")
-            && boundary.contains("not full per-input joint target mapping"),
-        "边界必须诚实说明 LF/系统门仍是单一目标、不是完整逐输入联合映射：{boundary}"
+        boundary.contains("per-lane declared group target curves")
+            && boundary.contains("system_metrics/evaluate_system_with_lane_targets/internal gate")
+            && boundary.contains("position_reports")
+            && boundary.contains("LF MIMO seed/reopt")
+            && boundary.contains("single system target curve")
+            && boundary.contains("not full per-input"),
+        "边界必须诚实说明 HF 逐 lane 目标评估、sub/LF 与 LF MIMO 仍单一目标、不是完整逐输入联合映射：{boundary}"
     );
     assert!(
         design["met_gate"].is_boolean(),
@@ -6965,6 +6973,8 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
         disclosure.contains("逐 lane 映射") && disclosure.contains("target_mapping"),
         "disclosure 必须说明 HF 逐 lane 映射与边界：{design}"
     );
+    // position_reports 逐频带指标必须有限；design/holdout 汇总与 holdout_risk 与逐条指标一致。
+    assert_single_point_position_reports(design);
 }
 
 /// 多点预算混合相位端到端：2 个 design 测点（权重 1.0/0.5）加权优化 + 1 个 validation
