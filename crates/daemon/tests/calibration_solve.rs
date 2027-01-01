@@ -7165,8 +7165,8 @@ fn assert_multipoint_position_reports(design: &Value) {
         hard_risk_disclosure.contains("模型预测")
             && hard_risk_disclosure.contains("不是实测")
             && hard_risk_disclosure.contains("不是 Dirac 合格结论")
-            && hard_risk_disclosure.contains("NOT_RUN")
-            && hard_risk_disclosure.contains("sub")
+            && hard_risk_disclosure.contains("sub 输入使用 15 ms 窗")
+            && hard_risk_disclosure.contains("未按单只扬声器隔离输出")
             && hard_risk_disclosure.contains("96")
             && hard_risk_disclosure.contains("240")
             && hard_risk_disclosure.contains("720"),

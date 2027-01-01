@@ -76,7 +76,7 @@ pub fn resampler_side_delay_samples(cfg: &DualRateConfig) -> Result<usize> {
 /// 单个参考位输入声道的时域核对结果。
 #[derive(Clone, Debug, Serialize)]
 pub struct TimeDomainChannelReport {
-    /// 内容输入索引（也是对应 HF 扬声器索引）。
+    /// 内容输入索引（HF lane 0..n_hf-1 也是对应 HF 扬声器索引；其后为 sub 输入索引）。
     pub input: usize,
     /// 本输入声道实际使用的峰前窗宽（48 kHz 样本；可由角色窗口覆盖）。
     pub pre_window_samples: usize,
@@ -206,13 +206,16 @@ fn simulate(
         let y = fft_conv(&u, &h_ir);
         add_into(&mut lf_out, &y);
     }
-    let hf_sig = fft_conv(&hf.fir[input], &x);
-    let hp = xover.process(&hf_sig, true);
-    let side = resampler_side_delay_samples(cfg)?;
-    let mut delayed = vec![0.0f64; side];
-    delayed.extend(hp);
-    let h_ir_i = Fft::new(cfg.nfft).irfft(&plants.positions[reference].h[input]);
-    let hf_out = fft_conv(&delayed, &h_ir_i);
+    let mut hf_out = Vec::new();
+    if input < hf.fir.len() {
+        let hf_sig = fft_conv(&hf.fir[input], &x);
+        let hp = xover.process(&hf_sig, true);
+        let side = resampler_side_delay_samples(cfg)?;
+        let mut delayed = vec![0.0f64; side];
+        delayed.extend(hp);
+        let h_ir_i = Fft::new(cfg.nfft).irfft(&plants.positions[reference].h[input]);
+        hf_out = fft_conv(&delayed, &h_ir_i);
+    }
     let mut total = lf_out.clone();
     add_into(&mut total, &hf_out);
     Ok((total, lf_out, hf_out))
@@ -278,7 +281,7 @@ pub fn verify_selected_plan_acoustic_reference(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
 ) -> Result<AcousticReferenceReport> {
-    verify_selected_plan_acoustic_reference_impl(plants, cfg, xover, lf, hf, options, true)
+    verify_selected_plan_acoustic_reference_impl(plants, cfg, xover, lf, hf, options, true, false)
 }
 
 /// 与 [`verify_selected_plan_acoustic_reference`] 相同，但不把峰前超限当错误，用于风险报告披露。
@@ -290,7 +293,7 @@ pub fn verify_selected_plan_acoustic_reference_for_risk(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
 ) -> Result<AcousticReferenceReport> {
-    verify_selected_plan_acoustic_reference_impl(plants, cfg, xover, lf, hf, options, false)
+    verify_selected_plan_acoustic_reference_impl(plants, cfg, xover, lf, hf, options, false, true)
 }
 
 fn verify_selected_plan_acoustic_reference_impl(
@@ -301,6 +304,7 @@ fn verify_selected_plan_acoustic_reference_impl(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
     enforce_limits: bool,
+    include_sub_inputs: bool,
 ) -> Result<AcousticReferenceReport> {
     plants.validate(cfg)?;
     if options.impulse_samples == 0 || options.impulse_samples > (1usize << 20) {
@@ -312,13 +316,14 @@ fn verify_selected_plan_acoustic_reference_impl(
     let n_s = plants.n_speakers;
     let n_i = plants.n_inputs;
     let n_hf = plants.n_hf_speakers;
+    let input_end = if include_sub_inputs { n_i } else { n_hf };
     if !options.channel_pre_window_samples.is_empty()
-        && options.channel_pre_window_samples.len() != n_hf
+        && options.channel_pre_window_samples.len() != input_end
     {
         bail!(
-            "channel_pre_window_samples 数量 {} 必须等于 n_hf_speakers={}",
+            "channel_pre_window_samples 数量 {} 必须等于输入声道数 {}",
             options.channel_pre_window_samples.len(),
-            n_hf
+            input_end
         );
     }
     if options.channel_pre_window_samples.contains(&0) {
@@ -336,7 +341,7 @@ fn verify_selected_plan_acoustic_reference_impl(
     let mut channels = Vec::with_capacity(n_hf);
     let mut max_pre_peak = f64::NEG_INFINITY;
     let mut max_pre_energy = f64::NEG_INFINITY;
-    for input in 0..n_hf {
+    for input in 0..input_end {
         let (total, lf_only, hf_only) = simulate(
             cfg,
             xover,
@@ -357,11 +362,15 @@ fn verify_selected_plan_acoustic_reference_impl(
             waveform_metrics(&total, expected, pre_window)
                 .map(|m| (m.0, m.1, m.2, m.3, m.4, pre_window))?
         };
-        ensure!(
-            peak == expected,
-            "输入 {input}: 完整时域主峰 {peak} != 声明总峰 {expected}（D_sys {} + 重采样侧延迟 {side}）",
-            cfg.target_delay
-        );
+        // HF 输入与 HF 对齐后的声明总峰一致；sub 输入只有 LF 支路，其峰时刻不等于 HF 对齐峰，
+        // 风险模式下以实际主峰为基准计算峰前窗，不把该差异当失败。
+        if input < n_hf {
+            ensure!(
+                peak == expected,
+                "输入 {input}: 完整时域主峰 {peak} != 声明总峰 {expected}（D_sys {} + 重采样侧延迟 {side}）",
+                cfg.target_delay
+            );
+        }
         if enforce_limits {
             ensure!(
                 pre_peak_db <= options.max_pre_peak_db,
@@ -383,7 +392,7 @@ fn verify_selected_plan_acoustic_reference_impl(
             total_peak_sample: peak,
             lf_only_peak_sample: peak_index(&lf_only),
             hf_only_peak_sample: peak_index(&hf_only),
-            expected_peak_sample: expected,
+            expected_peak_sample: if input < n_hf { expected } else { peak },
             pre_peak_db,
             pre_energy_db,
             pre_energy_abs_db,
@@ -414,7 +423,7 @@ pub fn verify_selected_plan_acoustic_positions(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
 ) -> Result<Vec<AcousticReferenceReport>> {
-    verify_selected_plan_acoustic_positions_impl(plants, cfg, xover, lf, hf, options, true)
+    verify_selected_plan_acoustic_positions_impl(plants, cfg, xover, lf, hf, options, true, false)
 }
 
 /// 与 [`verify_selected_plan_acoustic_positions`] 相同，但不把超限当错误，用于多座位风险报告披露。
@@ -426,7 +435,7 @@ pub fn verify_selected_plan_acoustic_positions_for_risk(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
 ) -> Result<Vec<AcousticReferenceReport>> {
-    verify_selected_plan_acoustic_positions_impl(plants, cfg, xover, lf, hf, options, false)
+    verify_selected_plan_acoustic_positions_impl(plants, cfg, xover, lf, hf, options, false, true)
 }
 
 fn verify_selected_plan_acoustic_positions_impl(
@@ -437,6 +446,7 @@ fn verify_selected_plan_acoustic_positions_impl(
     hf: &HfSolution,
     options: &AcousticReferenceCheckOptions,
     enforce_limits: bool,
+    include_sub_inputs: bool,
 ) -> Result<Vec<AcousticReferenceReport>> {
     ensure!(!plants.positions.is_empty(), "至少需要一个测量位置");
     let mut reports = Vec::with_capacity(plants.positions.len());
@@ -453,6 +463,7 @@ fn verify_selected_plan_acoustic_positions_impl(
             hf,
             options,
             enforce_limits,
+            include_sub_inputs,
         )
         .with_context(|| format!("合成声学参考核对位置 {position} 失败"))?;
         report.reference_position = position;

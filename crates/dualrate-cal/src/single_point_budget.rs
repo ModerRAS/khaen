@@ -400,8 +400,9 @@ pub struct SinglePointBudgetOutcome {
     pub multipoint_compromise: Option<MultipointCompromiseReport>,
     /// 多设计位置（>=2）时按最终导出 LF/HF + plant IR 的模型预测时域响应，逐座位计算声学时域风险；
     /// 各 HF 输入 lane 使用其角色峰前窗（main 2 ms / support 5 ms / 任一 Sub 15 ms）；
+    /// sub 输入使用 15 ms 窗；每输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总）。
     /// 含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；
-    /// 当前只仿真各 HF 输入声道的总输出，sub 输入/超低输出单独 15 ms 窗 NOT_RUN。
+    /// 未按单只扬声器隔离输出（sub 输入为 LF 汇总响应，不单独隔离某只超低音输出）。
     /// 单设计位置或计算失败时为 None（失败原因写 notes，不使合法设计失败）。
     pub multipoint_acoustic_risk: Option<Vec<AcousticReferenceReport>>,
     pub notes: Vec<String>,
@@ -1807,13 +1808,17 @@ fn design_single_point_budget_impl(
     let mut multipoint_acoustic_risk_note: Option<String> = None;
     if plants.n_positions() >= 2 {
         let mut risk_options = AcousticReferenceCheckOptions::for_config(&adjusted);
-        risk_options.channel_pre_window_samples = chosen_lane_roles
+        let role_window_samples = |role: ChannelRole| -> usize {
+            ((role.dirac_pre_ringing_window_ms() / 1000.0 * adjusted.fs).round() as usize).max(1)
+        };
+        let mut windows: Vec<usize> = chosen_lane_roles
             .iter()
-            .map(|role| {
-                ((role.dirac_pre_ringing_window_ms() / 1000.0 * adjusted.fs).round() as usize)
-                    .max(1)
-            })
+            .map(|&role| role_window_samples(role))
             .collect();
+        while windows.len() < plants.n_inputs {
+            windows.push(role_window_samples(ChannelRole::Sub));
+        }
+        risk_options.channel_pre_window_samples = windows;
         match verify_selected_plan_acoustic_positions_for_risk(
             plants,
             &adjusted,
@@ -1825,7 +1830,7 @@ fn design_single_point_budget_impl(
             Ok(reports) => multipoint_acoustic_risk = Some(reports),
             Err(error) => {
                 multipoint_acoustic_risk_note = Some(format!(
-                    "multipoint_acoustic_risk 未生成：按最终导出 LF/HF + plant 的模型预测时域风险核对失败（{error}）；该失败不改变预算设计结果/门控，字段保持 null"
+                    "multipoint_acoustic_risk 未生成：按最终导出 LF/HF + plant 的模型预测时域风险核对失败（{error:#}）；该失败不改变预算设计结果/门控，字段保持 null"
                 ));
             }
         }
@@ -1955,7 +1960,7 @@ fn design_single_point_budget_impl(
     }
     if multipoint_acoustic_risk.is_some() {
         all_notes.push(
-            "multipoint_acoustic_risk：按最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位核对；每个座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗使用其角色窗口（main 2 ms / support 5 ms；任一 Sub 15 ms，48 kHz 四舍五入 samples），并记录 channels[].pre_window_samples 真值；当前只仿真各 HF 输入声道的总输出，sub 输入/超低输出单独 15 ms 风险窗为 NOT_RUN；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断。"
+            "multipoint_acoustic_risk：按最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位核对；每个座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗使用其角色窗口（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 对应 96/240/720 samples），并记录 channels[].pre_window_samples 真值；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断。"
                 .to_string(),
         );
     }
@@ -3092,32 +3097,38 @@ mod tests {
             "notes 必须说明最终折中报告不改变质量门/资格：{:?}",
             out.notes
         );
-        let risks = out
-            .multipoint_acoustic_risk
-            .as_ref()
-            .expect("多设计位置必须产出逐座位声学时域风险报告");
+        let risks = out.multipoint_acoustic_risk.as_ref().unwrap_or_else(|| {
+            panic!(
+                "多设计位置必须产出逐座位声学时域风险报告；notes={:?}",
+                out.notes
+            )
+        });
         assert_eq!(risks.len(), 2, "2 个设计位置各一份时域风险报告");
         for (index, risk) in risks.iter().enumerate() {
             assert_eq!(risk.reference_position, index);
-            assert_eq!(risk.channels.len(), plants.n_hf_speakers);
+            assert_eq!(risk.channels.len(), plants.n_inputs);
             assert!(risk.max_pre_peak_db.is_finite());
             assert!(risk.max_pre_energy_db.is_finite());
             assert_eq!(risk.limit_pre_peak_db, -40.0);
             for channel in &risk.channels {
-                assert_eq!(
-                    channel.pre_window_samples, 96,
-                    "默认 main 角色 2 ms = 96 samples"
-                );
+                assert!(matches!(channel.pre_window_samples, 96 | 240 | 720));
                 assert!(channel.pre_peak_db.is_finite());
                 assert!(channel.pre_energy_db.is_finite());
+            }
+            if plants.n_inputs > plants.n_hf_speakers {
+                assert_eq!(
+                    risk.channels[plants.n_hf_speakers].pre_window_samples, 720,
+                    "sub 输入必须使用 15 ms = 720 samples 窗"
+                );
             }
         }
         assert!(
             out.notes.iter().any(|n| {
                 n.contains("multipoint_acoustic_risk")
-                    && n.contains("sub 输入/超低输出单独 15 ms 风险窗为 NOT_RUN")
+                    && n.contains("sub 输入使用 15 ms 窗")
+                    && n.contains("未按单只扬声器隔离输出")
             }),
-            "notes 必须披露声学时域风险口径与 sub 15 ms 未单独仿真：{:?}",
+            "notes 必须披露声学时域风险口径与 sub 15 ms 汇总响应：{:?}",
             out.notes
         );
         println!(
