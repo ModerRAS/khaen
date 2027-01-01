@@ -44,6 +44,7 @@ use khaen_daemon::calibration::targets::{
     SpeakerRow, TargetCurveFile, CURVE_SCHEMA, FAMILY_MAGNITUDE_ONLY, GROUP_SUB, SOURCE_USER,
     TARGETS_DIR,
 };
+use khaen_designer::mixed_phase_budget::ChannelRole;
 use khaen_host::sha256_hex;
 
 mod support;
@@ -6316,6 +6317,165 @@ fn assert_reference_position_markers(design: &Value, expected_id: &str, expected
 
 /// 单点路径：design.position_reports 恰好 1 条 single-point（optimization_role=design），
 /// 4 频带指标有限；无 validation holdout 时汇总字段必须如实为 null。
+/// Dirac 峰前预响应基线只读披露：角色窗口取自 ChannelRole 真值；实际应用窗口/内部阈值/
+/// 最差预响应必须与 design.gate 逐字段一致；语义是时间窗约束/评价基线，不是总延迟档，
+/// 内部阈值不是 Dirac 认证，全部为模型预测/合成夹具而非实测。
+fn assert_dirac_baseline_reference(design: &Value) {
+    let reference = &design["dirac_baseline_reference"];
+    assert!(
+        reference.is_object(),
+        "design.dirac_baseline_reference 必须是对象：{reference}"
+    );
+    let role_windows = &reference["role_pre_ringing_windows_ms"];
+    assert_eq!(
+        role_windows.as_object().map(|windows| windows.len()),
+        Some(3),
+        "role_pre_ringing_windows_ms 必须恰好含 main/support/sub 三个键：{role_windows}"
+    );
+    assert_eq!(
+        role_windows["main"],
+        json!(ChannelRole::Main.dirac_pre_ringing_window_ms()),
+        "role_pre_ringing_windows_ms.main 必须来自 ChannelRole::Main 真值：{role_windows}"
+    );
+    assert_eq!(
+        role_windows["support"],
+        json!(ChannelRole::Support.dirac_pre_ringing_window_ms()),
+        "role_pre_ringing_windows_ms.support 必须来自 ChannelRole::Support 真值：{role_windows}"
+    );
+    assert_eq!(
+        role_windows["sub"],
+        json!(ChannelRole::Sub.dirac_pre_ringing_window_ms()),
+        "role_pre_ringing_windows_ms.sub 必须来自 ChannelRole::Sub 真值：{role_windows}"
+    );
+    assert_eq!(
+        role_windows["main"],
+        json!(2.0),
+        "Main 前振铃时间窗必须为 2 ms：{role_windows}"
+    );
+    assert_eq!(
+        role_windows["support"],
+        json!(5.0),
+        "Support 前振铃时间窗必须为 5 ms：{role_windows}"
+    );
+    assert_eq!(
+        role_windows["sub"],
+        json!(15.0),
+        "Sub 前振铃时间窗必须为 15 ms：{role_windows}"
+    );
+
+    let gate = &design["gate"];
+    assert_eq!(
+        reference["applied_design_role"],
+        json!("main"),
+        "当前预算候选实际应用角色必须是 main：{reference}"
+    );
+    assert_eq!(
+        design["selected_candidate"]["report"]["role"], reference["applied_design_role"],
+        "applied_design_role 必须与 selected_candidate.report.role 一致：{reference}"
+    );
+    assert_eq!(
+        reference["applied_pre_ringing_window_ms"], gate["window_ms"],
+        "applied_pre_ringing_window_ms 必须等于 design.gate.window_ms：{reference} / {gate}"
+    );
+    assert_eq!(
+        reference["applied_pre_ringing_window_ms"],
+        json!(2.0),
+        "当前预算候选的实际门控窗口必须为 2 ms（Main 单窗口，非 5 ms/15 ms）：{reference}"
+    );
+    assert_eq!(
+        gate["window_ms"],
+        json!(2.0),
+        "design.gate.window_ms 必须为 2 ms（Main）：{gate}"
+    );
+    assert_eq!(
+        reference["solver_pre_ringing_threshold_db"],
+        gate["pre_ringing_threshold_db"],
+        "solver_pre_ringing_threshold_db 必须等于 design.gate.pre_ringing_threshold_db：{reference} / {gate}"
+    );
+    assert_eq!(
+        reference["solver_pre_ringing_threshold_db"],
+        json!(-40.0),
+        "当前内部前振铃阈值必须为 -40 dB：{reference}"
+    );
+    for key in [
+        "worst_pre_peak_db",
+        "worst_pre_energy_db",
+        "worst_pre_margin_db",
+    ] {
+        assert_eq!(
+            reference[key], gate[key],
+            "dirac_baseline_reference.{key} 必须与 design.gate.{key} 一致（同为 null 或数值）：{reference} / {gate}"
+        );
+    }
+    assert_eq!(
+        reference["met_gate"], gate["met_gate"],
+        "dirac_baseline_reference.met_gate 必须与 design.gate.met_gate 一致：{reference} / {gate}"
+    );
+    assert_eq!(
+        reference["gate_is_internal_only"],
+        json!(true),
+        "dirac_baseline_reference.gate_is_internal_only 必须为 true：{reference}"
+    );
+    assert_eq!(
+        reference["dirac_qualified"],
+        json!(false),
+        "dirac_baseline_reference.dirac_qualified 必须为 false（未认证 Dirac）：{reference}"
+    );
+    assert_eq!(
+        reference["windows_are_time_windows_not_latency_presets"],
+        json!(true),
+        "dirac_baseline_reference.windows_are_time_windows_not_latency_presets 必须为 true：{reference}"
+    );
+
+    let applies_to = reference["applies_to"]
+        .as_str()
+        .expect("dirac_baseline_reference.applies_to 必须是字符串");
+    assert!(
+        applies_to.contains("HF")
+            && applies_to.contains("applied_design_role=main")
+            && applies_to.contains("Support 5 ms / Sub 15 ms")
+            && applies_to.contains("LF MIMO")
+            && applies_to.contains("Bass Control")
+            && applies_to.contains("per-lane role selection not implemented")
+            && applies_to.contains("只读披露")
+            && applies_to.contains("不改变优化/门控/候选排序"),
+        "applies_to 必须说明 Main 2 ms 单窗口应用于全部 HF lane、比 Support/Sub 更保守、sub 只走 LF MIMO/Bass Control、未做逐 lane 角色选择且只读：{applies_to}"
+    );
+
+    let interpretation = reference["interpretation"]
+        .as_str()
+        .expect("dirac_baseline_reference.interpretation 必须是字符串");
+    assert!(
+        interpretation.contains("Dirac")
+            && interpretation.contains("时间窗")
+            && interpretation.contains("不是总延迟档")
+            && interpretation.contains("not total-latency presets")
+            && interpretation.contains("内部阈值")
+            && interpretation.contains("internal threshold")
+            && interpretation.contains("非实测")
+            && interpretation.contains("not measurements")
+            && interpretation.contains("不是 Dirac 认证")
+            && interpretation.contains("不表示整体效果超过 Dirac")
+            && interpretation.contains("未做真实 Dirac 对照")
+            && interpretation.contains("不改变优化、门控或候选排序"),
+        "interpretation 必须区分时间窗约束与总延迟档、说明内部阈值仅披露/候选评价、不认证 Dirac、未对照真实 Dirac、全部非实测且不改变优化/门控/排序：{interpretation}"
+    );
+
+    println!(
+        "dirac_baseline_reference evidence: applied_design_role={} applied_pre_ringing_window_ms={} solver_pre_ringing_threshold_db={} worst_pre_peak_db={} worst_pre_energy_db={} worst_pre_margin_db={} met_gate={} gate_is_internal_only={} dirac_qualified={} windows_are_time_windows_not_latency_presets={}",
+        reference["applied_design_role"],
+        reference["applied_pre_ringing_window_ms"],
+        reference["solver_pre_ringing_threshold_db"],
+        reference["worst_pre_peak_db"],
+        reference["worst_pre_energy_db"],
+        reference["worst_pre_margin_db"],
+        reference["met_gate"],
+        reference["gate_is_internal_only"],
+        reference["dirac_qualified"],
+        reference["windows_are_time_windows_not_latency_presets"],
+    );
+}
+
 fn assert_single_point_position_reports(design: &Value) {
     let reports = design["position_reports"]
         .as_array()
@@ -6409,6 +6569,7 @@ fn assert_single_point_position_reports(design: &Value) {
         "single-point multipoint_compromise=null; disclosure len={}",
         compromise_disclosure.chars().count()
     );
+    assert_dirac_baseline_reference(design);
 }
 
 /// 多点路径：design.position_reports 恰好 3 条（2 design + 1 validation holdout），
@@ -6755,6 +6916,7 @@ fn assert_multipoint_position_reports(design: &Value) {
         compromise["worst_other_position"],
         compromise["weighted_cost_db"]
     );
+    assert_dirac_baseline_reference(design);
 }
 
 fn budget_request(

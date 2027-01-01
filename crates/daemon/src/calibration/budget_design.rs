@@ -1599,6 +1599,42 @@ pub(crate) fn design_budget_hybrid(
         "source": source_text,
         "interpretation": interpretation_text,
     });
+    // ---- 只读口径披露：Dirac 峰前预响应基线（不改变优化/门控/候选排序）----
+    // 当前预算候选固定使用 ChannelRole::Main；成功路径一定有 selected_report，其 role 即实际
+    // 应用角色。角色窗口从 ChannelRole 真值读取，避免在此复制死数。
+    let applied_design_role = selected_report
+        .map(|report| report.role.clone())
+        .unwrap_or_else(|| "main".to_string());
+    let applied_window_ms = outcome.gate.window_ms;
+    let applied_role_display = match applied_design_role.as_str() {
+        "main" => "Main",
+        "support" => "Support",
+        "sub" => "Sub",
+        other => other,
+    };
+    let dirac_applies_to = format!(
+        "当前 HF 预算候选的所有 HF 卫星 lane 均使用同一单窗口 applied_design_role={applied_design_role}（{applied_role_display}，{applied_window_ms} ms；对全部 HF lane，当前比 Support 5 ms / Sub 15 ms 更保守）；sub 只走 LF MIMO / Bass Control，不在 HF 预响应门内。当前未实现逐 lane 角色选择（per-lane role selection not implemented）。本对象为只读披露，不改变优化/门控/候选排序。 / Applies to every HF satellite lane of the current HF budget candidates: the single applied_design_role={applied_design_role} window ({applied_window_ms} ms; currently Main 2 ms for all HF lanes, more conservative than Support 5 ms / Sub 15 ms) is used by all HF lanes; sub inputs go only through LF MIMO / Bass Control and are not inside the HF pre-ringing gate; no per-lane role selection; read-only disclosure, does not change optimization, gating, or candidate ranking."
+    );
+    let dirac_baseline_interpretation = "用户确认的 Dirac 峰前预响应口径：主/支撑/超低 2 ms / 5 ms / 15 ms 是峰前预响应时间窗约束/评价基线（time-window constraints / evaluation baselines），不是总延迟档（not total-latency presets），也不是用户另给的门槛。solver_pre_ringing_threshold_db（如 -40 dB）仅为内部阈值/内部量化与候选评价/如实披露（internal threshold / disclosure only），不是 Dirac 合格线；不表示整体效果超过 Dirac，不是 Dirac 认证，也不构成 Dirac 合格结论。未做真实 Dirac 对照；全部为模型预测/合成夹具，非实测（model predictions / synthetic fixtures, not measurements）。本对象为只读口径披露，不改变优化、门控或候选排序。";
+    let dirac_baseline_reference = json!({
+        "role_pre_ringing_windows_ms": {
+            "main": ChannelRole::Main.dirac_pre_ringing_window_ms(),
+            "support": ChannelRole::Support.dirac_pre_ringing_window_ms(),
+            "sub": ChannelRole::Sub.dirac_pre_ringing_window_ms(),
+        },
+        "applied_design_role": applied_design_role,
+        "applied_pre_ringing_window_ms": applied_window_ms,
+        "solver_pre_ringing_threshold_db": outcome.gate.pre_ringing_threshold_db,
+        "worst_pre_peak_db": outcome.gate.worst_pre_peak_db,
+        "worst_pre_energy_db": outcome.gate.worst_pre_energy_db,
+        "worst_pre_margin_db": outcome.gate.worst_pre_margin_db,
+        "met_gate": outcome.gate.met_gate,
+        "gate_is_internal_only": true,
+        "dirac_qualified": false,
+        "applies_to": dirac_applies_to,
+        "windows_are_time_windows_not_latency_presets": true,
+        "interpretation": dirac_baseline_interpretation,
+    });
     let design = json!({
         "mode": "budget_hybrid",
         "status": status_label,
@@ -1632,6 +1668,7 @@ pub(crate) fn design_budget_hybrid(
         },
         "runtime_stage_delays": runtime_stage_delays_json,
         "gate": outcome.gate,
+        "dirac_baseline_reference": dirac_baseline_reference,
         "target_source": target_source,
         "target_mapping": target_mapping,
         "n_hf_speakers": n_hf_speakers,
