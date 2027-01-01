@@ -697,6 +697,28 @@ fn multipoint_acoustic_risk_options(
     options
 }
 
+/// 多点外层迭代声学风险守卫：新解最差峰前幅度与能量均不得劣于原解（容差 1e-9 dB）；
+/// 非有限视为不可接受；仅内部采用决策/披露，不是 Dirac 合格判定。
+fn acoustic_risk_not_worse(old: &AcousticRiskWorst, new: &AcousticRiskWorst) -> bool {
+    old.worst_pre_peak_db.is_finite()
+        && old.worst_pre_energy_db.is_finite()
+        && new.worst_pre_peak_db.is_finite()
+        && new.worst_pre_energy_db.is_finite()
+        && new.worst_pre_peak_db <= old.worst_pre_peak_db + 1e-9
+        && new.worst_pre_energy_db <= old.worst_pre_energy_db + 1e-9
+}
+
+/// 外层 HF/LF 迭代采用条件（全条件满足才采用）；抽出便于单测风险守卫可独立否决。
+fn outer_refine_adoption_acceptable(
+    full_ok: bool,
+    multipoint_guard_ok: bool,
+    risk_guard_ok: bool,
+    band_ok: bool,
+    gate_guard_ok: bool,
+) -> bool {
+    full_ok && multipoint_guard_ok && risk_guard_ok && band_ok && gate_guard_ok
+}
+
 struct AssembledBudgetHf {
     hf_solution: HfSolution,
     hf_result: HfMixedPhaseResult,
@@ -1823,20 +1845,11 @@ fn design_single_point_budget_impl(
                                                                         &new_reports,
                                                                     )
                                                                     .context("新解最差声学时域风险摘要为空")?;
-                                                                    let ok = new_worst
-                                                                        .worst_pre_peak_db
-                                                                        .is_finite()
-                                                                        && new_worst
-                                                                            .worst_pre_energy_db
-                                                                            .is_finite()
-                                                                        && new_worst.worst_pre_peak_db
-                                                                            <= old_worst.worst_pre_peak_db
-                                                                                + 1e-9
-                                                                        && new_worst.worst_pre_energy_db
-                                                                            <= old_worst.worst_pre_energy_db
-                                                                                + 1e-9;
                                                                     Ok((
-                                                                        ok,
+                                                                        acoustic_risk_not_worse(
+                                                                            &old_worst,
+                                                                            &new_worst,
+                                                                        ),
                                                                         format!(
                                                                             "多点声学时域风险最差（最终 LF/HF + plant 模型预测，HF 角色窗 + sub 15 ms，仅内部候选评价，不是 Dirac 合格结论）：原解 peak {:.3} dB / energy {:.3} dB -> 新解 peak {:.3} dB / energy {:.3} dB",
                                                                             old_worst.worst_pre_peak_db,
@@ -1867,12 +1880,13 @@ fn design_single_point_budget_impl(
                                                         );
                                                         let gate_guard_ok =
                                                             !met_gate || new_assembled.met_gate;
-                                                        if full_ok
-                                                            && multipoint_guard_ok
-                                                            && risk_guard_ok
-                                                            && band_guard.is_ok()
-                                                            && gate_guard_ok
-                                                        {
+                                                        if outer_refine_adoption_acceptable(
+                                                            full_ok,
+                                                            multipoint_guard_ok,
+                                                            risk_guard_ok,
+                                                            band_guard.is_ok(),
+                                                            gate_guard_ok,
+                                                        ) {
                                                             hf_refine_iterations = 1;
                                                             hf_refine_note = format!(
                                                                 "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 多点折中代价不劣化（仅多设计位置；单一位置跳过）+ 多点声学时域风险最差不劣化（仅多设计位置；模型预测、内部候选评价，不是 Dirac 认证，不改 met_gate）+ 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。{multipoint_guard_note}；{risk_guard_note}",
@@ -1983,26 +1997,8 @@ fn design_single_point_budget_impl(
     let mut multipoint_acoustic_risk_worst: Option<AcousticRiskWorst> = None;
     let mut multipoint_acoustic_risk_note: Option<String> = None;
     if plants.n_positions() >= 2 {
-        let mut risk_options = AcousticReferenceCheckOptions::for_config(&adjusted);
-        let role_window_samples = |role: ChannelRole| -> usize {
-            ((role.dirac_pre_ringing_window_ms() / 1000.0 * adjusted.fs).round() as usize).max(1)
-        };
-        let mut windows: Vec<usize> = chosen_lane_roles
-            .iter()
-            .map(|&role| role_window_samples(role))
-            .collect();
-        while windows.len() < plants.n_inputs {
-            windows.push(role_window_samples(ChannelRole::Sub));
-        }
-        risk_options.channel_pre_window_samples = windows;
-        let mut labels: Vec<String> = chosen_lane_roles
-            .iter()
-            .map(|&role| channel_role_label(role).to_string())
-            .collect();
-        while labels.len() < plants.n_inputs {
-            labels.push(channel_role_label(ChannelRole::Sub).to_string());
-        }
-        risk_options.channel_role_labels = labels;
+        let risk_options =
+            multipoint_acoustic_risk_options(&adjusted, plants.n_inputs, &chosen_lane_roles);
         match verify_selected_plan_acoustic_positions_for_risk(
             plants,
             &adjusted,
@@ -3738,6 +3734,66 @@ mod tests {
                 .filter(|n| n.contains("外层 HF/LF"))
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn risk_worst_for_guard(peak: f64, energy: f64) -> AcousticRiskWorst {
+        AcousticRiskWorst {
+            worst_pre_peak_db: peak,
+            worst_pre_peak_position: 0,
+            worst_pre_peak_input: 0,
+            worst_pre_peak_role: "main".to_string(),
+            worst_pre_energy_db: energy,
+            worst_pre_energy_position: 0,
+            worst_pre_energy_input: 0,
+            worst_pre_energy_role: "main".to_string(),
+            limit_pre_peak_db: -40.0,
+            limit_pre_energy_db: -40.0,
+            worst_pre_peak_exceeds_internal_limit: peak > -40.0,
+            worst_pre_energy_exceeds_internal_limit: energy > -40.0,
+        }
+    }
+
+    #[test]
+    fn acoustic_risk_guard_and_option_helper_are_isolated_and_correct() {
+        let cfg = DualRateConfig::default();
+        let options =
+            multipoint_acoustic_risk_options(&cfg, 4, &[ChannelRole::Main, ChannelRole::Support]);
+        assert_eq!(options.channel_pre_window_samples, vec![96, 240, 720, 720]);
+        assert_eq!(
+            options.channel_role_labels,
+            vec!["main", "support", "sub", "sub"]
+        );
+        let old = risk_worst_for_guard(-20.0, -30.0);
+        assert!(acoustic_risk_not_worse(
+            &old,
+            &risk_worst_for_guard(-20.0, -30.0)
+        ));
+        assert!(acoustic_risk_not_worse(
+            &old,
+            &risk_worst_for_guard(-21.0, -31.0)
+        ));
+        assert!(!acoustic_risk_not_worse(
+            &old,
+            &risk_worst_for_guard(-19.999, -30.0)
+        ));
+        assert!(!acoustic_risk_not_worse(
+            &old,
+            &risk_worst_for_guard(-20.0, -29.999)
+        ));
+        assert!(!acoustic_risk_not_worse(
+            &old,
+            &risk_worst_for_guard(f64::NAN, -30.0)
+        ));
+        // 其它条件全满足时，仅声学风险守卫失败也必须拒绝外层迭代采用。
+        assert!(!outer_refine_adoption_acceptable(
+            true, true, false, true, true
+        ));
+        assert!(!outer_refine_adoption_acceptable(
+            true, false, true, true, true
+        ));
+        assert!(outer_refine_adoption_acceptable(
+            true, true, true, true, true
+        ));
     }
 
     #[test]
