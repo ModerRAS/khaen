@@ -401,6 +401,7 @@ pub struct SinglePointBudgetOutcome {
     /// 多设计位置（>=2）时按最终导出 LF/HF + plant IR 的模型预测时域响应，逐座位计算声学时域风险；
     /// 各 HF 输入 lane 使用其角色峰前窗（main 2 ms / support 5 ms / 任一 Sub 15 ms）；
     /// sub 输入使用 15 ms 窗；每输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总）。
+    /// channels[].role 标注 HF lane 的 main/support 角色或 sub 输入。
     /// 含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；
     /// 未按单只扬声器隔离输出（sub 输入为 LF 汇总响应，不单独隔离某只超低音输出）。
     /// 单设计位置或计算失败时为 None（失败原因写 notes，不使合法设计失败）。
@@ -1819,6 +1820,14 @@ fn design_single_point_budget_impl(
             windows.push(role_window_samples(ChannelRole::Sub));
         }
         risk_options.channel_pre_window_samples = windows;
+        let mut labels: Vec<String> = chosen_lane_roles
+            .iter()
+            .map(|&role| channel_role_label(role).to_string())
+            .collect();
+        while labels.len() < plants.n_inputs {
+            labels.push(channel_role_label(ChannelRole::Sub).to_string());
+        }
+        risk_options.channel_role_labels = labels;
         match verify_selected_plan_acoustic_positions_for_risk(
             plants,
             &adjusted,
@@ -1960,7 +1969,7 @@ fn design_single_point_budget_impl(
     }
     if multipoint_acoustic_risk.is_some() {
         all_notes.push(
-            "multipoint_acoustic_risk：按最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位核对；每个座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗使用其角色窗口（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 对应 96/240/720 samples），并记录 channels[].pre_window_samples 真值；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断。"
+            "multipoint_acoustic_risk：按最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位核对；每个座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗使用其角色窗口（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 对应 96/240/720 samples），并记录 channels[].pre_window_samples 真值与 channels[].role（HF lane 为 main/support，sub 输入为 sub）；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断。"
                 .to_string(),
         );
     }
@@ -3112,14 +3121,24 @@ mod tests {
             assert_eq!(risk.limit_pre_peak_db, -40.0);
             for channel in &risk.channels {
                 assert!(matches!(channel.pre_window_samples, 96 | 240 | 720));
+                assert!(matches!(channel.role.as_str(), "main" | "support" | "sub"));
                 assert!(channel.pre_peak_db.is_finite());
                 assert!(channel.pre_energy_db.is_finite());
+            }
+            for (lane, gate) in out.gate.lane_gates.iter().enumerate() {
+                assert_eq!(
+                    risk.channels[lane].role, gate.role,
+                    "HF lane {lane} 的 channels[].role 必须与门控角色一致"
+                );
             }
             if plants.n_inputs > plants.n_hf_speakers {
                 assert_eq!(
                     risk.channels[plants.n_hf_speakers].pre_window_samples, 720,
                     "sub 输入必须使用 15 ms = 720 samples 窗"
                 );
+                for channel in &risk.channels[plants.n_hf_speakers..] {
+                    assert_eq!(channel.role, "sub", "sub 输入角色必须标 sub");
+                }
             }
         }
         assert!(

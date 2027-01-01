@@ -50,7 +50,7 @@ const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "多点折中报告与多点候�
 /// design.multipoint_acoustic_risk 的固定披露文本（风险报告，不改优化/门控/资格）。
 const MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE: &str = "多点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位计算；每个 design 座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗按角色使用（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 四舍五入 samples = 96 / 240 / 720，见 channels[].pre_window_samples 真值），基础 pre_window_samples 字段为 2 ms 默认；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断；单点路径为 null。";
 /// design.position_acoustic_risk（全测点含 validation/holdout）的固定披露文本。
-const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对，覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值）；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值仅披露，不参与候选排序/预算/内部质量门/资格判断；单点不产出该字段（null）。";
+const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对，覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断；单点不产出该字段（null）。";
 
 /// design 顶层 `reference_position_definition` 的固定说明文本（display-only 标记口径，
 /// 不改权重策略、优化目标、候选排序或门控）。与 dualrate-cal `metrics::reference_position`
@@ -1745,6 +1745,16 @@ pub(crate) fn design_budget_hybrid(
                                 .push((((15.0 / 1000.0) * pkg.config.fs).round() as usize).max(1));
                         }
                         options.channel_pre_window_samples = windows;
+                        let mut labels: Vec<String> = outcome
+                            .gate
+                            .lane_gates
+                            .iter()
+                            .map(|lane| lane.role.clone())
+                            .collect();
+                        while labels.len() < all_plants.n_inputs {
+                            labels.push("sub".to_string());
+                        }
+                        options.channel_role_labels = labels;
                         verify_selected_plan_acoustic_positions_for_risk(
                             &all_plants,
                             &pkg.config,
@@ -1756,6 +1766,51 @@ pub(crate) fn design_budget_hybrid(
                     });
                 match computed {
                     Ok(reports) => {
+                        let mut worst_pre_peak_db = f64::NEG_INFINITY;
+                        let mut worst_pre_peak_position_id = Value::Null;
+                        let mut worst_pre_peak_input = Value::Null;
+                        let mut worst_pre_peak_role = Value::Null;
+                        let mut worst_pre_energy_db = f64::NEG_INFINITY;
+                        let mut worst_pre_energy_position_id = Value::Null;
+                        let mut worst_pre_energy_input = Value::Null;
+                        let mut worst_pre_energy_role = Value::Null;
+                        let mut limit_pre_peak_db = Value::Null;
+                        let mut limit_pre_energy_db = Value::Null;
+                        for (index, report) in reports.iter().enumerate() {
+                            if index == 0 {
+                                limit_pre_peak_db = json!(report.limit_pre_peak_db);
+                                limit_pre_energy_db = json!(report.limit_pre_energy_db);
+                            }
+                            let meta = position_report_inputs.get(index);
+                            for channel in &report.channels {
+                                if channel.pre_peak_db > worst_pre_peak_db {
+                                    worst_pre_peak_db = channel.pre_peak_db;
+                                    worst_pre_peak_position_id =
+                                        meta.map(|m| json!(m.position_id)).unwrap_or(Value::Null);
+                                    worst_pre_peak_input = json!(channel.input);
+                                    worst_pre_peak_role = json!(channel.role);
+                                }
+                                if channel.pre_energy_db > worst_pre_energy_db {
+                                    worst_pre_energy_db = channel.pre_energy_db;
+                                    worst_pre_energy_position_id =
+                                        meta.map(|m| json!(m.position_id)).unwrap_or(Value::Null);
+                                    worst_pre_energy_input = json!(channel.input);
+                                    worst_pre_energy_role = json!(channel.role);
+                                }
+                            }
+                        }
+                        let worst_pre_peak_exceeds_internal_limit = limit_pre_peak_db
+                            .as_f64()
+                            .zip(worst_pre_peak_db.is_finite().then_some(worst_pre_peak_db))
+                            .map(|(limit, worst)| worst > limit);
+                        let worst_pre_energy_exceeds_internal_limit = limit_pre_energy_db
+                            .as_f64()
+                            .zip(
+                                worst_pre_energy_db
+                                    .is_finite()
+                                    .then_some(worst_pre_energy_db),
+                            )
+                            .map(|(limit, worst)| worst > limit);
                         let positions: Vec<Value> = reports
                             .iter()
                             .enumerate()
@@ -1780,12 +1835,27 @@ pub(crate) fn design_budget_hybrid(
                         json!({
                             "scope": "all_measurement_positions",
                             "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
+                            "position_count": reports.len(),
+                            "worst_pre_peak_db": worst_pre_peak_db.is_finite().then_some(worst_pre_peak_db),
+                            "worst_pre_peak_position_id": worst_pre_peak_position_id,
+                            "worst_pre_peak_input": worst_pre_peak_input,
+                            "worst_pre_peak_role": worst_pre_peak_role,
+                            "worst_pre_energy_db": worst_pre_energy_db.is_finite().then_some(worst_pre_energy_db),
+                            "worst_pre_energy_position_id": worst_pre_energy_position_id,
+                            "worst_pre_energy_input": worst_pre_energy_input,
+                            "worst_pre_energy_role": worst_pre_energy_role,
+                            "limit_pre_peak_db": limit_pre_peak_db,
+                            "limit_pre_energy_db": limit_pre_energy_db,
+                            "worst_pre_peak_exceeds_internal_limit": worst_pre_peak_exceeds_internal_limit,
+                            "worst_pre_energy_exceeds_internal_limit": worst_pre_energy_exceeds_internal_limit,
+                            "limits_are_internal_only": true,
                             "positions": positions,
                         })
                     }
                     Err(error) => json!({
                         "scope": "all_measurement_positions",
                         "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
+                        "position_count": 0,
                         "positions": [],
                         "error": format!("{error:#}"),
                     }),

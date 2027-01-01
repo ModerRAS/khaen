@@ -34,6 +34,8 @@ pub struct AcousticReferenceCheckOptions {
     /// 可选逐 HF 输入声道峰前窗覆盖（48 kHz 样本，按输入索引）；空 = 全部使用 `pre_window_samples`。
     /// 用于按角色窗宽（main 2 ms / support 5 ms / sub 15 ms）汇报多座位时域风险；不改变内部阈值含义。
     pub channel_pre_window_samples: Vec<usize>,
+    /// 可选逐输入声道角色标签（main/support/sub 等，按输入索引）；空 = channels[].role 记 unspecified。
+    pub channel_role_labels: Vec<String>,
 }
 
 impl Default for AcousticReferenceCheckOptions {
@@ -44,6 +46,7 @@ impl Default for AcousticReferenceCheckOptions {
             max_pre_peak_db: INTERNAL_PRE_PEAK_LIMIT_DB,
             max_pre_energy_db: INTERNAL_PRE_ENERGY_LIMIT_DB,
             channel_pre_window_samples: Vec::new(),
+            channel_role_labels: Vec::new(),
         }
     }
 }
@@ -80,6 +83,8 @@ pub struct TimeDomainChannelReport {
     pub input: usize,
     /// 本输入声道实际使用的峰前窗宽（48 kHz 样本；可由角色窗口覆盖）。
     pub pre_window_samples: usize,
+    /// 输入声道角色标签（HF lane 的 main/support 或 sub 输入；未提供时 unspecified）。
+    pub role: String,
     /// 完整输出样本数。
     pub output_samples: usize,
     /// 完整输出（LF+HF）主峰样本 index。
@@ -329,6 +334,13 @@ fn verify_selected_plan_acoustic_reference_impl(
     if options.channel_pre_window_samples.contains(&0) {
         bail!("channel_pre_window_samples 必须全部 > 0");
     }
+    if !options.channel_role_labels.is_empty() && options.channel_role_labels.len() != input_end {
+        bail!(
+            "channel_role_labels 数量 {} 必须等于输入声道数 {}",
+            options.channel_role_labels.len(),
+            input_end
+        );
+    }
     if lf.filters.len() != n_s || lf.filters.iter().any(|r| r.len() != n_i) {
         bail!("LF 解维度与 plant 不符");
     }
@@ -388,6 +400,11 @@ fn verify_selected_plan_acoustic_reference_impl(
         channels.push(TimeDomainChannelReport {
             input,
             pre_window_samples: pre_window,
+            role: options
+                .channel_role_labels
+                .get(input)
+                .cloned()
+                .unwrap_or_else(|| "unspecified".to_string()),
             output_samples: total.len(),
             total_peak_sample: peak,
             lf_only_peak_sample: peak_index(&lf_only),

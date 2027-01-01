@@ -7201,6 +7201,10 @@ fn assert_multipoint_position_reports(design: &Value) {
                 .as_u64()
                 .unwrap_or_else(|| panic!("channels[].pre_window_samples 必须存在：{channel}"));
             assert!(matches!(window, 96 | 240 | 720));
+            let role = channel["role"]
+                .as_str()
+                .unwrap_or_else(|| panic!("channels[].role 必须存在：{channel}"));
+            assert!(matches!(role, "main" | "support" | "sub"));
             assert!(channel["pre_peak_db"]
                 .as_f64()
                 .expect("pre_peak_db")
@@ -7228,10 +7232,65 @@ fn assert_multipoint_position_reports(design: &Value) {
             && all_risk_disclosure.contains("validation/holdout")
             && all_risk_disclosure.contains("sub 输入使用 15 ms")
             && all_risk_disclosure.contains("未按单只扬声器隔离输出")
+            && all_risk_disclosure.contains("worst_pre_peak_db / worst_pre_energy_db")
+            && all_risk_disclosure.contains("channels[].role")
             && all_risk_disclosure.contains("不是实测")
             && all_risk_disclosure.contains("不是 Dirac 合格结论"),
         "position_acoustic_risk.disclosure 必须披露全测点风险口径：{all_risk_disclosure}"
     );
+    assert_eq!(all_risk["position_count"], json!(3));
+    let mut max_peak = f64::NEG_INFINITY;
+    let mut max_peak_position = String::new();
+    let mut max_peak_input = 0u64;
+    let mut max_peak_role = String::new();
+    let mut max_energy = f64::NEG_INFINITY;
+    for item in all_risk_positions {
+        let id = item["position_id"].as_str().expect("position_id");
+        for channel in item["channels"].as_array().expect("channels") {
+            let peak = channel["pre_peak_db"].as_f64().expect("pre_peak_db");
+            let energy = channel["pre_energy_db"].as_f64().expect("pre_energy_db");
+            if peak > max_peak {
+                max_peak = peak;
+                max_peak_position = id.to_string();
+                max_peak_input = channel["input"].as_u64().expect("input");
+                max_peak_role = channel["role"].as_str().expect("role").to_string();
+            }
+            if energy > max_energy {
+                max_energy = energy;
+            }
+        }
+    }
+    assert_eq!(
+        all_risk["worst_pre_peak_db"]
+            .as_f64()
+            .expect("worst_pre_peak_db"),
+        max_peak,
+        "worst_pre_peak_db 必须等于全部测点全部输入声道最大值"
+    );
+    assert_eq!(
+        all_risk["worst_pre_peak_position_id"],
+        json!(max_peak_position)
+    );
+    assert_eq!(all_risk["worst_pre_peak_input"], json!(max_peak_input));
+    assert_eq!(all_risk["worst_pre_peak_role"], json!(max_peak_role));
+    assert_eq!(
+        all_risk["worst_pre_energy_db"]
+            .as_f64()
+            .expect("worst_pre_energy_db"),
+        max_energy,
+        "worst_pre_energy_db 必须等于全部测点全部输入声道最大值"
+    );
+    assert_eq!(all_risk["limit_pre_peak_db"], json!(-40.0));
+    assert_eq!(all_risk["limit_pre_energy_db"], json!(-40.0));
+    assert_eq!(
+        all_risk["worst_pre_peak_exceeds_internal_limit"],
+        json!(max_peak > -40.0)
+    );
+    assert_eq!(
+        all_risk["worst_pre_energy_exceeds_internal_limit"],
+        json!(max_energy > -40.0)
+    );
+    assert_eq!(all_risk["limits_are_internal_only"], json!(true));
     assert_dirac_baseline_reference(design);
 }
 
