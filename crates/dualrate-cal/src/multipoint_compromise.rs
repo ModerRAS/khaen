@@ -37,6 +37,11 @@ pub const COMPROMISE_FULL_BAND_HZ: (f64, f64) = (20.0, 20_000.0);
 /// 下一阶段应把非参考座位峰前时域风险直接放入训练/新约束，而不是继续磨这些参数。
 pub const BALANCED_PHASE_LOG_ABS_WEIGHT: f64 = 0.25;
 
+/// 多点混合相位候选排序分值中的相位项换算：与设计器单点 lane 得分同口径
+/// `score = band_mag_rms_db + band_phase_rms_deg / 5.0`。相位 RMS（度）除以 5 后与
+/// 幅度偏差项相加得到无量纲近似 dB 的排序分值，只用于候选比较，不是物理量、不是门槛。
+pub const PHASE_SCORE_DEG_PER_DB: f64 = 5.0;
+
 /// 单个座位在给定频带内的幅度/相位表现。
 #[derive(Clone, Debug, Serialize)]
 pub struct PositionBandEvaluation {
@@ -432,6 +437,18 @@ pub struct MultipointCompromiseReport {
     pub worst_other_excess_over_reference_db: f64,
     /// 显式加权折中代价（dB，越低越好；不是硬门槛）。
     pub weighted_cost_db: f64,
+    /// 参考位卫星相位误差 RMS（度，与逐座位报告同口径）。
+    pub reference_phase_error_deg: f64,
+    /// 非参考位按其对内归一化权重得到的卫星相位误差 RMS 加权平均（度）。
+    pub other_weighted_average_phase_error_deg: f64,
+    /// 最差非参考位的卫星相位误差 RMS（度）及其位置。
+    pub worst_other_phase_error_deg: f64,
+    pub worst_other_phase_position: usize,
+    /// 与幅度折中代价同一组 emphasis 权重合成的相位加权代价（度，越低越好）。
+    pub weighted_phase_cost_deg: f64,
+    /// 混合相位候选排序分值：`weighted_cost_db + weighted_phase_cost_deg / PHASE_SCORE_DEG_PER_DB`
+    /// （越低越好；与设计器单点 lane 得分的幅度+相位/5 口径一致，仅候选比较，不是门槛/Dirac 认证）。
+    pub weighted_total_score: f64,
 }
 
 /// 评估一份总响应的多座位折中（显式逐输入目标）；要求至少两个座位，单座位请走单点指标。
@@ -455,14 +472,19 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
             p.magnitude_mean_abs_dev_db.is_finite()
                 && p.magnitude_max_abs_dev_db.is_finite()
                 && p.magnitude_mean_signed_dev_db.is_finite()
+                && p.phase_rms_err_deg.is_finite()
         }),
-        "逐座位幅度评价出现非有限值，不能用于折中排序"
+        "逐座位幅度/相位评价出现非有限值，不能用于折中排序"
     );
     let refp = reference_position(plants);
     let reference_error_db = positions[refp].magnitude_mean_abs_dev_db;
     let (mut other_weighted_sum, mut other_weight_sum) = (0.0f64, 0.0f64);
     let mut worst_other_error_db = f64::NEG_INFINITY;
     let mut worst_other_position = refp;
+    let reference_phase_error_deg = positions[refp].phase_rms_err_deg;
+    let mut other_phase_weighted_sum = 0.0f64;
+    let mut worst_other_phase_error_deg = f64::NEG_INFINITY;
+    let mut worst_other_phase_position = refp;
     for p in &positions {
         if p.position_index == refp {
             continue;
@@ -470,9 +492,14 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
         // 非参考位内部重新归一化，避免其他位原始权重都很小或全0时改变显式策略的含义。
         other_weighted_sum += p.normalized_weight * p.magnitude_mean_abs_dev_db;
         other_weight_sum += p.normalized_weight;
+        other_phase_weighted_sum += p.normalized_weight * p.phase_rms_err_deg;
         if p.magnitude_mean_abs_dev_db > worst_other_error_db {
             worst_other_error_db = p.magnitude_mean_abs_dev_db;
             worst_other_position = p.position_index;
+        }
+        if p.phase_rms_err_deg > worst_other_phase_error_deg {
+            worst_other_phase_error_deg = p.phase_rms_err_deg;
+            worst_other_phase_position = p.position_index;
         }
     }
     ensure!(
@@ -484,6 +511,13 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
         + emphasis.other_weighted_average * other_weighted_average_error_db
         + emphasis.worst_other * worst_other_error_db;
     ensure!(weighted_cost_db.is_finite(), "折中代价非有限");
+    let other_weighted_average_phase_error_deg = other_phase_weighted_sum / other_weight_sum;
+    let weighted_phase_cost_deg = emphasis.reference * reference_phase_error_deg
+        + emphasis.other_weighted_average * other_weighted_average_phase_error_deg
+        + emphasis.worst_other * worst_other_phase_error_deg;
+    ensure!(weighted_phase_cost_deg.is_finite(), "相位折中代价非有限");
+    let weighted_total_score = weighted_cost_db + weighted_phase_cost_deg / PHASE_SCORE_DEG_PER_DB;
+    ensure!(weighted_total_score.is_finite(), "幅度+相位折中总分非有限");
     Ok(MultipointCompromiseReport {
         band_hz,
         reference_position: refp,
@@ -495,6 +529,12 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
         worst_other_position,
         worst_other_excess_over_reference_db: worst_other_error_db - reference_error_db,
         weighted_cost_db,
+        reference_phase_error_deg,
+        other_weighted_average_phase_error_deg,
+        worst_other_phase_error_deg,
+        worst_other_phase_position,
+        weighted_phase_cost_deg,
+        weighted_total_score,
     })
 }
 
@@ -4507,6 +4547,59 @@ mod tests {
         assert_eq!(report.worst_other_position, 2);
         assert!((report.worst_other_excess_over_reference_db - 3.0).abs() < 1e-10);
         assert!((report.weighted_cost_db - (0.5 * 5.0 / 3.0 + 0.25 * 3.0)).abs() < 1e-10);
+        assert!(report.weighted_phase_cost_deg.abs() < 1e-10);
+        assert!((report.weighted_total_score - report.weighted_cost_db).abs() < 1e-10);
+    }
+
+    #[test]
+    fn phase_error_enters_weighted_total_score_without_changing_magnitude_cost() {
+        let (cfg, plants, total, target) = three_seat_fixture();
+        let emphasis = CompromiseEmphasis {
+            reference: 2.0,
+            other_weighted_average: 0.5,
+            worst_other: 0.25,
+        };
+        let base = evaluate_multipoint_compromise(
+            &cfg,
+            &plants,
+            &total,
+            &target,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )
+        .expect("base compromise");
+        let mut rotated = total.clone();
+        let phase_rad = 30.0_f64.to_radians();
+        for k in 0..rotated.total[1][0].len() {
+            rotated.total[1][0][k] = Cx::from_polar(rotated.total[1][0][k].norm(), phase_rad);
+        }
+        let phased = evaluate_multipoint_compromise(
+            &cfg,
+            &plants,
+            &rotated,
+            &target,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )
+        .expect("phase-rotated compromise");
+        assert!(
+            (phased.positions[1].magnitude_mean_abs_dev_db
+                - base.positions[1].magnitude_mean_abs_dev_db)
+                .abs()
+                < 1e-9,
+            "旋转相位不应改变幅度偏差"
+        );
+        assert!((phased.positions[1].phase_rms_err_deg - 30.0).abs() < 1e-6);
+        assert!((phased.weighted_cost_db - base.weighted_cost_db).abs() < 1e-9);
+        assert!((phased.weighted_phase_cost_deg - 17.5).abs() < 1e-6);
+        assert_eq!(phased.worst_other_phase_position, 1);
+        assert!(
+            (phased.weighted_total_score
+                - (phased.weighted_cost_db + 17.5 / PHASE_SCORE_DEG_PER_DB))
+                .abs()
+                < 1e-9
+        );
+        assert!((phased.weighted_total_score - base.weighted_total_score).abs() > 1.0);
     }
 
     #[test]
@@ -6107,6 +6200,12 @@ mod automatic_pre_response_tests {
                 worst_other_position: 0,
                 worst_other_excess_over_reference_db: 0.0,
                 weighted_cost_db: cost,
+                reference_phase_error_deg: 0.0,
+                other_weighted_average_phase_error_deg: 0.0,
+                worst_other_phase_error_deg: 0.0,
+                worst_other_phase_position: 0,
+                weighted_phase_cost_deg: 0.0,
+                weighted_total_score: cost,
             },
             acoustic_audit: audit,
         }

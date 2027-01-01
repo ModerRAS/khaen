@@ -19,10 +19,11 @@
 //! 多点 PlantSet 时：LF MIMO 与 `system_metrics` 按 `PlantSet::position_weights()` 跨位置加权；
 //! HF 支路原始 IR 只取参考听位（`build_branches` 用 `reference_position`），HF 残差幅度目标
 //! 由 `robust_hf_target_points` 按跨位置功率平均后以参考听位归零。
-//! 多设计位置时候选排序以“种子 LF + 候选实际 HF FIR”的模型预测逐座位折中代价为主分值
-//! （与最终 `multipoint_compromise` 同一 20 Hz–20 kHz 频带与 reference=2.0/avg=0.5/worst=0.25
-//! 权重；内部质量门仍优先；单设计位置或评分失败回退旧的最差 HF lane 得分）；最终导出后用最终
-//! LF/HF 重算报告，两者都只是模型预测，不是实测或 Dirac 合格结论。
+//! 多设计位置时候选排序以“种子 LF + 候选实际 HF FIR”的模型预测逐座位混合相位折中总分
+//! `weighted_cost_db + weighted_phase_cost_deg / 5` 为主分值（与最终 `multipoint_compromise`
+//! 同一 20 Hz–20 kHz 频带与 reference=2.0/avg=0.5/worst=0.25 权重，相位项与设计器单点 lane
+//! 得分同口径；内部质量门仍优先；单设计位置或评分失败回退旧的最差 HF lane 得分）；最终导出后
+//! 用最终 LF/HF 重算报告，两者都只是模型预测，不是实测或 Dirac 合格结论。
 //! 提供逐 HF lane 目标曲线（`request.hf_lane_targets`）时，HF 残差目标、lane_scales、
 //! `system_metrics`/内部质量门/候选排序，以及 LF MIMO 联合校准种子/重解与固定预算 HF 下的
 //! LF 重优化均按各 lane 分组目标评估（卫星输入逐 lane）；提供逐 sub lane 目标曲线
@@ -337,12 +338,20 @@ pub struct SinglePointCandidateReport {
     /// 原设计器最差 HF lane 得分（保持既有字段语义，用于追溯）。
     pub score: f64,
     /// 候选排序使用的主分值：单设计位置或未启用多点折中排序时等于 `score`；
-    /// 多设计位置折中排序成功时为其模型预测折中代价（越低越好）；排序在 met_gate 后
+    /// 多设计位置折中排序成功时为其模型预测混合相位折中总分
+    /// `weighted_cost_db + weighted_phase_cost_deg / 5`（越低越好）；排序在 met_gate 后
     /// 还会先比较 acoustic_risk_worst 是否在内部 -40 dB 评价线内，再比较本分值。
     pub objective_score: f64,
-    /// 多设计位置候选排序使用的多点折中代价（dB，越低越好；仅在评分成功的候选上出现）。
+    /// 多设计位置候选评价得到的幅度折中代价（dB，仅由 magnitude_mean_abs_dev_db 合成；
+    /// 越低越好；仅在评分成功的候选上出现，保持原统计口径）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multipoint_compromise_cost_db: Option<f64>,
+    /// 多设计位置候选评价得到的相位加权代价（度，越低越好；仅在评分成功的候选上出现）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multipoint_compromise_phase_cost_deg: Option<f64>,
+    /// 多设计位置候选排序实际使用的混合相位总分（幅度代价 + 相位代价 / 5，越低越好）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multipoint_ranking_score: Option<f64>,
     /// 多设计位置候选评价用的种子 LF + 候选 HF 声学时域风险最差摘要（内部 -40 dB 仅候选评价/披露；不改 met_gate，不是 Dirac 合格结论）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acoustic_risk_worst: Option<AcousticRiskWorst>,
@@ -1261,9 +1270,12 @@ fn design_single_point_budget_impl(
     }
 
     // 多设计位置时：用种子 LF + 候选实际 HF FIR 计算逐座位折中代价（与最终导出后
-    // multipoint_compromise 同一公式/权重/20 Hz–20 kHz 频带）作为候选排序主分值；
+    // multipoint_compromise 同一公式/权重/20 Hz–20 kHz 频带），并把相位加权代价除以 5
+    // 与幅度代价相加（与设计器单点 lane 得分同口径）作为候选排序主分值；
     // 单设计位置或任一候选评分失败时回退旧的最差 HF lane 得分，并如实披露。
     let mut multipoint_scores: Vec<Option<f64>> = vec![None; flat.len()];
+    let mut multipoint_phase_scores: Vec<Option<f64>> = vec![None; flat.len()];
+    let mut multipoint_total_scores: Vec<Option<f64>> = vec![None; flat.len()];
     let mut candidate_acoustic_worst: Vec<Option<AcousticRiskWorst>> = vec![None; flat.len()];
     let mut multipoint_ranking_enabled = plants.n_positions() >= 2;
     let mut multipoint_ranking_note: Option<String> = None;
@@ -1281,7 +1293,7 @@ fn design_single_point_budget_impl(
                 break;
             };
             let candidate_spec = &evals[f.strategy_index].candidate;
-            let result: Result<(f64, AcousticRiskWorst)> = (|| {
+            let result: Result<(f64, f64, f64, AcousticRiskWorst)> = (|| {
                 let mut candidate_solution = sol.clone();
                 let selected = candidate_solution
                     .candidates
@@ -1335,6 +1347,11 @@ fn design_single_point_budget_impl(
                 if !report.weighted_cost_db.is_finite() {
                     bail!("多点折中代价非有限");
                 }
+                if !report.weighted_phase_cost_deg.is_finite()
+                    || !report.weighted_total_score.is_finite()
+                {
+                    bail!("多点相位折中代价或混合总分非有限");
+                }
                 // 候选评价同时核对逐座位声学时域风险（种子 LF + 候选 HF + plant；仅内部 -40 dB 候选评价，
                 // 不是 Dirac 认证，也不改变 met_gate）。
                 let risk_options =
@@ -1349,11 +1366,18 @@ fn design_single_point_budget_impl(
                 )?;
                 let acoustic_worst =
                     worst_acoustic_risk(&risk_reports).context("多点候选声学风险最差摘要为空")?;
-                Ok((report.weighted_cost_db, acoustic_worst))
+                Ok((
+                    report.weighted_cost_db,
+                    report.weighted_phase_cost_deg,
+                    report.weighted_total_score,
+                    acoustic_worst,
+                ))
             })();
             match result {
-                Ok((cost, acoustic_worst)) => {
+                Ok((cost, phase_cost, total_score, acoustic_worst)) => {
                     multipoint_scores[i] = Some(cost);
+                    multipoint_phase_scores[i] = Some(phase_cost);
+                    multipoint_total_scores[i] = Some(total_score);
                     candidate_acoustic_worst[i] = Some(acoustic_worst);
                 }
                 Err(error) => {
@@ -1368,19 +1392,19 @@ fn design_single_point_budget_impl(
     }
     if multipoint_ranking_enabled && multipoint_ranking_note.is_none() {
         multipoint_ranking_note = Some(
-            "多点候选排序：按种子 LF + 候选实际 HF FIR 的模型预测 TotalResponse 计算逐座位折中代价（20 Hz–20 kHz，权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25）替代单点 HF 设计得分；并对每个参与排序的候选同时按种子 LF + 候选 HF + plant IR 核对逐座位声学时域风险（HF 角色窗 main 2 ms/support 5 ms/sub 15 ms + sub 输入 15 ms，channels 总输出未按单只扬声器隔离）；内部质量门仍为第一排序条件，随后优先声学风险未超内部 -40 dB 线（仅内部候选评价，不是 Dirac 认证，也不改 met_gate）的候选，再按折中代价、实际总延迟、策略顺序；最终导出后仍用最终 LF/HF 重算 multipoint_compromise 与 multipoint_acoustic_risk；均为合成/模型预测，不是实测、不是 Dirac 合格结论。"
+            "多点候选排序：按种子 LF + 候选实际 HF FIR 的模型预测 TotalResponse 计算逐座位折中代价（20 Hz–20 kHz，权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25 同时用于幅度项与相位项）；候选排序主分值 = 幅度加权折中代价 + 相位加权代价/5（与设计器单点 lane 得分同口径，把混合相位目标纳入多点候选比较；不是物理量/门槛/Dirac 认证）替代单点 HF 设计得分；并对每个参与排序的候选同时按种子 LF + 候选 HF + plant IR 核对逐座位声学时域风险（HF 角色窗 main 2 ms/support 5 ms/sub 15 ms + sub 输入 15 ms，channels 总输出未按单只扬声器隔离）；内部质量门仍为第一排序条件，随后优先声学风险未超内部 -40 dB 线（仅内部候选评价，不是 Dirac 认证，也不改 met_gate）的候选，再按混合相位折中总分、实际总延迟、策略顺序；最终导出后仍用最终 LF/HF 重算 multipoint_compromise 与 multipoint_acoustic_risk；均为合成/模型预测，不是实测、不是 Dirac 合格结论。"
                 .to_string(),
         );
     }
 
-    // 预算内排序：过门优先，其次候选排序分值低（多点时用折中代价，回退时为旧最差 lane 得分），
+    // 预算内排序：过门优先，其次候选排序分值低（多点时用混合相位折中总分，回退时为旧最差 lane 得分），
     // 再其次实际延迟低，最后策略靠前。
     let mut order: Vec<usize> = (0..flat.len())
         .filter(|&i| flat[i].within_budget && flat[i].peak_consistent)
         .collect();
     let objective_score = |i: usize| -> f64 {
         if multipoint_ranking_enabled {
-            multipoint_scores[i].unwrap_or(flat[i].score)
+            multipoint_total_scores[i].unwrap_or(flat[i].score)
         } else {
             flat[i].score
         }
@@ -1448,6 +1472,8 @@ fn design_single_point_budget_impl(
             score: f.score,
             objective_score: objective_score(i),
             multipoint_compromise_cost_db: multipoint_scores[i],
+            multipoint_compromise_phase_cost_deg: multipoint_phase_scores[i],
+            multipoint_ranking_score: multipoint_total_scores[i],
             acoustic_risk_worst: candidate_acoustic_worst[i].clone(),
             system_target_delay_samples: Some(f.candidate.system_target_delay_samples),
             actual_total_delay_samples: Some(f.actual_samples),
@@ -2132,7 +2158,7 @@ fn design_single_point_budget_impl(
     }
     if multipoint_compromise.is_some() {
         all_notes.push(
-            "multipoint_compromise：由最终导出 LF/HF 的模型预测 TotalResponse 计算，仅含参与优化的 design 位置（validation/holdout 仍在 position_reports）；reference 为权重最大的 design 位置；报告权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25；多设计位置时候选排序使用同一权重公式的种子 LF/候选 HF 预测折中代价（最终报告仍以最终导出 LF/HF 重算），不改变内部质量门/资格判断；模型预测且可为合成数据，不是实测、不是 Dirac 合格结论。"
+            "multipoint_compromise：由最终导出 LF/HF 的模型预测 TotalResponse 计算，仅含参与优化的 design 位置（validation/holdout 仍在 position_reports）；reference 为权重最大的 design 位置；报告权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25；多设计位置时候选排序使用同一权重公式的种子 LF/候选 HF 预测混合相位折中总分（幅度加权代价 + 相位加权代价/5，与设计器单点 lane 得分同口径；最终报告仍以最终导出 LF/HF 重算，并分别给出 weighted_cost_db / weighted_phase_cost_deg / weighted_total_score），不改变内部质量门/资格判断；模型预测且可为合成数据，不是实测、不是 Dirac 合格结论。"
                 .to_string(),
         );
     }
@@ -3247,7 +3273,15 @@ mod tests {
             .multipoint_compromise_cost_db
             .expect("多设计位置候选必须记录折中代价");
         assert!(cost.is_finite());
-        assert!((selected.objective_score - cost).abs() <= 1e-12);
+        let phase_cost = selected
+            .multipoint_compromise_phase_cost_deg
+            .expect("多设计位置候选必须记录相位加权代价");
+        assert!(phase_cost.is_finite() && phase_cost >= 0.0);
+        let ranking_score = selected
+            .multipoint_ranking_score
+            .expect("多设计位置候选必须记录混合相位排序总分");
+        assert!((ranking_score - (cost + phase_cost / 5.0)).abs() <= 1e-12);
+        assert!((selected.objective_score - ranking_score).abs() <= 1e-12);
         assert!(
             out.notes.iter().any(|n| {
                 n.contains("多点候选排序")
@@ -3428,7 +3462,15 @@ mod tests {
                 .multipoint_compromise_cost_db
                 .unwrap_or_else(|| panic!("候选 {} 缺少折中代价", c.label));
             assert!(cost.is_finite());
-            assert!((c.objective_score - cost).abs() <= 1e-12);
+            let phase_cost = c
+                .multipoint_compromise_phase_cost_deg
+                .unwrap_or_else(|| panic!("候选 {} 缺少相位加权代价", c.label));
+            assert!(phase_cost.is_finite() && phase_cost >= 0.0);
+            let ranking_score = c
+                .multipoint_ranking_score
+                .unwrap_or_else(|| panic!("候选 {} 缺少混合相位排序总分", c.label));
+            assert!((ranking_score - (cost + phase_cost / 5.0)).abs() <= 1e-12);
+            assert!((c.objective_score - ranking_score).abs() <= 1e-12);
             let acoustic = c
                 .acoustic_risk_worst
                 .as_ref()

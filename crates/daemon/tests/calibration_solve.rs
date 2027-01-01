@@ -7218,6 +7218,68 @@ fn assert_multipoint_position_reports(design: &Value) {
             "multipoint_compromise.{key} 必须有限：{compromise}"
         );
     }
+    for key in [
+        "reference_phase_error_deg",
+        "other_weighted_average_phase_error_deg",
+        "worst_other_phase_error_deg",
+        "weighted_phase_cost_deg",
+        "weighted_total_score",
+    ] {
+        let value = compromise[key]
+            .as_f64()
+            .unwrap_or_else(|| panic!("multipoint_compromise.{key} 必须为数值：{compromise}"));
+        assert!(
+            value.is_finite(),
+            "multipoint_compromise.{key} 必须有限：{compromise}"
+        );
+    }
+    let phase_cost = compromise["weighted_phase_cost_deg"]
+        .as_f64()
+        .expect("weighted_phase_cost_deg");
+    assert!(phase_cost >= 0.0, "相位加权代价必须非负：{compromise}");
+    let expected_total = compromise["weighted_cost_db"]
+        .as_f64()
+        .expect("weighted_cost_db")
+        + phase_cost / 5.0;
+    let actual_total = compromise["weighted_total_score"]
+        .as_f64()
+        .expect("weighted_total_score");
+    assert!(
+        (actual_total - expected_total).abs() < 1e-9,
+        "weighted_total_score 必须等于 weighted_cost_db + weighted_phase_cost_deg/5：actual={actual_total} expected={expected_total}"
+    );
+    let candidates = design["candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("design.candidates 必须是数组：{design}"));
+    let mut ranked_candidates = 0usize;
+    for candidate in candidates {
+        let Some(total_score) = candidate["multipoint_ranking_score"].as_f64() else {
+            continue;
+        };
+        ranked_candidates += 1;
+        let magnitude = candidate["multipoint_compromise_cost_db"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("启用多点排序的候选必须有幅度折中代价：{candidate}"));
+        let phase = candidate["multipoint_compromise_phase_cost_deg"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("启用多点排序的候选必须有相位加权代价：{candidate}"));
+        assert!(phase >= 0.0, "相位加权代价必须非负：{candidate}");
+        assert!(
+            (total_score - (magnitude + phase / 5.0)).abs() < 1e-9,
+            "候选 multipoint_ranking_score 必须等于幅度代价 + 相位代价/5：{candidate}"
+        );
+        let objective = candidate["objective_score"]
+            .as_f64()
+            .expect("objective_score 必须是数值");
+        assert!(
+            (objective - total_score).abs() < 1e-12,
+            "多点排序启用时 objective_score 必须等于混合相位总分：{candidate}"
+        );
+    }
+    assert!(
+        ranked_candidates > 0,
+        "多点夹具至少应有一个预算内候选启用混合相位折中排序：{design}"
+    );
     assert_eq!(
         compromise["band_hz"],
         json!([20.0, 20_000.0]),
