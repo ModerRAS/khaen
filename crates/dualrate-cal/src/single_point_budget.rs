@@ -60,8 +60,8 @@ use crate::multipoint_compromise::{
     MultipointCompromiseReport, COMPROMISE_FULL_BAND_HZ,
 };
 use crate::selected_plan_time_domain::{
-    verify_selected_plan_acoustic_positions_for_risk, worst_acoustic_risk,
-    AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
+    acoustic_risk_within_internal_line, verify_selected_plan_acoustic_positions_for_risk,
+    worst_acoustic_risk, AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
 };
 
 /// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
@@ -336,12 +336,16 @@ pub struct SinglePointCandidateReport {
     pub within_budget: bool,
     /// 原设计器最差 HF lane 得分（保持既有字段语义，用于追溯）。
     pub score: f64,
-    /// 候选排序实际使用的分值：单设计位置或未启用多点折中排序时等于 `score`；
-    /// 多设计位置折中排序成功时为其模型预测折中代价（越低越好）。
+    /// 候选排序使用的主分值：单设计位置或未启用多点折中排序时等于 `score`；
+    /// 多设计位置折中排序成功时为其模型预测折中代价（越低越好）；排序在 met_gate 后
+    /// 还会先比较 acoustic_risk_worst 是否在内部 -40 dB 评价线内，再比较本分值。
     pub objective_score: f64,
     /// 多设计位置候选排序使用的多点折中代价（dB，越低越好；仅在评分成功的候选上出现）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multipoint_compromise_cost_db: Option<f64>,
+    /// 多设计位置候选评价用的种子 LF + 候选 HF 声学时域风险最差摘要（内部 -40 dB 仅候选评价/披露；不改 met_gate，不是 Dirac 合格结论）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic_risk_worst: Option<AcousticRiskWorst>,
     pub system_target_delay_samples: Option<u32>,
     pub actual_total_delay_samples: Option<usize>,
     pub actual_total_delay_ms: Option<f64>,
@@ -560,6 +564,24 @@ fn search_strategy(
         candidate: candidate.clone(),
         solution,
     })
+}
+
+/// 多点候选排序键：内部质量门优先，其次声学风险是否在内部 -40 dB 评价线内，
+/// 再比较折中代价、实际总延迟、策略顺序。仅候选评价，不改变 met_gate/资格。
+fn multipoint_candidate_sort_key(
+    met_gate: bool,
+    acoustic_within_internal_line: bool,
+    objective_score: f64,
+    actual_samples: usize,
+    strategy_index: usize,
+) -> (bool, bool, f64, usize, usize) {
+    (
+        !met_gate,
+        !acoustic_within_internal_line,
+        objective_score,
+        actual_samples,
+        strategy_index,
+    )
 }
 
 /// 用当前 LF 解推导 HF 支路应补的残差目标（逐 lane）：`T_full − C_LP·H·W_LF`，
@@ -1193,6 +1215,7 @@ fn design_single_point_budget_impl(
     // multipoint_compromise 同一公式/权重/20 Hz–20 kHz 频带）作为候选排序主分值；
     // 单设计位置或任一候选评分失败时回退旧的最差 HF lane 得分，并如实披露。
     let mut multipoint_scores: Vec<Option<f64>> = vec![None; flat.len()];
+    let mut candidate_acoustic_worst: Vec<Option<AcousticRiskWorst>> = vec![None; flat.len()];
     let mut multipoint_ranking_enabled = plants.n_positions() >= 2;
     let mut multipoint_ranking_note: Option<String> = None;
     if multipoint_ranking_enabled {
@@ -1209,7 +1232,7 @@ fn design_single_point_budget_impl(
                 break;
             };
             let candidate_spec = &evals[f.strategy_index].candidate;
-            let result: Result<f64> = (|| {
+            let result: Result<(f64, Option<AcousticRiskWorst>)> = (|| {
                 let mut candidate_solution = sol.clone();
                 let selected = candidate_solution
                     .candidates
@@ -1263,14 +1286,48 @@ fn design_single_point_budget_impl(
                 if !report.weighted_cost_db.is_finite() {
                     bail!("多点折中代价非有限");
                 }
-                Ok(report.weighted_cost_db)
+                // 候选评价同时核对逐座位声学时域风险（种子 LF + 候选 HF + plant；仅内部 -40 dB 候选评价，
+                // 不是 Dirac 认证，也不改变 met_gate）。
+                let mut risk_options = AcousticReferenceCheckOptions::for_config(&candidate_cfg);
+                let role_window = |role: ChannelRole| -> usize {
+                    ((role.dirac_pre_ringing_window_ms() / 1000.0 * candidate_cfg.fs).round()
+                        as usize)
+                        .max(1)
+                };
+                let mut risk_windows: Vec<usize> =
+                    roles.iter().map(|&role| role_window(role)).collect();
+                while risk_windows.len() < plants.n_inputs {
+                    risk_windows.push(role_window(ChannelRole::Sub));
+                }
+                risk_options.channel_pre_window_samples = risk_windows;
+                let mut risk_labels: Vec<String> = roles
+                    .iter()
+                    .map(|&role| channel_role_label(role).to_string())
+                    .collect();
+                while risk_labels.len() < plants.n_inputs {
+                    risk_labels.push(channel_role_label(ChannelRole::Sub).to_string());
+                }
+                risk_options.channel_role_labels = risk_labels;
+                let risk_reports = verify_selected_plan_acoustic_positions_for_risk(
+                    plants,
+                    &candidate_cfg,
+                    xover,
+                    &seed_joint.lf,
+                    &assembled.hf_solution,
+                    &risk_options,
+                )?;
+                let acoustic_worst = worst_acoustic_risk(&risk_reports);
+                Ok((report.weighted_cost_db, acoustic_worst))
             })();
             match result {
-                Ok(cost) => multipoint_scores[i] = Some(cost),
+                Ok((cost, acoustic_worst)) => {
+                    multipoint_scores[i] = Some(cost);
+                    candidate_acoustic_worst[i] = acoustic_worst;
+                }
                 Err(error) => {
                     multipoint_ranking_enabled = false;
                     multipoint_ranking_note = Some(format!(
-                        "多点候选排序未启用：候选 {i} 折中代价计算失败（{error}），全部候选回退旧的最差 HF lane 得分排序"
+                        "多点候选排序未启用：候选 {i} 折中代价/声学风险核对失败（{error}），全部候选回退旧的最差 HF lane 得分排序"
                     ));
                     break;
                 }
@@ -1279,7 +1336,7 @@ fn design_single_point_budget_impl(
     }
     if multipoint_ranking_enabled && multipoint_ranking_note.is_none() {
         multipoint_ranking_note = Some(
-            "多点候选排序：按种子 LF + 候选实际 HF FIR 的模型预测 TotalResponse 计算逐座位折中代价（20 Hz–20 kHz，权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25）替代单点 HF 设计得分；内部质量门仍为第一排序条件，实际总延迟/策略顺序并列规则不变；最终导出后仍用最终 LF/HF 重算 multipoint_compromise；均为合成/模型预测，不是实测、不是 Dirac 合格结论。"
+            "多点候选排序：按种子 LF + 候选实际 HF FIR 的模型预测 TotalResponse 计算逐座位折中代价（20 Hz–20 kHz，权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25）替代单点 HF 设计得分；并对每个参与排序的候选同时按种子 LF + 候选 HF + plant IR 核对逐座位声学时域风险（HF 角色窗 main 2 ms/support 5 ms/sub 15 ms + sub 输入 15 ms，channels 总输出未按单只扬声器隔离）；内部质量门仍为第一排序条件，随后优先声学风险未超内部 -40 dB 线（仅内部候选评价，不是 Dirac 认证，也不改 met_gate）的候选，再按折中代价、实际总延迟、策略顺序；最终导出后仍用最终 LF/HF 重算 multipoint_compromise 与 multipoint_acoustic_risk；均为合成/模型预测，不是实测、不是 Dirac 合格结论。"
                 .to_string(),
         );
     }
@@ -1297,14 +1354,24 @@ fn design_single_point_budget_impl(
         }
     };
     order.sort_by(|&a, &b| {
-        let ka = (
-            !flat[a].met_gate,
+        let acoustic_within_line = |i: usize| -> bool {
+            if !multipoint_ranking_enabled {
+                return true;
+            }
+            candidate_acoustic_worst[i]
+                .as_ref()
+                .is_none_or(acoustic_risk_within_internal_line)
+        };
+        let ka = multipoint_candidate_sort_key(
+            flat[a].met_gate,
+            acoustic_within_line(a),
             objective_score(a),
             flat[a].actual_samples,
             flat[a].strategy_index,
         );
-        let kb = (
-            !flat[b].met_gate,
+        let kb = multipoint_candidate_sort_key(
+            flat[b].met_gate,
+            acoustic_within_line(b),
             objective_score(b),
             flat[b].actual_samples,
             flat[b].strategy_index,
@@ -1349,6 +1416,7 @@ fn design_single_point_budget_impl(
             score: f.score,
             objective_score: objective_score(i),
             multipoint_compromise_cost_db: multipoint_scores[i],
+            acoustic_risk_worst: candidate_acoustic_worst[i].clone(),
             system_target_delay_samples: Some(f.candidate.system_target_delay_samples),
             actual_total_delay_samples: Some(f.actual_samples),
             actual_total_delay_ms: Some(f.actual_samples as f64 / cfg.fs * 1000.0),
@@ -3238,6 +3306,17 @@ mod tests {
 
     #[test]
     fn multipoint_candidate_ranking_uses_compromise_cost() {
+        let compliant_with_worse_cost = multipoint_candidate_sort_key(true, true, 5.0, 100, 2);
+        let noncompliant_with_better_cost = multipoint_candidate_sort_key(true, false, 1.0, 100, 0);
+        assert!(
+            compliant_with_worse_cost < noncompliant_with_better_cost,
+            "同门状态时声学内部线达标候选必须优先于未达标候选（即使折中代价更高）"
+        );
+        let gate_failed = multipoint_candidate_sort_key(false, true, 0.0, 50, 0);
+        assert!(
+            compliant_with_worse_cost < gate_failed,
+            "met_gate 仍必须是第一排序条件"
+        );
         let (cfg, xover, plants, target, weights) = multi_fixture();
         let mut req = request_with(120.0, -40.0);
         req.candidates = vec![
@@ -3269,6 +3348,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("候选 {} 缺少折中代价", c.label));
             assert!(cost.is_finite());
             assert!((c.objective_score - cost).abs() <= 1e-12);
+            let acoustic = c
+                .acoustic_risk_worst
+                .as_ref()
+                .unwrap_or_else(|| panic!("候选 {} 缺少声学时域风险候选评价摘要", c.label));
+            assert!(acoustic.worst_pre_peak_db.is_finite());
+            assert!(acoustic.worst_pre_energy_db.is_finite());
+            assert_eq!(acoustic.limit_pre_peak_db, -40.0);
         }
         let selected = out
             .candidates
@@ -3276,25 +3362,42 @@ mod tests {
             .find(|c| c.selected)
             .expect("必须选出候选");
         assert!(selected.within_budget);
+        let selected_within_line = selected
+            .acoustic_risk_worst
+            .as_ref()
+            .is_none_or(acoustic_risk_within_internal_line);
         for c in &eligible {
             if !selected.met_gate && c.met_gate {
                 panic!("内部质量门优先于折中代价：未过门候选不应压过过门候选");
             }
             if c.met_gate == selected.met_gate {
-                assert!(
-                    selected.objective_score <= c.objective_score + 1e-12,
-                    "选中候选 {} objective_score={} 不应大于同门状态的 {} objective_score={}",
-                    selected.label,
-                    selected.objective_score,
-                    c.label,
-                    c.objective_score
-                );
+                let c_within_line = c
+                    .acoustic_risk_worst
+                    .as_ref()
+                    .is_none_or(acoustic_risk_within_internal_line);
+                if c_within_line && !selected_within_line {
+                    panic!(
+                        "内部声学风险线候选评价优先于折中代价：未超线候选 {} 不应压过超线候选 {}",
+                        c.label, selected.label
+                    );
+                }
+                if c_within_line == selected_within_line {
+                    assert!(
+                        selected.objective_score <= c.objective_score + 1e-12,
+                        "选中候选 {} objective_score={} 不应大于同门/同声学线状态的 {} objective_score={}",
+                        selected.label,
+                        selected.objective_score,
+                        c.label,
+                        c.objective_score
+                    );
+                }
             }
         }
         println!(
-            "multipoint_candidate_ranking: selected={} met_gate={} objective={:.6} designer_score={:.6} candidates={:?}",
+            "multipoint_candidate_ranking: selected={} met_gate={} acoustic_within_line={} objective={:.6} designer_score={:.6} candidates={:?}",
             selected.label,
             selected.met_gate,
+            selected_within_line,
             selected.objective_score,
             selected.score,
             out.candidates
@@ -3305,6 +3408,9 @@ mod tests {
                     c.within_budget,
                     c.score,
                     c.objective_score,
+                    c.acoustic_risk_worst
+                        .as_ref()
+                        .is_none_or(acoustic_risk_within_internal_line),
                     c.selected
                 ))
                 .collect::<Vec<_>>()

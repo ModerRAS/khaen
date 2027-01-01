@@ -210,6 +210,11 @@ pub fn worst_acoustic_risk(reports: &[AcousticReferenceReport]) -> Option<Acoust
     })
 }
 
+/// 最差声学风险是否同时不超过内部峰前幅度/能量评价线（仅内部候选评价/披露，不是 Dirac 认证）。
+pub fn acoustic_risk_within_internal_line(worst: &AcousticRiskWorst) -> bool {
+    !worst.worst_pre_peak_exceeds_internal_limit && !worst.worst_pre_energy_exceeds_internal_limit
+}
+
 fn down(x: &[f64], factor: usize, taps: usize, cutoff: f64) -> Result<Vec<f64>> {
     let xf: Vec<f32> = x.iter().map(|v| *v as f32).collect();
     let mut r =
@@ -677,6 +682,13 @@ mod tests {
         assert_eq!(worst.limit_pre_energy_db, INTERNAL_PRE_ENERGY_LIMIT_DB);
         assert!(worst.worst_pre_peak_exceeds_internal_limit);
         assert!(worst.worst_pre_energy_exceeds_internal_limit);
+        assert!(!acoustic_risk_within_internal_line(&worst));
+        let mut compliant = worst.clone();
+        compliant.worst_pre_peak_db = -41.0;
+        compliant.worst_pre_energy_db = -41.0;
+        compliant.worst_pre_peak_exceeds_internal_limit = false;
+        compliant.worst_pre_energy_exceeds_internal_limit = false;
+        assert!(acoustic_risk_within_internal_line(&compliant));
         assert!(worst_acoustic_risk(&[]).is_none());
         assert!(worst_acoustic_risk(&[test_report(0, Vec::new())]).is_none());
     }

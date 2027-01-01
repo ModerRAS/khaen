@@ -6682,6 +6682,8 @@ fn assert_single_point_position_reports(design: &Value) {
     assert!(
         compromise_disclosure.contains("多点折中报告与多点候选排序")
             && compromise_disclosure.contains("模型预测")
+            && compromise_disclosure.contains("声学时域风险")
+            && compromise_disclosure.contains("不是 Dirac 认证")
             && compromise_disclosure.contains("design 位置")
             && compromise_disclosure.contains("validation/holdout")
             && compromise_disclosure.contains("position_reports")
@@ -7166,6 +7168,8 @@ fn assert_multipoint_position_reports(design: &Value) {
     assert!(
         compromise_disclosure.contains("多点折中报告与多点候选排序")
             && compromise_disclosure.contains("模型预测")
+            && compromise_disclosure.contains("声学时域风险")
+            && compromise_disclosure.contains("不是 Dirac 认证")
             && compromise_disclosure.contains("design 位置")
             && compromise_disclosure.contains("validation/holdout")
             && compromise_disclosure.contains("position_reports")
