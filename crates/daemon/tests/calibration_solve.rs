@@ -6843,6 +6843,34 @@ fn assert_position_spread(
             json!(expected_holdout)
         );
     }
+    for metric in [
+        "avg_mag_dev_mean_db",
+        "phase_rms_err_deg",
+        "spatial_std_mean_db",
+    ] {
+        assert_eq!(
+            full[metric]["count"],
+            json!(expected_total),
+            "{metric} 全部统计计数"
+        );
+        assert_eq!(
+            full[format!("design_{metric}")]["count"],
+            json!(expected_design),
+            "{metric} design 统计计数"
+        );
+        if expected_holdout == 0 {
+            assert!(
+                full[format!("holdout_{metric}")].is_null(),
+                "{metric} 无 holdout 时必须为 null"
+            );
+        } else {
+            assert_eq!(
+                full[format!("holdout_{metric}")]["count"],
+                json!(expected_holdout),
+                "{metric} holdout 统计计数"
+            );
+        }
+    }
     let disclosure = design["position_spread_disclosure"]
         .as_str()
         .expect("position_spread_disclosure 必须是字符串");

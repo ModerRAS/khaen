@@ -53,7 +53,7 @@ const MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE: &str = "多点声学时域风险报�
 /// design.position_acoustic_risk（全测点含 validation/holdout）的固定披露文本。
 const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对；单点路径核对 single-point 单测点，多点路径覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；position_mode 标明 single_point/multipoint；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断。";
 /// design.position_spread 的固定披露文本（跨测点模型预测指标聚合，用于看一致性，不是房间实测）。
-const POSITION_SPREAD_DISCLOSURE: &str = "position_spread：对 position_reports 中已成功的逐测点模型预测频带指标做跨测点聚合（count/min/max/mean/std，std 为总体标准差），用于观察皇帝位与其它 design / validation 测点的预测一致性（防单座过拟合/房间环境线索）；仅 design 与 validation 分开/合计统计，validation 仅 post-hoc 不参与优化/排序/门控；单点仅 1 个测点时 std=0；全部为合成/模型预测，不是实测房间声学结论、不是测量不确定度、不是 Dirac 合格结论；不改变优化/候选排序/预算/门控。";
+const POSITION_SPREAD_DISCLOSURE: &str = "position_spread：对 position_reports 中已成功的逐测点模型预测频带指标做跨测点聚合（count/min/max/mean/std，std 为总体标准差），用于观察皇帝位与其它 design / validation 测点的预测一致性（防单座过拟合/房间环境线索）；每个频带指标（复误差 rms_complex_err_db、幅度偏差 avg_mag_dev_mean_db、相位 RMS 误差 phase_rms_err_deg、空间标准差 spatial_std_mean_db）均分别给出全部/design/holdout 的 count/min/max/mean/std 统计，design 与 validation 分开/合计统计，validation 仅 post-hoc 不参与优化/排序/门控；单点仅 1 个测点时 std=0；全部为合成/模型预测，不是实测房间声学结论、不是测量不确定度、不是 Dirac 合格结论；不改变优化/候选排序/预算/门控。";
 
 #[derive(Default)]
 struct PositionBandSamples {
@@ -61,8 +61,14 @@ struct PositionBandSamples {
     rms_design: Vec<f64>,
     rms_holdout: Vec<f64>,
     mag_all: Vec<f64>,
+    mag_design: Vec<f64>,
+    mag_holdout: Vec<f64>,
     phase_all: Vec<f64>,
+    phase_design: Vec<f64>,
+    phase_holdout: Vec<f64>,
     spatial_all: Vec<f64>,
+    spatial_design: Vec<f64>,
+    spatial_holdout: Vec<f64>,
 }
 
 fn finite_values_stats(values: &[f64]) -> Value {
@@ -1396,12 +1402,27 @@ pub(crate) fn design_budget_hybrid(
                             }
                             if band.avg_mag_dev_mean_db.is_finite() {
                                 entry.mag_all.push(band.avg_mag_dev_mean_db);
+                                if is_holdout {
+                                    entry.mag_holdout.push(band.avg_mag_dev_mean_db);
+                                } else {
+                                    entry.mag_design.push(band.avg_mag_dev_mean_db);
+                                }
                             }
                             if band.phase_rms_err_deg.is_finite() {
                                 entry.phase_all.push(band.phase_rms_err_deg);
+                                if is_holdout {
+                                    entry.phase_holdout.push(band.phase_rms_err_deg);
+                                } else {
+                                    entry.phase_design.push(band.phase_rms_err_deg);
+                                }
                             }
                             if band.spatial_std_mean_db.is_finite() {
                                 entry.spatial_all.push(band.spatial_std_mean_db);
+                                if is_holdout {
+                                    entry.spatial_holdout.push(band.spatial_std_mean_db);
+                                } else {
+                                    entry.spatial_design.push(band.spatial_std_mean_db);
+                                }
                             }
                         }
                         position_reports.push(json!({
@@ -1461,8 +1482,14 @@ pub(crate) fn design_budget_hybrid(
                     "design_rms_complex_err_db": finite_values_stats(&samples.rms_design),
                     "holdout_rms_complex_err_db": finite_values_stats(&samples.rms_holdout),
                     "avg_mag_dev_mean_db": finite_values_stats(&samples.mag_all),
+                    "design_avg_mag_dev_mean_db": finite_values_stats(&samples.mag_design),
+                    "holdout_avg_mag_dev_mean_db": finite_values_stats(&samples.mag_holdout),
                     "phase_rms_err_deg": finite_values_stats(&samples.phase_all),
+                    "design_phase_rms_err_deg": finite_values_stats(&samples.phase_design),
+                    "holdout_phase_rms_err_deg": finite_values_stats(&samples.phase_holdout),
                     "spatial_std_mean_db": finite_values_stats(&samples.spatial_all),
+                    "design_spatial_std_mean_db": finite_values_stats(&samples.spatial_design),
+                    "holdout_spatial_std_mean_db": finite_values_stats(&samples.spatial_holdout),
                 })
             })
             .collect::<Vec<Value>>(),
