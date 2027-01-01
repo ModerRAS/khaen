@@ -467,7 +467,7 @@ fn simulate_prepared(
     reference: usize,
     input: usize,
     prepared: &PreparedSimulation,
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+) -> Result<(Vec<f64>, usize, usize)> {
     let prepared_input = prepared
         .inputs
         .get(input)
@@ -502,9 +502,12 @@ fn simulate_prepared(
         }
         None => Vec::new(),
     };
-    let mut total = lf_out.clone();
+    // 调用方只需要 LF/HF 各自的主峰位置与完整 total；直接返回峰值下标避免再克隆两份大向量。
+    let lf_only_peak = peak_index(&lf_out);
+    let hf_only_peak = peak_index(&hf_out);
+    let mut total = lf_out;
     add_into(&mut total, &hf_out);
-    Ok((total, lf_out, hf_out))
+    Ok((total, lf_only_peak, hf_only_peak))
 }
 
 fn peak_index(y: &[f64]) -> usize {
@@ -667,7 +670,7 @@ fn verify_selected_plan_acoustic_reference_impl(
     let mut max_pre_peak = f64::NEG_INFINITY;
     let mut max_pre_energy = f64::NEG_INFINITY;
     for input in 0..input_end {
-        let (total, lf_only, hf_only) = simulate_prepared(reference, input, prepared)
+        let (total, lf_only_peak, hf_only_peak) = simulate_prepared(reference, input, prepared)
             .with_context(|| format!("模拟参考位输入 {input} 失败"))?;
         let (peak, pre_peak_db, pre_energy_db, pre_energy_abs_db, total_energy_abs_db, pre_window) = {
             let pre_window = options
@@ -711,8 +714,8 @@ fn verify_selected_plan_acoustic_reference_impl(
                 .unwrap_or_else(|| "unspecified".to_string()),
             output_samples: total.len(),
             total_peak_sample: peak,
-            lf_only_peak_sample: peak_index(&lf_only),
-            hf_only_peak_sample: peak_index(&hf_only),
+            lf_only_peak_sample: lf_only_peak,
+            hf_only_peak_sample: hf_only_peak,
             expected_peak_sample: if input < n_hf { expected } else { peak },
             pre_peak_db,
             pre_energy_db,
