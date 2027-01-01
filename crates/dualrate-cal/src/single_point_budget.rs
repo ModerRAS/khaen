@@ -1615,6 +1615,67 @@ fn design_single_point_budget_impl(
                                                         let new_err = full_band_rms_complex_err_db(
                                                             &new_metrics,
                                                         );
+                                                        // 多设计位置时，外层迭代也须保证最终 LF/HF 的逐座位折中代价不劣化，
+                                                        // 防止平均 Full 误差改善但某座位（尤其非参考位）时域/幅度风险变差。
+                                                        let (multipoint_guard_ok, multipoint_guard_note) =
+                                                            if plants.n_positions() >= 2 {
+                                                                let old_total = total_response(
+                                                                    plants,
+                                                                    &lf,
+                                                                    &hf_solution,
+                                                                    xover,
+                                                                    &adjusted,
+                                                                )?;
+                                                                let old_inputs =
+                                                                    input_targets_with_lane_and_sub_targets(
+                                                                        plants,
+                                                                        &adjusted,
+                                                                        xover,
+                                                                        target,
+                                                                        &request.hf_lane_targets,
+                                                                        &request.sub_lane_targets,
+                                                                    )?;
+                                                                let old_cost =
+                                                                    evaluate_multipoint_compromise_with_input_targets(
+                                                                        &adjusted,
+                                                                        plants,
+                                                                        &old_total,
+                                                                        &old_inputs,
+                                                                        COMPROMISE_FULL_BAND_HZ,
+                                                                        &MULTIPOINT_COMPROMISE_REPORT_EMPHASIS,
+                                                                    )?
+                                                                    .weighted_cost_db;
+                                                                let new_inputs =
+                                                                    input_targets_with_lane_and_sub_targets(
+                                                                        plants,
+                                                                        &adjusted,
+                                                                        xover,
+                                                                        target,
+                                                                        &request.hf_lane_targets,
+                                                                        &request.sub_lane_targets,
+                                                                    )?;
+                                                                let new_cost =
+                                                                    evaluate_multipoint_compromise_with_input_targets(
+                                                                        &adjusted,
+                                                                        plants,
+                                                                        &refined2.total,
+                                                                        &new_inputs,
+                                                                        COMPROMISE_FULL_BAND_HZ,
+                                                                        &MULTIPOINT_COMPROMISE_REPORT_EMPHASIS,
+                                                                    )?
+                                                                    .weighted_cost_db;
+                                                                let ok = old_cost.is_finite()
+                                                                    && new_cost.is_finite()
+                                                                    && new_cost <= old_cost + 1e-9;
+                                                                (
+                                                                    ok,
+                                                                    format!(
+                                                                        "多点折中代价（最终 LF/HF 模型预测，reference=2.0/avg=0.5/worst=0.25，20 Hz–20 kHz）：原解 {old_cost:.6} dB -> 新解 {new_cost:.6} dB"
+                                                                    ),
+                                                                )
+                                                            } else {
+                                                                (true, String::new())
+                                                            };
                                                         let full_ok = new_err.is_finite()
                                                             && old_err.is_finite()
                                                             && new_err <= old_err + 1e-9;
@@ -1625,12 +1686,13 @@ fn design_single_point_budget_impl(
                                                         let gate_guard_ok =
                                                             !met_gate || new_assembled.met_gate;
                                                         if full_ok
+                                                            && multipoint_guard_ok
                                                             && band_guard.is_ok()
                                                             && gate_guard_ok
                                                         {
                                                             hf_refine_iterations = 1;
                                                             hf_refine_note = format!(
-                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。",
+                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 多点折中代价不劣化（仅多设计位置；单一位置跳过）+ 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。{multipoint_guard_note}",
                                                                 chosen_spec.taps,
                                                                 chosen_spec.phase_budget_fraction,
                                                                 old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
@@ -1660,6 +1722,10 @@ fn design_single_point_budget_impl(
                                                                 format!(
                                                                     "Full 25-16 kHz 加权 RMS 复误差原解 {old_err:.6} dB -> 新解 {new_err:.6} dB（劣化或非有限）"
                                                                 )
+                                                            } else if !multipoint_guard_ok {
+                                                                format!(
+                                                                    "多点折中代价劣化：{multipoint_guard_note}"
+                                                                )
                                                             } else if let Err(guard_err) =
                                                                 &band_guard
                                                             {
@@ -1669,7 +1735,7 @@ fn design_single_point_budget_impl(
                                                                     .to_string()
                                                             };
                                                             hf_refine_note = format!(
-                                                                "已尝试 1 次外层 HF/LF 迭代但未采用：{reason}；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB；保留原解（hf_refine_iterations=0）。",
+                                                                "已尝试 1 次外层 HF/LF 迭代但未采用：{reason}；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB；保留原解（hf_refine_iterations=0）。{multipoint_guard_note}",
                                                                 old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
                                                                 new_lf = new_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
                                                                 old_xo = system_metrics.get(1).map_or(f64::NAN, |m| m.rms_complex_err_db),
@@ -1692,7 +1758,8 @@ fn design_single_point_budget_impl(
         }
     }
     // ---- 多点折中只读报告：必须用最终导出 LF/HF 的同一模型预测重算 TotalResponse，
-    // 不能用外层迭代前的旧 total；不改优化目标/候选排序/内部质量门/资格判断。 ----
+    // 不能用外层迭代前的旧 total；多设计位置的候选排序已用同一权重公式（种子 LF + 候选 HF 代理），
+    // 这里最终报告以最终导出 LF/HF 重算；不改变内部质量门/资格判断。 ----
     let mut multipoint_compromise: Option<MultipointCompromiseReport> = None;
     let mut multipoint_compromise_note: Option<String> = None;
     if plants.n_positions() >= 2 {
@@ -3267,6 +3334,24 @@ mod tests {
         assert!(decoded.crossover.is_some());
         assert!(decoded.matrix.is_some());
         assert!(decoded.post_fir.is_none());
+    }
+
+    #[test]
+    fn multipoint_outer_hf_refine_reports_compromise_guard() {
+        let (cfg, xover, plants, target, weights) = multi_fixture();
+        let req = request_with(120.0, -40.0);
+        let out = design_single_point_budget_with_hf_refine(
+            &plants, &cfg, &xover, &target, &weights, &req,
+        )
+        .expect("多设计位置启用外层迭代的合法设计必须有结果");
+        assert!(out.hf_refine_iterations <= 1);
+        assert!(
+            out.notes.iter().any(|n| {
+                n.contains("多点折中代价（最终 LF/HF 模型预测") || n.contains("多点折中代价劣化")
+            }),
+            "多设计位置外层迭代必须披露逐座位折中代价守卫结果：{:?}",
+            out.notes
+        );
     }
 
     #[test]
