@@ -50,7 +50,7 @@ const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "多点折中报告与多点候�
 /// design.multipoint_acoustic_risk 的固定披露文本（风险报告，不改优化/门控/资格）。
 const MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE: &str = "多点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位计算；每个 design 座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗按角色使用（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 四舍五入 samples = 96 / 240 / 720，见 channels[].pre_window_samples 真值），基础 pre_window_samples 字段为 2 ms 默认；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断；单点路径为 null。";
 /// design.position_acoustic_risk（全测点含 validation/holdout）的固定披露文本。
-const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对，覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断；单点不产出该字段（null）。";
+const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对；单点路径核对 single-point 单测点，多点路径覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；position_mode 标明 single_point/multipoint；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断。";
 
 /// design 顶层 `reference_position_definition` 的固定说明文本（display-only 标记口径，
 /// 不改权重策略、优化目标、候选排序或门控）。与 dualrate-cal `metrics::reference_position`
@@ -1711,8 +1711,8 @@ pub(crate) fn design_budget_hybrid(
         "windows_are_time_windows_not_latency_presets": true,
         "interpretation": dirac_baseline_interpretation,
     });
-    // ---- 全测点声学时域风险（含 validation/holdout，仅 post-hoc 披露，不参与优化/排序/门控） ----
-    let position_acoustic_risk = if multipoint {
+    // ---- 全测点声学时域风险（单点=1 测点；多点含 validation/holdout，仅 post-hoc 披露，不参与优化/排序/门控） ----
+    let position_acoustic_risk = {
         match outcome.filter_package.as_ref() {
             Some(pkg) => {
                 let all_positions: Vec<MeasuredPositionIrs> = position_report_inputs
@@ -1834,6 +1834,7 @@ pub(crate) fn design_budget_hybrid(
                             .collect();
                         json!({
                             "scope": "all_measurement_positions",
+                            "position_mode": position_mode,
                             "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
                             "position_count": reports.len(),
                             "worst_pre_peak_db": worst_pre_peak_db.is_finite().then_some(worst_pre_peak_db),
@@ -1854,6 +1855,7 @@ pub(crate) fn design_budget_hybrid(
                     }
                     Err(error) => json!({
                         "scope": "all_measurement_positions",
+                        "position_mode": position_mode,
                         "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
                         "position_count": 0,
                         "positions": [],
@@ -1863,8 +1865,6 @@ pub(crate) fn design_budget_hybrid(
             }
             None => Value::Null,
         }
-    } else {
-        Value::Null
     };
     let design = json!({
         "mode": "budget_hybrid",

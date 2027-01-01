@@ -6698,6 +6698,77 @@ fn assert_single_point_position_reports(design: &Value) {
         "single-point multipoint_compromise=null; disclosure len={}",
         compromise_disclosure.chars().count()
     );
+    // 单点路径同样核对最终导出的声学时域风险（single-point 单测点；multipoint_acoustic_risk 仍为 null）。
+    let all_risk = &design["position_acoustic_risk"];
+    assert_eq!(all_risk["scope"], json!("all_measurement_positions"));
+    assert_eq!(all_risk["position_mode"], json!("single_point"));
+    assert_eq!(all_risk["position_count"], json!(1));
+    let single_positions = all_risk["positions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("单点 position_acoustic_risk.positions 必须是数组：{all_risk}"));
+    assert_eq!(single_positions.len(), 1);
+    let single_risk = &single_positions[0];
+    assert_eq!(single_risk["position_id"], json!("single-point"));
+    assert_eq!(single_risk["label"], json!("single-point"));
+    assert_eq!(single_risk["optimization_role"], json!("design"));
+    assert_eq!(single_risk["weight"], json!(1.0));
+    let single_channels = single_risk["channels"].as_array().unwrap_or_else(|| {
+        panic!("单点 position_acoustic_risk.channels 必须是数组：{single_risk}")
+    });
+    assert!(!single_channels.is_empty());
+    let mut single_max_peak = f64::NEG_INFINITY;
+    let mut single_max_energy = f64::NEG_INFINITY;
+    for channel in single_channels {
+        let window = channel["pre_window_samples"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("单点 channels[].pre_window_samples 必须存在：{channel}"));
+        assert!(matches!(window, 96 | 240 | 720));
+        let role = channel["role"]
+            .as_str()
+            .unwrap_or_else(|| panic!("单点 channels[].role 必须存在：{channel}"));
+        assert!(matches!(role, "main" | "support" | "sub"));
+        let peak = channel["pre_peak_db"].as_f64().expect("single pre_peak_db");
+        let energy = channel["pre_energy_db"]
+            .as_f64()
+            .expect("single pre_energy_db");
+        single_max_peak = single_max_peak.max(peak);
+        single_max_energy = single_max_energy.max(energy);
+    }
+    assert_eq!(
+        all_risk["worst_pre_peak_db"]
+            .as_f64()
+            .expect("worst_pre_peak_db"),
+        single_max_peak
+    );
+    assert_eq!(
+        all_risk["worst_pre_energy_db"]
+            .as_f64()
+            .expect("worst_pre_energy_db"),
+        single_max_energy
+    );
+    assert_eq!(
+        all_risk["worst_pre_peak_position_id"],
+        json!("single-point")
+    );
+    assert_eq!(
+        all_risk["worst_pre_energy_position_id"],
+        json!("single-point")
+    );
+    assert_eq!(all_risk["limits_are_internal_only"], json!(true));
+    let single_risk_disclosure = all_risk["disclosure"]
+        .as_str()
+        .expect("单点 position_acoustic_risk.disclosure 必须是字符串");
+    assert!(
+        single_risk_disclosure.contains("single-point")
+            && single_risk_disclosure.contains("position_mode")
+            && single_risk_disclosure.contains("不是实测")
+            && single_risk_disclosure.contains("不是 Dirac 合格结论"),
+        "单点风险披露必须说明 single-point/position_mode/非实测/非 Dirac：{single_risk_disclosure}"
+    );
+    assert!(
+        design["multipoint_acoustic_risk"].is_null(),
+        "单点路径 multipoint_acoustic_risk 必须保持 null：{design}"
+    );
     assert_dirac_baseline_reference(design);
 }
 
@@ -7177,6 +7248,11 @@ fn assert_multipoint_position_reports(design: &Value) {
         all_risk["scope"],
         json!("all_measurement_positions"),
         "position_acoustic_risk 必须标注覆盖全部测点：{all_risk}"
+    );
+    assert_eq!(
+        all_risk["position_mode"],
+        json!("multipoint"),
+        "多点 position_acoustic_risk 必须标 position_mode=multipoint：{all_risk}"
     );
     let all_risk_positions = all_risk["positions"]
         .as_array()
