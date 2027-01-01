@@ -3612,10 +3612,12 @@ pub fn solve_project_with_stimulus(
         let budget_positions: &[BudgetPositionInput<'_>] =
             multipoint_budget_inputs.as_deref().unwrap_or(&[]);
         // HF 逐 lane 分组目标：按预算设计的扬声器顺序（非低音炮升序 + 低音炮升序），
-        // 为每个 HF 卫星 lane 取其实测 DAC 所属分组曲线的控制点；LF MIMO 与系统质量门
-        // 仍由 target_points 的单一系统目标承担（边界写进 design.target_mapping）。
+        // 为每个 HF 卫星 lane 取其实测 DAC 所属分组曲线的控制点；
         // 若存在 HF 卫星实测通道没有可用的已声明分组曲线，则整体传空回退旧单一目标，
         // 由 target_mapping.mode 如实披露，不半映射冒充逐 lane 目标。
+        // 逐 sub lane 分组目标同理：对每个预算低音炮 DAC 取其 assignment 分组曲线；
+        // 任一缺失则整体留空并回退单一系统目标（由 target_mapping.sub_target_mapping
+        // 如实披露），不伪造部分顺序；基础 target_points 仍作为无 lane 曲线的回退。
         let all_budget_dacs: Vec<u16> = ir_samples_f32.keys().copied().collect();
         let budget_subwoofers: Vec<u16> = if !subwoofer_dacs.is_empty() {
             subwoofer_dacs.clone()
@@ -3653,6 +3655,28 @@ pub fn solve_project_with_stimulus(
         } else {
             Vec::new()
         };
+        let sub_lane_targets: Vec<BudgetLaneTarget<'_>> = if !budget_subwoofers.is_empty()
+            && budget_subwoofers.iter().all(|dac| {
+                assignment_by_dac
+                    .get(dac)
+                    .is_some_and(|assignment| group_target_context.contains_key(&assignment.group))
+            }) {
+            budget_subwoofers
+                .iter()
+                .filter_map(|&dac| {
+                    let assignment = assignment_by_dac.get(&dac)?;
+                    let (curve_id, points) = group_target_context.get(&assignment.group)?;
+                    Some(BudgetLaneTarget {
+                        dac,
+                        group: assignment.group.as_str(),
+                        curve: curve_id.as_str(),
+                        points: points.as_slice(),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let budget_request = BudgetHybridRequest {
             sample_rate_hz,
             block_size: request.block_size,
@@ -3666,6 +3690,7 @@ pub fn solve_project_with_stimulus(
             target_points: target_points_owned.as_deref(),
             target_source_label: &target_label,
             hf_lane_targets: &hf_lane_targets,
+            sub_lane_targets: &sub_lane_targets,
             subwoofer_dacs,
             subwoofer_dac,
             subwoofer_source,

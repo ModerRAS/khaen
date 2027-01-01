@@ -338,30 +338,76 @@ pub fn evaluate_system_with_lane_targets(
     target: &TargetCurve,
     hf_lane_targets: &[TargetCurve],
 ) -> anyhow::Result<Vec<BandMetrics>> {
-    if hf_lane_targets.is_empty() {
+    evaluate_system_with_lane_and_sub_targets(cfg, plants, total, target, hf_lane_targets, &[])
+}
+
+/// 与 [`evaluate_system_with_lane_targets`] 相同，并可另外给出逐 sub lane 目标曲线。
+///
+/// - `hf_lane_targets` 与 `sub_lane_targets` 都为空：与 [`evaluate_system`] 完全等价（旧行为逐字段不变）。
+/// - `hf_lane_targets` 非空：卫星输入 `i < n_hf` 的目标为 `hf_lane_targets[i].complex(cfg)`。
+/// - `sub_lane_targets` 非空：低音炮输入 `i >= n_hf` 的第 `j = i - n_hf` 个目标为
+///   `sub_lane_targets[j].complex(cfg) · total.c_lp`（即 `S_j·C_LP`）；为空时低音炮仍为
+///   单一系统目标 `target.complex(cfg) · total.c_lp`。
+/// - 维度不合法（lane 数量不等于卫星/低音炮输入数，或 `gain_db` 长度不等于 `cfg.bins()`，
+///   或 sub 曲线非有限）返回 `Err`，不 panic。
+pub fn evaluate_system_with_lane_and_sub_targets(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
+) -> anyhow::Result<Vec<BandMetrics>> {
+    if hf_lane_targets.is_empty() && sub_lane_targets.is_empty() {
         return Ok(evaluate_system(cfg, plants, total, target));
     }
     let bins = cfg.bins();
-    if hf_lane_targets.len() != plants.n_hf_speakers {
-        anyhow::bail!(
-            "逐 HF lane 目标曲线数量 {} 必须等于 HF 卫星数 n_hf_speakers={}",
-            hf_lane_targets.len(),
-            plants.n_hf_speakers
-        );
+    let n_hf_val = plants.n_hf_speakers;
+    let n_sub_val = plants.n_inputs.saturating_sub(n_hf_val);
+    let mut need_target_len = false;
+    if !hf_lane_targets.is_empty() {
+        if hf_lane_targets.len() != n_hf_val {
+            anyhow::bail!(
+                "逐 HF lane 目标曲线数量 {} 必须等于 HF 卫星数 n_hf_speakers={}",
+                hf_lane_targets.len(),
+                n_hf_val
+            );
+        }
+        need_target_len = true;
+        for (lane, curve) in hf_lane_targets.iter().enumerate() {
+            if curve.gain_db.len() != bins {
+                anyhow::bail!(
+                    "HF lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+                    curve.gain_db.len()
+                );
+            }
+        }
     }
-    if target.gain_db.len() != bins {
+    if !sub_lane_targets.is_empty() {
+        if sub_lane_targets.len() != n_sub_val {
+            anyhow::bail!(
+                "逐 sub lane 目标曲线数量 {} 必须等于低音炮输入数 n_inputs - n_hf_speakers={n_sub_val}",
+                sub_lane_targets.len()
+            );
+        }
+        need_target_len = true;
+        for (lane, curve) in sub_lane_targets.iter().enumerate() {
+            if curve.gain_db.len() != bins {
+                anyhow::bail!(
+                    "sub lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+                    curve.gain_db.len()
+                );
+            }
+            if !curve.gain_db.iter().all(|g| g.is_finite()) {
+                anyhow::bail!("sub lane {lane} 目标曲线 gain_db 必须全为有限值");
+            }
+        }
+    }
+    if need_target_len && target.gain_db.len() != bins {
         anyhow::bail!(
             "单一系统目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
             target.gain_db.len()
         );
-    }
-    for (lane, curve) in hf_lane_targets.iter().enumerate() {
-        if curve.gain_db.len() != bins {
-            anyhow::bail!(
-                "HF lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
-                curve.gain_db.len()
-            );
-        }
     }
     if total.c_lp.len() < bins {
         anyhow::bail!(
@@ -369,19 +415,35 @@ pub fn evaluate_system_with_lane_targets(
             total.c_lp.len()
         );
     }
-    let n_hf = plants.n_hf_speakers;
     let n_i = plants.n_inputs;
     let base = target.complex(cfg);
+    let sub_complex: Vec<Vec<Cx>> = sub_lane_targets
+        .iter()
+        .map(|curve| curve.complex(cfg))
+        .collect();
     let mut targets: Vec<Vec<Cx>> = Vec::with_capacity(n_i);
     for i in 0..n_i {
-        if i < n_hf {
-            targets.push(hf_lane_targets[i].complex(cfg));
+        if i < n_hf_val {
+            if hf_lane_targets.is_empty() {
+                targets.push(base.clone());
+            } else {
+                targets.push(hf_lane_targets[i].complex(cfg));
+            }
         } else {
-            targets.push(
-                (0..bins)
-                    .map(|k| base[k] * total.c_lp[k])
-                    .collect::<Vec<Cx>>(),
-            );
+            let j = i - n_hf_val;
+            if sub_complex.is_empty() {
+                targets.push(
+                    (0..bins)
+                        .map(|k| base[k] * total.c_lp[k])
+                        .collect::<Vec<Cx>>(),
+                );
+            } else {
+                targets.push(
+                    (0..bins)
+                        .map(|k| sub_complex[j][k] * total.c_lp[k])
+                        .collect::<Vec<Cx>>(),
+                );
+            }
         }
     }
     Ok(STANDARD_BANDS

@@ -22,12 +22,12 @@ use crate::hf_cal::{solve_hf_cal, HfCalOptions};
 use crate::lf_mimo::{solve_lf_mimo, LfMimoOptions};
 use crate::linalg::Cx;
 use crate::metrics::{
-    evaluate_system, evaluate_system_with_lane_targets, reference_position, BandMetrics,
+    evaluate_system, evaluate_system_with_lane_and_sub_targets, reference_position, BandMetrics,
 };
 use crate::model::{
-    input_targets, input_targets_with_lane_targets, lf_branch_targets,
-    lf_branch_targets_with_lane_targets, smoothstep, total_response, DualRateConfig, HfMode,
-    HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, TotalResponse, Weights,
+    input_targets, input_targets_with_lane_and_sub_targets, lf_branch_targets,
+    lf_branch_targets_with_lane_and_sub_targets, smoothstep, total_response, DualRateConfig,
+    HfMode, HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, TotalResponse, Weights,
 };
 
 /// 统一目标函数分量（归一化：目标功率为分母）。
@@ -286,6 +286,7 @@ fn build_stage(
     target: &TargetCurve,
     input_targets: Option<&[Vec<Cx>]>,
     hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
     weights: &Weights,
     total: &TotalResponse,
     lf_max_gain_db: f64,
@@ -294,7 +295,14 @@ fn build_stage(
     notes: &str,
 ) -> Result<StageReport> {
     let metrics = match input_targets {
-        Some(_) => evaluate_system_with_lane_targets(cfg, plants, total, target, hf_lane_targets)?,
+        Some(_) => evaluate_system_with_lane_and_sub_targets(
+            cfg,
+            plants,
+            total,
+            target,
+            hf_lane_targets,
+            sub_lane_targets,
+        )?,
         None => evaluate_system(cfg, plants, total, target),
     };
     Ok(StageReport {
@@ -794,6 +802,7 @@ pub fn optimize_lf_with_fixed_hf(
         xover,
         target,
         &[],
+        &[],
         weights,
         opts,
         lf_current,
@@ -825,6 +834,42 @@ pub fn optimize_lf_with_fixed_hf_with_lane_targets(
         xover,
         target,
         hf_lane_targets,
+        &[],
+        weights,
+        opts,
+        lf_current,
+        fixed_hf,
+    )
+}
+
+/// 与 [`optimize_lf_with_fixed_hf_with_lane_targets`] 相同，但低音炮（sub）输入也可用
+/// 逐 sub lane 目标曲线。
+///
+/// - `sub_lane_targets` 为空：与 [`optimize_lf_with_fixed_hf_with_lane_targets`] 逐字段一致；
+/// - 非空：长度必须等于 `plants.n_inputs - plants.n_hf_speakers`（否则 `Err`）。第
+///   `j = i - n_hf` 个 sub 输入的系统目标为 `sub_lane_targets[j].complex(cfg)·C_LP`
+///   （即 `S_j·C_LP`），HF 卫星仍为 `hf_lane_targets[i]`（或单一 `target`）；固定 HF 支路贡献
+///   从逐输入系统目标中扣除后，以联合权重解 LF MIMO，线搜索与返回的 `objective` 也按同一套
+///   逐输入目标评估。
+pub fn optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
+    weights: &Weights,
+    opts: &JointOptions,
+    lf_current: &LfSolution,
+    fixed_hf: &HfSolution,
+) -> Result<FixedHfLfOptimization> {
+    optimize_lf_with_fixed_hf_impl(
+        plants,
+        cfg,
+        xover,
+        target,
+        hf_lane_targets,
+        sub_lane_targets,
         weights,
         opts,
         lf_current,
@@ -839,6 +884,7 @@ fn optimize_lf_with_fixed_hf_impl(
     xover: &Crossover,
     target: &TargetCurve,
     hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
     weights: &Weights,
     opts: &JointOptions,
     lf_current: &LfSolution,
@@ -857,13 +903,20 @@ fn optimize_lf_with_fixed_hf_impl(
     let bins = cfg.bins();
     let n_p = plants.n_positions();
     let n_i = plants.n_inputs;
-    let use_lane_targets = !hf_lane_targets.is_empty();
-    let t_sys = if use_lane_targets {
-        input_targets_with_lane_targets(plants, cfg, xover, target, hf_lane_targets)?
+    let use_per_input_targets = !hf_lane_targets.is_empty() || !sub_lane_targets.is_empty();
+    let t_sys = if use_per_input_targets {
+        input_targets_with_lane_and_sub_targets(
+            plants,
+            cfg,
+            xover,
+            target,
+            hf_lane_targets,
+            sub_lane_targets,
+        )?
     } else {
         input_targets(plants, cfg, xover, target)
     };
-    let input_targets_opt: Option<&[Vec<Cx>]> = if use_lane_targets {
+    let input_targets_opt: Option<&[Vec<Cx>]> = if use_per_input_targets {
         Some(t_sys.as_slice())
     } else {
         None
@@ -926,7 +979,7 @@ pub fn run_joint_calibration(
     weights: &Weights,
     opts: &JointOptions,
 ) -> Result<JointResult> {
-    run_joint_calibration_impl(plants, cfg, xover, target, &[], weights, opts)
+    run_joint_calibration_impl(plants, cfg, xover, target, &[], &[], weights, opts)
 }
 
 /// 与 [`run_joint_calibration`] 相同，但 HF 卫星输入可用逐 HF lane 目标曲线。
@@ -947,7 +1000,47 @@ pub fn run_joint_calibration_with_lane_targets(
     weights: &Weights,
     opts: &JointOptions,
 ) -> Result<JointResult> {
-    run_joint_calibration_impl(plants, cfg, xover, target, hf_lane_targets, weights, opts)
+    run_joint_calibration_impl(
+        plants,
+        cfg,
+        xover,
+        target,
+        hf_lane_targets,
+        &[],
+        weights,
+        opts,
+    )
+}
+
+/// 与 [`run_joint_calibration_with_lane_targets`] 相同，但低音炮（sub）输入也可用逐 sub
+/// lane 目标曲线。
+///
+/// - `sub_lane_targets` 为空：与 [`run_joint_calibration_with_lane_targets`] 逐字段一致；
+/// - 非空：长度必须等于 `plants.n_inputs - plants.n_hf_speakers`（否则 `Err`，不 panic）。
+///   第 `j = i - n_hf` 个 sub 输入的系统目标与 LF 分支目标均为
+///   `sub_lane_targets[j].complex(cfg)·C_LP`（`S_j·C_LP`）；HF 卫星输入仍为逐 HF lane 目标
+///   `T_i`（未提供时为单一 `target`）。逐 sub 目标贯通阶段 1/4 LF MIMO 种子与重解、统一目标
+///   函数 J、四频带阶段指标/最终指标、线搜索与返回的 `objective`。
+pub fn run_joint_calibration_with_lane_and_sub_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
+    weights: &Weights,
+    opts: &JointOptions,
+) -> Result<JointResult> {
+    run_joint_calibration_impl(
+        plants,
+        cfg,
+        xover,
+        target,
+        hf_lane_targets,
+        sub_lane_targets,
+        weights,
+        opts,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -957,6 +1050,7 @@ fn run_joint_calibration_impl(
     xover: &Crossover,
     target: &TargetCurve,
     hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
     weights: &Weights,
     opts: &JointOptions,
 ) -> Result<JointResult> {
@@ -971,25 +1065,41 @@ fn run_joint_calibration_impl(
         );
     }
     let use_lane_targets = !hf_lane_targets.is_empty();
+    let use_sub_lane_targets = !sub_lane_targets.is_empty();
+    let use_per_input_targets = use_lane_targets || use_sub_lane_targets;
     let bins = cfg.bins();
     let n_p = plants.n_positions();
     let n_s = plants.n_speakers;
     let n_i = plants.n_inputs;
     let n_hf = plants.n_hf_speakers;
     let t_full = target.complex(cfg);
-    // 逐输入系统目标（卫星 T_i（逐 lane 或单一系统目标）；Sub T_sub=T·C_LP）与逐输入 LF 分支
-    // 目标（卫星 T_LF_i；Sub T_sub）。
-    let t_sys = if use_lane_targets {
-        input_targets_with_lane_targets(plants, cfg, xover, target, hf_lane_targets)?
+    // 逐输入系统目标（卫星 T_i（逐 lane 或单一系统目标）；Sub S_j·C_LP（逐 sub 分组目标或
+    // 单一系统目标 T·C_LP））与逐输入 LF 分支目标（卫星 T_LF_i；Sub S_j·C_LP / T·C_LP）。
+    let t_sys = if use_per_input_targets {
+        input_targets_with_lane_and_sub_targets(
+            plants,
+            cfg,
+            xover,
+            target,
+            hf_lane_targets,
+            sub_lane_targets,
+        )?
     } else {
         input_targets(plants, cfg, xover, target)
     };
-    let t_lf_sys = if use_lane_targets {
-        lf_branch_targets_with_lane_targets(plants, cfg, xover, target, hf_lane_targets)?
+    let t_lf_sys = if use_per_input_targets {
+        lf_branch_targets_with_lane_and_sub_targets(
+            plants,
+            cfg,
+            xover,
+            target,
+            hf_lane_targets,
+            sub_lane_targets,
+        )?
     } else {
         lf_branch_targets(plants, cfg, xover, target)
     };
-    let input_targets_opt: Option<&[Vec<Cx>]> = if use_lane_targets {
+    let input_targets_opt: Option<&[Vec<Cx>]> = if use_per_input_targets {
         Some(t_sys.as_slice())
     } else {
         None
@@ -1007,6 +1117,7 @@ fn run_joint_calibration_impl(
         target,
         input_targets_opt,
         hf_lane_targets,
+        sub_lane_targets,
         weights,
         &tr0,
         0.0,
@@ -1016,7 +1127,8 @@ fn run_joint_calibration_impl(
     )?;
 
     // ---------- 阶段 1：LF MIMO 初始解（7×7 全 MIMO，含 Sub 与交叉项） ----------
-    // 卫星输入：T_LF = T·C_LP/(C_LP+C_HP)；Sub 输入：T_sub = T·C_LP（HF 目标 0）；HF 保持 identity。
+    // 卫星输入：T_LF = T·C_LP/(C_LP+C_HP)（或逐 HF lane T_LF_i）；Sub 输入：
+    // T_sub = T·C_LP（或逐 sub 分组目标 S_j·C_LP；HF 目标 0）；HF 保持 identity。
     let targets_lf: Vec<Vec<Vec<Cx>>> = t_lf_sys
         .iter()
         .map(|col| (0..n_p).map(|_| col.clone()).collect())
@@ -1034,21 +1146,24 @@ fn run_joint_calibration_impl(
     let lf1_res = solve_lf_mimo(plants, cfg, xover, &targets_lf, &lf_stage1_opts)?;
     let lf1 = lf1_res.solution.clone();
     let tr1 = total_response(plants, &lf1, &hf_id, xover, cfg)?;
-    let stage1_notes = if use_lane_targets {
-        format!(
-            "7×7 LF MIMO：卫星目标 T_LF_i=T_i·C_LP/(C_LP+C_HP)（T_i 为逐 HF lane 分组目标），Sub 目标 T_sub=T·C_LP（单一系统目标；仅 LF，无 HF 目标）；LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
-            weights.lf_spatial_weight,
-            lf1_res.per_input.len(),
-            lf1_res.per_input.iter().map(|c| c.iterations).sum::<usize>()
-        )
+    let sat_tgt_desc = if use_lane_targets {
+        "卫星目标 T_LF_i=T_i·C_LP/(C_LP+C_HP)（T_i 为逐 HF lane 分组目标）"
     } else {
-        format!(
-            "7×7 LF MIMO：卫星目标 T_LF=T·C_LP/(C_LP+C_HP)，Sub 目标 T_sub=T·C_LP（仅 LF，无 HF 目标）；LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
-            weights.lf_spatial_weight,
-            lf1_res.per_input.len(),
-            lf1_res.per_input.iter().map(|c| c.iterations).sum::<usize>()
-        )
+        "卫星目标 T_LF=T·C_LP/(C_LP+C_HP)"
     };
+    let sub_tgt_desc = if use_sub_lane_targets {
+        "Sub 目标 T_sub_j=S_j·C_LP（逐 sub 分组目标；仅 LF，无 HF 目标）"
+    } else if use_lane_targets {
+        "Sub 目标 T_sub=T·C_LP（单一系统目标；仅 LF，无 HF 目标）"
+    } else {
+        "Sub 目标 T_sub=T·C_LP（仅 LF，无 HF 目标）"
+    };
+    let stage1_notes = format!(
+        "7×7 LF MIMO：{sat_tgt_desc}，{sub_tgt_desc}；LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
+        weights.lf_spatial_weight,
+        lf1_res.per_input.len(),
+        lf1_res.per_input.iter().map(|c| c.iterations).sum::<usize>()
+    );
     let stage1 = build_stage(
         "1 LF MIMO 初始解（HF 未校准）",
         plants,
@@ -1056,6 +1171,7 @@ fn run_joint_calibration_impl(
         target,
         input_targets_opt,
         hf_lane_targets,
+        sub_lane_targets,
         weights,
         &tr1,
         lf1_res.max_gain_db,
@@ -1117,6 +1233,7 @@ fn run_joint_calibration_impl(
         target,
         input_targets_opt,
         hf_lane_targets,
+        sub_lane_targets,
         weights,
         &tr2,
         lf1_res.max_gain_db,
@@ -1126,10 +1243,11 @@ fn run_joint_calibration_impl(
     )?;
 
     // ---------- 阶段 3：全系统评估（统一目标 J 与分频带指标） ----------
-    let stage3_notes = if use_lane_targets {
-        "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（HF 卫星 T_i 为逐 HF lane 分组目标、LF 分支目标按 T_i 拆分，Sub T_sub=T·C_LP 单一系统目标；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。"
-    } else {
-        "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（卫星 T，Sub T_sub=T·C_LP；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。"
+    let stage3_notes = match (use_lane_targets, use_sub_lane_targets) {
+        (true, true) => "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（HF 卫星 T_i 为逐 HF lane 分组目标、LF 分支目标按 T_i 拆分，Sub T_sub_j=S_j·C_LP 逐 sub 分组目标；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。".to_string(),
+        (true, false) => "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（HF 卫星 T_i 为逐 HF lane 分组目标、LF 分支目标按 T_i 拆分，Sub T_sub=T·C_LP 单一系统目标；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。".to_string(),
+        (false, true) => "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（卫星 T，Sub T_sub_j=S_j·C_LP 逐 sub 分组目标；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。".to_string(),
+        (false, false) => "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（卫星 T，Sub T_sub=T·C_LP；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。".to_string(),
     };
     let stage3 = build_stage(
         "3 全系统评估（阶段 2 解）",
@@ -1138,12 +1256,13 @@ fn run_joint_calibration_impl(
         target,
         input_targets_opt,
         hf_lane_targets,
+        sub_lane_targets,
         weights,
         &tr2,
         lf1_res.max_gain_db,
         hf2_res.max_gain_db,
         0.0,
-        stage3_notes,
+        &stage3_notes,
     )?;
 
     // ---------- 阶段 4：联合调整（块坐标下降 + 线搜索混合） ----------
@@ -1224,23 +1343,28 @@ fn run_joint_calibration_impl(
         hf = hf_new;
         tr = total_response(plants, &lf, &hf, xover, cfg)?;
 
-        let stage4_notes = if use_lane_targets {
-            format!(
-                "LF 更新：目标=逐输入系统目标−HF 贡献（卫星 T_i−HF（T_i 为逐 HF lane 分组目标）；Sub T_sub）；联合权重（交越 150–250 Hz ×2，空间项 μ={:.2}）；线搜索 α_LF={alpha_lf:.2}（J_LF={:.5}）。HF 更新（仅 {} 只卫星）：目标=T_i−LF 贡献（逐 lane 残差）；线搜索 α_HF={alpha_hf:.2}（J_HF={:.5}）。",
-                weights.joint_spatial_weight,
-                obj_lf.j_total,
-                n_hf,
-                obj_hf.j_total
-            )
+        let sat_update = if use_lane_targets {
+            "卫星 T_i−HF（T_i 为逐 HF lane 分组目标）"
         } else {
-            format!(
-                "LF 更新：目标=逐输入系统目标−HF 贡献（卫星 T−HF；Sub T_sub）；联合权重（交越 150–250 Hz ×2，空间项 μ={:.2}）；线搜索 α_LF={alpha_lf:.2}（J_LF={:.5}）。HF 更新（仅 {} 只卫星）：目标=T−LF 贡献；线搜索 α_HF={alpha_hf:.2}（J_HF={:.5}）。",
-                weights.joint_spatial_weight,
-                obj_lf.j_total,
-                n_hf,
-                obj_hf.j_total
-            )
+            "卫星 T−HF"
         };
+        let sub_update = if use_sub_lane_targets {
+            "Sub T_sub_j=S_j·C_LP 逐 sub 分组目标"
+        } else {
+            "Sub T_sub"
+        };
+        let hf_update = if use_lane_targets {
+            "T_i−LF 贡献（逐 lane 残差）"
+        } else {
+            "T−LF 贡献"
+        };
+        let stage4_notes = format!(
+            "LF 更新：目标=逐输入系统目标−HF 贡献（{sat_update}；{sub_update}）；联合权重（交越 150–250 Hz ×2，空间项 μ={:.2}）；线搜索 α_LF={alpha_lf:.2}（J_LF={:.5}）。HF 更新（仅 {} 只卫星）：目标={hf_update}；线搜索 α_HF={alpha_hf:.2}（J_HF={:.5}）。",
+            weights.joint_spatial_weight,
+            obj_lf.j_total,
+            n_hf,
+            obj_hf.j_total
+        );
         stages.push(build_stage(
             &format!("4 联合优化 第 {round} 轮"),
             plants,
@@ -1248,6 +1372,7 @@ fn run_joint_calibration_impl(
             target,
             input_targets_opt,
             hf_lane_targets,
+            sub_lane_targets,
             weights,
             &tr,
             lf_gain_max,
@@ -1272,7 +1397,11 @@ fn run_joint_calibration_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{split_targets, PositionPlant, TargetCurve};
+    use crate::metrics::evaluate_system_with_lane_targets;
+    use crate::model::{
+        input_targets_with_lane_targets, lf_branch_targets_with_lane_targets, split_targets,
+        PositionPlant, TargetCurve,
+    };
 
     fn tiny(plants: &PlantSet, cfg: &DualRateConfig) -> (Crossover, TargetCurve, Weights) {
         let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
@@ -2041,6 +2170,612 @@ mod tests {
         assert!(
             refined_lf_delta > 1e-6,
             "固定 HF 下 LF 重优化的 LF 解必须随逐 lane 目标变化：max|Δ|={refined_lf_delta}"
+        );
+    }
+
+    #[test]
+    fn sub_target_helpers_route_sub_inputs_to_group_targets() {
+        let cfg = small_joint_cfg();
+        let plants = two_hf_plus_sub(&cfg);
+        let (xover, target, _weights) = tiny(&plants, &cfg);
+        let freqs = cfg.freqs();
+        let bins = cfg.bins();
+        let mut lane1 = target.clone();
+        for k in 0..bins {
+            if freqs[k] >= 1000.0 {
+                lane1.gain_db[k] -= 6.0;
+            }
+        }
+        let lanes = vec![target.clone(), lane1.clone()];
+        let mut sub_target = target.clone();
+        for k in 0..bins {
+            if (40.0..=120.0).contains(&freqs[k]) {
+                sub_target.gain_db[k] -= 4.0;
+            }
+        }
+        // 空 sub targets 与旧 *_with_lane_targets / 旧单目标逐字段一致
+        assert_eq!(
+            input_targets_with_lane_and_sub_targets(&plants, &cfg, &xover, &target, &lanes, &[])
+                .unwrap(),
+            input_targets_with_lane_targets(&plants, &cfg, &xover, &target, &lanes).unwrap()
+        );
+        assert_eq!(
+            input_targets_with_lane_and_sub_targets(&plants, &cfg, &xover, &target, &[], &[])
+                .unwrap(),
+            input_targets(&plants, &cfg, &xover, &target)
+        );
+        assert_eq!(
+            lf_branch_targets_with_lane_and_sub_targets(
+                &plants,
+                &cfg,
+                &xover,
+                &target,
+                &lanes,
+                &[]
+            )
+            .unwrap(),
+            lf_branch_targets_with_lane_targets(&plants, &cfg, &xover, &target, &lanes).unwrap()
+        );
+        assert_eq!(
+            lf_branch_targets_with_lane_and_sub_targets(&plants, &cfg, &xover, &target, &[], &[])
+                .unwrap(),
+            lf_branch_targets(&plants, &cfg, &xover, &target)
+        );
+
+        let sys = input_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &lanes,
+            &[sub_target.clone()],
+        )
+        .unwrap();
+        assert_eq!(sys.len(), 3, "2 卫星 + 1 sub");
+        let (c_lp, _) = xover.responses(&freqs);
+        assert_eq!(sys[0], target.complex(&cfg), "卫星 0 使用 lane0 曲线");
+        assert_eq!(sys[1], lane1.complex(&cfg), "卫星 1 使用 lane1 曲线");
+        let sub_c = sub_target.complex(&cfg);
+        for k in 0..bins {
+            let want = sub_c[k] * c_lp[k];
+            let diff = (sys[2][k] - want).norm();
+            assert!(
+                diff < 1e-15,
+                "sub 目标 bin {k} 必须精确为 S_j·C_LP，diff={diff}"
+            );
+        }
+        assert_ne!(
+            sys[2],
+            input_targets(&plants, &cfg, &xover, &target)[2],
+            "sub 行必须随 sub 分组目标 S_j 改变"
+        );
+
+        // 只给 sub 目标（无 HF lane 目标）：卫星仍为单一 T，sub 为 S_j·C_LP
+        let sys_sub_only = input_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &[sub_target.clone()],
+        )
+        .unwrap();
+        assert_eq!(sys_sub_only[0], target.complex(&cfg));
+        assert_eq!(sys_sub_only[1], target.complex(&cfg));
+        assert_eq!(sys_sub_only[2], sys[2]);
+
+        // LF 分支目标：卫星按 T_i 拆分；sub 为 S_j·C_LP（不是 S_j 的 LR4 拆分）
+        let lf_sys = lf_branch_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &lanes,
+            &[sub_target.clone()],
+        )
+        .unwrap();
+        let (t_lf_0, _) = split_targets(&target, &cfg, &xover);
+        let (t_lf_1, _) = split_targets(&lane1, &cfg, &xover);
+        assert_eq!(lf_sys[0], t_lf_0, "卫星 0 LF 目标按 T_0 拆分");
+        assert_eq!(lf_sys[1], t_lf_1, "卫星 1 LF 目标按 T_1 拆分");
+        assert_eq!(lf_sys[2], sys[2], "sub LF 分支目标必须等于 S_j·C_LP");
+        let (t_sub_split, _) = split_targets(&sub_target, &cfg, &xover);
+        assert_ne!(
+            lf_sys[2], t_sub_split,
+            "sub LF 分支目标是 S_j·C_LP，不是 LR4 拆分 S_j·C_LP/(C_LP+C_HP)"
+        );
+    }
+
+    #[test]
+    fn sub_targets_empty_entry_points_match_legacy_field_by_field() {
+        let cfg = small_joint_cfg();
+        let plants = two_hf_plus_sub(&cfg);
+        let (xover, target, weights) = tiny(&plants, &cfg);
+        let opts = small_joint_opts(&cfg);
+        let legacy = run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &opts)
+            .expect("旧 run_joint_calibration");
+        let both_empty = run_joint_calibration_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &[],
+            &weights,
+            &opts,
+        )
+        .expect("空 lane + 空 sub targets");
+        assert_joint_results_equal(
+            &legacy,
+            &both_empty,
+            "run_joint_calibration_with_lane_and_sub_targets(&[], &[])",
+        );
+
+        let mut lane1 = target.clone();
+        for k in 0..cfg.bins() {
+            if cfg.freqs()[k] >= 1000.0 {
+                lane1.gain_db[k] -= 6.0;
+            }
+        }
+        let lanes = vec![target.clone(), lane1];
+        let lane_only = run_joint_calibration_with_lane_targets(
+            &plants, &cfg, &xover, &target, &lanes, &weights, &opts,
+        )
+        .expect("仅逐 HF lane 目标");
+        let lane_empty_sub = run_joint_calibration_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &lanes,
+            &[],
+            &weights,
+            &opts,
+        )
+        .expect("逐 HF lane 目标 + 空 sub targets");
+        assert_joint_results_equal(
+            &lane_only,
+            &lane_empty_sub,
+            "run_joint_calibration_with_lane_and_sub_targets(&lanes, &[])",
+        );
+
+        let refined_legacy = optimize_lf_with_fixed_hf(
+            &plants, &cfg, &xover, &target, &weights, &opts, &legacy.lf, &legacy.hf,
+        )
+        .expect("旧 optimize_lf_with_fixed_hf");
+        let refined_both_empty = optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &[],
+            &weights,
+            &opts,
+            &legacy.lf,
+            &legacy.hf,
+        )
+        .expect("空 lane + 空 sub 的 LF 重优化");
+        assert_filters_equal(
+            &refined_legacy.lf.filters,
+            &refined_both_empty.lf.filters,
+            "refined both-empty lf",
+        );
+        assert_close(
+            refined_legacy.alpha,
+            refined_both_empty.alpha,
+            "refined both-empty alpha",
+        );
+        assert_close(
+            refined_legacy.max_gain_db,
+            refined_both_empty.max_gain_db,
+            "refined both-empty max_gain_db",
+        );
+        assert_objective_equal(
+            &refined_legacy.objective,
+            &refined_both_empty.objective,
+            "refined both-empty objective",
+        );
+        let refined_lane_only = optimize_lf_with_fixed_hf_with_lane_targets(
+            &plants, &cfg, &xover, &target, &lanes, &weights, &opts, &legacy.lf, &legacy.hf,
+        )
+        .expect("仅逐 HF lane 目标的 LF 重优化");
+        let refined_lane_empty_sub = optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &lanes,
+            &[],
+            &weights,
+            &opts,
+            &legacy.lf,
+            &legacy.hf,
+        )
+        .expect("逐 HF lane 目标 + 空 sub 的 LF 重优化");
+        assert_filters_equal(
+            &refined_lane_only.lf.filters,
+            &refined_lane_empty_sub.lf.filters,
+            "refined lane empty-sub lf",
+        );
+        assert_objective_equal(
+            &refined_lane_only.objective,
+            &refined_lane_empty_sub.objective,
+            "refined lane empty-sub objective",
+        );
+
+        // 空 sub 的四频带指标与旧入口逐字段一致
+        let tr = total_response(&plants, &legacy.lf, &legacy.hf, &xover, &cfg).unwrap();
+        let base_metrics = evaluate_system(&cfg, &plants, &tr, &target);
+        let empty_metrics =
+            evaluate_system_with_lane_and_sub_targets(&cfg, &plants, &tr, &target, &[], &[])
+                .unwrap();
+        assert_band_metrics_equal(
+            &base_metrics,
+            &empty_metrics,
+            "empty lane+sub vs evaluate_system",
+        );
+        let lane_metrics =
+            evaluate_system_with_lane_targets(&cfg, &plants, &tr, &target, &lanes).unwrap();
+        let lane_empty_sub_metrics =
+            evaluate_system_with_lane_and_sub_targets(&cfg, &plants, &tr, &target, &lanes, &[])
+                .unwrap();
+        assert_band_metrics_equal(
+            &lane_metrics,
+            &lane_empty_sub_metrics,
+            "lane + empty sub vs evaluate_system_with_lane_targets",
+        );
+    }
+
+    #[test]
+    fn sub_targets_change_objective_metrics_and_joint_results() {
+        let cfg = small_joint_cfg();
+        let plants = two_hf_plus_sub(&cfg);
+        let (xover, target, weights) = tiny(&plants, &cfg);
+        let opts = small_joint_opts(&cfg);
+        let freqs = cfg.freqs();
+        let bins = cfg.bins();
+        let mut lane1 = target.clone();
+        for k in 0..bins {
+            if freqs[k] >= 1000.0 {
+                lane1.gain_db[k] -= 6.0;
+            }
+        }
+        let lanes = vec![target.clone(), lane1];
+        let mut sub_target = target.clone();
+        for k in 0..bins {
+            if (40.0..=120.0).contains(&freqs[k]) {
+                sub_target.gain_db[k] -= 4.0;
+            }
+        }
+        let sub_lanes = vec![sub_target.clone()];
+
+        let joint_no_sub = run_joint_calibration_with_lane_targets(
+            &plants, &cfg, &xover, &target, &lanes, &weights, &opts,
+        )
+        .unwrap();
+        let joint_with_sub = run_joint_calibration_with_lane_and_sub_targets(
+            &plants, &cfg, &xover, &target, &lanes, &sub_lanes, &weights, &opts,
+        )
+        .unwrap();
+        let lf_seed_delta = max_filter_diff(&joint_no_sub.lf.filters, &joint_with_sub.lf.filters);
+        let fin_no = joint_no_sub.final_metrics();
+        let fin_with = joint_with_sub.final_metrics();
+        println!(
+            "run_joint: LF rms {:.6} -> {:.6} dB, Xover {:.6} -> {:.6} dB, Full {:.6} -> {:.6} dB, LF max|Δ|={lf_seed_delta:.6e}",
+            fin_no[0].rms_complex_err_db,
+            fin_with[0].rms_complex_err_db,
+            fin_no[1].rms_complex_err_db,
+            fin_with[1].rms_complex_err_db,
+            fin_no[3].rms_complex_err_db,
+            fin_with[3].rms_complex_err_db,
+        );
+        assert!(
+            lf_seed_delta > 1e-6,
+            "sub 目标必须改变 LF MIMO 种子/重解：max|Δ|={lf_seed_delta}"
+        );
+        assert!(
+            (fin_no[0].rms_complex_err_db - fin_with[0].rms_complex_err_db).abs() > 1e-4
+                || (fin_no[3].rms_complex_err_db - fin_with[3].rms_complex_err_db).abs() > 1e-4,
+            "sub 目标必须改变阶段/最终四频带指标：LF {:.6} vs {:.6}, Full {:.6} vs {:.6}",
+            fin_no[0].rms_complex_err_db,
+            fin_with[0].rms_complex_err_db,
+            fin_no[3].rms_complex_err_db,
+            fin_with[3].rms_complex_err_db,
+        );
+
+        // 统一目标 J 随 sub 目标改变（同一总响应、同一权重）
+        let tr = total_response(&plants, &joint_no_sub.lf, &joint_no_sub.hf, &xover, &cfg).unwrap();
+        let targets_no_sub =
+            input_targets_with_lane_targets(&plants, &cfg, &xover, &target, &lanes).unwrap();
+        let targets_with_sub = input_targets_with_lane_and_sub_targets(
+            &plants, &cfg, &xover, &target, &lanes, &sub_lanes,
+        )
+        .unwrap();
+        let obj_no_sub =
+            objective_from_total_with_input_targets(&plants, &cfg, &targets_no_sub, &weights, &tr)
+                .unwrap();
+        let obj_with_sub = objective_from_total_with_input_targets(
+            &plants,
+            &cfg,
+            &targets_with_sub,
+            &weights,
+            &tr,
+        )
+        .unwrap();
+        println!(
+            "objective_from_total_with_input_targets: J_total {:.6} -> {:.6} (|Δ|={:.6e}), J_mag {:.6} -> {:.6}, J_phase {:.6} -> {:.6}",
+            obj_no_sub.j_total,
+            obj_with_sub.j_total,
+            (obj_no_sub.j_total - obj_with_sub.j_total).abs(),
+            obj_no_sub.j_mag,
+            obj_with_sub.j_mag,
+            obj_no_sub.j_phase,
+            obj_with_sub.j_phase,
+        );
+        assert!(
+            (obj_no_sub.j_total - obj_with_sub.j_total).abs() > 1e-4,
+            "sub 目标必须改变统一目标 J：{:.6} vs {:.6}",
+            obj_no_sub.j_total,
+            obj_with_sub.j_total
+        );
+
+        // 四频带指标随 sub 目标改变
+        let m_no_sub =
+            evaluate_system_with_lane_targets(&cfg, &plants, &tr, &target, &lanes).unwrap();
+        let m_with_sub = evaluate_system_with_lane_and_sub_targets(
+            &cfg, &plants, &tr, &target, &lanes, &sub_lanes,
+        )
+        .unwrap();
+        println!(
+            "evaluate_system: LF rms {:.6} -> {:.6} dB, Xover rms {:.6} -> {:.6} dB, Full rms {:.6} -> {:.6} dB",
+            m_no_sub[0].rms_complex_err_db,
+            m_with_sub[0].rms_complex_err_db,
+            m_no_sub[1].rms_complex_err_db,
+            m_with_sub[1].rms_complex_err_db,
+            m_no_sub[3].rms_complex_err_db,
+            m_with_sub[3].rms_complex_err_db,
+        );
+        assert!(
+            (m_no_sub[0].rms_complex_err_db - m_with_sub[0].rms_complex_err_db).abs() > 1e-4,
+            "sub 目标必须改变 LF 频带指标：{:.6} vs {:.6}",
+            m_no_sub[0].rms_complex_err_db,
+            m_with_sub[0].rms_complex_err_db
+        );
+        assert!(
+            (m_no_sub[3].rms_complex_err_db - m_with_sub[3].rms_complex_err_db).abs() > 1e-4,
+            "sub 目标必须改变 Full 频带指标：{:.6} vs {:.6}",
+            m_no_sub[3].rms_complex_err_db,
+            m_with_sub[3].rms_complex_err_db
+        );
+
+        // 固定 HF 下的 LF 重优化也随 sub 目标改变
+        let refined_no_sub = optimize_lf_with_fixed_hf_with_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &lanes,
+            &weights,
+            &opts,
+            &joint_no_sub.lf,
+            &joint_no_sub.hf,
+        )
+        .unwrap();
+        let refined_with_sub = optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &lanes,
+            &sub_lanes,
+            &weights,
+            &opts,
+            &joint_no_sub.lf,
+            &joint_no_sub.hf,
+        )
+        .unwrap();
+        let refined_obj_delta =
+            (refined_no_sub.objective.j_total - refined_with_sub.objective.j_total).abs();
+        let refined_lf_delta =
+            max_filter_diff(&refined_no_sub.lf.filters, &refined_with_sub.lf.filters);
+        println!(
+            "optimize_lf_with_fixed_hf: J {:.6} -> {:.6} (|Δ|={refined_obj_delta:.6e}), LF max|Δ|={refined_lf_delta:.6e}",
+            refined_no_sub.objective.j_total, refined_with_sub.objective.j_total
+        );
+        assert!(
+            refined_obj_delta > 1e-4,
+            "固定 HF 下 LF 重优化的目标必须随 sub 目标变化：|Δ|={refined_obj_delta}"
+        );
+        assert!(
+            refined_lf_delta > 1e-6,
+            "固定 HF 下 LF 重优化的 LF 解必须随 sub 目标变化：max|Δ|={refined_lf_delta}"
+        );
+    }
+
+    #[test]
+    fn sub_target_length_and_gain_errors() {
+        let cfg = small_joint_cfg();
+        let plants = two_hf_plus_sub(&cfg);
+        let (xover, target, weights) = tiny(&plants, &cfg);
+        let opts = small_joint_opts(&cfg);
+        let legacy =
+            run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &opts).unwrap();
+        let tr = total_response(&plants, &legacy.lf, &legacy.hf, &xover, &cfg).unwrap();
+        // 2 条 sub 曲线但只有 1 个 sub 输入 → 全部入口 Err，不 panic
+        let too_many = vec![target.clone(), target.clone()];
+        assert!(input_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &too_many
+        )
+        .is_err());
+        assert!(lf_branch_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &too_many
+        )
+        .is_err());
+        assert!(evaluate_system_with_lane_and_sub_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &target,
+            &[],
+            &too_many
+        )
+        .is_err());
+        assert!(run_joint_calibration_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &too_many,
+            &weights,
+            &opts
+        )
+        .is_err());
+        assert!(optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &too_many,
+            &weights,
+            &opts,
+            &legacy.lf,
+            &legacy.hf,
+        )
+        .is_err());
+        // sub 曲线 gain_db 长度不等于 cfg.bins() → Err
+        let mut short = target.clone();
+        short.gain_db.pop();
+        let short_subs = vec![short];
+        assert!(input_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &short_subs
+        )
+        .is_err());
+        assert!(lf_branch_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &short_subs
+        )
+        .is_err());
+        assert!(evaluate_system_with_lane_and_sub_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &target,
+            &[],
+            &short_subs
+        )
+        .is_err());
+        assert!(run_joint_calibration_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &short_subs,
+            &weights,
+            &opts
+        )
+        .is_err());
+        assert!(optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &short_subs,
+            &weights,
+            &opts,
+            &legacy.lf,
+            &legacy.hf,
+        )
+        .is_err());
+        // sub 曲线 gain_db 非有限 → Err
+        let mut nan = target.clone();
+        nan.gain_db[0] = f64::NAN;
+        let nan_subs = vec![nan];
+        assert!(input_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &nan_subs
+        )
+        .is_err());
+        assert!(lf_branch_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &nan_subs
+        )
+        .is_err());
+        assert!(evaluate_system_with_lane_and_sub_targets(
+            &cfg,
+            &plants,
+            &tr,
+            &target,
+            &[],
+            &nan_subs
+        )
+        .is_err());
+        assert!(run_joint_calibration_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &nan_subs,
+            &weights,
+            &opts
+        )
+        .is_err());
+        assert!(optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &nan_subs,
+            &weights,
+            &opts,
+            &legacy.lf,
+            &legacy.hf,
+        )
+        .is_err());
+        // objective_from_total_with_input_targets：维度非法 → Err
+        let bad_count = vec![vec![Cx::new(0.0, 0.0); cfg.bins()]; plants.n_inputs - 1];
+        assert!(
+            objective_from_total_with_input_targets(&plants, &cfg, &bad_count, &weights, &tr)
+                .is_err()
+        );
+        let mut row_short = input_targets(&plants, &cfg, &xover, &target);
+        row_short[2].pop();
+        assert!(
+            objective_from_total_with_input_targets(&plants, &cfg, &row_short, &weights, &tr)
+                .is_err()
         );
     }
 }

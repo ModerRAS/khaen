@@ -6362,10 +6362,11 @@ fn budget_hybrid_without_all_group_uses_declared_group_curve_with_disclosed_fall
     );
     let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
     assert!(
-        disclosure.contains("项目按组目标未覆盖 sub 输入（非完整逐输入/逐组联合目标）")
+        disclosure.contains("HF 卫星 lane 与低音炮（sub）输入均已按所属项目分组曲线逐 lane / 逐 sub 映射")
             && disclosure.contains("卫星 LF 分支目标按 T_i·C_LP/(C_LP+C_HP) 逐 lane 拆分")
-            && disclosure.contains("HF 卫星 lane 已按所属项目分组曲线逐 lane 映射"),
-        "disclosure 必须如实说明逐 lane 映射已贯通 LF MIMO/joint、sub 仍单一系统目标、非完整逐输入联合目标：{design}"
+            && disclosure.contains("sub 输入（只 LF）的 LF 分支与系统目标均为 S_j·C_LP")
+            && disclosure.contains("非完整逐输入/逐组联合目标、非跨输入联合优化"),
+        "disclosure 必须如实说明逐 lane/逐 sub 映射已贯通 LF MIMO/joint、基础 target 仍作回退、非跨输入联合优化：{design}"
     );
     assert_eq!(on_disk["inputs"]["design_mode"], json!("budget_hybrid"));
     assert!(
@@ -6926,6 +6927,28 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
         lanes.iter().all(|lane| lane["dac"] != json!(3)),
         "低音炮 DAC 3 不承载 HF lane：{mapping}"
     );
+    // 低音炮（sub）输入同样按所属项目分组曲线逐 sub 映射（sub lane 0 = DAC 3 = sub 组）。
+    let sub_lanes = mapping["sub_lanes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("target_mapping.sub_lanes 必须是数组：{mapping}"));
+    assert_eq!(
+        sub_lanes.len(),
+        1,
+        "1 个 sub lane（低音炮 DAC 3）：{mapping}"
+    );
+    assert_eq!(sub_lanes[0]["sub_lane"], json!(0), "{mapping}");
+    assert_eq!(sub_lanes[0]["dac"], json!(3), "{mapping}");
+    assert_eq!(sub_lanes[0]["group"], json!("sub"), "{mapping}");
+    assert_eq!(sub_lanes[0]["curve"], json!(sub_id), "{mapping}");
+    assert!(
+        sub_lanes[0]["target_points_count"].as_u64().unwrap_or(0) > 1,
+        "sub 目标控制点必须实际来自项目分组曲线：{mapping}"
+    );
+    assert_eq!(
+        mapping["sub_target_mapping"],
+        json!("per_lane_sub_group_curves"),
+        "必须声明逐 sub lane 分组目标映射：{mapping}"
+    );
     let target_source = design["target_source"]
         .as_str()
         .unwrap_or_else(|| panic!("design.target_source 必须存在：{design}"));
@@ -6935,23 +6958,24 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
     );
     assert_eq!(
         mapping["lf_target_curve"],
-        json!("per_lane_hf_group_curves_for_satellite_lf_inputs + single_system_target_for_sub"),
-        "target_mapping 必须披露 LF 目标：卫星按逐 HF lane 分组目标拆分、sub 仍单一系统目标：{mapping}"
+        json!("per_lane_hf_group_curves_for_satellite_lf_inputs + per_lane_sub_group_curves_for_sub_inputs"),
+        "target_mapping 必须披露 LF 目标：卫星按逐 HF lane 分组目标拆分、sub 按逐 sub 分组目标：{mapping}"
     );
     let lf_mimo_mapping = mapping["lf_mimo_target_mapping"]
         .as_str()
         .unwrap_or_else(|| panic!("target_mapping.lf_mimo_target_mapping 必须存在：{mapping}"));
     assert!(
         lf_mimo_mapping.contains("per_lane_hf_group_curves_for_satellite_lf_inputs")
-            && lf_mimo_mapping.contains("single_system_target_for_sub")
+            && lf_mimo_mapping.contains("per_lane_sub_group_curves_for_sub_inputs")
             && lf_mimo_mapping.contains("T_LF_i")
-            && lf_mimo_mapping.contains("T_sub = T*C_LP"),
-        "target_mapping 必须披露 LF MIMO 逐 lane 目标（卫星 T_LF_i）+ sub 单一系统目标：{mapping}"
+            && lf_mimo_mapping.contains("T_sub_j = S_j*C_LP")
+            && !lf_mimo_mapping.contains("single_system_target_for_sub"),
+        "target_mapping 必须披露 LF MIMO 逐 lane 目标（卫星 T_LF_i）+ 逐 sub 目标（S_j*C_LP），不再声称 sub 单一系统目标：{mapping}"
     );
     assert_eq!(
         mapping["system_metrics_target_mapping"],
-        json!("per_lane_hf_group_curves + single_target_for_sub"),
-        "target_mapping 必须披露系统指标/内部质量门按逐 HF lane 目标 + sub 单一系统目标评估：{mapping}"
+        json!("per_lane_hf_group_curves + per_lane_sub_group_curves"),
+        "target_mapping 必须披露系统指标/内部质量门按逐 HF lane + 逐 sub lane 目标评估：{mapping}"
     );
     assert_eq!(
         mapping["system_gate_target_curve"], mapping["system_metrics_target_mapping"],
@@ -6962,21 +6986,21 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
         .unwrap_or_else(|| panic!("target_mapping.boundary 必须存在：{mapping}"));
     assert!(
         boundary.contains("per-lane declared group target curves")
+            && boundary.contains("sub inputs use per-lane declared sub group target curves (S_j*C_LP)")
             && boundary.contains("robust HF residual targets")
             && boundary.contains("LF MIMO seed/reopt")
-            && boundary.contains("run_joint_calibration_with_lane_targets")
-            && boundary.contains("optimize_lf_with_fixed_hf_with_lane_targets")
+            && boundary.contains("run_joint_calibration_with_lane_targets_and_sub_targets")
+            && boundary.contains("optimize_lf_with_fixed_hf_with_lane_targets_and_sub_targets")
             && boundary.contains("joint objective/stage metrics")
-            && boundary.contains("system_metrics/evaluate_system_with_lane_targets/internal gate")
+            && boundary.contains("system_metrics/evaluate_system_with_lane_and_sub_targets/internal gate")
             && boundary.contains("position_reports")
             && boundary.contains("satellite LF branch targets are split per lane")
             && boundary.contains("T_LF_i=T_i*C_LP/(C_LP+C_HP)")
-            && boundary.contains("sub LF input still uses the single system target")
-            && boundary.contains("T_sub=T*C_LP")
-            && boundary.contains("single system target curve")
-            && boundary.contains("C_LP")
-            && boundary.contains("not full per-input/per-group joint target mapping"),
-        "边界必须诚实说明 HF 逐 lane 目标已贯通 LF MIMO/joint、卫星 LF 逐 lane、sub 仍单一系统目标、仍非完整逐输入联合映射：{boundary}"
+            && boundary.contains("sub LF branch targets are S_j*C_LP")
+            && boundary.contains("base scalar target/TargetCurve still applies where no lane curve is assigned")
+            && boundary.contains("not full per-input/per-group cross-input joint optimization")
+            && !boundary.contains("sub inputs against the single system target curve"),
+        "边界必须诚实说明 HF 逐 lane 与 sub 逐 sub 目标已贯通 LF MIMO/joint、卫星 LF 按 T_i 拆分、sub 用 S_j*C_LP、仍非完整跨输入联合映射：{boundary}"
     );
     assert!(
         design["met_gate"].is_boolean(),
@@ -6993,16 +7017,113 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
     );
     let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
     assert!(
-        disclosure.contains("逐 lane 映射")
+        disclosure.contains("逐 lane / 逐 sub 映射")
             && disclosure.contains("target_mapping")
             && disclosure.contains("LF MIMO 种子/重解")
             && disclosure.contains("卫星 LF 分支目标")
-            && disclosure.contains("sub 输入（只 LF）仍使用项目单一系统目标")
-            && disclosure.contains("非完整逐输入/逐组联合目标"),
-        "disclosure 必须说明 HF 逐 lane 映射已贯通 LF MIMO/joint、卫星 LF 逐 lane、sub 仍单一系统目标与边界：{design}"
+            && disclosure.contains("sub 输入（只 LF）的 LF 分支与系统目标均为 S_j·C_LP")
+            && disclosure.contains("不再使用单一系统目标 T_sub=T·C_LP")
+            && disclosure.contains("基础 target/TargetCurve 字段仍保留")
+            && disclosure.contains("非完整逐输入/逐组联合目标、非跨输入联合优化")
+            && !disclosure.contains("sub 输入（只 LF）仍使用项目单一系统目标"),
+        "disclosure 必须说明 HF 逐 lane 与 sub 逐 sub 映射已贯通 LF MIMO/joint、卫星 LF 按 T_i 拆分、sub 用 S_j*C_LP、保留基础 target 回退与非跨输入联合优化边界：{design}"
     );
     // position_reports 逐频带指标必须有限；design/holdout 汇总与 holdout_risk 与逐条指标一致。
     assert_single_point_position_reports(design);
+}
+
+/// 预算混合相位：项目声明 front/surround 分组曲线但缺少 sub 分组曲线时，
+/// HF 卫星 lane 仍逐 lane 映射；全部预算 sub DAC 都没有可用的已声明分组曲线时，
+/// sub_lane_targets 整体留空并回退到单一系统目标 T·C_LP
+/// （target_mapping.sub_target_mapping=single_system_target_for_sub），不伪造部分 sub 顺序。
+/// 合成夹具上的模型预测，不是实测、不是 Dirac 合格结论。
+#[test]
+fn budget_hybrid_missing_sub_group_curve_falls_back_to_single_target_for_sub() {
+    let project = TempProject::new("budget-hybrid-missing-sub-group-curve");
+    write_five_channel_sub_not_last_measurement(project.path());
+    let group = derivation_41_sub_middle();
+    let layout = group.layout.clone().expect("4.1 derived layout");
+    let front_id = write_curve(
+        project.path(),
+        curve_content("front", &layout, |hz| if hz < 200.0 { -2.0 } else { 0.0 }),
+    );
+    let surround_id = write_curve(
+        project.path(),
+        curve_content(
+            "surround",
+            &layout,
+            |hz| {
+                if hz >= 4_000.0 {
+                    -6.0
+                } else {
+                    0.0
+                }
+            },
+        ),
+    );
+    // 不声明 sub 分组曲线，也不声明 all 曲线：低音炮 DAC 3 没有任何可用的分组曲线。
+    let mut req = budget_request(
+        "demo",
+        curves(&[("front", &front_id), ("surround", &surround_id)]),
+        120.0,
+    );
+    req.channels = Some(5);
+    let solution =
+        solve_project(project.path(), &req, &group).expect("missing sub group curve budget solve");
+
+    let design = &solution.solution["design"];
+    let mapping = &design["target_mapping"];
+    assert_eq!(
+        mapping["mode"],
+        json!("per_lane_hf_group_curves"),
+        "HF 卫星 lane 仍应逐 lane 映射：{mapping}"
+    );
+    let lanes = mapping["hf_lanes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("target_mapping.hf_lanes 必须是数组：{mapping}"));
+    assert_eq!(lanes.len(), 4, "4 个 HF 卫星 lane（低音炮不计）：{mapping}");
+    let expected = [
+        (0u16, "front"),
+        (1, "front"),
+        (2, "surround"),
+        (4, "surround"),
+    ];
+    for (lane_index, (lane, (expected_dac, group_id))) in lanes.iter().zip(expected).enumerate() {
+        assert_eq!(lane["hf_lane"], json!(lane_index), "{lane}");
+        assert_eq!(lane["dac"], json!(expected_dac), "{lane}");
+        assert_eq!(lane["group"], json!(group_id), "{lane}");
+    }
+    assert_eq!(
+        mapping["sub_lanes"].as_array().map(Vec::len),
+        Some(0),
+        "缺少 sub 分组曲线时不得伪造 sub_lanes：{mapping}"
+    );
+    assert_eq!(
+        mapping["sub_target_mapping"],
+        json!("single_system_target_for_sub"),
+        "sub 目标必须如实标记回退单一系统目标：{mapping}"
+    );
+    assert_eq!(
+        mapping["lf_target_curve"],
+        json!("per_lane_hf_group_curves_for_satellite_lf_inputs + single_system_target_for_sub"),
+        "{mapping}"
+    );
+    let boundary = mapping["boundary"].as_str().unwrap_or_default();
+    assert!(
+        boundary.contains("sub inputs against the single system target curve")
+            && boundary.contains("T_sub=T*C_LP"),
+        "boundary 必须如实说明 sub 仍用单一系统目标：{boundary}"
+    );
+    let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure.contains("sub 输入（只 LF）仍使用项目单一系统目标")
+            && disclosure.contains("项目按组目标未覆盖 sub 输入"),
+        "disclosure 必须如实披露 sub 回退单一系统目标：{design}"
+    );
+    assert!(
+        design["met_gate"].is_boolean(),
+        "design.met_gate 必须为布尔：{design}"
+    );
 }
 
 /// 多点预算混合相位端到端：2 个 design 测点（权重 1.0/0.5）加权优化 + 1 个 validation

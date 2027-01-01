@@ -21,8 +21,10 @@
 //! 由 `robust_hf_target_points` 按跨位置功率平均后以参考听位归零。
 //! 提供逐 HF lane 目标曲线（`request.hf_lane_targets`）时，HF 残差目标、lane_scales、
 //! `system_metrics`/内部质量门/候选排序，以及 LF MIMO 联合校准种子/重解与固定预算 HF 下的
-//! LF 重优化均按各 lane 分组目标评估（卫星输入逐 lane；sub 输入仍使用单一系统目标
-//! `target.complex·C_LP`）；未提供时全部沿用单一系统目标旧行为。
+//! LF 重优化均按各 lane 分组目标评估（卫星输入逐 lane）；提供逐 sub lane 目标曲线
+//! （`request.sub_lane_targets`）时，sub 输入的系统/LF 分支目标为 `S_j.complex·C_LP`（逐 sub
+//! 分组），并贯通同一套联合校准种子/重解、system_metrics/内部质量门/候选排序；未提供时
+//! 卫星/sub 全部沿用单一系统目标旧行为。
 //! 这是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不做设备写入。
 
 use anyhow::{bail, Context, Result};
@@ -40,11 +42,11 @@ use crate::hf_mixed_phase::{
     HfMixedPhaseResult,
 };
 use crate::joint::{
-    optimize_lf_with_fixed_hf_with_lane_targets, run_joint_calibration_with_lane_targets,
-    JointOptions,
+    optimize_lf_with_fixed_hf_with_lane_and_sub_targets,
+    run_joint_calibration_with_lane_and_sub_targets, JointOptions,
 };
 use crate::linalg::Fft;
-use crate::metrics::{evaluate_system_with_lane_targets, reference_position, BandMetrics};
+use crate::metrics::{evaluate_system_with_lane_and_sub_targets, reference_position, BandMetrics};
 use crate::model::{
     DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, Weights,
 };
@@ -117,9 +119,15 @@ pub struct SinglePointBudgetRequest {
     pub plan_options: PlanExportOptions,
     /// 可选逐 HF lane 目标曲线（长度必须等于 `n_hf_speakers`）。空 = 所有卫星 lane 共用
     /// `target`（旧行为）；非空时第 s 条 lane 的 HF 残差目标 `T_full − C_LP·H·W_LF` 用
-    /// `hf_lane_targets[s]` 推导，且 `system_metrics`/内部质量门/候选排序按逐 lane 目标评估
-    /// （sub 输入仍用单一 `target`·C_LP）。LF MIMO 种子/重解仍使用调用方传入的单一 `target`。
+    /// `hf_lane_targets[s]` 推导，且 `system_metrics`/内部质量门/候选排序、LF MIMO 种子/重解
+    /// 与固定预算 HF 下的 LF 重优化按逐 lane 目标评估（卫星输入逐 lane；sub 输入按
+    /// `sub_lane_targets`，未提供时为单一 `target`·C_LP）。
     pub hf_lane_targets: Vec<TargetCurve>,
+    /// 可选逐 sub lane 目标曲线（长度必须等于 `n_inputs - n_hf_speakers`，按 sub 输入顺序）。
+    /// 空 = sub 输入仍用单一系统目标 `target.complex·C_LP`（旧行为）；非空时第 j 个 sub 输入
+    /// 的系统目标与 LF 分支目标均为 `sub_lane_targets[j].complex(cfg)·C_LP`（逐 sub 分组目标），
+    /// 并贯通 LF MIMO 种子/重解、system_metrics/内部质量门/候选排序与 position_reports。
+    pub sub_lane_targets: Vec<TargetCurve>,
 }
 
 impl Default for SinglePointBudgetRequest {
@@ -132,6 +140,7 @@ impl Default for SinglePointBudgetRequest {
             joint_rounds: None,
             plan_options: PlanExportOptions::default(),
             hf_lane_targets: Vec::new(),
+            sub_lane_targets: Vec::new(),
         }
     }
 }
@@ -761,6 +770,27 @@ fn design_single_point_budget_impl(
             plants.n_speakers
         );
     }
+    if !request.sub_lane_targets.is_empty() {
+        let n_sub = plants.n_inputs.saturating_sub(plants.n_hf_speakers);
+        if request.sub_lane_targets.len() != n_sub {
+            bail!(
+                "逐 sub lane 目标曲线数量 {} 必须等于低音炮输入数 n_inputs - n_hf_speakers={n_sub}",
+                request.sub_lane_targets.len()
+            );
+        }
+        for (lane, curve) in request.sub_lane_targets.iter().enumerate() {
+            if curve.gain_db.len() != cfg.bins() {
+                bail!(
+                    "sub lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={}",
+                    curve.gain_db.len(),
+                    cfg.bins()
+                );
+            }
+            if !curve.gain_db.iter().all(|g| g.is_finite()) {
+                bail!("sub lane {lane} 目标曲线 gain_db 必须全为有限值");
+            }
+        }
+    }
     if !request.total_latency_budget_ms.is_finite() || request.total_latency_budget_ms <= 0.0 {
         bail!(
             "total_latency_budget_ms 必须为有限正数，实际 {}",
@@ -888,12 +918,13 @@ fn design_single_point_budget_impl(
     if let Some(rounds) = request.joint_rounds {
         seed_opts.joint_rounds = rounds;
     }
-    let seed_joint = run_joint_calibration_with_lane_targets(
+    let seed_joint = run_joint_calibration_with_lane_and_sub_targets(
         plants,
         cfg,
         xover,
         target,
         &request.hf_lane_targets,
+        &request.sub_lane_targets,
         weights,
         &seed_opts,
     )
@@ -1156,23 +1187,25 @@ fn design_single_point_budget_impl(
     if let Some(rounds) = request.joint_rounds {
         joint_opts.joint_rounds = rounds;
     }
-    let joint = run_joint_calibration_with_lane_targets(
+    let joint = run_joint_calibration_with_lane_and_sub_targets(
         plants,
         &adjusted,
         xover,
         target,
         &request.hf_lane_targets,
+        &request.sub_lane_targets,
         weights,
         &joint_opts,
     )
     .context("LF MIMO 联合校准失败")?;
     // 固定预算 HF FIR，重新优化 LF MIMO，使最终 LF 与导出的 HF 支路同一联合目标。
-    let refined = optimize_lf_with_fixed_hf_with_lane_targets(
+    let refined = optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
         plants,
         &adjusted,
         xover,
         target,
         &request.hf_lane_targets,
+        &request.sub_lane_targets,
         weights,
         &joint_opts,
         &joint.lf,
@@ -1180,12 +1213,13 @@ fn design_single_point_budget_impl(
     )
     .context("固定预算 HF 下重优化 LF MIMO 失败")?;
     let mut lf = refined.lf;
-    let mut system_metrics = evaluate_system_with_lane_targets(
+    let mut system_metrics = evaluate_system_with_lane_and_sub_targets(
         &adjusted,
         plants,
         &refined.total,
         target,
         &request.hf_lane_targets,
+        &request.sub_lane_targets,
     )
     .context("按逐 HF lane 目标评估最终系统指标失败")?;
 
@@ -1283,12 +1317,13 @@ fn design_single_point_budget_impl(
                                                     , new_assembled.actual_samples, total_budget_samples
                                                 );
                                             } else {
-                                                match optimize_lf_with_fixed_hf_with_lane_targets(
+                                                match optimize_lf_with_fixed_hf_with_lane_and_sub_targets(
                                                     plants,
                                                     &adjusted,
                                                     xover,
                                                     target,
                                                     &request.hf_lane_targets,
+                                                    &request.sub_lane_targets,
                                                     weights,
                                                     &joint_opts,
                                                     &lf,
@@ -1301,13 +1336,14 @@ fn design_single_point_budget_impl(
                                                     }
                                                     Ok(refined2) => {
                                                         let new_metrics =
-                                                            evaluate_system_with_lane_targets(
-                                                                &adjusted,
-                                                                plants,
-                                                                &refined2.total,
-                                                                target,
-                                                                &request.hf_lane_targets,
-                                                            )
+                                                             evaluate_system_with_lane_and_sub_targets(
+                                                                 &adjusted,
+                                                                 plants,
+                                                                 &refined2.total,
+                                                                 target,
+                                                                 &request.hf_lane_targets,
+                                                                 &request.sub_lane_targets,
+                                                             )
                                                             .context(
                                                                 "按逐 HF lane 目标评估重设计后的系统指标失败",
                                                             )?;
@@ -1513,7 +1549,7 @@ mod tests {
     use super::*;
     use crate::joint::run_joint_calibration;
     use crate::linalg::Cx;
-    use crate::metrics::evaluate_system;
+    use crate::metrics::{evaluate_system, evaluate_system_with_lane_targets};
     use crate::sim::{synthetic_plants, synthetic_target, SimSpec};
     use khaen_core::plan::Plan;
 
@@ -1566,6 +1602,7 @@ mod tests {
             joint_rounds: Some(1),
             plan_options: PlanExportOptions::default(),
             hf_lane_targets: Vec::new(),
+            sub_lane_targets: Vec::new(),
         }
     }
 
@@ -2127,6 +2164,50 @@ mod tests {
             &request_with(60.0, -40.0)
         )
         .is_err());
+    }
+
+    #[test]
+    fn sub_lane_targets_length_dimension_and_finiteness_are_checked() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let n_sub = plants.n_inputs - plants.n_hf_speakers;
+        assert!(n_sub >= 1, "fixture 必须至少含一只 sub 输入");
+        let mut req = request_with(60.0, -40.0);
+        req.sub_lane_targets = vec![target.clone(); n_sub + 1];
+        let err = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect_err("sub 目标数量不符必须 Err");
+        assert!(
+            err.to_string().contains("逐 sub lane 目标曲线数量"),
+            "{err:#}"
+        );
+        let mut short = target.clone();
+        short.gain_db.pop();
+        req.sub_lane_targets = vec![short; n_sub];
+        let err = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect_err("sub 目标 gain_db 长度不符必须 Err");
+        assert!(
+            err.to_string().contains("sub lane 0 目标曲线 gain_db 长度"),
+            "{err:#}"
+        );
+        let mut nan = target.clone();
+        nan.gain_db[0] = f64::NAN;
+        req.sub_lane_targets = vec![nan; n_sub];
+        let err = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect_err("sub 目标 gain_db 非有限必须 Err");
+        assert!(
+            err.to_string()
+                .contains("sub lane 0 目标曲线 gain_db 必须全为有限值"),
+            "{err:#}"
+        );
+        // 合法 sub 目标（全等于 target）进入设计路径，不因 sub 校验被拒
+        req.sub_lane_targets = vec![target.clone(); n_sub];
+        let out = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("合法 sub 目标设计不应输入错误");
+        assert!(matches!(
+            out.status,
+            SinglePointStatus::MetGate
+                | SinglePointStatus::BestEffortGateFailed
+                | SinglePointStatus::BudgetInsufficient
+        ));
     }
 
     #[test]

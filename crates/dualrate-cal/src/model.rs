@@ -672,14 +672,84 @@ pub fn input_targets_with_lane_targets(
     target: &TargetCurve,
     hf_lane_targets: &[TargetCurve],
 ) -> Result<Vec<Vec<Cx>>> {
-    if hf_lane_targets.is_empty() {
+    input_targets_with_lane_and_sub_targets(plants, cfg, xover, target, hf_lane_targets, &[])
+}
+
+/// 校验逐 sub lane 目标曲线。空 slice 合法（代表旧单目标行为）；非空时：
+/// - 数量必须等于 `plants.n_inputs - plants.n_hf_speakers`（低音炮输入数）；
+/// - 每条 sub 曲线与单一系统 `target` 的 `gain_db` 长度必须等于 `cfg.bins()` 且全为有限值。
+///
+/// 维度/数值非法返回 `Err`（不 panic）。
+fn validate_sub_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    target: &TargetCurve,
+    sub_lane_targets: &[TargetCurve],
+) -> Result<()> {
+    let bins = cfg.bins();
+    if target.gain_db.len() != bins {
+        bail!(
+            "单一系统目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+            target.gain_db.len()
+        );
+    }
+    if !target.gain_db.iter().all(|g| g.is_finite()) {
+        bail!("单一系统目标曲线 gain_db 必须全为有限值");
+    }
+    if sub_lane_targets.is_empty() {
+        return Ok(());
+    }
+    let n_sub = plants.n_inputs.saturating_sub(plants.n_hf_speakers);
+    if sub_lane_targets.len() != n_sub {
+        bail!(
+            "逐 sub lane 目标曲线数量 {} 必须等于低音炮输入数 n_inputs - n_hf_speakers={n_sub}",
+            sub_lane_targets.len()
+        );
+    }
+    for (lane, curve) in sub_lane_targets.iter().enumerate() {
+        if curve.gain_db.len() != bins {
+            bail!(
+                "sub lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+                curve.gain_db.len()
+            );
+        }
+        if !curve.gain_db.iter().all(|g| g.is_finite()) {
+            bail!("sub lane {lane} 目标曲线 gain_db 必须全为有限值");
+        }
+    }
+    Ok(())
+}
+
+/// 逐输入系统目标（可选逐 HF lane 与逐 sub lane 目标曲线）。
+///
+/// - `hf_lane_targets` 与 `sub_lane_targets` 都为空：与 [`input_targets`] 完全相同（旧单目标行为）；
+/// - `hf_lane_targets` 非空：长度必须等于 `plants.n_hf_speakers`（否则 `Err`），卫星输入
+///   `i < n_hf` 的目标为 `hf_lane_targets[i].complex(cfg)`；为空时卫星仍用单一 `target`；
+/// - `sub_lane_targets` 非空：长度必须等于 `plants.n_inputs - plants.n_hf_speakers`（否则 `Err`），
+///   低音炮输入 `i >= n_hf` 的第 `j = i - n_hf` 个 sub 输入目标为
+///   `sub_lane_targets[j].complex(cfg)·C_LP`（`S_j·C_LP`，与旧 `T·C_LP` 同口径）；为空时
+///   低音炮仍用单一系统目标 `target.complex(cfg)·C_LP`。
+pub fn input_targets_with_lane_and_sub_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
+) -> Result<Vec<Vec<Cx>>> {
+    if hf_lane_targets.is_empty() && sub_lane_targets.is_empty() {
         return Ok(input_targets(plants, cfg, xover, target));
     }
     validate_lane_targets(plants, cfg, target, hf_lane_targets)?;
+    validate_sub_targets(plants, cfg, target, sub_lane_targets)?;
     let bins = cfg.bins();
     let (c_lp, _) = xover.responses(&cfg.freqs());
     let base = target.complex(cfg);
     let lane_complex: Vec<Vec<Cx>> = hf_lane_targets
+        .iter()
+        .map(|curve| curve.complex(cfg))
+        .collect();
+    let sub_complex: Vec<Vec<Cx>> = sub_lane_targets
         .iter()
         .map(|curve| curve.complex(cfg))
         .collect();
@@ -688,9 +758,20 @@ pub fn input_targets_with_lane_targets(
     let mut out = Vec::with_capacity(n_i);
     for i in 0..n_i {
         if i < n_hf {
-            out.push(lane_complex[i].clone());
+            let t = if lane_complex.is_empty() {
+                &base
+            } else {
+                &lane_complex[i]
+            };
+            out.push(t.clone());
         } else {
-            out.push((0..bins).map(|k| base[k] * c_lp[k]).collect());
+            let j = i - n_hf;
+            let t = if sub_complex.is_empty() {
+                &base
+            } else {
+                &sub_complex[j]
+            };
+            out.push((0..bins).map(|k| t[k] * c_lp[k]).collect());
         }
     }
     Ok(out)
@@ -733,10 +814,31 @@ pub fn lf_branch_targets_with_lane_targets(
     target: &TargetCurve,
     hf_lane_targets: &[TargetCurve],
 ) -> Result<Vec<Vec<Cx>>> {
-    if hf_lane_targets.is_empty() {
+    lf_branch_targets_with_lane_and_sub_targets(plants, cfg, xover, target, hf_lane_targets, &[])
+}
+
+/// 逐输入 LF 分支目标（可选逐 HF lane 与逐 sub lane 目标曲线）。
+///
+/// - 两套 lane 目标都为空：与 [`lf_branch_targets`] 完全相同（旧单目标行为）；
+/// - `hf_lane_targets` 非空：卫星输入 `i < n_hf` 的目标为 `T_i·C_LP/(C_LP+C_HP)`（按 lane 的
+///   `T_i` 逐条 [`split_targets`] 拆分）；为空时卫星仍用单一 `T·C_LP/(C_LP+C_HP)`；
+/// - `sub_lane_targets` 非空：低音炮输入 `i >= n_hf` 的目标为 `S_j·C_LP`（`j = i - n_hf`，与
+///   系统目标里的 sub 目标同一口径 `S_j.complex(cfg)·C_LP`）；为空时低音炮仍用单一
+///   `T·C_LP`。
+pub fn lf_branch_targets_with_lane_and_sub_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    sub_lane_targets: &[TargetCurve],
+) -> Result<Vec<Vec<Cx>>> {
+    if hf_lane_targets.is_empty() && sub_lane_targets.is_empty() {
         return Ok(lf_branch_targets(plants, cfg, xover, target));
     }
     validate_lane_targets(plants, cfg, target, hf_lane_targets)?;
+    validate_sub_targets(plants, cfg, target, sub_lane_targets)?;
+    let (t_lf, _t_hf) = split_targets(target, cfg, xover);
     let lane_lf: Vec<Vec<Cx>> = hf_lane_targets
         .iter()
         .map(|curve| split_targets(curve, cfg, xover).0)
@@ -744,14 +846,30 @@ pub fn lf_branch_targets_with_lane_targets(
     let bins = cfg.bins();
     let (c_lp, _) = xover.responses(&cfg.freqs());
     let base = target.complex(cfg);
+    let sub_lf: Vec<Vec<Cx>> = sub_lane_targets
+        .iter()
+        .map(|curve| {
+            let s = curve.complex(cfg);
+            (0..bins).map(|k| s[k] * c_lp[k]).collect()
+        })
+        .collect();
     let n_i = plants.n_inputs;
     let n_hf = plants.n_hf_speakers;
     let mut out = Vec::with_capacity(n_i);
     for i in 0..n_i {
         if i < n_hf {
-            out.push(lane_lf[i].clone());
+            if lane_lf.is_empty() {
+                out.push(t_lf.clone());
+            } else {
+                out.push(lane_lf[i].clone());
+            }
         } else {
-            out.push((0..bins).map(|k| base[k] * c_lp[k]).collect());
+            let j = i - n_hf;
+            if sub_lf.is_empty() {
+                out.push((0..bins).map(|k| base[k] * c_lp[k]).collect());
+            } else {
+                out.push(sub_lf[j].clone());
+            }
         }
     }
     Ok(out)
