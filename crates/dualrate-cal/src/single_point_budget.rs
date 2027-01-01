@@ -59,6 +59,10 @@ use crate::multipoint_compromise::{
     evaluate_multipoint_compromise_with_input_targets, CompromiseEmphasis,
     MultipointCompromiseReport, COMPROMISE_FULL_BAND_HZ,
 };
+use crate::selected_plan_time_domain::{
+    verify_selected_plan_acoustic_positions_for_risk, AcousticReferenceCheckOptions,
+    AcousticReferenceReport,
+};
 
 /// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
 pub const DEFAULT_HF_TAPS: usize = 2048;
@@ -394,6 +398,12 @@ pub struct SinglePointBudgetOutcome {
     /// 仅覆盖参与优化的 design 位置（validate/holdout 见 position_reports）。
     /// 单点（1 位置）或评估失败时为 None（失败原因追加到 `notes`，不使合法预算设计失败）。
     pub multipoint_compromise: Option<MultipointCompromiseReport>,
+    /// 多设计位置（>=2）时按最终导出 LF/HF + plant IR 的模型预测时域响应，逐座位计算声学时域风险；
+    /// 各 HF 输入 lane 使用其角色峰前窗（main 2 ms / support 5 ms / 任一 Sub 15 ms）；
+    /// 含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；
+    /// 当前只仿真各 HF 输入声道的总输出，sub 输入/超低输出单独 15 ms 窗 NOT_RUN。
+    /// 单设计位置或计算失败时为 None（失败原因写 notes，不使合法设计失败）。
+    pub multipoint_acoustic_risk: Option<Vec<AcousticReferenceReport>>,
     pub notes: Vec<String>,
 }
 
@@ -1041,6 +1051,7 @@ fn design_single_point_budget_impl(
                 hf_budget_report: None,
                 lf_mimo_enabled: true,
                 multipoint_compromise: None,
+                multipoint_acoustic_risk: None,
                 notes,
             }
         };
@@ -1791,6 +1802,34 @@ fn design_single_point_budget_impl(
             }
         }
     }
+    // ---- 多座位声学时域风险报告（仅披露，不参与门控/预算/资格）：最终导出 LF/HF + plant IR。
+    let mut multipoint_acoustic_risk: Option<Vec<AcousticReferenceReport>> = None;
+    let mut multipoint_acoustic_risk_note: Option<String> = None;
+    if plants.n_positions() >= 2 {
+        let mut risk_options = AcousticReferenceCheckOptions::for_config(&adjusted);
+        risk_options.channel_pre_window_samples = chosen_lane_roles
+            .iter()
+            .map(|role| {
+                ((role.dirac_pre_ringing_window_ms() / 1000.0 * adjusted.fs).round() as usize)
+                    .max(1)
+            })
+            .collect();
+        match verify_selected_plan_acoustic_positions_for_risk(
+            plants,
+            &adjusted,
+            xover,
+            &lf,
+            &hf_solution,
+            &risk_options,
+        ) {
+            Ok(reports) => multipoint_acoustic_risk = Some(reports),
+            Err(error) => {
+                multipoint_acoustic_risk_note = Some(format!(
+                    "multipoint_acoustic_risk 未生成：按最终导出 LF/HF + plant 的模型预测时域风险核对失败（{error}）；该失败不改变预算设计结果/门控，字段保持 null"
+                ));
+            }
+        }
+    }
     // ---- ABI v3 方案与滤波包导出 ----
     let plan = build_plan(&adjusted, xover, &lf, &hf_solution, &request.plan_options)
         .context("构建 ABI v3 方案失败")?;
@@ -1911,6 +1950,15 @@ fn design_single_point_budget_impl(
     if let Some(reason) = multipoint_compromise_note {
         all_notes.push(reason);
     }
+    if let Some(reason) = multipoint_acoustic_risk_note {
+        all_notes.push(reason);
+    }
+    if multipoint_acoustic_risk.is_some() {
+        all_notes.push(
+            "multipoint_acoustic_risk：按最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位核对；每个座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗使用其角色窗口（main 2 ms / support 5 ms；任一 Sub 15 ms，48 kHz 四舍五入 samples），并记录 channels[].pre_window_samples 真值；当前只仿真各 HF 输入声道的总输出，sub 输入/超低输出单独 15 ms 风险窗为 NOT_RUN；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断。"
+                .to_string(),
+        );
+    }
     if multipoint_compromise.is_some() {
         all_notes.push(
             "multipoint_compromise：由最终导出 LF/HF 的模型预测 TotalResponse 计算，仅含参与优化的 design 位置（validation/holdout 仍在 position_reports）；reference 为权重最大的 design 位置；报告权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25；多设计位置时候选排序使用同一权重公式的种子 LF/候选 HF 预测折中代价（最终报告仍以最终导出 LF/HF 重算），不改变内部质量门/资格判断；模型预测且可为合成数据，不是实测、不是 Dirac 合格结论。"
@@ -1942,6 +1990,7 @@ fn design_single_point_budget_impl(
         hf_budget_report,
         lf_mimo_enabled: true,
         multipoint_compromise,
+        multipoint_acoustic_risk,
         notes: all_notes,
     })
 }
@@ -3041,6 +3090,34 @@ mod tests {
                 n.contains("multipoint_compromise") && n.contains("不改变内部质量门/资格判断")
             }),
             "notes 必须说明最终折中报告不改变质量门/资格：{:?}",
+            out.notes
+        );
+        let risks = out
+            .multipoint_acoustic_risk
+            .as_ref()
+            .expect("多设计位置必须产出逐座位声学时域风险报告");
+        assert_eq!(risks.len(), 2, "2 个设计位置各一份时域风险报告");
+        for (index, risk) in risks.iter().enumerate() {
+            assert_eq!(risk.reference_position, index);
+            assert_eq!(risk.channels.len(), plants.n_hf_speakers);
+            assert!(risk.max_pre_peak_db.is_finite());
+            assert!(risk.max_pre_energy_db.is_finite());
+            assert_eq!(risk.limit_pre_peak_db, -40.0);
+            for channel in &risk.channels {
+                assert_eq!(
+                    channel.pre_window_samples, 96,
+                    "默认 main 角色 2 ms = 96 samples"
+                );
+                assert!(channel.pre_peak_db.is_finite());
+                assert!(channel.pre_energy_db.is_finite());
+            }
+        }
+        assert!(
+            out.notes.iter().any(|n| {
+                n.contains("multipoint_acoustic_risk")
+                    && n.contains("sub 输入/超低输出单独 15 ms 风险窗为 NOT_RUN")
+            }),
+            "notes 必须披露声学时域风险口径与 sub 15 ms 未单独仿真：{:?}",
             out.notes
         );
         println!(

@@ -7117,6 +7117,61 @@ fn assert_multipoint_position_reports(design: &Value) {
         compromise["worst_other_position"],
         compromise["weighted_cost_db"]
     );
+    let acoustic_risk = design["multipoint_acoustic_risk"]
+        .as_array()
+        .unwrap_or_else(|| panic!("多点路径 design.multipoint_acoustic_risk 必须是数组：{design}"));
+    assert_eq!(
+        acoustic_risk.len(),
+        optimization.len(),
+        "multipoint_acoustic_risk 必须为每个 design 位置各一份：{design}"
+    );
+    for (index, risk) in acoustic_risk.iter().enumerate() {
+        assert_eq!(risk["reference_position"], json!(index));
+        let channels = risk["channels"].as_array().unwrap_or_else(|| {
+            panic!("multipoint_acoustic_risk[{index}].channels 必须是数组：{risk}")
+        });
+        assert!(!channels.is_empty(), "channels 必须非空：{risk}");
+        for channel in channels {
+            let window = channel["pre_window_samples"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("channels[].pre_window_samples 必须存在：{channel}"));
+            assert!(
+                matches!(window, 96 | 240 | 720),
+                "角色预响应窗必须为 48k 下的 2/5/15 ms = 96/240/720 samples，实际 {window}"
+            );
+            assert!(channel["pre_peak_db"]
+                .as_f64()
+                .expect("pre_peak_db")
+                .is_finite());
+            assert!(channel["pre_energy_db"]
+                .as_f64()
+                .expect("pre_energy_db")
+                .is_finite());
+        }
+        assert!(risk["max_pre_peak_db"]
+            .as_f64()
+            .expect("max_pre_peak_db")
+            .is_finite());
+        assert!(risk["max_pre_energy_db"]
+            .as_f64()
+            .expect("max_pre_energy_db")
+            .is_finite());
+        assert_eq!(risk["limit_pre_peak_db"], json!(-40.0));
+    }
+    let hard_risk_disclosure = design["multipoint_acoustic_risk_disclosure"]
+        .as_str()
+        .expect("multipoint_acoustic_risk_disclosure 必须是字符串");
+    assert!(
+        hard_risk_disclosure.contains("模型预测")
+            && hard_risk_disclosure.contains("不是实测")
+            && hard_risk_disclosure.contains("不是 Dirac 合格结论")
+            && hard_risk_disclosure.contains("NOT_RUN")
+            && hard_risk_disclosure.contains("sub")
+            && hard_risk_disclosure.contains("96")
+            && hard_risk_disclosure.contains("240")
+            && hard_risk_disclosure.contains("720"),
+        "multipoint_acoustic_risk_disclosure 必须完整披露风险口径与限制：{hard_risk_disclosure}"
+    );
     assert_dirac_baseline_reference(design);
 }
 
