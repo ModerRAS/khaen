@@ -990,8 +990,8 @@ fn targets_phase_real_ownership() {
         "静态导入层不可判",
         "由设计层",
         "报告层",
-        "t37_non_causal_target_rejected",
-        "t55_report_corrected_complex_target_equivalence_and_delay",
+        "non_causal_target_rejected",
+        "report_corrected_complex_target_equivalence_and_delay",
     ] {
         assert!(
             spec.contains(needle),

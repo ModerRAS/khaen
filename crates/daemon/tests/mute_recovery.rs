@@ -124,7 +124,7 @@ fn latched_but_healthy() -> (DeviceMonitor, FakeHandles) {
     };
     let probe = FakeProbe {
         id: DeviceId::new(format!(
-            "t47-fake-{}",
+            "mute-recovery-fake-{}",
             NEXT_DEVICE.fetch_add(1, Ordering::SeqCst)
         )),
         present: Arc::clone(&handles.present),
@@ -491,7 +491,7 @@ async fn a_missing_switch_defaults_to_audible_and_never_writes_the_default_back(
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_user_switch_is_written_to_the_config_and_read_after_a_restart() {
-    let dir = TempStateDir::new("t47-mute-config");
+    let dir = TempStateDir::new("mute-recovery-config");
     {
         let transport = FakeTransport::with_rt_status(rt_status_document());
         let mut server = spawn_at_with_link(dir.path(), engine_link(&transport), None).await;

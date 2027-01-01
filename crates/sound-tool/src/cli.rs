@@ -2840,7 +2840,7 @@ mod tests {
 
     fn temp_case_dir(tag: &str) -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("khaen_sound_t359_{}_{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("khaen_sound_case_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录失败");
         dir
@@ -3109,7 +3109,7 @@ mod tests {
             "--out".to_string(),
             out.display().to_string(),
             "--tag".to_string(),
-            "t379-spl".to_string(),
+            "spl-report".to_string(),
         ];
         a.extend(tail.iter().map(|s| (*s).to_string()));
         a
@@ -3575,7 +3575,7 @@ mod tests {
     /// spawn arecord/aplay **之前**就返回，所以不碰设备、不出声。
     #[test]
     fn measure_auto_gain_exit_codes() {
-        let dir = temp_case_dir("t395-auto-gain");
+        let dir = temp_case_dir("auto-gain");
         let wav = dir.join("incident.wav");
         write_peak_wav(&wav, -24.5);
         let out = dir.join("out");
@@ -3645,7 +3645,7 @@ mod tests {
     /// 目标 81 ⇒ 6；与 --gain-db 同给 ⇒ 2。
     #[test]
     fn play_auto_gain_dry_run_and_mutual_exclusion() {
-        let dir = temp_case_dir("t395-auto-gain-play");
+        let dir = temp_case_dir("auto-gain-play");
         let wav = dir.join("quiet.wav");
         write_peak_wav(&wav, -52.0);
 

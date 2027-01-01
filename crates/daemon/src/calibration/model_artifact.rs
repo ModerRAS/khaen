@@ -2056,7 +2056,7 @@ mod tests {
             static COUNTER: AtomicU32 = AtomicU32::new(0);
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "khaen-daemon-t374-{}-{tag}-{unique}",
+                "khaen-daemon-model-artifact-{}-{tag}-{unique}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&path).expect("create temp dir");
@@ -2471,7 +2471,7 @@ mod tests {
         let fake = FakeRtHost::new();
         let transport: Arc<dyn Transport> = fake.clone();
         let link = HostLink::with_transport(
-            HostLinkConfig::rt_host("/nonexistent/khaen-t374-test.sock"),
+            HostLinkConfig::rt_host("/nonexistent/khaen-model-artifact-test.sock"),
             transport,
         );
         let mut build = DaemonState::new_with_auth(
@@ -3439,7 +3439,7 @@ mod tests {
         .expect("daemon state");
         let transport: Arc<dyn Transport> = fake.clone();
         let link = HostLink::with_transport(
-            HostLinkConfig::rt_host("/nonexistent/khaen-t374-raw.sock"),
+            HostLinkConfig::rt_host("/nonexistent/khaen-model-artifact-raw.sock"),
             transport,
         );
         let state = Arc::new(
