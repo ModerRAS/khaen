@@ -40,7 +40,7 @@ const L24_SCALE: f32 = 8_388_608.0;
 /// PLC 衰减尾巴 / 交叉淡化的长度（帧）= PLC_FADE_MS 毫秒 @ 48 kHz = 48 帧。
 ///
 /// 补位区**前**这么多帧是「进洞样本 × 半汉宁衰减」的尾巴（不是数字 0），之才是 0；所以
-/// 「非 0 帧 = 媒体帧」这条旧判据在本轮（T-PLC）换成了「媒体帧 + ≤ 一个淡化长度的尾巴」。
+/// 「非 0 帧 = 媒体帧」这条旧判据在丢包补位（PLC）改造后换成了「媒体帧 + ≤ 一个淡化长度的尾巴」。
 const PLC_FADE_FRAMES: usize = (SAMPLE_RATE as usize * PLC_FADE_MS as usize) / 1000;
 
 fn config(jitter_target_frames: usize) -> Aes67InputConfig {
@@ -326,7 +326,7 @@ fn every_block_is_block_frames_and_the_split_adds_up() {
         let outcome = input.fill_block(&mut out);
         let block = outcome.frames + outcome.silence_frames;
         assert_eq!(block, BLOCK, "{outcome:?}");
-        // T-PLC（2026-12-13）：补位区**不再整段是数字 0** —— 空洞前 1 ms 是「进洞样本 ×
+        // 丢包补位（PLC，2026-12-13）：补位区**不再整段是数字 0** —— 空洞前 1 ms 是「进洞样本 ×
         // 半汉宁衰减」尾巴（否则每个空洞边界都是一次满幅阶跃 = 咔），尾巴走完才是 0。
         // 判据：非 0 帧 = 媒体帧 + 被尾巴覆盖的补位帧，后者每个空洞 ≤ 一个淡化长度。
         let nonzero = media_frames(&out);
@@ -399,7 +399,7 @@ fn lost_packet_hole_is_concealed_with_equal_silence() {
         let outcome = input.fill_block(&mut out);
         assert_eq!(outcome.status, BlockStatus::Filled, "{outcome:?}");
         assert_eq!(outcome.frames + outcome.silence_frames, BLOCK);
-        // T-PLC（2026-12-13）：补位帧不再是整段「数字静音」。空洞前 1 ms 是 PLC 衰减尾巴
+        // 丢包补位（PLC，2026-12-13）：补位帧不再是整段「数字静音」。空洞前 1 ms 是 PLC 衰减尾巴
         // （进洞样本 × 半汉宁包络 → 0），尾巴之后的补位帧才是 0。判据换成两条：
         //   1. 本块「非 0 的补位帧数」= 本块新增的 plc_concealed_frames（统计与波形必须一致）；
         //   2. 它 ≤ 一个淡化长度（长空洞只在前 1 ms 有尾巴）。
