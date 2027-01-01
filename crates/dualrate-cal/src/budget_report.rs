@@ -16,6 +16,8 @@ use crate::hf_mixed_phase::HfMixedPhaseResult;
 
 /// 报告 schema；变更字段含义时升版本。
 pub const HF_BUDGET_REPORT_SCHEMA: &str = "khaen-hf-budget-report/v1";
+/// 支援退出报告的固定限制说明：只退出不可行支援并重选共同 D，不做压力重分配/过载核查。
+pub const SUPPORT_FALLBACK_LIMITATIONS: &str = "support_fallback 只做“退出不可行支援 lane 并重选共同 D_sys”：保留的 Required(Main/Sub) 与支援 lane 都须通过各自设计可行性与内部前振铃门；退出支援 lane 的 HF FIR 由上层写成全零安全占位（不是静音策略/声压重分配方案）。当前模型未做支援压力向其余音箱的重分配，也未做新增声压/驱动余量/过载核查；feasible=true 仅表示保留 lane 的现有设计可行，不代表满支援容量或声压余量已满足；剩余支援承载不足时返回 feasible=false（不伪造成功）。";
 
 /// 从 HF 混合相位结果整理预算诊断；固定档位/未启用预算时返回 Ok(None)。
 pub fn hf_budget_report(result: &HfMixedPhaseResult) -> Result<Option<Value>> {
@@ -45,6 +47,15 @@ pub fn hf_budget_report(result: &HfMixedPhaseResult) -> Result<Option<Value>> {
                 "available_for_fir_samples": solution.available_for_fir_samples,
             },
             "feasible": solution.feasible,
+            "full_support_capacity_met": solution.selected.retained_support_count
+                == solution.selected.total_support_count,
+            "residual_support_shortfall": solution
+                .selected
+                .total_support_count
+                .saturating_sub(solution.selected.retained_support_count),
+            "pressure_redistribution_modeled": false,
+            "headroom_overload_check_modeled": false,
+            "support_fallback_limitations": SUPPORT_FALLBACK_LIMITATIONS,
             "selected": fallback_candidate_report(&solution.selected),
             "candidates": solution.candidates.iter().map(fallback_candidate_summary).collect::<Vec<_>>(),
         }))),
@@ -83,6 +94,13 @@ fn fallback_candidate_report(candidate: &SupportFallbackCandidate) -> Value {
         "required_lane_failures": candidate.required_lane_failures,
         "retained_support_count": candidate.retained_support_count,
         "total_support_count": candidate.total_support_count,
+        "residual_support_shortfall": candidate
+            .total_support_count
+            .saturating_sub(candidate.retained_support_count),
+        "full_support_capacity_met": candidate.retained_support_count
+            == candidate.total_support_count,
+        "pressure_redistribution_modeled": false,
+        "headroom_overload_check_modeled": false,
         "support_retention_fraction": candidate.support_retention_fraction,
         "lanes": candidate.lanes.iter().map(lane_report).collect::<Vec<_>>(),
         "withdrawn_supports": candidate.withdrawn_supports.iter().map(|w| json!({
@@ -103,6 +121,13 @@ fn fallback_candidate_summary(candidate: &SupportFallbackCandidate) -> Value {
         "required_lane_failures": candidate.required_lane_failures,
         "retained_support_count": candidate.retained_support_count,
         "total_support_count": candidate.total_support_count,
+        "residual_support_shortfall": candidate
+            .total_support_count
+            .saturating_sub(candidate.retained_support_count),
+        "full_support_capacity_met": candidate.retained_support_count
+            == candidate.total_support_count,
+        "pressure_redistribution_modeled": false,
+        "headroom_overload_check_modeled": false,
         "support_retention_fraction": candidate.support_retention_fraction,
         "lanes": candidate.lanes.iter().map(lane_summary).collect::<Vec<_>>(),
         "withdrawn_lanes": candidate.withdrawn_supports.iter().map(|w| w.lane).collect::<Vec<_>>(),

@@ -1152,9 +1152,27 @@ mod tests {
             .expect("fallback result must yield a diagnostic report");
         assert_eq!(report["mode"], "support_fallback");
         assert_eq!(report["feasible"], true);
+        assert_eq!(report["full_support_capacity_met"], false);
+        assert_eq!(report["residual_support_shortfall"], 1);
+        assert_eq!(report["pressure_redistribution_modeled"], false);
+        assert_eq!(report["headroom_overload_check_modeled"], false);
+        let limitations = report["support_fallback_limitations"]
+            .as_str()
+            .expect("support_fallback_limitations 必须是字符串");
+        assert!(
+            limitations.contains("未做支援压力")
+                && limitations.contains("过载核查")
+                && limitations.contains("全零安全占位")
+                && limitations.contains("不代表满支援容量"),
+            "support_fallback_limitations 必须披露未做压力重分配/过载核查: {limitations}"
+        );
         assert_eq!(report["selected"]["lanes"].as_array().unwrap().len(), 2);
         assert_eq!(report["selected"]["retained_support_count"], 1);
         assert_eq!(report["selected"]["total_support_count"], 2);
+        assert_eq!(report["selected"]["full_support_capacity_met"], false);
+        assert_eq!(report["selected"]["residual_support_shortfall"], 1);
+        assert_eq!(report["selected"]["pressure_redistribution_modeled"], false);
+        assert_eq!(report["selected"]["headroom_overload_check_modeled"], false);
         assert_eq!(report["selected"]["withdrawn_supports"][0]["lane"], 2);
         assert_eq!(
             report["selected"]["withdrawn_supports"][0]["role"],
@@ -1168,6 +1186,8 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+        assert_eq!(report["candidates"][0]["full_support_capacity_met"], false);
+        assert_eq!(report["candidates"][0]["residual_support_shortfall"], 1);
         assert_eq!(result.solution.fir.len(), 3);
         assert_eq!(result.solution.fir[0], result.lanes[0].design.coeffs);
         assert_eq!(result.solution.fir[1], result.lanes[1].design.coeffs);
