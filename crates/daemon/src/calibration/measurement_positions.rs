@@ -84,6 +84,7 @@ use crate::calibration::measure_job::{
     PROJECT_MEASUREMENT_INDEX,
 };
 use crate::calibration::service::{code, CalibrationError};
+use crate::calibration::store::write_atomic;
 use crate::calibration::targets::project_root;
 use crate::DaemonState;
 
@@ -94,6 +95,8 @@ pub const MEASURE_POSITIONS_SCHEMA: &str = "khaen-calibration-measure-positions/
 pub const E_MEASURE_POSITIONS_PROJECT_NOT_FOUND: &str = "E_MEASURE_POSITIONS_PROJECT_NOT_FOUND";
 /// 工程存在但没有已保存的测量索引（404）。
 pub const E_MEASURE_POSITIONS_NOT_FOUND: &str = "E_MEASURE_POSITIONS_NOT_FOUND";
+/// 索引存在但没有指定 position_id 的已保存采集（404）。
+pub const E_MEASURE_POSITIONS_POSITION_NOT_FOUND: &str = "E_MEASURE_POSITIONS_POSITION_NOT_FOUND";
 
 /// 一个测点的汇总（仅来自索引里已持久化的字段）。
 #[derive(Debug, Clone, PartialEq)]
@@ -544,6 +547,260 @@ pub(crate) async fn get_measurement_positions(
     }
 }
 
+/// `PATCH /api/calibration/measurement/positions?project=<id>`：更新已保存测点的元数据。
+///
+/// 请求体 `{ "position_id": "<id>", "label"?: string|null, "role"?: "design"|"validation"|null, "weight"?: number|null }`；
+/// 只改 `measurement.json` 中该 `position_id` 的全部采集的元数据字段（null 清除字段，未出现字段不变），
+/// 不删除/修改采集文件与布局计划；至少给出一个可更新字段。原子写回，返回更新后的测点列表。
+pub(crate) async fn patch_measurement_positions(
+    State(state): State<Arc<DaemonState>>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    body: Bytes,
+) -> Response {
+    match patch_measurement_positions_inner(state.state_dir(), query, body) {
+        Ok(value) => ok_json(value),
+        Err(error) => error.into_response(),
+    }
+}
+
+fn patch_measurement_positions_inner(
+    state_dir: &Path,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    body: Bytes,
+) -> Result<Value, CalibrationError> {
+    let params = query_params(query)?;
+    reject_unknown_query(&params)?;
+    let project = required_project(&params)?;
+    let project_dir = project_root(state_dir, &project);
+    if !project_dir.is_dir() {
+        return Err(project_not_found(&project, &project_dir));
+    }
+    if body.len() > MAX_LAYOUT_BODY_BYTES {
+        return Err(CalibrationError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "calibration_layout_too_large",
+            format!("patch body exceeds the {MAX_LAYOUT_BODY_BYTES}-byte limit"),
+        ));
+    }
+    let raw_body: Value = serde_json::from_slice(&body).map_err(|error| {
+        CalibrationError::invalid_request(
+            "<body>",
+            format!("request body must be valid JSON: {error}"),
+        )
+    })?;
+    let object = raw_body.as_object().ok_or_else(|| {
+        CalibrationError::invalid_request("<body>", "patch body must be a JSON object")
+    })?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "position_id" | "label" | "role" | "weight") {
+            return Err(CalibrationError::invalid_request(
+                format!("body.{key}"),
+                "unknown field (allowed: position_id, label, role, weight)",
+            ));
+        }
+    }
+    let position_id = match object.get("position_id") {
+        Some(Value::String(text)) if is_valid_position_id(text) => text.clone(),
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "body.position_id",
+                "position_id must be 1-64 ASCII letters/digits/_/-",
+            ))
+        }
+        None => {
+            return Err(CalibrationError::invalid_request(
+                "body.position_id",
+                "position_id is required",
+            ))
+        }
+    };
+    let label_patch: Option<Option<String>> = match object.get("label") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) if is_valid_position_label(text) => {
+            Some(Some(text.trim().to_string()))
+        }
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "body.label",
+                "label must be null or a non-empty string of at most 128 characters",
+            ))
+        }
+    };
+    let role_patch: Option<Option<String>> = match object.get("role") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) if is_valid_position_role(text) => Some(Some(text.clone())),
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "body.role",
+                "role must be null, \"design\" or \"validation\"",
+            ))
+        }
+    };
+    let weight_patch: Option<Option<f64>> = match object.get("weight") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(value) if is_valid_position_weight(value) => Some(Some(value)),
+            _ => {
+                return Err(CalibrationError::invalid_request(
+                    "body.weight",
+                    "weight must be null or a finite number in [0.05, 2.0]",
+                ))
+            }
+        },
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "body.weight",
+                "weight must be null or a finite number in [0.05, 2.0]",
+            ))
+        }
+    };
+    if label_patch.is_none() && role_patch.is_none() && weight_patch.is_none() {
+        return Err(CalibrationError::invalid_request(
+            "<body>",
+            "at least one of label, role or weight must be present",
+        ));
+    }
+    let index_path = project_dir
+        .join(PROJECT_MEASUREMENT_DIR)
+        .join(PROJECT_MEASUREMENT_INDEX);
+    if !index_path.is_file() {
+        return Err(measurement_not_found(&project, &index_path));
+    }
+    let bytes = fs::read(&index_path).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!(
+                "cannot read measurement index {}: {error}",
+                index_path.display()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })?;
+    let mut raw: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!(
+                "the measurement index at {} is not valid JSON: {error}",
+                index_path.display()
+            ),
+        )
+    })?;
+    let index = parse_measurement_index(&raw).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!(
+                "the measurement index at {} is invalid: {}",
+                index_path.display(),
+                error.message()
+            ),
+        )
+    })?;
+    if index.project != project {
+        return Err(
+            invalid_index(
+                &project,
+                &index_path,
+                format!(
+                    "the measurement index belongs to project {:?}, but the request is for project {:?}",
+                    index.project, project
+                ),
+            )
+            .with_detail("index_project", json!(index.project)),
+        );
+    }
+    let mut updated = 0usize;
+    if let Some(captures) = raw.get_mut("captures").and_then(Value::as_array_mut) {
+        for capture in captures {
+            let Some(obj) = capture.as_object_mut() else {
+                continue;
+            };
+            if obj.get("position_id").and_then(Value::as_str) != Some(position_id.as_str()) {
+                continue;
+            }
+            if let Some(label) = &label_patch {
+                match label {
+                    Some(value) => {
+                        obj.insert("position_label".to_string(), json!(value));
+                    }
+                    None => {
+                        obj.remove("position_label");
+                    }
+                }
+            }
+            if let Some(role) = &role_patch {
+                match role {
+                    Some(value) => {
+                        obj.insert("position_role".to_string(), json!(value));
+                    }
+                    None => {
+                        obj.remove("position_role");
+                    }
+                }
+            }
+            if let Some(weight) = &weight_patch {
+                match weight {
+                    Some(value) => {
+                        obj.insert("position_weight".to_string(), json!(value));
+                    }
+                    None => {
+                        obj.remove("position_weight");
+                    }
+                }
+            }
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return Err(CalibrationError::new(
+            StatusCode::NOT_FOUND,
+            E_MEASURE_POSITIONS_POSITION_NOT_FOUND,
+            format!("measurement position {position_id:?} was not found in project {project:?}"),
+        )
+        .with_detail("project", json!(project))
+        .with_detail("position_id", json!(position_id)));
+    }
+    let encoded = serde_json::to_vec_pretty(&raw).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!("cannot encode measurement index: {error}"),
+        )
+    })?;
+    write_atomic(&index_path, &encoded, 0o600).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!(
+                "cannot persist measurement index {}: {error}",
+                index_path.display()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })?;
+    let updated_index = parse_measurement_index(&raw).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!("updated measurement index is invalid: {}", error.message()),
+        )
+    })?;
+    let mut response = build_positions_body(&updated_index);
+    if let Some(object) = response.as_object_mut() {
+        object.insert("updated_captures".to_string(), json!(updated));
+        object.insert(
+            "layout".to_string(),
+            load_layout_plan(&project_dir, &project)?.unwrap_or(Value::Null),
+        );
+    }
+    Ok(response)
+}
+
 /// `PUT /api/calibration/measurement/positions?project=<id>`：校验并持久化测点布局计划。
 /// 单点 design-only 合法；validation/holdout 可选；同一物理点重复声明被拒绝。
 pub(crate) async fn put_measurement_positions(
@@ -889,6 +1146,184 @@ mod tests {
             .expect("response body");
         let body = serde_json::from_slice(&bytes).expect("response json");
         (status, body)
+    }
+
+    async fn patch_positions(
+        state: &Arc<DaemonState>,
+        params: &[(&str, &str)],
+        body: &Value,
+    ) -> (StatusCode, Value) {
+        let mut query = HashMap::new();
+        for (key, value) in params {
+            query.insert((*key).to_string(), (*value).to_string());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(body).expect("patch body json"));
+        let response =
+            patch_measurement_positions(State(Arc::clone(state)), Ok(Query(query)), bytes).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("response body");
+        let body = serde_json::from_slice(&bytes).expect("response json");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn patch_updates_position_metadata_and_clears_with_null() {
+        let temp = TempDir::new("patch");
+        let state = test_state(temp.path());
+        let original = index(
+            "demo",
+            vec![
+                with_position(capture(0), "front", Some("Old"), Some("design"), Some(1.0)),
+                with_position(capture(1), "front", Some("Old"), Some("design"), Some(1.0)),
+                with_position(
+                    capture(2),
+                    "rear",
+                    Some("Rear"),
+                    Some("validation"),
+                    Some(0.5),
+                ),
+                capture(3),
+            ],
+        );
+        write_index(temp.path(), "demo", &original);
+        let (status, body) = patch_positions(
+            &state,
+            &[("project", "demo")],
+            &json!({
+                "position_id": "front",
+                "label": "  Front Left  ",
+                "role": "validation",
+                "weight": 0.75,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "patch failed: {body}");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["updated_captures"], json!(2));
+        let front = body["positions"]
+            .as_array()
+            .expect("positions")
+            .iter()
+            .find(|p| p["position_id"] == "front")
+            .expect("front position");
+        assert_eq!(front["label"], json!("Front Left"));
+        assert_eq!(front["role"], json!("validation"));
+        assert_eq!(front["weight"], json!(0.75));
+        assert_eq!(front["capture_count"], json!(2));
+        assert_eq!(front["channels"], json!([0, 1]));
+        let stored: Value = serde_json::from_slice(
+            &fs::read(
+                project_root(temp.path(), "demo")
+                    .join(PROJECT_MEASUREMENT_DIR)
+                    .join(PROJECT_MEASUREMENT_INDEX),
+            )
+            .expect("read updated index"),
+        )
+        .expect("index json");
+        let captures = stored["captures"].as_array().expect("captures");
+        for (i, capture) in captures.iter().take(2).enumerate() {
+            assert_eq!(capture["position_label"], json!("Front Left"));
+            assert_eq!(capture["position_role"], json!("validation"));
+            assert_eq!(capture["position_weight"], json!(0.75));
+            assert_eq!(capture["artifact"], json!(format!("captures/ch{}.wav", i)));
+            assert_eq!(capture["sha256"], json!("a".repeat(64)));
+        }
+        assert_eq!(captures[2], original["captures"][2]);
+        assert_eq!(captures[3], original["captures"][3]);
+
+        let (status, body) = patch_positions(
+            &state,
+            &[("project", "demo")],
+            &json!({ "position_id": "front", "label": null, "weight": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "clear patch failed: {body}");
+        let front = body["positions"]
+            .as_array()
+            .expect("positions")
+            .iter()
+            .find(|p| p["position_id"] == "front")
+            .expect("front position");
+        assert_eq!(front["label"], Value::Null);
+        assert_eq!(front["role"], json!("validation"));
+        assert_eq!(front["weight"], Value::Null);
+        let stored: Value = serde_json::from_slice(
+            &fs::read(
+                project_root(temp.path(), "demo")
+                    .join(PROJECT_MEASUREMENT_DIR)
+                    .join(PROJECT_MEASUREMENT_INDEX),
+            )
+            .expect("read updated index"),
+        )
+        .expect("index json");
+        assert!(stored["captures"][0].get("position_label").is_none());
+        assert!(stored["captures"][0].get("position_weight").is_none());
+        assert_eq!(stored["captures"][0]["position_role"], json!("validation"));
+    }
+
+    #[tokio::test]
+    async fn patch_rejects_invalid_requests_and_unknown_position() {
+        let temp = TempDir::new("patch-invalid");
+        let state = test_state(temp.path());
+        let original = index(
+            "demo",
+            vec![with_position(capture(0), "front", None, None, None)],
+        );
+        write_index(temp.path(), "demo", &original);
+        for (body, needle) in [
+            (json!({ "label": "x" }), "position_id"),
+            (json!({ "position_id": "front" }), "at least one"),
+            (json!({ "position_id": "front", "label": "   " }), "label"),
+            (json!({ "position_id": "front", "role": "main" }), "role"),
+            (json!({ "position_id": "front", "weight": 0.01 }), "weight"),
+            (json!({ "position_id": "front", "weight": 2.5 }), "weight"),
+            (json!({ "position_id": "front", "unknown": 1 }), "unknown"),
+        ] {
+            let (status, response) = patch_positions(&state, &[("project", "demo")], &body).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "body={body} resp={response}"
+            );
+            let message = response["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(needle),
+                "expected {needle:?} in error message: {response}"
+            );
+        }
+        let (status, response) = patch_positions(
+            &state,
+            &[("project", "demo")],
+            &json!({ "position_id": "missing", "label": "x" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "resp={response}");
+        assert_eq!(
+            response["error"]["code"],
+            json!(E_MEASURE_POSITIONS_POSITION_NOT_FOUND)
+        );
+        let (status, response) = patch_positions(
+            &state,
+            &[("project", "other")],
+            &json!({ "position_id": "front", "label": "x" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "resp={response}");
+        let stored: Value = serde_json::from_slice(
+            &fs::read(
+                project_root(temp.path(), "demo")
+                    .join(PROJECT_MEASUREMENT_DIR)
+                    .join(PROJECT_MEASUREMENT_INDEX),
+            )
+            .expect("read index"),
+        )
+        .expect("index json");
+        assert_eq!(
+            stored, original,
+            "rejected patches must not change stored index"
+        );
     }
 
     #[test]
