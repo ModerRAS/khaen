@@ -552,7 +552,7 @@ pub fn artifact_from_solution(
     }
     if object.contains_key("fir_lanes") {
         notes.push(
-            "fir_lanes was carried over verbatim from solution.json (T403 post_fir payload; schema khaen-fir-lanes/v1); the daemon re-parses the assembled artifact with CalibrationArtifact::parse below and refuses to emit bytes its own parser rejects".to_string(),
+            "fir_lanes was carried over verbatim from solution.json (per-lane post-FIR payload; schema khaen-fir-lanes/v1); the daemon re-parses the assembled artifact with CalibrationArtifact::parse below and refuses to emit bytes its own parser rejects".to_string(),
         );
     }
     let mut artifact = json!({

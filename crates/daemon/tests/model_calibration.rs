@@ -569,29 +569,37 @@ fn parse_fir_coeff_csv(text: &str) -> Vec<f32> {
 
 /// 真实工程的离线端到端（默认不跑；不依赖仓库内 fixture）：
 ///
-/// `KHAEN_T403_SOLUTION=<projects/full-1215-1004/solution/solution.json>`
-/// `KHAEN_T403_FIR="0=<coeff_ch0.csv>;2=<coeff_ch2.csv>;5=<coeff_ch5.csv>"`
-/// 可选 `KHAEN_T403_LANES`（默认 22）、`KHAEN_T403_LATENCY`（默认 480）。
+/// `KHAEN_MEASURED_REPLAY_SOLUTION=<projects/full-1215-1004/solution/solution.json>`
+/// `KHAEN_MEASURED_REPLAY_FIR="0=<coeff_ch0.csv>;2=<coeff_ch2.csv>;5=<coeff_ch5.csv>"`
+/// 可选 `KHAEN_MEASURED_REPLAY_LANES`（默认 22）、`KHAEN_MEASURED_REPLAY_LATENCY`（默认 480）。
 ///
 /// 用真实 solution.json（58 段 PEQ）+ 真实系数（3 条 FIR + 19 条 δ@D）拼出产物，
 /// 经 daemon 的合并 apply 编译成 ABI v4 plan，逐项核对 22 lane 覆盖/峰位/延迟/落盘/GET。
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "real-data T403 replay: set KHAEN_T403_SOLUTION and KHAEN_T403_FIR to local project files"]
-async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() {
+#[ignore = "real-data measured replay: set KHAEN_MEASURED_REPLAY_SOLUTION and KHAEN_MEASURED_REPLAY_FIR to local project files"]
+async fn replay_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() {
     use khaen_daemon::calibration::model_artifact::{
         artifact_from_solution, attach_fir_lanes_to_artifact, ArtifactContext, FirLaneDesign,
     };
-    let solution_path = std::env::var("KHAEN_T403_SOLUTION")
-        .expect("set KHAEN_T403_SOLUTION to projects/<id>/solution/solution.json");
-    let fir_spec = std::env::var("KHAEN_T403_FIR")
-        .expect("set KHAEN_T403_FIR to lane=csv pairs separated by ';'");
-    let lanes: u16 = std::env::var("KHAEN_T403_LANES")
+    let solution_path = std::env::var("KHAEN_MEASURED_REPLAY_SOLUTION")
+        .expect("set KHAEN_MEASURED_REPLAY_SOLUTION to projects/<id>/solution/solution.json");
+    let fir_spec = std::env::var("KHAEN_MEASURED_REPLAY_FIR")
+        .expect("set KHAEN_MEASURED_REPLAY_FIR to lane=csv pairs separated by ';'");
+    let lanes: u16 = std::env::var("KHAEN_MEASURED_REPLAY_LANES")
         .ok()
-        .map(|value| value.parse().expect("KHAEN_T403_LANES is an integer"))
+        .map(|value| {
+            value
+                .parse()
+                .expect("KHAEN_MEASURED_REPLAY_LANES is an integer")
+        })
         .unwrap_or(22);
-    let latency: u32 = std::env::var("KHAEN_T403_LATENCY")
+    let latency: u32 = std::env::var("KHAEN_MEASURED_REPLAY_LATENCY")
         .ok()
-        .map(|value| value.parse().expect("KHAEN_T403_LATENCY is an integer"))
+        .map(|value| {
+            value
+                .parse()
+                .expect("KHAEN_MEASURED_REPLAY_LATENCY is an integer")
+        })
         .unwrap_or(480);
     let mut designs: Vec<FirLaneDesign> = Vec::new();
     for item in fir_spec
@@ -599,9 +607,9 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
         .map(str::trim)
         .filter(|item| !item.is_empty())
     {
-        let (lane, path) = item
-            .split_once('=')
-            .unwrap_or_else(|| panic!("KHAEN_T403_FIR item must be lane=path: {item:?}"));
+        let (lane, path) = item.split_once('=').unwrap_or_else(|| {
+            panic!("KHAEN_MEASURED_REPLAY_FIR item must be lane=path: {item:?}")
+        });
         let lane: u16 = lane.trim().parse().expect("FIR lane is an integer");
         let text = std::fs::read_to_string(path.trim())
             .unwrap_or_else(|error| panic!("read {path}: {error}"));
@@ -613,10 +621,10 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
     }
     assert!(
         !designs.is_empty(),
-        "KHAEN_T403_FIR must name at least one lane"
+        "KHAEN_MEASURED_REPLAY_FIR must name at least one lane"
     );
 
-    let dir = TempStateDir::new("model-cal-t403-real");
+    let dir = TempStateDir::new("model-cal-measured-replay");
     let mut model = Model::empty(lanes);
     model.schema = MODEL_SCHEMA.to_string();
     // 真实基线的形状：22 个内容声道 → 22×22 恒等矩阵 → 22 lane 全部接 DAC 0..21。
@@ -653,12 +661,12 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
         config_fingerprint: fingerprint.clone(),
         sample_rate: 48_000,
         lanes,
-        session_id: "cal-t403-real-offline".to_string(),
+        session_id: "cal-measured-replay-offline".to_string(),
     };
     let base = artifact_from_solution(&solution_bytes, &context, Some("full-1215-1004"))
-        .expect("the real T403 solution converts into an artifact");
+        .expect("the measured replay solution converts into an artifact");
     let bytes = attach_fir_lanes_to_artifact(&base.bytes, lanes, latency, &designs)
-        .expect("real T403 FIR lanes attach to the artifact");
+        .expect("measured replay FIR lanes attach to the artifact");
     let parsed = khaen_daemon::model::calibration::CalibrationArtifact::parse(&bytes)
         .expect("assembled artifact parses");
     assert_eq!(parsed.modal_eq.channels.len(), 7, "7 solved channels");
@@ -708,7 +716,7 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
     let mut server = support::spawn_at_with_link(dir.path(), link, None).await;
     server.sign_in().await;
     let applied = khaen_daemon::model::apply_calibration_artifact(&server.state, &bytes)
-        .expect("the real T403 artifact applies through the merged apply path");
+        .expect("the measured replay artifact applies through the merged apply path");
     assert_eq!(applied.model.dac_channels, lanes);
     assert_eq!(
         applied.latency["parts"]["post_fir_samples"],
@@ -841,9 +849,9 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
     );
 
     // 可选：把真实输入生成的产物/plan 落到证据目录，交给 plan_admit/plan_probe 独立复核。
-    if let Ok(out_dir) = std::env::var("KHAEN_T403_OUT") {
+    if let Ok(out_dir) = std::env::var("KHAEN_MEASURED_REPLAY_OUT") {
         let out_dir = std::path::PathBuf::from(out_dir);
-        std::fs::create_dir_all(&out_dir).expect("create KHAEN_T403_OUT");
+        std::fs::create_dir_all(&out_dir).expect("create KHAEN_MEASURED_REPLAY_OUT");
         std::fs::write(out_dir.join("artifact.json"), &bytes).expect("write artifact evidence");
         std::fs::write(out_dir.join("plan.bin"), &plan_bytes).expect("write plan evidence");
         std::fs::write(
@@ -888,22 +896,22 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
 /// `full-1215-1004` solve + FIR round through `POST /api/model/calibration`
 /// (artifact bytes, one-shot merged apply) against a copy of the real 22-lane model.json.
 ///
-/// Env: `KHAEN_T403_ARTIFACT=<apply-plan-with-fir.json>`
-///      `KHAEN_T403_REAL_MODEL=<model.json>`
-///      optional `KHAEN_T403_OUT=<dir>` for plan/summary evidence.
+/// Env: `KHAEN_MEASURED_REPLAY_ARTIFACT=<apply-plan-with-fir.json>`
+///      `KHAEN_MEASURED_REPLAY_MODEL=<model.json>`
+///      optional `KHAEN_MEASURED_REPLAY_OUT=<dir>` for plan/summary evidence.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "real-data T403 HTTP merged apply: set KHAEN_T403_ARTIFACT and KHAEN_T403_REAL_MODEL"]
-async fn real_t403_solve_artifact_http_merged_apply_compiles_22_lane_abi_v4() {
+#[ignore = "real-data measured replay HTTP merged apply: set KHAEN_MEASURED_REPLAY_ARTIFACT and KHAEN_MEASURED_REPLAY_MODEL"]
+async fn replay_project_solve_artifact_http_merged_apply_compiles_22_lane_abi_v4() {
     use khaen_daemon::model::calibration::CalibrationArtifact;
-    let artifact_path = std::env::var("KHAEN_T403_ARTIFACT")
-        .expect("set KHAEN_T403_ARTIFACT to apply-plan-with-fir.json");
-    let model_path = std::env::var("KHAEN_T403_REAL_MODEL")
-        .expect("set KHAEN_T403_REAL_MODEL to the real model.json");
+    let artifact_path = std::env::var("KHAEN_MEASURED_REPLAY_ARTIFACT")
+        .expect("set KHAEN_MEASURED_REPLAY_ARTIFACT to apply-plan-with-fir.json");
+    let model_path = std::env::var("KHAEN_MEASURED_REPLAY_MODEL")
+        .expect("set KHAEN_MEASURED_REPLAY_MODEL to the real model.json");
     let bytes = std::fs::read(&artifact_path).expect("read real artifact");
     let model_bytes = std::fs::read(&model_path).expect("read real model.json");
     let model = khaen_daemon::model::store::decode(&model_bytes).expect("real model decodes");
     let lanes = model.dac_channels;
-    assert_eq!(lanes, 22, "real T403 model is 22 DAC lanes");
+    assert_eq!(lanes, 22, "the measured replay model is 22 DAC lanes");
     let fingerprint = live_config_fingerprint(&model);
     let parsed = CalibrationArtifact::parse(&bytes).expect("real artifact parses");
     assert_eq!(
@@ -920,12 +928,12 @@ async fn real_t403_solve_artifact_http_merged_apply_compiles_22_lane_abi_v4() {
     assert_eq!(modal_lanes, 7, "7 solved channels from the real solution");
     assert_eq!(modal_bands, 58, "58 real modal bands");
 
-    let dir = TempStateDir::new("model-cal-t403-real-http");
+    let dir = TempStateDir::new("model-cal-measured-replay-http");
     std::fs::write(dir.path().join("model.json"), &model_bytes).expect("seed real model.json");
     // The real model's content channels refer to the real AES67 input stream names (Zidoo bridge 2ch /
     // NSP-FLP01 flow0); without the matching aes67-input.json the daemon correctly refuses to compile
     // ("stream is not in the current AES67 stream list"). Stage the read-only copy alongside model.json.
-    let aes67_path = std::env::var("KHAEN_T403_REAL_AES67")
+    let aes67_path = std::env::var("KHAEN_MEASURED_REPLAY_AES67")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
             std::path::PathBuf::from(&model_path).with_file_name("aes67-input.json")
@@ -962,7 +970,7 @@ async fn real_t403_solve_artifact_http_merged_apply_compiles_22_lane_abi_v4() {
     assert_eq!(
         latency["parts"]["post_fir_samples"],
         json!(480),
-        "merged apply latency must include T403 post_fir: {latency}"
+        "merged apply latency must include per-lane post-FIR: {latency}"
     );
     assert_eq!(
         body["applied"]["calibration"]["used"],
@@ -1011,7 +1019,7 @@ async fn real_t403_solve_artifact_http_merged_apply_compiles_22_lane_abi_v4() {
     assert_eq!(
         u16::from_le_bytes([plan_bytes[8], plan_bytes[9]]),
         4,
-        "a merged apply with T403 FIR must compile ABI v4"
+        "a merged apply with per-lane post-FIR must compile ABI v4"
     );
     let plan = khaen_core::plan::Plan::decode(&plan_bytes).expect("v4 plan decodes");
     assert_eq!(
@@ -1125,9 +1133,9 @@ async fn real_t403_solve_artifact_http_merged_apply_compiles_22_lane_abi_v4() {
         bytes
     );
 
-    if let Ok(out_dir) = std::env::var("KHAEN_T403_OUT") {
+    if let Ok(out_dir) = std::env::var("KHAEN_MEASURED_REPLAY_OUT") {
         let out_dir = std::path::PathBuf::from(out_dir);
-        std::fs::create_dir_all(&out_dir).expect("create KHAEN_T403_OUT");
+        std::fs::create_dir_all(&out_dir).expect("create KHAEN_MEASURED_REPLAY_OUT");
         std::fs::write(out_dir.join("plan-http-v4.bin"), &plan_bytes).expect("write plan evidence");
         let summary = json!({
             "artifact_path": artifact_path,

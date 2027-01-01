@@ -116,7 +116,10 @@ impl std::fmt::Display for PostFirError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DuplicateLane(lane) => {
-                write!(f, "lane {lane} appears more than once in the T403 inputs")
+                write!(
+                    f,
+                    "lane {lane} appears more than once in the post-FIR lane inputs"
+                )
             }
             Self::InvalidConfig {
                 lane,
@@ -125,7 +128,7 @@ impl std::fmt::Display for PostFirError {
             } => {
                 write!(
                     f,
-                    "lane {lane} has invalid T403 configuration ({code}): {message}"
+                    "lane {lane} has invalid post-FIR lane configuration ({code}): {message}"
                 )
             }
             Self::InvalidLayout(message) => write!(f, "{message}"),
@@ -345,7 +348,7 @@ pub fn post_fir_section_from_outcomes(
         }
         if by_lane.insert(outcome.lane, outcome).is_some() {
             return Err(invalid(format!(
-                "lane {} appears more than once in the T403 outcomes",
+                "lane {} appears more than once in the post-FIR outcomes",
                 outcome.lane
             )));
         }
@@ -601,16 +604,16 @@ mod tests {
     /// Real-data replay (default ignored): measured IRs of full-1215-1004 + target_flat.csv
     /// through the 1/3 oct 500-16k D=480 gate => applied lanes must be exactly 0/2/5.
     ///
-    /// `KHAEN_T403_IR_DIR=<.../analysis/ir>`  `KHAEN_T403_TARGET=<.../target_flat.csv>`
+    /// `KHAEN_MEASURED_REPLAY_IR_DIR=<.../analysis/ir>`  `KHAEN_MEASURED_REPLAY_TARGET=<.../target_flat.csv>`
     #[test]
-    #[ignore = "real-data T403 gate replay: set KHAEN_T403_IR_DIR and KHAEN_T403_TARGET"]
-    fn real_t403_project_irs_through_gate_match_the_measured_gate_table() {
+    #[ignore = "real-data measured gate replay: set KHAEN_MEASURED_REPLAY_IR_DIR and KHAEN_MEASURED_REPLAY_TARGET"]
+    fn replay_project_irs_through_gate_match_the_measured_gate_table() {
         let dir = std::path::PathBuf::from(
-            std::env::var("KHAEN_T403_IR_DIR")
-                .expect("set KHAEN_T403_IR_DIR to <project>/analysis/ir"),
+            std::env::var("KHAEN_MEASURED_REPLAY_IR_DIR")
+                .expect("set KHAEN_MEASURED_REPLAY_IR_DIR to <project>/analysis/ir"),
         );
-        let target_path = std::env::var("KHAEN_T403_TARGET")
-            .expect("set KHAEN_T403_TARGET to the flat target CSV");
+        let target_path = std::env::var("KHAEN_MEASURED_REPLAY_TARGET")
+            .expect("set KHAEN_MEASURED_REPLAY_TARGET to the flat target CSV");
         let target_text = std::fs::read_to_string(&target_path).expect("read target CSV");
         let mut target: Vec<TargetPoint> = Vec::new();
         for (index, line) in target_text.lines().enumerate() {
@@ -656,7 +659,7 @@ mod tests {
                 spec: &spec,
             })
             .collect();
-        let outcomes = design_post_fir_lanes(&inputs).expect("valid T403 config");
+        let outcomes = design_post_fir_lanes(&inputs).expect("valid post-FIR lane configuration");
         let applied: Vec<u16> = outcomes
             .iter()
             .filter(|outcome| outcome.status == PostFirLaneStatus::Applied)
@@ -730,7 +733,7 @@ mod tests {
         assert_eq!(sub.status, PostFirLaneStatus::Applied);
         assert!(
             sub.fir.is_some(),
-            "ch7 passes the flat-target gate; T403a-5 policy may omit it"
+            "ch7 passes the flat-target gate; the per-lane post-FIR policy may omit it"
         );
     }
 

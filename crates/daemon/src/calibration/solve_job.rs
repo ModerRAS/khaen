@@ -116,7 +116,7 @@ use khaen_calibration::plan_compile::{
 };
 use khaen_calibration::positions::{MultipointPlan, MultipointPosition};
 use khaen_core::plan::{PostFirSection, MAX_POST_FIR_TAPS};
-use khaen_designer::mixed_phase::{MixedPhaseSpec, PhasePolicy, TargetPoint as T403TargetPoint};
+use khaen_designer::mixed_phase::{MixedPhaseSpec, PhasePolicy, TargetPoint as DesignTargetPoint};
 use khaen_designer::mixed_phase_budget::ChannelRole;
 use khaen_designer::modal_peq::{ChannelPeq, CurvePoint, PeqDesign};
 use khaen_designer::targets::TargetCurve;
@@ -1737,7 +1737,7 @@ fn solve_post_fir(
     sample_rate_hz: u32,
     plan_channels: u16,
     ir_samples: &BTreeMap<u16, Vec<f32>>,
-    targets: &BTreeMap<u16, Vec<T403TargetPoint>>,
+    targets: &BTreeMap<u16, Vec<DesignTargetPoint>>,
 ) -> Result<FirSolveData, SolveError> {
     let spec = fir.to_spec(sample_rate_hz).map_err(|reason| {
         SolveError::new(
@@ -1791,7 +1791,7 @@ fn solve_post_fir(
         SolveError::new(
             E_SOLVE_FIR,
             STAGE_SOLVE_G,
-            format!("T403 FIR design failed ({}): {error}", error.code()),
+            format!("post-FIR lane design failed ({}): {error}", error.code()),
         )
     })?;
     let section = post_fir_section_from_outcomes(plan_channels, fir.latency_samples, &outcomes)
@@ -1799,7 +1799,7 @@ fn solve_post_fir(
             SolveError::new(
                 E_SOLVE_FIR,
                 STAGE_COMPILE,
-                format!("T403 post_fir assembly failed ({}): {error}", error.code()),
+                format!("post-FIR assembly failed ({}): {error}", error.code()),
             )
         })?;
     Ok(FirSolveData {
@@ -1875,7 +1875,7 @@ fn fir_diagnostics_json(fir: &FirSolveData, plan_channels: u16) -> Value {
     json!({
         "schema": FIR_SOLUTION_SCHEMA,
         "in_plan": true,
-        "route": "T403 per-lane FIR designed by design_post_fir_lanes; non-applied lanes are delta@D",
+        "route": "per-lane post-FIR designed by design_post_fir_lanes; non-applied lanes are delta@D",
         "spec": {
             "taps": fir.spec.taps,
             "band_hz": fir.spec.band_hz,
@@ -3280,7 +3280,7 @@ pub fn solve_project_with_stimulus(
         return Err(SolveError::new(
             E_SOLVE_MEASUREMENT,
             STAGE_SOLVE_G,
-            "post-FIR multipoint solve is not supported yet: inputs.fir (post per-lane T403 FIR) is single-point only; remove inputs.fir or solve a single-point measurement. Nothing was fitted",
+            "post-FIR multipoint solve is not supported yet: inputs.fir (per-lane post-FIR) is single-point only; remove inputs.fir or solve a single-point measurement. Nothing was fitted",
         ));
     }
     if matches!(positioning, IrPositioning::Legacy) {
@@ -3394,7 +3394,7 @@ pub fn solve_project_with_stimulus(
             }
         }
     };
-    let mut target_points_by_dac: BTreeMap<u16, Vec<T403TargetPoint>> = BTreeMap::new();
+    let mut target_points_by_dac: BTreeMap<u16, Vec<DesignTargetPoint>> = BTreeMap::new();
     let mut by_group: BTreeMap<String, Vec<ChannelTarget>> = BTreeMap::new();
     for assignment in &assignments {
         by_group
@@ -3425,11 +3425,11 @@ pub fn solve_project_with_stimulus(
                 raw_points.clone(),
             ));
         }
-        let target_points: Vec<T403TargetPoint> = loaded
+        let target_points: Vec<DesignTargetPoint> = loaded
             .target
             .raw_points()
             .iter()
-            .map(|point| T403TargetPoint::new(point.freq_hz, point.mag_db))
+            .map(|point| DesignTargetPoint::new(point.freq_hz, point.mag_db))
             .collect();
         for channel in channels {
             target_points_by_dac.insert(channel.dac, target_points.clone());
@@ -3970,7 +3970,7 @@ pub fn solve_project_with_stimulus(
             .map(|outcome| outcome.lane)
             .collect();
         solution_notes.push(json!(format!(
-            "T403 FIR (inputs.fir): {} lane(s) requested, applied {:?}, fell back {:?}; every other plan lane (including the non-applied requested lanes) is pure delta@D with D={} (taps=D+1); single-lane gate/design failures do not abort the whole solve",
+            "per-lane post-FIR (inputs.fir): {} lane(s) requested, applied {:?}, fell back {:?}; every other plan lane (including the non-applied requested lanes) is pure delta@D with D={} (taps=D+1); single-lane gate/design failures do not abort the whole solve",
             fir.outcomes.len(), applied, fallback, fir.spec.delay_samples
         )));
         solution_notes.push(json!("fir_lanes is the machine payload of the ABI v4 post_fir section (same shape as the calibration artifact field, coeff_sha256 included); artifact_from_solution carries it into the calibration artifact and the merged apply compiles the model (not an identity plan) with these FIRs. The verdict stays PREDICTED_ONLY: no acoustic re-measurement or device apply happened"));
@@ -3978,7 +3978,7 @@ pub fn solve_project_with_stimulus(
     let verdict_reason = if budget_path {
         "a single-point latency-budget hybrid-phase FIR design compiled into a plan ABI v3 file: the verdict is PREDICTED_ONLY (explicit latency budget ledger + internal design gate; met_gate=false means best-effort), not a measured PASS. Nothing is applied by this step: applying the plan is a separate explicit two-phase control-plane operation"
     } else if fir_plan.is_some() {
-        "a solved PEQ design and T403 per-lane FIR compiled into a plan ABI v4 file: the verdict is PREDICTED_ONLY (fit residual + designer gate + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan or the merged calibration artifact is a separate explicit control-plane operation"
+        "a solved PEQ design and per-lane post-FIR compiled into a plan ABI v4 file: the verdict is PREDICTED_ONLY (fit residual + designer gate + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan or the merged calibration artifact is a separate explicit control-plane operation"
     } else {
         "a solved PEQ design compiled into a plan ABI v3 file: the verdict is PREDICTED_ONLY (fit residual + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan is a separate explicit two-phase control-plane operation"
     };

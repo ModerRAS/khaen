@@ -2393,7 +2393,7 @@ fn post_fir_request() -> khaen_daemon::calibration::solve_job::SolveFirInputs {
         band_cap: None,
         // Loose gate for this synthetic 240-sample delta fixture: this test is about
         // wiring/serialization/compile, not about the quality thresholds (the real
-        // IR gate replay is post_fir::tests::real_t403_project_irs_through_gate_match_the_measured_gate_table).
+        // IR gate replay is post_fir::tests::replay_project_irs_through_gate_match_the_measured_gate_table).
         limits: Some([100.0, 1000.0, 100.0]),
     }
 }
@@ -2489,7 +2489,7 @@ fn solve_with_explicit_fir_writes_abi_v4_plan_and_solution_carries_fir_lanes() {
         config_fingerprint: "fnv1a64:0000000000000000".to_string(),
         sample_rate: RATE,
         lanes: 2,
-        session_id: "cal-t403-solve".to_string(),
+        session_id: "cal-measured-replay-solve".to_string(),
     };
     let artifact = artifact_from_solution(
         &fs::read(&solved.solution_path).expect("solution bytes"),
@@ -2609,7 +2609,8 @@ fn solve_input_validation_covers_fir_shape() {
         sample_rate_hz: Some(96_000),
         ..Default::default()
     });
-    let (_, reason) = validate_solve_inputs(&wrong_rate).expect_err("T403 only supports 48 kHz");
+    let (_, reason) =
+        validate_solve_inputs(&wrong_rate).expect_err("post-FIR only supports 48 kHz");
     assert!(
         reason.contains("48000") || reason.contains("48"),
         "{reason}"
@@ -2688,12 +2689,12 @@ async fn solve_job_accepts_optional_fir_inputs_and_writes_a_v4_plan() {
 // 9) 真实 full-1215-1004 工程 + 真实 model.json：显式 inputs.fir 走完整 solve
 // ---------------------------------------------------------------------------
 
-/// Real-data replay (default ignored): set KHAEN_T403_PROJECT to a *writable copy* of the
+/// Real-data replay (default ignored): set KHAEN_MEASURED_REPLAY_PROJECT to a *writable copy* of the
 /// full-1215-1004 project (measurement/ + analysis/ + targets/ + solution/ + plan/ +
-/// manifest.sha256) and KHAEN_T403_STATE to a directory containing the matching 22-lane
-/// model.json. Optional KHAEN_T403_OUT writes the solved artifact + a summary JSON there.
+/// manifest.sha256) and KHAEN_MEASURED_REPLAY_STATE to a directory containing the matching 22-lane
+/// model.json. Optional KHAEN_MEASURED_REPLAY_OUT writes the solved artifact + a summary JSON there.
 #[test]
-#[ignore = "real-data full-1215-1004 solve: set KHAEN_T403_PROJECT (writable copy) and KHAEN_T403_STATE (model.json dir)"]
+#[ignore = "real-data full-1215-1004 solve: set KHAEN_MEASURED_REPLAY_PROJECT (writable copy) and KHAEN_MEASURED_REPLAY_STATE (model.json dir)"]
 fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
     use khaen_daemon::calibration::model_artifact::{artifact_from_solution, ArtifactContext};
     use khaen_daemon::calibration::solve_job::{
@@ -2707,12 +2708,12 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
     use khaen_daemon::model::ModelStore;
 
     let project_dir = PathBuf::from(
-        std::env::var("KHAEN_T403_PROJECT")
-            .expect("set KHAEN_T403_PROJECT to a writable project copy"),
+        std::env::var("KHAEN_MEASURED_REPLAY_PROJECT")
+            .expect("set KHAEN_MEASURED_REPLAY_PROJECT to a writable project copy"),
     );
     let state_dir = PathBuf::from(
-        std::env::var("KHAEN_T403_STATE")
-            .expect("set KHAEN_T403_STATE to the model.json directory"),
+        std::env::var("KHAEN_MEASURED_REPLAY_STATE")
+            .expect("set KHAEN_MEASURED_REPLAY_STATE to the model.json directory"),
     );
     let project = "full-1215-1004";
     let before_solution_bytes =
@@ -2765,7 +2766,7 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
     let stimulus = resolve_stimulus(inputs.stimulus.as_ref(), &project_dir);
     assert_eq!(stimulus.spec.sample_rate_hz, 48_000);
     let solved = solve_project_with_stimulus(&project_dir, &request, &derivation, &stimulus)
-        .expect("the real full-1215-1004 project solves with explicit T403 FIR");
+        .expect("the real full-1215-1004 project solves with explicit per-lane post-FIR");
     let solution = &solved.solution;
     assert_eq!(
         solution["plan"]["schema"],
@@ -2880,7 +2881,7 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
         config_fingerprint: fingerprint,
         sample_rate: stimulus.spec.sample_rate_hz,
         lanes,
-        session_id: "cal-t403-full-1215-1004".to_string(),
+        session_id: "cal-measured-replay-full-1215-1004".to_string(),
     };
     let solved_solution_bytes = fs::read(&solved.solution_path).expect("solved solution bytes");
     let artifact = artifact_from_solution(&solved_solution_bytes, &context, Some(project))
@@ -2908,13 +2909,13 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
         .expect("artifact FIR resolves against the real model fingerprint");
     assert_eq!(resolved.entries.len(), 22);
 
-    if let Ok(out) = std::env::var("KHAEN_T403_OUT") {
+    if let Ok(out) = std::env::var("KHAEN_MEASURED_REPLAY_OUT") {
         let out_dir = PathBuf::from(out);
         fs::create_dir_all(&out_dir).expect("create out dir");
         fs::write(out_dir.join("apply-plan-with-fir.json"), &artifact.bytes)
             .expect("write artifact");
         let summary = json!({
-            "schema": "khaen-t403-real-solve-summary/v1",
+            "schema": "khaen-measured-replay-solve-summary/v1",
             "project": project,
             "source_solution_sha256_before": before_solution_sha256,
             "plan": {
