@@ -3851,6 +3851,82 @@ mod tests {
     }
 
     #[test]
+    fn multipoint_outer_refine_rejected_by_acoustic_risk_when_other_guards_pass() {
+        let (cfg, xover, mut plants, target, weights) = fixture();
+        let mut second = plants.positions[0].clone();
+        second.name = "第二位置（同响应复制）".to_string();
+        second.weight = 0.7;
+        plants.positions.push(second);
+        assert_eq!(plants.n_positions(), 2);
+        let req = request_with(120.0, -40.0);
+        let out = design_single_point_budget_with_hf_refine(
+            &plants, &cfg, &xover, &target, &weights, &req,
+        )
+        .expect("多设计位置启用外层迭代的合法设计必须有结果");
+        assert_eq!(
+            out.hf_refine_iterations, 0,
+            "该夹具重设计应仅被声学时域风险守卫拒绝；notes={:?}",
+            out.notes
+        );
+        let refine_note = out
+            .notes
+            .iter()
+            .find(|n| n.contains("已尝试 1 次外层 HF/LF 迭代但未采用"))
+            .unwrap_or_else(|| panic!("必须披露外层迭代未采用及原因：{:?}", out.notes));
+        assert!(
+            refine_note.contains("声学时域风险劣化"),
+            "拒绝原因必须是声学时域风险守卫：{refine_note}"
+        );
+        assert!(
+            refine_note.contains("多点混合相位折中总分（最终 LF/HF 模型预测"),
+            "notes 必须披露多点混合相位折中总分守卫结果：{refine_note}"
+        );
+        assert!(
+            refine_note.contains("原解 peak") && refine_note.contains("新解 peak"),
+            "notes 必须披露原/新解答的最差峰前幅度与能量：{refine_note}"
+        );
+        // 拒绝原因落在风险守卫说明 full/multipoint 守卫已通过；再核对分带守卫与门禁条件也通过，
+        // 以证明该夹具是端到端“仅声学时域风险守卫否决”（不是只靠较早的失败原因）。
+        assert!(
+            !out.met_gate,
+            "该夹具原解内部质量门未过（best-effort），门禁不降级条件自动成立"
+        );
+        let band_part = refine_note
+            .split("分带 rms_complex_err_db：")
+            .nth(1)
+            .and_then(|rest| rest.split("；保留原解").next())
+            .unwrap_or_else(|| panic!("notes 缺少分带指标：{refine_note}"));
+        for (name, marker) in [("LF", "LF "), ("Xover", "Xover "), ("HF", "HF ")] {
+            let segment = band_part
+                .split('、')
+                .map(|s| s.trim())
+                .find(|s| s.starts_with(marker))
+                .unwrap_or_else(|| panic!("分带指标缺少 {name}：{band_part}"));
+            let numbers = segment
+                .trim_end_matches(" dB")
+                .trim_start_matches(marker)
+                .trim();
+            let mut values = numbers.split("->");
+            let old_db: f64 = values
+                .next()
+                .unwrap_or_else(|| panic!("分带 {name} 缺少原值：{band_part}"))
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("分带 {name} 原值不可解析：{band_part}"));
+            let new_db: f64 = values
+                .next()
+                .unwrap_or_else(|| panic!("分带 {name} 缺少新值：{band_part}"))
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("分带 {name} 新值不可解析：{band_part}"));
+            assert!(
+                band_pair_acceptable(name, old_db, new_db).is_ok(),
+                "该夹具分带守卫也必须通过（{name}: {old_db} -> {new_db}）：{refine_note}"
+            );
+        }
+    }
+
+    #[test]
     fn multipoint_outer_hf_refine_reports_compromise_guard() {
         let (cfg, xover, plants, target, weights) = multi_fixture();
         let req = request_with(120.0, -40.0);
