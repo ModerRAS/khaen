@@ -1,11 +1,11 @@
-//! 真实校准桥接 C1/C3a：MicProfile + UMIK 校准文件 + 实时 UMIK 状态端到端测试
+//! 真实校准桥接：MicProfile + UMIK 校准文件 + 实时 UMIK 状态端到端测试
 //! （真实 TCP + 真实 axum 服务 + 临时状态目录）。
 //!
 //! 覆盖：GET/status 无 profile 的诚实降级（200 + null + reasons）、
 //! POST 真实 miniDSP UMIK 格式（首行 Sens Factor + SERNO、引号注释、TAB 两列）解析与内容寻址存储、
 //! 非法文件/未知字段/串号不符/朝向非法/超大文件的稳定错误码、PUT 首次保存与部分更新、
 //! 重启后仍可读（mic.json 原子写）、0600 权限（Windows 跳过）、鉴权/CSRF；
-//! C3a：status 的 `rt_host` 段经既有 host link 转发 `{op:"cal_status"}`（脚本化假传输），
+//! status 的 `rt_host` 段经既有 host link 转发 `{op:"cal_status"}`（脚本化假传输），
 //! 逐字段映射真实回执（declared/open/device/declaration_source/mode/calibration），
 //! 缺失字段如实 null，rt-host 未接线/链路不可用/回执畸形一律 available:false + 稳定 code，
 //! HTTP 恒 200 且 profile/reasons 不受影响。
@@ -127,7 +127,7 @@ async fn upload_cal(server: &support::TestServer) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// C3a：status 的 rt_host 段接真实 rt-host cal_status（脚本化假传输，全离线）
+// status 的 rt_host 段接真实 rt-host cal_status（脚本化假传输，全离线）
 // ---------------------------------------------------------------------------
 
 /// rt-host `cal_status` 的成功回执（形状与 `crates/rt-host/src/control/cal/mod.rs`

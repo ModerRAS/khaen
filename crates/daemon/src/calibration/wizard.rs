@@ -882,7 +882,7 @@ pub struct WizardStateInputs<'a> {
 
 /// 构造向导状态 JSON（GET /api/calibration/wizard/state）。
 ///
-/// 语义（与前端 task-37 对齐）：
+/// 语义（与前端契约对齐）：
 /// - `passed`：该步 gate 满足，可继续；
 /// - `blocked`：用户可修复，下一步禁用并显示 reason；
 /// - `not_available`：能力未接入（灰态 + reason + task），不阻塞向导。

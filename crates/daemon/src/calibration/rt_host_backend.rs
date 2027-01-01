@@ -19,7 +19,7 @@
 //!   -> cal_measure（异步 accepted，拿 measure_id/session_id）-> 每 poll_interval（默认
 //!   250 ms）轮询 cal_status，每次检查 CancelToken；done 时把真实回执写成 measurement.json；
 //!   成功路径**不在这里 leave**（solve_g 需要校准模式下、measurement 成功后的 cal_solve，
-//!   leave 延后到 bundle）；失败/取消仍然立刻 cal_leave（C3a 已定：cal_enter/cal_measure/
+//!   leave 延后到 bundle）；失败/取消仍然立刻 cal_leave（cal_enter/cal_measure/
 //!   cal_leave/cal_solve 不重试，connect 失败也只试一次由 host_link 分类）；
 //! - quality_check：读 measurement.json，只搬 rt-host 真实给出的 quality/verdict 字段；
 //!   rt-host 的 cal_status 当前只暴露测量摘要（measure.result = CalSummary，含 snr_db /
@@ -51,7 +51,7 @@
 //! compile 的错误路径都会先 ensure_leave 再返回原错误（leave 失败只追加 message 并尽力写
 //! cal_leave.json，不掩盖原错误）；成功路径 leave 失败则 job 以 E_CAL_LEAVE 失败。另外 Drop
 //! 兜底：若进过校准模式、却没有任何 stage 尝试过 leave（例如 job 在 stage 边界被取消），
-//! backend 释放时补一次 cal_leave（只补没尝试过的第一次，绝不重试 C3a 的 leave 语义）。
+//! backend 释放时补一次 cal_leave（只补没尝试过的第一次，绝不重试既有 cal_leave 语义）。
 //!
 //! # apply 语义（compile 不做的事）
 //!
@@ -453,7 +453,7 @@ impl RtHostJobBackend {
         })
     }
 
-    /// cal_leave（幂等：成功后不再发；C3a 定了 cal_leave 不重试，失败只记录）。
+    /// cal_leave（幂等：成功后不再发；cal_leave 不重试，失败只记录）。
     fn ensure_leave(&mut self, issued_by: &'static str) -> Result<(), StageFailure> {
         if self.left {
             return Ok(());
@@ -1133,7 +1133,7 @@ impl RtHostJobBackend {
         ctx.cancel_token().check()?;
         // cal_leave 幂等：正常成功路径这里是唯一一次 leave（solve_g 需要校准模式，见模块
         // 文档）；resume 到 bundle（新实例，left=false）时补一次，保证交还设备；已在别的
-        // stage/实例 leave 过则不再发第二个 op（C3a：cal_leave 不重试）。
+        // stage/实例 leave 过则不再发第二个 op（cal_leave 不重试）。
         let left_here = !self.left;
         self.ensure_leave("bundle")?;
         ctx.report_progress(0.4);
@@ -1781,7 +1781,7 @@ fn unix_now() -> u64 {
 /// 正常路径不会触发：成功路径 bundle 已 leave（left=true），失败/取消路径对应 stage 已
 /// ensure_leave（leave_attempts>0）。它只覆盖没有 stage 可挂的角落（例如 job 在 stage 边界
 /// 被取消，worker 直接终态、不会再调用任何 stage），此时至少让 rt-host 回播放模式。
-/// 不重试 C3a 语义：leave_attempts>0 时绝不再发第二个 cal_leave。
+/// 不重试 cal_leave 语义：leave_attempts>0 时绝不再发第二个 cal_leave。
 impl Drop for RtHostJobBackend {
     fn drop(&mut self) {
         if self.entered_calibration && !self.left && self.leave_attempts == 0 {
@@ -2368,7 +2368,7 @@ mod tests {
         assert_eq!(calls.len(), 1, "drop must leave exactly once: {calls:?}");
         assert_eq!(calls[0]["op"], json!("cal_leave"));
 
-        // 已经尝试过 leave（哪怕失败）：不再发第二个（不重试 C3a 的 leave 语义）。
+        // 已经尝试过 leave（哪怕失败）：不再发第二个（不重试 cal_leave 语义）。
         let transport = Arc::new(OpSpy::default());
         let mut backend = backend_for_drop_test(Arc::clone(&transport));
         backend.entered_calibration = true;

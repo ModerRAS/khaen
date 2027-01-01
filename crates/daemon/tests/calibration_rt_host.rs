@@ -1286,7 +1286,7 @@ async fn leave_failure_after_successful_measurement_fails_job_with_e_cal_leave()
     let message = job["error"]["message"].as_str().expect("message");
     assert!(message.contains("cal_leave failed"), "{message}");
     assert!(message.contains("cal_internal"), "{message}");
-    // cal_leave 不重试（C3a）：只尝试一次。
+    // cal_leave 不重试：只尝试一次。
     assert_eq!(count_op(&transport, "cal_leave"), 1);
     // 测量/设计/方案证据本身是真实的（solve+compile 成功后才在 bundle 失败），但 job 不因
     // 它们成功而成功；plan.bin/compile-report.json 已写出（compile 通过）。

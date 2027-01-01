@@ -4,7 +4,7 @@
 //!
 //! 只做 daemon 侧的 **MicProfile 持久化 + UMIK txt 校验/存储**，不改 calibration job
 //! backend/service 语义。实时 UMIK 状态由 `calibration::api::get_mic_status` 经 host
-//! link 的 `cal_status`（C3a）读取；本模块不碰 rt-host、也从不编造实时采集数据。
+//! link 的 `cal_status` 读取；本模块不碰 rt-host、也从不编造实时采集数据。
 //!
 //! # 存储（全部在 daemon 状态目录下）
 //!

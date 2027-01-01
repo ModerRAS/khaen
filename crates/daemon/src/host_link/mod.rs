@@ -24,7 +24,7 @@
 //! - `commit`、`channels_commit`、`channels_abort` **不重试**：第一次请求若已生效，
 //!   重试只会得到 `engine_token_invalid` / `no_channels_draft` / `channels_busy`，
 //!   把“已生效”报成失败（比超时更糟）。这里如实返回 503 + 原因，不制造假的成功/失败；
-//! - 校准 op（C3a）中 `cal_enter` / `cal_leave` / `cal_measure` / `cal_remeasure` /
+//! - 校准 op 中 `cal_enter` / `cal_leave` / `cal_measure` / `cal_remeasure` /
 //!   `cal_solve` 改模式/起测量/写产物，超时后重放会产生重复副作用（`cal_busy` 或二次
 //!   测量/求解），**不重试**；`cal_status` 只读，按只读 op 重试一次。
 //!
@@ -91,7 +91,7 @@ pub const SPEAKER_TEST_OPS: &[&str] = &["test_tone", "test_tone_stop"];
 /// 传输与编解码），因此和 CHANNELS_OPS / SPEAKER_TEST_OPS 一样单独成表，**不并入**
 /// [`FORWARDED_OPS`]（那个断言必须与 `khaen_host::control::WIRED_OPS` 一一对应）。
 ///
-/// C3a 只用到其中的只读 `cal_status`（daemon 的实时 UMIK 状态）；其余 op 由后续切片
+/// 当前只用到其中的只读 `cal_status`（daemon 的实时 UMIK 状态）；其余 op 由后续切片
 /// 按需转发。重试语义见 [`retry_after_ambiguous_failure`]。
 pub const CAL_OPS: &[&str] = &[
     "cal_status",
@@ -859,7 +859,7 @@ mod tests {
             assert!(!CHANNELS_OPS.contains(op), "{op}");
             assert!(!SPEAKER_TEST_OPS.contains(op), "{op}");
         }
-        // 只读的 cal_status 是 C3a 唯一用到的 op，必须可重试。
+        // 只读的 cal_status 是当前唯一用到的 op，必须可重试。
         assert!(retry_after_ambiguous_failure("cal_status"));
     }
 
