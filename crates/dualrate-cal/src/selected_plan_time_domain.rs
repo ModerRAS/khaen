@@ -286,6 +286,8 @@ struct PreparedSimulation {
     inputs: Vec<PreparedInput>,
     /// 逐评估位置、逐扬声器的 plant IR（时域），跨输入复用，避免每输入重复逆变换。
     h_ir: Vec<Vec<Vec<f64>>>,
+    /// 可选：逐评估位置、逐输入声道的 LF 支路经 plant 后的时域输出缓存（跨候选复用）。
+    lf_out: Option<Vec<Vec<Vec<f64>>>>,
 }
 
 /// 与候选 HF FIR 无关的时域预计算（LF 解、分频、重采样参数与 plant 固定时可在多候选间复用）。
@@ -295,9 +297,12 @@ pub struct AcousticRiskPreparedBase {
     input_end: usize,
     lf_before_plant: Vec<Vec<Vec<f64>>>,
     h_ir: Vec<Vec<Vec<f64>>>,
+    /// 可选：逐评估位置、逐输入声道的 LF 支路经 plant 后的时域输出（与候选 HF 无关，可跨候选复用）。
+    lf_out: Option<Vec<Vec<Vec<f64>>>>,
 }
 
 /// 准备跨候选复用的 LF/plant 时域基线；只依赖 LF 解与 plant，不依赖 HF FIR。
+/// 同时预计算逐位置/逐输入的 LF 经 plant 时域输出，候选只重建 HF 支路即可复核总输出。
 pub fn prepare_plan_acoustic_risk_base(
     plants: &PlantSet,
     cfg: &DualRateConfig,
@@ -305,6 +310,26 @@ pub fn prepare_plan_acoustic_risk_base(
     lf: &LfSolution,
     include_sub_inputs: bool,
     impulse_samples: usize,
+) -> Result<AcousticRiskPreparedBase> {
+    prepare_plan_acoustic_risk_base_inner(
+        plants,
+        cfg,
+        xover,
+        lf,
+        include_sub_inputs,
+        impulse_samples,
+        true,
+    )
+}
+
+fn prepare_plan_acoustic_risk_base_inner(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    include_sub_inputs: bool,
+    impulse_samples: usize,
+    compute_lf_out: bool,
 ) -> Result<AcousticRiskPreparedBase> {
     plants.validate(cfg)?;
     ensure!(!plants.positions.is_empty(), "至少需要一个测量位置");
@@ -348,11 +373,33 @@ pub fn prepare_plan_acoustic_risk_base(
         }
         lf_before_plant.push(per_speaker);
     }
+    let lf_out = if compute_lf_out {
+        let mut per_position = Vec::with_capacity(h_ir.len());
+        for reference_irs in &h_ir {
+            let mut per_input = Vec::with_capacity(input_end);
+            for input in 0..input_end {
+                let mut acc: Vec<f64> = Vec::new();
+                for (s, u) in lf_before_plant[input].iter().enumerate() {
+                    let h_ir_s = reference_irs
+                        .get(s)
+                        .context("LF 基线 plant IR 缺少扬声器")?;
+                    let y = fft_conv(u, h_ir_s);
+                    add_into(&mut acc, &y);
+                }
+                per_input.push(acc);
+            }
+            per_position.push(per_input);
+        }
+        Some(per_position)
+    } else {
+        None
+    };
     Ok(AcousticRiskPreparedBase {
         impulse_samples,
         input_end,
         lf_before_plant,
         h_ir,
+        lf_out,
     })
 }
 
@@ -384,6 +431,7 @@ fn assemble_prepared_simulation(
     Ok(PreparedSimulation {
         inputs,
         h_ir: base.h_ir.clone(),
+        lf_out: base.lf_out.clone(),
     })
 }
 
@@ -397,13 +445,14 @@ fn prepare_simulation(
     impulse_samples: usize,
 ) -> Result<PreparedSimulation> {
     let include_sub_inputs = input_end == plants.n_inputs;
-    let base = prepare_plan_acoustic_risk_base(
+    let base = prepare_plan_acoustic_risk_base_inner(
         plants,
         cfg,
         xover,
         lf,
         include_sub_inputs,
         impulse_samples,
+        false,
     )?;
     ensure!(
         base.input_end == input_end,
@@ -427,12 +476,23 @@ fn simulate_prepared(
         .h_ir
         .get(reference)
         .context("预计算 plant IR 缺少参考位置")?;
-    let mut lf_out: Vec<f64> = Vec::new();
-    for (s, u) in prepared_input.lf_before_plant.iter().enumerate() {
-        let h_ir = reference_irs.get(s).context("预计算 plant IR 缺少扬声器")?;
-        let y = fft_conv(u, h_ir);
-        add_into(&mut lf_out, &y);
-    }
+    let lf_out: Vec<f64> = match prepared
+        .lf_out
+        .as_ref()
+        .and_then(|all| all.get(reference))
+        .and_then(|per_input| per_input.get(input))
+    {
+        Some(cached) => cached.clone(),
+        None => {
+            let mut computed: Vec<f64> = Vec::new();
+            for (s, u) in prepared_input.lf_before_plant.iter().enumerate() {
+                let h_ir = reference_irs.get(s).context("预计算 plant IR 缺少扬声器")?;
+                let y = fft_conv(u, h_ir);
+                add_into(&mut computed, &y);
+            }
+            computed
+        }
+    };
     let hf_out = match &prepared_input.hf_before_plant {
         Some(delayed) => {
             let h_ir_i = reference_irs
@@ -773,6 +833,13 @@ fn verify_selected_plan_acoustic_positions_impl(
                     && base.h_ir.iter().all(|r| r.len() == plants.n_speakers),
                 "预计算基线 plant IR 维度不匹配"
             );
+            if let Some(lf_out) = &base.lf_out {
+                ensure!(
+                    lf_out.len() == plants.positions.len()
+                        && lf_out.iter().all(|r| r.len() == input_end),
+                    "预计算基线 LF 时域输出维度不匹配"
+                );
+            }
             assemble_prepared_simulation(base, cfg, xover, hf)?
         }
         None => prepare_simulation(
