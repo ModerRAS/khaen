@@ -149,7 +149,8 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
             "/api/calibration/measurement/positions",
             get(super::measurement_positions::get_measurement_positions)
                 .put(super::measurement_positions::put_measurement_positions)
-                .patch(super::measurement_positions::patch_measurement_positions),
+                .patch(super::measurement_positions::patch_measurement_positions)
+                .delete(super::measurement_positions::delete_measurement_positions),
         )
 }
 

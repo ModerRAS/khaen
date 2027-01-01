@@ -64,7 +64,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -97,6 +97,8 @@ pub const E_MEASURE_POSITIONS_PROJECT_NOT_FOUND: &str = "E_MEASURE_POSITIONS_PRO
 pub const E_MEASURE_POSITIONS_NOT_FOUND: &str = "E_MEASURE_POSITIONS_NOT_FOUND";
 /// 索引存在但没有指定 position_id 的已保存采集（404）。
 pub const E_MEASURE_POSITIONS_POSITION_NOT_FOUND: &str = "E_MEASURE_POSITIONS_POSITION_NOT_FOUND";
+/// 删除会清空索引全部采集时拒绝（409；不写盘、不删文件）。
+pub const E_MEASURE_POSITIONS_LAST_CAPTURES: &str = "E_MEASURE_POSITIONS_LAST_CAPTURES";
 
 /// 一个测点的汇总（仅来自索引里已持久化的字段）。
 #[derive(Debug, Clone, PartialEq)]
@@ -801,6 +803,246 @@ fn patch_measurement_positions_inner(
     Ok(response)
 }
 
+/// `DELETE /api/calibration/measurement/positions?project=<id>&position_id=<id>`：删除已保存测点的采集记录。
+///
+/// 从 `measurement.json` 移除该 position_id 的全部采集，并删除不再被其它采集引用的安全 artifact 文件
+/// （相对测量目录、仅普通路径段；共享文件保留并计数）；不会删除/修改布局计划。若会清空全部采集则 409
+/// `E_MEASURE_POSITIONS_LAST_CAPTURES` 且不写盘；索引先原子写回，文件删除错误如实列在响应的
+/// `file_removal_errors` 中（不掩盖）。返回同 GET 的列表与 layout + 删除计数。
+pub(crate) async fn delete_measurement_positions(
+    State(state): State<Arc<DaemonState>>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Response {
+    match delete_measurement_positions_inner(state.state_dir(), query) {
+        Ok(value) => ok_json(value),
+        Err(error) => error.into_response(),
+    }
+}
+
+fn delete_measurement_positions_inner(
+    state_dir: &Path,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Value, CalibrationError> {
+    let params = query_params(query)?;
+    for key in params.keys() {
+        if !matches!(key.as_str(), "project" | "position_id") {
+            return Err(CalibrationError::invalid_request(
+                key,
+                format!(
+                    "unknown query parameter {key:?}: allowed parameters are project, position_id"
+                ),
+            ));
+        }
+    }
+    let project = required_project(&params)?;
+    let Some(raw_position_id) = params.get("position_id") else {
+        return Err(CalibrationError::invalid_request(
+            "position_id",
+            "missing required query parameter \"position_id\"",
+        ));
+    };
+    if !is_valid_position_id(raw_position_id) {
+        return Err(CalibrationError::invalid_request(
+            "position_id",
+            "position_id must be 1-64 ASCII letters/digits/_/-",
+        ));
+    }
+    let position_id = raw_position_id.clone();
+    let project_dir = project_root(state_dir, &project);
+    if !project_dir.is_dir() {
+        return Err(project_not_found(&project, &project_dir));
+    }
+    let measurement_dir = project_dir.join(PROJECT_MEASUREMENT_DIR);
+    let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
+    if !index_path.is_file() {
+        return Err(measurement_not_found(&project, &index_path));
+    }
+    let bytes = fs::read(&index_path).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!(
+                "cannot read measurement index {}: {error}",
+                index_path.display()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })?;
+    let mut raw: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!(
+                "the measurement index at {} is not valid JSON: {error}",
+                index_path.display()
+            ),
+        )
+    })?;
+    let index = parse_measurement_index(&raw).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!(
+                "the measurement index at {} is invalid: {}",
+                index_path.display(),
+                error.message()
+            ),
+        )
+    })?;
+    if index.project != project {
+        return Err(invalid_index(
+            &project,
+            &index_path,
+            format!(
+                "the measurement index belongs to project {:?}, but the request is for project {:?}",
+                index.project, project
+            ),
+        )
+        .with_detail("index_project", json!(index.project)));
+    }
+    let captures = raw
+        .get("captures")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_index(&project, &index_path, "captures array missing"))?;
+    let mut kept: Vec<Value> = Vec::with_capacity(captures.len());
+    let mut removed_artifacts: BTreeSet<String> = BTreeSet::new();
+    let mut removed_captures = 0usize;
+    let mut remaining_artifacts: BTreeSet<String> = BTreeSet::new();
+    for capture in captures {
+        let matches =
+            capture.get("position_id").and_then(Value::as_str) == Some(position_id.as_str());
+        if matches {
+            removed_captures += 1;
+            if let Some(artifact) = capture.get("artifact").and_then(Value::as_str) {
+                removed_artifacts.insert(artifact.to_string());
+            }
+        } else {
+            if let Some(artifact) = capture.get("artifact").and_then(Value::as_str) {
+                remaining_artifacts.insert(artifact.to_string());
+            }
+            kept.push(capture.clone());
+        }
+    }
+    if removed_captures == 0 {
+        return Err(CalibrationError::new(
+            StatusCode::NOT_FOUND,
+            E_MEASURE_POSITIONS_POSITION_NOT_FOUND,
+            format!("measurement position {position_id:?} was not found in project {project:?}"),
+        )
+        .with_detail("project", json!(project))
+        .with_detail("position_id", json!(position_id)));
+    }
+    if kept.is_empty() {
+        return Err(CalibrationError::new(
+            StatusCode::CONFLICT,
+            E_MEASURE_POSITIONS_LAST_CAPTURES,
+            format!(
+                "deleting position {position_id:?} would remove all captures in project {project:?}; refusing to leave an empty measurement index"
+            ),
+        )
+        .with_detail("project", json!(project))
+        .with_detail("position_id", json!(position_id))
+        .with_detail("remaining_captures", json!(0)));
+    }
+    if let Some(object) = raw.as_object_mut() {
+        object.insert("captures".to_string(), Value::Array(kept));
+    }
+    let encoded = serde_json::to_vec_pretty(&raw).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!("cannot encode measurement index: {error}"),
+        )
+    })?;
+    write_atomic(&index_path, &encoded, 0o600).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!(
+                "cannot persist measurement index {}: {error}",
+                index_path.display()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })?;
+    let updated_index = parse_measurement_index(&raw).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!("updated measurement index is invalid: {}", error.message()),
+        )
+    })?;
+    let mut removed_files = 0usize;
+    let mut kept_shared_files = 0usize;
+    let mut missing_files = 0usize;
+    let mut file_removal_errors: Vec<String> = Vec::new();
+    for artifact in &removed_artifacts {
+        if remaining_artifacts.contains(artifact) {
+            kept_shared_files += 1;
+            continue;
+        }
+        let Some(relative) = safe_measurement_artifact_path(artifact) else {
+            file_removal_errors.push(format!(
+                "unsafe artifact path {artifact:?} skipped (not deleted)"
+            ));
+            continue;
+        };
+        let path = measurement_dir.join(&relative);
+        if !path.starts_with(&measurement_dir) {
+            file_removal_errors.push(format!(
+                "artifact path {artifact:?} escapes measurement directory (not deleted)"
+            ));
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed_files += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing_files += 1,
+            Err(error) => {
+                file_removal_errors.push(format!("cannot remove {artifact:?}: {error}"));
+            }
+        }
+    }
+    let mut response = build_positions_body(&updated_index);
+    if let Some(object) = response.as_object_mut() {
+        object.insert("removed_captures".to_string(), json!(removed_captures));
+        object.insert("removed_files".to_string(), json!(removed_files));
+        object.insert("kept_shared_files".to_string(), json!(kept_shared_files));
+        object.insert("missing_files".to_string(), json!(missing_files));
+        object.insert(
+            "file_removal_errors".to_string(),
+            json!(file_removal_errors),
+        );
+        object.insert(
+            "layout".to_string(),
+            load_layout_plan(&project_dir, &project)?.unwrap_or(Value::Null),
+        );
+    }
+    Ok(response)
+}
+
+/// 仅允许相对测量目录的普通路径段（拒绝绝对路径、..、. 与空段）的 artifact 路径。
+fn safe_measurement_artifact_path(artifact: &str) -> Option<PathBuf> {
+    if artifact.is_empty() {
+        return None;
+    }
+    let path = Path::new(artifact);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) if !part.is_empty() => out.push(part),
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// `PUT /api/calibration/measurement/positions?project=<id>`：校验并持久化测点布局计划。
 /// 单点 design-only 合法；validation/holdout 可选；同一物理点重复声明被拒绝。
 pub(crate) async fn put_measurement_positions(
@@ -1323,6 +1565,150 @@ mod tests {
         assert_eq!(
             stored, original,
             "rejected patches must not change stored index"
+        );
+    }
+
+    async fn delete_positions(
+        state: &Arc<DaemonState>,
+        params: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut query = HashMap::new();
+        for (key, value) in params {
+            query.insert((*key).to_string(), (*value).to_string());
+        }
+        let response =
+            delete_measurement_positions(State(Arc::clone(state)), Ok(Query(query))).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("response body");
+        let body = serde_json::from_slice(&bytes).expect("response json");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn delete_removes_position_captures_and_unshared_artifacts_only() {
+        let temp = TempDir::new("delete");
+        let state = test_state(temp.path());
+        let measurement_dir = project_root(temp.path(), "demo").join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(measurement_dir.join("captures")).expect("captures dir");
+        let mut shared = capture(3);
+        shared["artifact"] = json!("captures/ch0.wav");
+        let original = index(
+            "demo",
+            vec![
+                with_position(
+                    capture(0),
+                    "front",
+                    Some("Front"),
+                    Some("design"),
+                    Some(1.0),
+                ),
+                with_position(
+                    capture(1),
+                    "front",
+                    Some("Front"),
+                    Some("design"),
+                    Some(1.0),
+                ),
+                with_position(capture(2), "rear", Some("Rear"), Some("design"), Some(1.0)),
+                shared,
+            ],
+        );
+        write_index(temp.path(), "demo", &original);
+        for name in ["ch0.wav", "ch1.wav", "ch2.wav"] {
+            fs::write(measurement_dir.join("captures").join(name), b"audio")
+                .expect("artifact file");
+        }
+        let (status, body) =
+            delete_positions(&state, &[("project", "demo"), ("position_id", "front")]).await;
+        assert_eq!(status, StatusCode::OK, "delete failed: {body}");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["removed_captures"], json!(2));
+        assert_eq!(body["removed_files"], json!(1));
+        assert_eq!(body["kept_shared_files"], json!(1));
+        assert_eq!(body["missing_files"], json!(0));
+        assert_eq!(body["file_removal_errors"], json!([]));
+        let positions = body["positions"].as_array().expect("positions");
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0]["position_id"], json!("rear"));
+        assert_eq!(body["unpositioned_channels"], json!([3]));
+        assert!(
+            !measurement_dir.join("captures/ch1.wav").exists(),
+            "unshared front capture file must be removed"
+        );
+        assert!(
+            measurement_dir.join("captures/ch0.wav").exists(),
+            "artifact still referenced by legacy capture must be kept"
+        );
+        assert!(measurement_dir.join("captures/ch2.wav").exists());
+        let stored: Value = serde_json::from_slice(
+            &fs::read(measurement_dir.join(PROJECT_MEASUREMENT_INDEX)).expect("read index"),
+        )
+        .expect("index json");
+        assert_eq!(stored["captures"].as_array().expect("captures").len(), 2);
+        assert_eq!(stored["captures"][0], original["captures"][2]);
+        assert_eq!(stored["captures"][1], original["captures"][3]);
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_last_captures_and_reports_invalid_requests() {
+        let temp = TempDir::new("delete-last");
+        let state = test_state(temp.path());
+        let measurement_dir = project_root(temp.path(), "demo").join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(measurement_dir.join("captures")).expect("captures dir");
+        let original = index(
+            "demo",
+            vec![with_position(capture(0), "front", None, None, None)],
+        );
+        write_index(temp.path(), "demo", &original);
+        fs::write(measurement_dir.join("captures/ch0.wav"), b"audio").expect("artifact");
+        let (status, body) =
+            delete_positions(&state, &[("project", "demo"), ("position_id", "front")]).await;
+        assert_eq!(status, StatusCode::CONFLICT, "resp={body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!(E_MEASURE_POSITIONS_LAST_CAPTURES)
+        );
+        let stored: Value = serde_json::from_slice(
+            &fs::read(measurement_dir.join(PROJECT_MEASUREMENT_INDEX)).expect("read index"),
+        )
+        .expect("index json");
+        assert_eq!(stored, original, "refused delete must not change index");
+        assert!(
+            measurement_dir.join("captures/ch0.wav").exists(),
+            "refused delete must not remove artifacts"
+        );
+        for (params, needle) in [
+            (vec![("project", "demo")], "position_id"),
+            (
+                vec![("project", "demo"), ("position_id", "../x")],
+                "position_id",
+            ),
+            (
+                vec![
+                    ("project", "demo"),
+                    ("position_id", "front"),
+                    ("extra", "1"),
+                ],
+                "extra",
+            ),
+        ] {
+            let (status, body) = delete_positions(&state, &params).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "params={params:?} resp={body}"
+            );
+            let message = body["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains(needle), "expected {needle:?}: {body}");
+        }
+        let (status, body) =
+            delete_positions(&state, &[("project", "demo"), ("position_id", "missing")]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "resp={body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!(E_MEASURE_POSITIONS_POSITION_NOT_FOUND)
         );
     }
 
