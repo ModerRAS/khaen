@@ -7172,6 +7172,66 @@ fn assert_multipoint_position_reports(design: &Value) {
             && hard_risk_disclosure.contains("720"),
         "multipoint_acoustic_risk_disclosure 必须完整披露风险口径与限制：{hard_risk_disclosure}"
     );
+    let all_risk = &design["position_acoustic_risk"];
+    assert_eq!(
+        all_risk["scope"],
+        json!("all_measurement_positions"),
+        "position_acoustic_risk 必须标注覆盖全部测点：{all_risk}"
+    );
+    let all_risk_positions = all_risk["positions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("position_acoustic_risk.positions 必须是数组：{all_risk}"));
+    assert_eq!(
+        all_risk_positions.len(),
+        3,
+        "position_acoustic_risk 必须覆盖 design 2 个 + validation 1 个测点：{all_risk}"
+    );
+    for (id, _, _, _, optimization_role, _) in &expected {
+        let item = all_risk_positions
+            .iter()
+            .find(|item| item["position_id"] == json!(id))
+            .unwrap_or_else(|| panic!("position_acoustic_risk 缺测点 {id}：{all_risk}"));
+        assert_eq!(item["optimization_role"], json!(optimization_role));
+        let channels = item["channels"]
+            .as_array()
+            .unwrap_or_else(|| panic!("position_acoustic_risk[{id}].channels 必须是数组：{item}"));
+        assert!(!channels.is_empty());
+        for channel in channels {
+            let window = channel["pre_window_samples"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("channels[].pre_window_samples 必须存在：{channel}"));
+            assert!(matches!(window, 96 | 240 | 720));
+            assert!(channel["pre_peak_db"]
+                .as_f64()
+                .expect("pre_peak_db")
+                .is_finite());
+            assert!(channel["pre_energy_db"]
+                .as_f64()
+                .expect("pre_energy_db")
+                .is_finite());
+        }
+        assert!(item["max_pre_peak_db"]
+            .as_f64()
+            .expect("max_pre_peak_db")
+            .is_finite());
+        assert!(item["max_pre_energy_db"]
+            .as_f64()
+            .expect("max_pre_energy_db")
+            .is_finite());
+        assert_eq!(item["limit_pre_peak_db"], json!(-40.0));
+    }
+    let all_risk_disclosure = all_risk["disclosure"]
+        .as_str()
+        .expect("position_acoustic_risk.disclosure 必须是字符串");
+    assert!(
+        all_risk_disclosure.contains("全测点声学时域风险报告")
+            && all_risk_disclosure.contains("validation/holdout")
+            && all_risk_disclosure.contains("sub 输入使用 15 ms")
+            && all_risk_disclosure.contains("未按单只扬声器隔离输出")
+            && all_risk_disclosure.contains("不是实测")
+            && all_risk_disclosure.contains("不是 Dirac 合格结论"),
+        "position_acoustic_risk.disclosure 必须披露全测点风险口径：{all_risk_disclosure}"
+    );
     assert_dirac_baseline_reference(design);
 }
 

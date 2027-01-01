@@ -37,6 +37,9 @@ use khaen_dualrate_cal::metrics::{
     evaluate_system_with_lane_and_sub_targets, reference_position, BandMetrics,
 };
 use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
+use khaen_dualrate_cal::selected_plan_time_domain::{
+    verify_selected_plan_acoustic_positions_for_risk, AcousticReferenceCheckOptions,
+};
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
     SinglePointBudgetRequest, SinglePointCandidate, SinglePointStatus,
@@ -46,6 +49,8 @@ use khaen_dualrate_cal::single_point_budget::{
 const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "多点折中报告与多点候选排序：最终 design.multipoint_compromise 由最终导出 FIR（与 plan_bytes 同一最终 LF/HF）的模型预测 TotalResponse 计算；仅包含参与优化的 design 位置（validation/holdout 测点不进入该报告，仍在 position_reports 中按四频带逐座位披露）；reference_position 为权重最大的 design 位置（reference_position(design PlantSet)）；emphasis 权重（reference/other_weighted_average/worst_other）同时用于最终报告和多设计位置候选排序：候选排序以“种子 LF + 候选实际 HF FIR”的模型预测逐座位折中代价替代单点 HF 设计得分，内部质量门仍为第一排序条件，实际总延迟/策略顺序并列规则不变，单设计位置或评分失败时回退旧得分；不改变内部质量门/资格判断，也不是 Dirac 合格结论；该报告是模型预测（可为合成数据），不是实测；单点路径为 null。";
 /// design.multipoint_acoustic_risk 的固定披露文本（风险报告，不改优化/门控/资格）。
 const MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE: &str = "多点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位计算；每个 design 座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗按角色使用（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 四舍五入 samples = 96 / 240 / 720，见 channels[].pre_window_samples 真值），基础 pre_window_samples 字段为 2 ms 默认；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断；单点路径为 null。";
+/// design.position_acoustic_risk（全测点含 validation/holdout）的固定披露文本。
+const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对，覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值）；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值仅披露，不参与候选排序/预算/内部质量门/资格判断；单点不产出该字段（null）。";
 
 /// design 顶层 `reference_position_definition` 的固定说明文本（display-only 标记口径，
 /// 不改权重策略、优化目标、候选排序或门控）。与 dualrate-cal `metrics::reference_position`
@@ -1706,6 +1711,91 @@ pub(crate) fn design_budget_hybrid(
         "windows_are_time_windows_not_latency_presets": true,
         "interpretation": dirac_baseline_interpretation,
     });
+    // ---- 全测点声学时域风险（含 validation/holdout，仅 post-hoc 披露，不参与优化/排序/门控） ----
+    let position_acoustic_risk = if multipoint {
+        match outcome.filter_package.as_ref() {
+            Some(pkg) => {
+                let all_positions: Vec<MeasuredPositionIrs> = position_report_inputs
+                    .iter()
+                    .map(|input| MeasuredPositionIrs {
+                        name: input.position_id.clone(),
+                        weight: input.weight,
+                        sample_rate_hz: f64::from(request.sample_rate_hz),
+                        speaker_ir: input.speaker_ir.clone(),
+                    })
+                    .collect();
+                let computed = plant_from_measured_irs(&pkg.config, &all_positions, n_hf_speakers)
+                    .and_then(|all_plants| {
+                        let mut options = AcousticReferenceCheckOptions::for_config(&pkg.config);
+                        let mut windows: Vec<usize> = outcome
+                            .gate
+                            .lane_gates
+                            .iter()
+                            .map(|lane| {
+                                let ms = match lane.role.as_str() {
+                                    "support" => 5.0,
+                                    "sub" => 15.0,
+                                    _ => 2.0,
+                                };
+                                ((ms / 1000.0 * pkg.config.fs).round() as usize).max(1)
+                            })
+                            .collect();
+                        while windows.len() < all_plants.n_inputs {
+                            windows
+                                .push((((15.0 / 1000.0) * pkg.config.fs).round() as usize).max(1));
+                        }
+                        options.channel_pre_window_samples = windows;
+                        verify_selected_plan_acoustic_positions_for_risk(
+                            &all_plants,
+                            &pkg.config,
+                            &pkg.crossover,
+                            &pkg.lf,
+                            &pkg.hf,
+                            &options,
+                        )
+                    });
+                match computed {
+                    Ok(reports) => {
+                        let positions: Vec<Value> = reports
+                            .iter()
+                            .enumerate()
+                            .map(|(index, report)| {
+                                let mut value = serde_json::to_value(report)
+                                    .expect("serialize position acoustic risk report");
+                                if let (Some(meta), Some(object)) =
+                                    (position_report_inputs.get(index), value.as_object_mut())
+                                {
+                                    object
+                                        .insert("position_id".to_string(), json!(meta.position_id));
+                                    object.insert("label".to_string(), json!(meta.label));
+                                    object.insert(
+                                        "optimization_role".to_string(),
+                                        json!(meta.optimization_role),
+                                    );
+                                    object.insert("weight".to_string(), json!(meta.weight));
+                                }
+                                value
+                            })
+                            .collect();
+                        json!({
+                            "scope": "all_measurement_positions",
+                            "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
+                            "positions": positions,
+                        })
+                    }
+                    Err(error) => json!({
+                        "scope": "all_measurement_positions",
+                        "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
+                        "positions": [],
+                        "error": format!("{error:#}"),
+                    }),
+                }
+            }
+            None => Value::Null,
+        }
+    } else {
+        Value::Null
+    };
     let design = json!({
         "mode": "budget_hybrid",
         "status": status_label,
@@ -1766,6 +1856,7 @@ pub(crate) fn design_budget_hybrid(
         "multipoint_compromise_disclosure": MULTIPOINT_COMPROMISE_DISCLOSURE,
         "multipoint_acoustic_risk": outcome.multipoint_acoustic_risk,
         "multipoint_acoustic_risk_disclosure": MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE,
+        "position_acoustic_risk": position_acoustic_risk,
         "channel_mapping_assumption": mapping_assumption,
         "subwoofer_dac": subwoofer_dac,
         "subwoofer_dacs": subwoofers,
