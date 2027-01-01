@@ -6131,6 +6131,119 @@ fn assert_close(actual: &Value, expected: f64, context: &str) {
     );
 }
 
+/// 只读增益/求解器余量披露：逐 HF lane scale→dB 对齐、上限/容差与解释性边界字段必须如实存在。
+fn assert_gain_headroom_disclosure(design: &Value, expected_hf_lanes: usize) {
+    let disclosure = &design["gain_headroom_disclosure"];
+    assert!(
+        disclosure.is_object(),
+        "design.gain_headroom_disclosure 必须是对象：{design}"
+    );
+    let scales = disclosure["hf_lane_scales_linear"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hf_lane_scales_linear 必须是数组：{disclosure}"));
+    let gains = disclosure["hf_lane_gain_db"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hf_lane_gain_db 必须是数组：{disclosure}"));
+    assert_eq!(
+        scales.len(),
+        expected_hf_lanes,
+        "逐 HF lane 线性增益数量必须等于 HF lane 数：{disclosure}"
+    );
+    assert_eq!(
+        gains.len(),
+        expected_hf_lanes,
+        "逐 HF lane dB 增益数量必须等于 HF lane 数：{disclosure}"
+    );
+    for (lane, (scale, gain)) in scales.iter().zip(gains.iter()).enumerate() {
+        let scale = scale
+            .as_f64()
+            .unwrap_or_else(|| panic!("lane {lane} scale 不是数值：{disclosure}"));
+        assert!(
+            scale.is_finite() && scale > 0.0,
+            "lane {lane} 线性增益必须有限且为正：{scale}"
+        );
+        let gain = gain
+            .as_f64()
+            .unwrap_or_else(|| panic!("lane {lane} dB 增益不是数值：{disclosure}"));
+        assert!(gain.is_finite(), "lane {lane} dB 增益必须有限：{gain}");
+        let expected_db = 20.0 * scale.log10();
+        assert!(
+            (gain - expected_db).abs() <= 1e-9,
+            "lane {lane} dB 增益 {gain} 必须等于 20log10({scale})={expected_db}"
+        );
+    }
+    assert_eq!(
+        disclosure["hf_max_gain_db_cap"],
+        json!(18.0),
+        "hf_max_gain_db_cap 必须来自 Weights::default_for 的 18 dB：{disclosure}"
+    );
+    assert_eq!(
+        disclosure["hf_lanes_within_solver_cap"],
+        json!(true),
+        "所有 lane scale 必须落在 HF 求解器 18 dB 上限内：{disclosure}"
+    );
+    assert_eq!(
+        disclosure["lf_max_gain_db_cap"],
+        json!(24.0),
+        "lf_max_gain_db_cap 必须来自 Weights::default_for 的 24 dB：{disclosure}"
+    );
+    let lf_gain = disclosure["lf_mimo_max_gain_db"]
+        .as_f64()
+        .unwrap_or_else(|| {
+            panic!("有效预算设计必须记录 lf_mimo_max_gain_db 有限数值：{disclosure}")
+        });
+    assert!(
+        lf_gain.is_finite(),
+        "lf_mimo_max_gain_db 必须有限：{lf_gain}"
+    );
+    assert!(
+        lf_gain <= 24.0 + 0.2 + 1e-6,
+        "lf_mimo_max_gain_db {lf_gain} 不得超过 24 + 0.2 dB 硬约束容差"
+    );
+    assert_eq!(
+        disclosure["lf_cap_tolerance_db"],
+        json!(0.2),
+        "lf_cap_tolerance_db 必须披露 lf_mimo 硬约束的 0.2 dB 容差：{disclosure}"
+    );
+    assert_eq!(
+        disclosure["lf_within_solver_cap"],
+        json!(true),
+        "最终 LF 解必须落在求解器上限 + 0.2 dB 内：{disclosure}"
+    );
+    let source = disclosure["source"]
+        .as_str()
+        .unwrap_or_else(|| panic!("source 必须是字符串：{disclosure}"));
+    assert!(
+        source.contains("single_point_budget")
+            && source.contains("1 kHz")
+            && source.contains("HF FIR")
+            && source.contains("LF MIMO")
+            && source.contains("0.2"),
+        "source 必须说明数据来源、1 kHz 归零缩放、导出 FIR 与 0.2 dB 硬约束容差：{source}"
+    );
+    let interpretation = disclosure["interpretation"]
+        .as_str()
+        .unwrap_or_else(|| panic!("interpretation 必须是字符串：{disclosure}"));
+    assert!(
+        interpretation.contains("非实测")
+            && interpretation.contains("不是 SPL")
+            && interpretation.contains("驱动余量")
+            && interpretation.contains("不能证明")
+            && interpretation.contains("不过载")
+            && interpretation.contains("不改变优化目标、候选排序或门控")
+            && interpretation.contains("不是 Dirac"),
+        "interpretation 必须说明非实测、不是 SPL/驱动余量、不能证明不过载、不改变优化/排序/门控、不是 Dirac：{interpretation}"
+    );
+    assert_eq!(
+        design["hf_lane_gain_db"], disclosure["hf_lane_gain_db"],
+        "design 顶层 hf_lane_gain_db 必须与 gain_headroom_disclosure 一致：{design}"
+    );
+    assert_eq!(
+        design["lf_mimo_max_gain_db"], disclosure["lf_mimo_max_gain_db"],
+        "design 顶层 lf_mimo_max_gain_db 必须与 gain_headroom_disclosure 一致：{design}"
+    );
+}
+
 /// 单点路径：design.position_reports 恰好 1 条 single-point（optimization_role=design），
 /// 4 频带指标有限；无 validation holdout 时汇总字段必须如实为 null。
 fn assert_single_point_position_reports(design: &Value) {
@@ -6587,6 +6700,9 @@ fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
     assert_eq!(on_disk["inputs"]["design_mode"], json!("budget_hybrid"));
     let design = &on_disk["design"];
     assert_eq!(design["mode"], json!("budget_hybrid"));
+    // 2 通道夹具按现有布局规则把最后一只当低音炮，n_hf_speakers=1（见下方断言），
+    // 因此逐 HF lane 增益披露长度必须是 1 而不是通道数 2。
+    assert_gain_headroom_disclosure(design, 1);
     assert!(
         design["status"].is_string(),
         "design.status 必须存在：{design}"
@@ -7222,6 +7338,12 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
         "disclosure 必须说明 HF 逐 lane 与 sub 逐 sub 映射已贯通 LF MIMO/joint、卫星 LF 按 T_i 拆分、sub 用 S_j*C_LP、保留基础 target 回退与非跨输入联合优化边界：{design}"
     );
     // position_reports 逐频带指标必须有限；design/holdout 汇总与 holdout_risk 与逐条指标一致。
+    assert_gain_headroom_disclosure(design, 4);
+    println!(
+        "gain_headroom_disclosure (5ch, 4 HF lanes): hf_lane_gain_db={} lf_mimo_max_gain_db={}",
+        design["gain_headroom_disclosure"]["hf_lane_gain_db"],
+        design["gain_headroom_disclosure"]["lf_mimo_max_gain_db"]
+    );
     assert_single_point_position_reports(design);
 }
 

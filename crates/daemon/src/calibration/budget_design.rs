@@ -1525,6 +1525,50 @@ pub(crate) fn design_budget_hybrid(
             )
         },
     ];
+    // 只读增益/求解器余量披露：直接从 single_point_budget outcome 读取，不改变优化目标、
+    // 候选排序或门控，也不宣称驱动功率/声压不过载。
+    let hf_lane_scales_linear = outcome.hf_lane_scales.clone();
+    let hf_lane_gain_db: Vec<Option<f64>> = hf_lane_scales_linear
+        .iter()
+        .map(|scale| {
+            if scale.is_finite() && *scale > 0.0 {
+                Some(20.0 * scale.log10())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let hf_cap_linear = 10f64.powf(weights.hf_max_gain_db / 20.0);
+    let hf_lanes_within_solver_cap: Option<bool> = if hf_lane_scales_linear.is_empty() {
+        None
+    } else {
+        Some(
+            hf_lane_scales_linear
+                .iter()
+                .all(|scale| scale.is_finite() && *scale > 0.0 && *scale <= hf_cap_linear + 1e-9),
+        )
+    };
+    // lf_mimo 求解器在 max |W| 超出 lf_max_gain_db + 0.2 dB（+1e-9 数值余量）时返回 Err；
+    // 能产出最终 LF 解即意味着未越过该硬门，这里仍按求解器报告值如实比较。
+    let lf_cap_tolerance_db = 0.2_f64;
+    let lf_within_solver_cap: Option<bool> = outcome.lf_max_gain_db.map(|gain| {
+        gain.is_finite() && gain <= weights.lf_max_gain_db + lf_cap_tolerance_db + 1e-9
+    });
+    let source_text = "来自 single_point_budget outcome：hf_lane_scales_linear 为 robust HF 目标在 1 kHz 归零的逐 HF 卫星 lane 绝对增益（顺序与 target_mapping.hf_lanes 及导出 ABI 的 HF lane 顺序一致；已乘入导出 HF FIR 系数与 lane 元数据；受 Weights::hf_max_gain_db 约束）；hf_lane_gain_db 为其 20*log10（scale 非正/非有限时为 null，与 lane 对齐）；lf_mimo_max_gain_db 为最终 LF MIMO 解在 cap_band 内对所有扬声器/输入列取最大的求解器 |W| 增益（dB，与 FixedHfLfOptimization::max_gain_db 同口径；受 Weights::lf_max_gain_db 约束）；lf_within_solver_cap 按 <= lf_max_gain_db_cap + 0.2 dB（lf_mimo 硬约束容差，+1e-9 数值余量）比较；hf_lanes_within_solver_cap 在所有 scale 有限、正且 <= 10^(cap/20)+1e-9 时为 true，hf_lane_scales_linear 为空时为 null（无 lane 可检查）";
+    let interpretation_text = "仅相对求解器增益上限（hf_max_gain_db / lf_max_gain_db）的滤波增益/余量披露：不是 SPL、驱动余量或声学余量的实测，不能证明扬声器/驱动不过载；不改变优化目标、候选排序或门控；不是 Dirac 合格判定；合成/模型预测（非实测）。";
+    let hf_lane_gain_db_top = hf_lane_gain_db.clone();
+    let gain_headroom_disclosure = json!({
+        "hf_lane_scales_linear": hf_lane_scales_linear,
+        "hf_lane_gain_db": hf_lane_gain_db,
+        "hf_max_gain_db_cap": weights.hf_max_gain_db,
+        "hf_lanes_within_solver_cap": hf_lanes_within_solver_cap,
+        "lf_mimo_max_gain_db": outcome.lf_max_gain_db,
+        "lf_max_gain_db_cap": weights.lf_max_gain_db,
+        "lf_cap_tolerance_db": lf_cap_tolerance_db,
+        "lf_within_solver_cap": lf_within_solver_cap,
+        "source": source_text,
+        "interpretation": interpretation_text,
+    });
     let design = json!({
         "mode": "budget_hybrid",
         "status": status_label,
@@ -1538,6 +1582,9 @@ pub(crate) fn design_budget_hybrid(
             .filter(|note| note.contains("外层 HF/LF 迭代"))
             .cloned()
             .collect::<Vec<String>>(),
+        "hf_lane_gain_db": hf_lane_gain_db_top,
+        "lf_mimo_max_gain_db": outcome.lf_max_gain_db,
+        "gain_headroom_disclosure": gain_headroom_disclosure,
         "selected_candidate": match (&outcome.selected_candidate, selected_report) {
             (Some(idx), Some(report)) => json!({"index": idx, "report": report}),
             _ => Value::Null,

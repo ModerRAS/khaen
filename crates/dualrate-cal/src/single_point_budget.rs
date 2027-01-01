@@ -287,6 +287,9 @@ pub struct SinglePointBudgetOutcome {
     /// 逐 lane HF 绝对增益（robust_hf_target_points 返回的 1 kHz |W_t|）。
     /// 已乘到导出 HF FIR 系数与 lane 元数据；空表示未产出方案。
     pub hf_lane_scales: Vec<f64>,
+    /// 最终 LF MIMO 解的求解器最大 |W| 增益（dB，口径同 `FixedHfLfOptimization::max_gain_db`，
+    /// 在 LF MIMO cap_band 内对所有扬声器/输入列取最大）。无 LF 解（BudgetInsufficient）时为 None。
+    pub lf_max_gain_db: Option<f64>,
     /// 最终 LF 解确定后，是否用最终残差目标重跑 1 次 HF 候选设计（0/1）。
     pub hf_refine_iterations: usize,
     /// `khaen-hf-budget-report/v1` 结构化诊断。
@@ -905,6 +908,7 @@ fn design_single_point_budget_impl(
                 candidates: Vec::new(),
                 selected_candidate: None,
                 hf_lane_scales: Vec::new(),
+                lf_max_gain_db: None,
                 hf_refine_iterations: 0,
                 hf_budget_report: None,
                 lf_mimo_enabled: true,
@@ -1233,6 +1237,7 @@ fn design_single_point_budget_impl(
     )
     .context("固定预算 HF 下重优化 LF MIMO 失败")?;
     let mut lf = refined.lf;
+    let mut lf_max_gain_db = Some(refined.max_gain_db);
     let mut system_metrics = evaluate_system_with_lane_and_sub_targets(
         &adjusted,
         plants,
@@ -1412,6 +1417,7 @@ fn design_single_point_budget_impl(
                                                                 new_assembled.worst_pre_energy;
                                                             hf_lane_scales = new_lane_scales;
                                                             lf = refined2.lf;
+                                                            lf_max_gain_db = Some(refined2.max_gain_db);
                                                             system_metrics = new_metrics;
                                                         } else {
                                                             let reason = if !full_ok {
@@ -1599,6 +1605,7 @@ fn design_single_point_budget_impl(
         candidates: reports,
         selected_candidate: Some(chosen_flat),
         hf_lane_scales,
+        lf_max_gain_db,
         hf_refine_iterations,
         hf_budget_report,
         lf_mimo_enabled: true,
@@ -1694,6 +1701,15 @@ mod tests {
             "notes 必须注明已应用 lane_scales"
         );
         assert_eq!(out.hf_refine_iterations, 0);
+        let lf_gain = out
+            .lf_max_gain_db
+            .expect("有效单点设计必须记录最终 LF MIMO 求解器最大增益");
+        assert!(lf_gain.is_finite(), "lf_max_gain_db 必须有限：{lf_gain}");
+        assert!(
+            lf_gain <= weights.lf_max_gain_db + 0.2 + 1e-6,
+            "LF MIMO 求解器最大增益 {lf_gain} dB 不得超过上限 {} + 0.2 dB 容差",
+            weights.lf_max_gain_db
+        );
         for (s, (lane, &scale)) in hf.lanes.iter().zip(&out.hf_lane_scales).enumerate() {
             let design = &lane.design;
             let coeffs = &design.coeffs;
@@ -2186,6 +2202,10 @@ mod tests {
             .expect("预算不足不是 Err，应结构化返回");
         assert_eq!(out.status, SinglePointStatus::BudgetInsufficient);
         assert!(out.plan_bytes.is_none());
+        assert!(
+            out.lf_max_gain_db.is_none(),
+            "BudgetInsufficient 没有最终 LF 解，lf_max_gain_db 必须为 None"
+        );
         assert!(
             out.budget.minimum_required_total_delay_samples.unwrap_or(0)
                 > out.budget.total_budget_samples_floor,
