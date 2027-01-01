@@ -2518,7 +2518,7 @@ fn parse_session(
             warnings,
             IngestWarning::LOW_REPEATS,
             format!(
-                "{context}.stimulus.repeats={repeats}: T6/quality policy requires >=3 design/off repeats"
+                "{context}.stimulus.repeats={repeats}: MIMO design acceptance/quality policy requires >=3 design/off repeats"
             ),
         );
     }

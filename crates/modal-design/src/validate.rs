@@ -2224,7 +2224,7 @@ fn validate_request_inputs(
         return Err(err(
             ValidateErrorKind::Holdout,
             "tuning.holdout_labels",
-            "holdout declaration is empty; a T6 holdout needs >=3 validation positions",
+            "holdout declaration is empty; a MIMO design holdout needs >=3 validation positions",
         ));
     }
     let mut sorted_holdout = tuning.holdout_labels.clone();
@@ -2395,7 +2395,7 @@ fn validate_request_inputs(
                 ValidateErrorKind::T20,
                 format!("{field}.band_hz"),
                 format!(
-                    "band {} Hz is not a T6 required band {:?} (optional report band {})",
+                    "band {} Hz is not a MIMO design required band {:?} (optional report band {})",
                     ir.band_hz, T20_REQUIRED_BANDS_HZ, T20_OPTIONAL_BAND_HZ
                 ),
             ));
@@ -3029,7 +3029,7 @@ fn evaluate_prediction(
     }
     let numeric_floor = points.iter().any(|point| point.numeric_floor);
     let sigma = SigmaModel {
-        definition: "sigma_squared_complex_c(p,j,f) = mean_{a<b} 0.5*|X^(a)-X^(b)|^2 over repeat pairs (T6 §4.3 E_noise convention; per-measurement complex noise variance)",
+        definition: "sigma_squared_complex_c(p,j,f) = mean_{a<b} 0.5*|X^(a)-X^(b)|^2 over repeat pairs (MIMO design spec §4.3 E_noise convention; per-measurement complex noise variance)",
         source: "off/baseline repeat measurements at holdout positions, propagated through the applied G",
         repeat_pair_count: pair_count_total,
         formula_e_noise: "E_noise(p,i) = sum_j sum_f sigma_squared_c(p,j,f)*|G_ji(f)|^2; E_noise_off(p,i) = sum_f sigma_squared_c(p,i,f)",

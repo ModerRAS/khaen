@@ -741,11 +741,11 @@ const TAP_LADDER: [usize; 8] = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /// 每档测「旧频域采样实现」与「实现感知（加权最小二乘）」的 TA，并给出
 /// 「达到 ≤1.0 dB / ≤0.5 dB 各需要多少 tap」。
 #[test]
-#[ignore = "T99 抽头预算曲线：分钟级；按 FIR-IMPL.md 手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·抽头预算曲线：分钟级；按 FIR-IMPL.md 手工运行 --ignored --nocapture"]
 fn tap_budget_curve_n8() {
     let input = scene(8, 5, &dense_bins());
     println!(
-        "\n=== T99 tap budget curve: N=8, 5 design + 2 holdout seats, K={} bins {:.1}-{:.1} Hz ===",
+        "\n=== impl-loss tap budget curve: N=8, 5 design + 2 holdout seats, K={} bins {:.1}-{:.1} Hz ===",
         input.freqs_hz.len(),
         input.freqs_hz[0],
         input.freqs_hz[input.freqs_hz.len() - 1]
@@ -807,11 +807,11 @@ fn tap_budget_curve_n8() {
 // 控制点去插值是病态的。把**拟合网格**按 log 等间隔抽稀到与分辨率相当，看看 2048 taps
 // 能不能把 TA 拉下来。这就是「目标不可实现时换设计网格」而不是硬截断。
 #[test]
-#[ignore = "T99 设计网格抽稀：手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·设计网格抽稀：手工运行 --ignored --nocapture"]
 fn fit_grid_coarsening_n8() {
     let input = scene(8, 5, &dense_bins());
     println!(
-        "\n=== T99 fit-grid coarsening (N=8, K={}) ===",
+        "\n=== impl-loss fit-grid coarsening (N=8, K={}) ===",
         input.freqs_hz.len()
     );
     print_header();
@@ -863,7 +863,7 @@ fn arm_set(taps: usize) -> Vec<ArmSpec> {
 fn main_compare(n_src: usize, taps_list: &[usize]) {
     let input = scene(n_src, 5, &dense_bins());
     println!(
-        "\n=== T99 main comparison: N={n_src}, taps={taps_list:?}, K={} bins ===",
+        "\n=== impl-loss main comparison: N={n_src}, taps={taps_list:?}, K={} bins ===",
         input.freqs_hz.len()
     );
     print_header();
@@ -876,7 +876,7 @@ fn main_compare(n_src: usize, taps_list: &[usize]) {
 }
 
 #[test]
-#[ignore = "T99 主对比 N=8：分钟级；手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·主对比 N=8：分钟级；手工运行 --ignored --nocapture"]
 fn main_compare_n8() {
     main_compare(8, &[2048, 4096, 8192, 16384]);
 }
@@ -884,10 +884,10 @@ fn main_compare_n8() {
 /// 带外锚点权重扫描（N=8, taps=2048/8192）：锚点保证全带直通，权重决定带内拟合与
 /// 带外直通之间的取舍。
 #[test]
-#[ignore = "T99 锚点权重扫描：手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·锚点权重扫描：手工运行 --ignored --nocapture"]
 fn anchor_weight_sweep_n8() {
     let input = scene(8, 5, &dense_bins());
-    println!("\n=== T99 anchor weight / density sweep (N=8) ===");
+    println!("\n=== impl-loss anchor weight / density sweep (N=8) ===");
     print_header();
     for taps in [2048usize, 8192] {
         for w in [0.1f64, 0.3, 1.0] {
@@ -925,7 +925,7 @@ fn anchor_weight_sweep_n8() {
 }
 
 #[test]
-#[ignore = "T99 主对比 N=22：分钟级；手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·主对比 N=22：分钟级；手工运行 --ignored --nocapture"]
 fn main_compare_n22() {
     main_compare(22, &[2048, 4096, 8192, 16384]);
 }
@@ -936,9 +936,9 @@ fn main_compare_n22() {
 // 8192 以上不敏感。ImplAwareConfig 的默认值已改成 1e-4；这条测试在**验收相关**的
 // 四个格子上用默认值再跑一遍，保证报告里的数字与出厂默认一致。
 #[test]
-#[ignore = "T99 调优默认值确认：手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·调优默认值确认：手工运行 --ignored --nocapture"]
 fn tuned_default_confirm() {
-    println!("\n=== T99 tuned default (gram_load_rel=1e-4) confirmation ===");
+    println!("\n=== impl-loss tuned default (gram_load_rel=1e-4) confirmation ===");
     print_header();
     for n_src in [8usize, 22] {
         let input = scene(n_src, 5, &dense_bins());
@@ -960,10 +960,10 @@ fn tuned_default_confirm() {
 
 // ---------------------------------------------------------------- 实验：方案 B（交替优化）
 #[test]
-#[ignore = "T99 方案 B 交替优化对比：手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·方案 B 交替优化对比：手工运行 --ignored --nocapture"]
 fn mode_b_n8() {
     let input = scene(8, 5, &dense_bins());
-    println!("\n=== T99 mode A vs mode B (alternating), N=8 ===");
+    println!("\n=== impl-loss mode A vs mode B (alternating), N=8 ===");
     print_header();
     for taps in [2048usize, 8192] {
         for rounds in [0usize, 3, 8] {
@@ -988,11 +988,11 @@ fn mode_b_n8() {
 // ---------------------------------------------------------------- 实验：可实现在性 / 降级建议
 
 #[test]
-#[ignore = "T99 可实现在性与降级建议：手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·可实现在性与降级建议：手工运行 --ignored --nocapture"]
 fn realizability_advice_n8() {
     let input = scene(8, 5, &dense_bins());
     println!(
-        "\n=== T99 realizability advice (N=8, K={}) ===",
+        "\n=== impl-loss realizability advice (N=8, K={}) ===",
         input.freqs_hz.len()
     );
     for taps in [128usize, 512, 2048, 16384] {
@@ -1022,10 +1022,10 @@ fn realizability_advice_n8() {
 // ---------------------------------------------------------------- 实验：gram_load_rel 敏感性
 
 #[test]
-#[ignore = "T99 Tikhonov 加载敏感性：手工运行 --ignored --nocapture"]
+#[ignore = "实现损失实验·Tikhonov 加载敏感性：手工运行 --ignored --nocapture"]
 fn gram_load_sweep_n8() {
     let input = scene(8, 5, &dense_bins());
-    println!("\n=== T99 gram_load_rel sweep (N=8) ===");
+    println!("\n=== impl-loss gram_load_rel sweep (N=8) ===");
     print_header();
     for taps in [2048usize, 8192] {
         for load in [1e-3f64, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8] {

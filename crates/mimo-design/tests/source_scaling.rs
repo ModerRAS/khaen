@@ -721,7 +721,7 @@ fn print_compact(rows: &[Row]) {
 /// 运行：cargo test -p khaen-mimo-design --release --offline --test source_scaling
 ///       -- --ignored --nocapture
 #[test]
-#[ignore = "T96 声源数扫描：分钟级；按 SCALING.md 手工运行 --ignored --nocapture"]
+#[ignore = "声源数扫描实验：分钟级；按 SCALING.md 手工运行 --ignored --nocapture"]
 fn source_count_scaling() {
     let dense = dense_bins();
     let sparse = log_bins();

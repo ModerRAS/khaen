@@ -567,7 +567,7 @@ fn run_pair(n_src: usize) -> (Row, Row) {
 /// 运行：cargo test -p khaen-mimo-design --release --offline --test art_delay \
 ///       -- --ignored --nocapture
 #[test]
-#[ignore = "T97 延迟自由度对比：分钟级；按 ART-DELAY.md 手工运行 --ignored --nocapture"]
+#[ignore = "延迟自由度实验·对比：分钟级；按 ART-DELAY.md 手工运行 --ignored --nocapture"]
 fn art_delay_off_vs_on_n8_n22() {
     let mut rows = Vec::new();
     for n_src in [8usize, 22] {
@@ -697,7 +697,7 @@ fn delay_layer_end_to_end_smoke() {
 /// 抽头预算敏感性：延迟自由度只可能通过 FIR 时域实现误差起作用，所以把 taps 收紧
 /// （2048 → 512 → 128）时它才可能有可测空间。N=8 单场景，单跑对照。
 #[test]
-#[ignore = "T97 抽头敏感性：分钟级；手工运行 --ignored --nocapture"]
+#[ignore = "延迟自由度实验·抽头敏感性：分钟级；手工运行 --ignored --nocapture"]
 fn delay_effect_vs_tap_budget_n8() {
     let input = scene(8, 5, &dense_bins());
     println!("\n### 抽头预算敏感性（N=8，dense 247 bin；延迟上限随 taps 收紧）");
@@ -743,7 +743,7 @@ fn delay_effect_vs_tap_budget_n8() {
 /// 输出：逐带 B0/A/B3 平均功率与偏差；理想频域解（不做 FIR）的 TA；同一理想解
 /// 经 2048-tap 频域采样 FIR 实现后的逐源响应误差。
 #[test]
-#[ignore = "T97 目标的实现误差诊断：手工运行 --ignored --nocapture"]
+#[ignore = "延迟自由度实验·目标的实现误差诊断：手工运行 --ignored --nocapture"]
 fn target_attainment_diagnostic_n8() {
     let input = scene(8, 5, &dense_bins());
     let run_off = run_scene(&input, &RunConfig::default()).expect("off");
@@ -886,7 +886,7 @@ fn target_attainment_diagnostic_n8() {
 /// 量「实现层」目标达成度能改善多少（延迟是频域 LS 的规范自由度，只有实现层可能有差别）。
 /// 用坐标下降在 delta ∈ {0,120,240,480,720,960} 上最小化 TA（含 FIR 响应 + 物理压力）。
 #[test]
-#[ignore = "T97 实现层延迟探针：手工运行 --ignored --nocapture"]
+#[ignore = "延迟自由度实验·实现层延迟探针：手工运行 --ignored --nocapture"]
 fn realization_aware_delay_probe_n8() {
     let input = scene(8, 5, &dense_bins());
     let plan = BandPlan::from_centers(&input.band_centers_hz, &input.freqs_hz);
