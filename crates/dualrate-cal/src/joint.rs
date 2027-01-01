@@ -21,9 +21,12 @@ use crate::crossover::Crossover;
 use crate::hf_cal::{solve_hf_cal, HfCalOptions};
 use crate::lf_mimo::{solve_lf_mimo, LfMimoOptions};
 use crate::linalg::Cx;
-use crate::metrics::{evaluate_system, reference_position, BandMetrics};
+use crate::metrics::{
+    evaluate_system, evaluate_system_with_lane_targets, reference_position, BandMetrics,
+};
 use crate::model::{
-    input_targets, lf_branch_targets, smoothstep, total_response, DualRateConfig, HfMode,
+    input_targets, input_targets_with_lane_targets, lf_branch_targets,
+    lf_branch_targets_with_lane_targets, smoothstep, total_response, DualRateConfig, HfMode,
     HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, TotalResponse, Weights,
 };
 
@@ -143,10 +146,7 @@ pub fn objective_from_total(
     let bins = total.freqs.len();
     let t_all = target.complex(cfg);
     let n_hf = plants.n_hf_speakers;
-    let pw = plants.position_weights();
-    let n_p = plants.n_positions();
     let n_i = plants.n_inputs;
-    let refp = reference_position(plants);
     // 逐输入系统目标：卫星（i < n_hf）为 T；Sub（i >= n_hf，只 LF）为 T_sub = T·C_LP。
     // Sub 不参与 HF 目标/求解；在 J 中其高频目标幅度随 C_LP 衰减，贡献自然趋零。
     let targets: Vec<Vec<Cx>> = (0..n_i)
@@ -158,6 +158,56 @@ pub fn objective_from_total(
             }
         })
         .collect();
+    objective_with_resolved_targets(plants, weights, total, &targets)
+}
+
+/// 统一目标函数（给定总响应与逐输入目标复响应）。
+///
+/// `targets[i][k]` 是输入 `i` 在频点 `k` 的系统目标复响应：卫星输入为各自 lane 的目标
+/// （逐 HF lane 分组目标或单一系统目标），Sub 输入仍为单一系统目标 `T·C_LP`。
+/// 公式与 [`objective_from_total`] 完全相同，只是目标数组由调用方按逐输入目标给定。
+/// 维度不合法（`targets.len() != plants.n_inputs` 或某行长度 `!= total.freqs.len()`）
+/// 返回 `Err`，不 panic。
+pub fn objective_from_total_with_input_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    targets: &[Vec<Cx>],
+    weights: &Weights,
+    total: &TotalResponse,
+) -> Result<Objective> {
+    let _ = cfg;
+    let bins = total.freqs.len();
+    let n_i = plants.n_inputs;
+    if targets.len() != n_i {
+        bail!(
+            "逐输入目标数 {} 必须等于 plants.n_inputs={n_i}",
+            targets.len()
+        );
+    }
+    for (i, row) in targets.iter().enumerate() {
+        if row.len() != bins {
+            bail!(
+                "逐输入目标 [{i}] 频点数 {} 必须等于总响应频点数 bins={bins}",
+                row.len()
+            );
+        }
+    }
+    Ok(objective_with_resolved_targets(
+        plants, weights, total, targets,
+    ))
+}
+
+fn objective_with_resolved_targets(
+    plants: &PlantSet,
+    weights: &Weights,
+    total: &TotalResponse,
+    targets: &[Vec<Cx>],
+) -> Objective {
+    let bins = total.freqs.len();
+    let pw = plants.position_weights();
+    let n_p = plants.n_positions();
+    let n_i = plants.n_inputs;
+    let refp = reference_position(plants);
     let mut norm = 0.0f64;
     for i in 0..n_i {
         for k in 0..bins {
@@ -211,27 +261,51 @@ pub fn objective_from_total(
     }
 }
 
+/// 目标函数统一入口：`input_targets` 为 `None` 走旧单目标 [`objective_from_total`]（行为逐字段
+/// 不变）；为 `Some` 时走逐输入目标 [`objective_from_total_with_input_targets`]。
+fn objective_for_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    target: &TargetCurve,
+    input_targets: Option<&[Vec<Cx>]>,
+    weights: &Weights,
+    total: &TotalResponse,
+) -> Result<Objective> {
+    match input_targets {
+        Some(targets) => {
+            objective_from_total_with_input_targets(plants, cfg, targets, weights, total)
+        }
+        None => Ok(objective_from_total(plants, cfg, target, weights, total)),
+    }
+}
+
 fn build_stage(
     name: &str,
     plants: &PlantSet,
     cfg: &DualRateConfig,
     target: &TargetCurve,
+    input_targets: Option<&[Vec<Cx>]>,
+    hf_lane_targets: &[TargetCurve],
     weights: &Weights,
     total: &TotalResponse,
     lf_max_gain_db: f64,
     hf_max_gain_db: f64,
     elapsed_ms: f64,
     notes: &str,
-) -> StageReport {
-    StageReport {
+) -> Result<StageReport> {
+    let metrics = match input_targets {
+        Some(_) => evaluate_system_with_lane_targets(cfg, plants, total, target, hf_lane_targets)?,
+        None => evaluate_system(cfg, plants, total, target),
+    };
+    Ok(StageReport {
         name: name.to_string(),
-        metrics: evaluate_system(cfg, plants, total, target),
-        objective: objective_from_total(plants, cfg, target, weights, total),
+        metrics,
+        objective: objective_for_targets(plants, cfg, target, input_targets, weights, total)?,
         lf_max_gain_db,
         hf_max_gain_db,
         elapsed_ms,
         notes: notes.to_string(),
-    }
+    })
 }
 
 fn lf_opts(
@@ -348,47 +422,144 @@ fn robust_hf_targets(
     let bins = cfg.bins();
     let mut out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_p]; n_hf];
     for s in 0..n_hf {
-        for k in 0..bins {
-            let mut mag2 = 0.0f64;
-            let mut msum = 0.0f64;
-            let mut w_ref = Cx::new(0.0, 0.0);
-            let mut has_ref = false;
-            for p in 0..n_p {
-                let a = c_hp[k] * plants.positions[p].h[s][k];
-                if a.norm() < 1e-9 {
-                    continue;
-                }
-                let r = t_full[k] - lf_branch[p][s][k];
-                let w = r / a;
-                let m = w.norm();
-                if !(m.is_finite() && m > 0.0) {
-                    continue;
-                }
-                mag2 += wp[p] * m * m;
-                msum += wp[p];
-                if p == refp {
-                    w_ref = w;
-                    has_ref = true;
-                }
-            }
-            let w_t = if msum > 0.0 {
-                let mag = (mag2 / msum).sqrt().min(cap);
-                let phase = if has_ref && w_ref.norm() > 1e-12 {
-                    w_ref.arg()
-                } else {
-                    0.0
-                };
-                Cx::from_polar(mag, phase)
-            } else {
-                Cx::new(0.0, 0.0)
-            };
-            for p in 0..n_p {
-                let a = c_hp[k] * plants.positions[p].h[s][k];
-                out[s][p][k] = a * w_t;
-            }
-        }
+        robust_hf_target_for_lane(
+            plants,
+            &c_hp,
+            t_full,
+            lf_branch,
+            s,
+            cap,
+            &wp,
+            refp,
+            &mut out[s],
+        );
     }
     out
+}
+
+/// 单条 HF lane `s` 的稳健残差目标：`W_ideal_p = (T_full[k] − LFcontrib[p][s][k]) / a_p[k]`，
+/// 幅度取功率平均（上限 `cap`）、相位取参考位，再乘回 `a_p[k]` 得到逐位置参考目标。
+#[allow(clippy::too_many_arguments)]
+fn robust_hf_target_for_lane(
+    plants: &PlantSet,
+    c_hp: &[Cx],
+    t_full: &[Cx],
+    lf_branch: &[Vec<Vec<Cx>>],
+    s: usize,
+    cap: f64,
+    wp: &[f64],
+    refp: usize,
+    out_lane: &mut [Vec<Cx>],
+) {
+    let n_p = plants.n_positions();
+    let bins = t_full.len();
+    for k in 0..bins {
+        let mut mag2 = 0.0f64;
+        let mut msum = 0.0f64;
+        let mut w_ref = Cx::new(0.0, 0.0);
+        let mut has_ref = false;
+        for p in 0..n_p {
+            let a = c_hp[k] * plants.positions[p].h[s][k];
+            if a.norm() < 1e-9 {
+                continue;
+            }
+            let r = t_full[k] - lf_branch[p][s][k];
+            let w = r / a;
+            let m = w.norm();
+            if !(m.is_finite() && m > 0.0) {
+                continue;
+            }
+            mag2 += wp[p] * m * m;
+            msum += wp[p];
+            if p == refp {
+                w_ref = w;
+                has_ref = true;
+            }
+        }
+        let w_t = if msum > 0.0 {
+            let mag = (mag2 / msum).sqrt().min(cap);
+            let phase = if has_ref && w_ref.norm() > 1e-12 {
+                w_ref.arg()
+            } else {
+                0.0
+            };
+            Cx::from_polar(mag, phase)
+        } else {
+            Cx::new(0.0, 0.0)
+        };
+        for p in 0..n_p {
+            let a = c_hp[k] * plants.positions[p].h[s][k];
+            out_lane[p][k] = a * w_t;
+        }
+    }
+}
+
+/// 稳健 HF 残差目标（逐 HF lane 目标版本）。
+///
+/// - `hf_lane_targets` 为空：与 [`robust_hf_targets`]（单一 `target.complex(cfg)`）逐字段一致；
+/// - 非空：长度必须等于 `plants.n_hf_speakers`（否则 `Err`），第 `s` 条 lane 的残差目标为
+///   `T_s − LFcontrib[p][s]`（`T_s = hf_lane_targets[s].complex(cfg)`），与
+///   `hf_mixed_phase::robust_hf_target_points_with_lane_targets` 的逐 lane 残差口径一致。
+fn robust_hf_targets_with_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    lf_branch: &[Vec<Vec<Cx>>],
+    hf_max_gain_db: f64,
+) -> Result<Vec<Vec<Vec<Cx>>>> {
+    if hf_lane_targets.is_empty() {
+        let t_full = target.complex(cfg);
+        return Ok(robust_hf_targets(
+            plants,
+            cfg,
+            xover,
+            &t_full,
+            lf_branch,
+            hf_max_gain_db,
+        ));
+    }
+    let n_hf = plants.n_hf_speakers;
+    let bins = cfg.bins();
+    if hf_lane_targets.len() != n_hf {
+        bail!(
+            "逐 HF lane 目标曲线数量 {} 必须等于 HF 卫星数 n_hf_speakers={n_hf}",
+            hf_lane_targets.len()
+        );
+    }
+    for (lane, curve) in hf_lane_targets.iter().enumerate() {
+        if curve.gain_db.len() != bins {
+            bail!(
+                "HF lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+                curve.gain_db.len()
+            );
+        }
+        if !curve.gain_db.iter().all(|g| g.is_finite()) {
+            bail!("HF lane {lane} 目标曲线 gain_db 必须全为有限值");
+        }
+    }
+    let (_, c_hp) = xover.responses(&cfg.freqs());
+    let wp = plants.position_weights();
+    let refp = reference_position(plants);
+    let cap = 10f64.powf(hf_max_gain_db / 20.0);
+    let n_p = plants.n_positions();
+    let mut out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_p]; n_hf];
+    for s in 0..n_hf {
+        let t_full = hf_lane_targets[s].complex(cfg);
+        robust_hf_target_for_lane(
+            plants,
+            &c_hp,
+            &t_full,
+            lf_branch,
+            s,
+            cap,
+            &wp,
+            refp,
+            &mut out[s],
+        );
+    }
+    Ok(out)
 }
 
 fn blend_lf(a: &LfSolution, b: &LfSolution, alpha: f64) -> LfSolution {
@@ -452,6 +623,7 @@ fn line_search_lf(
     cfg: &DualRateConfig,
     xover: &Crossover,
     target: &TargetCurve,
+    input_targets: Option<&[Vec<Cx>]>,
     weights: &Weights,
     lf_cur: &LfSolution,
     lf_solved: &LfSolution,
@@ -462,7 +634,7 @@ fn line_search_lf(
     for &a in &alphas {
         let cand = blend_lf(lf_cur, lf_solved, a);
         let tr = total_response(plants, &cand, hf, xover, cfg)?;
-        let obj = objective_from_total(plants, cfg, target, weights, &tr);
+        let obj = objective_for_targets(plants, cfg, target, input_targets, weights, &tr)?;
         let better = match &best {
             None => true,
             Some((_, _, o)) => obj.j_total < o.j_total - 1e-12,
@@ -479,6 +651,7 @@ fn line_search_hf(
     cfg: &DualRateConfig,
     xover: &Crossover,
     target: &TargetCurve,
+    input_targets: Option<&[Vec<Cx>]>,
     weights: &Weights,
     hf_cur: &HfSolution,
     hf_solved: &HfSolution,
@@ -494,7 +667,7 @@ fn line_search_hf(
     for &a in alphas {
         let cand = blend_hf(hf_cur, hf_solved, a);
         let tr = total_response(plants, lf, &cand, xover, cfg)?;
-        let obj = objective_from_total(plants, cfg, target, weights, &tr);
+        let obj = objective_for_targets(plants, cfg, target, input_targets, weights, &tr)?;
         let better = match &best {
             None => true,
             Some((_, _, o)) => obj.j_total < o.j_total - 1e-12,
@@ -603,11 +776,69 @@ pub fn branch_metrics(
 /// 与大联合的阶段 4 使用同一套联合目标与权重：当前固定 HF 的总响应先从逐输入系统目标中
 /// 扣除，再以联合权重解 LF；新解与原 LF 在当前固定 HF 下做线搜索，不保证单步使 J 严格下降。
 /// 返回的 total/objective 对应线搜索后的 LF 与传入的固定 HF，可直接与该组合的 J 比较。
+/// 卫星输入使用单一系统目标 `target`；需要逐 HF lane 目标时用
+/// [`optimize_lf_with_fixed_hf_with_lane_targets`]。
 pub fn optimize_lf_with_fixed_hf(
     plants: &PlantSet,
     cfg: &DualRateConfig,
     xover: &Crossover,
     target: &TargetCurve,
+    weights: &Weights,
+    opts: &JointOptions,
+    lf_current: &LfSolution,
+    fixed_hf: &HfSolution,
+) -> Result<FixedHfLfOptimization> {
+    optimize_lf_with_fixed_hf_impl(
+        plants,
+        cfg,
+        xover,
+        target,
+        &[],
+        weights,
+        opts,
+        lf_current,
+        fixed_hf,
+    )
+}
+
+/// 与 [`optimize_lf_with_fixed_hf`] 相同，但 HF 卫星输入可用逐 HF lane 目标曲线。
+///
+/// - `hf_lane_targets` 为空：与 [`optimize_lf_with_fixed_hf`] 逐字段一致（委托旧路径）；
+/// - 非空：长度必须等于 `plants.n_hf_speakers`（否则 `Err`）。固定 HF 支路贡献先从逐输入
+///   系统目标中扣除：卫星输入 `i < n_hf` 的目标为 `hf_lane_targets[i].complex(cfg)`，Sub
+///   输入仍为单一系统目标 `target.complex(cfg)·C_LP`。随后以联合权重解 LF MIMO，新解与原 LF
+///   在当前固定 HF 下做线搜索；返回的 `objective` 也按同一套逐输入目标评估。
+pub fn optimize_lf_with_fixed_hf_with_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    weights: &Weights,
+    opts: &JointOptions,
+    lf_current: &LfSolution,
+    fixed_hf: &HfSolution,
+) -> Result<FixedHfLfOptimization> {
+    optimize_lf_with_fixed_hf_impl(
+        plants,
+        cfg,
+        xover,
+        target,
+        hf_lane_targets,
+        weights,
+        opts,
+        lf_current,
+        fixed_hf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_lf_with_fixed_hf_impl(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
     weights: &Weights,
     opts: &JointOptions,
     lf_current: &LfSolution,
@@ -626,7 +857,17 @@ pub fn optimize_lf_with_fixed_hf(
     let bins = cfg.bins();
     let n_p = plants.n_positions();
     let n_i = plants.n_inputs;
-    let t_sys = input_targets(plants, cfg, xover, target);
+    let use_lane_targets = !hf_lane_targets.is_empty();
+    let t_sys = if use_lane_targets {
+        input_targets_with_lane_targets(plants, cfg, xover, target, hf_lane_targets)?
+    } else {
+        input_targets(plants, cfg, xover, target)
+    };
+    let input_targets_opt: Option<&[Vec<Cx>]> = if use_lane_targets {
+        Some(t_sys.as_slice())
+    } else {
+        None
+    };
     let current_total = total_response(plants, lf_current, fixed_hf, xover, cfg)?;
     let targets_lf = residual_targets(&t_sys, &current_total.hf, n_i, n_p, bins);
     let joint_weights = lf_joint_weights(cfg);
@@ -645,6 +886,7 @@ pub fn optimize_lf_with_fixed_hf(
         cfg,
         xover,
         target,
+        input_targets_opt,
         weights,
         lf_current,
         &solved.solution,
@@ -673,11 +915,48 @@ pub struct FixedHfLfOptimization {
 }
 
 /// 运行四阶段联合校准。
+///
+/// 使用单一系统目标 `target`；需要逐 HF lane 分组目标时用
+/// [`run_joint_calibration_with_lane_targets`]。
 pub fn run_joint_calibration(
     plants: &PlantSet,
     cfg: &DualRateConfig,
     xover: &Crossover,
     target: &TargetCurve,
+    weights: &Weights,
+    opts: &JointOptions,
+) -> Result<JointResult> {
+    run_joint_calibration_impl(plants, cfg, xover, target, &[], weights, opts)
+}
+
+/// 与 [`run_joint_calibration`] 相同，但 HF 卫星输入可用逐 HF lane 目标曲线。
+///
+/// - `hf_lane_targets` 为空：委托旧单目标路径，结果与 [`run_joint_calibration`] 逐字段一致；
+/// - 非空：长度必须等于 `plants.n_hf_speakers`（否则 `Err`，不 panic）。逐 HF lane 目标贯通：
+///   阶段 1/4 LF MIMO 种子与重解（卫星 `T_LF_i = T_i·C_LP/(C_LP+C_HP)`，Sub 仍为单一系统
+///   目标 `T_sub = target.complex·C_LP`）、阶段 2/4 稳健 HF 残差目标（按 lane
+///   `T_i − C_LP·H·W_LF`）、统一目标函数 J（卫星逐 lane 目标、Sub 单一系统目标）、四条频带
+///   阶段指标/最终指标（`evaluate_system_with_lane_targets`）以及线搜索；
+///   `JointResult.target` 仍保留传入的单一系统 `TargetCurve`。
+pub fn run_joint_calibration_with_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+    weights: &Weights,
+    opts: &JointOptions,
+) -> Result<JointResult> {
+    run_joint_calibration_impl(plants, cfg, xover, target, hf_lane_targets, weights, opts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_joint_calibration_impl(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
     weights: &Weights,
     opts: &JointOptions,
 ) -> Result<JointResult> {
@@ -691,15 +970,30 @@ pub fn run_joint_calibration(
             cfg.bins()
         );
     }
+    let use_lane_targets = !hf_lane_targets.is_empty();
     let bins = cfg.bins();
     let n_p = plants.n_positions();
     let n_s = plants.n_speakers;
     let n_i = plants.n_inputs;
     let n_hf = plants.n_hf_speakers;
     let t_full = target.complex(cfg);
-    // 逐输入系统目标（卫星 T；Sub T_sub=T·C_LP）与逐输入 LF 分支目标（卫星 T_LF；Sub T_sub）。
-    let t_sys = input_targets(plants, cfg, xover, target);
-    let t_lf_sys = lf_branch_targets(plants, cfg, xover, target);
+    // 逐输入系统目标（卫星 T_i（逐 lane 或单一系统目标）；Sub T_sub=T·C_LP）与逐输入 LF 分支
+    // 目标（卫星 T_LF_i；Sub T_sub）。
+    let t_sys = if use_lane_targets {
+        input_targets_with_lane_targets(plants, cfg, xover, target, hf_lane_targets)?
+    } else {
+        input_targets(plants, cfg, xover, target)
+    };
+    let t_lf_sys = if use_lane_targets {
+        lf_branch_targets_with_lane_targets(plants, cfg, xover, target, hf_lane_targets)?
+    } else {
+        lf_branch_targets(plants, cfg, xover, target)
+    };
+    let input_targets_opt: Option<&[Vec<Cx>]> = if use_lane_targets {
+        Some(t_sys.as_slice())
+    } else {
+        None
+    };
 
     // ---------- 阶段 0：基线（未校准） ----------
     let lf_id = LfSolution::identity(cfg, n_s, n_i);
@@ -711,13 +1005,15 @@ pub fn run_joint_calibration(
         plants,
         cfg,
         target,
+        input_targets_opt,
+        hf_lane_targets,
         weights,
         &tr0,
         0.0,
         0.0,
         t_begin.elapsed().as_secs_f64() * 1000.0,
         "W_LF=I, W_HF=I；卫星总响应 = H·(C_LP+C_HP)（LR4 全通），Sub 总响应 = C_LP·H（仅 LF，无 HF 贡献）。",
-    );
+    )?;
 
     // ---------- 阶段 1：LF MIMO 初始解（7×7 全 MIMO，含 Sub 与交叉项） ----------
     // 卫星输入：T_LF = T·C_LP/(C_LP+C_HP)；Sub 输入：T_sub = T·C_LP（HF 目标 0）；HF 保持 identity。
@@ -738,29 +1034,52 @@ pub fn run_joint_calibration(
     let lf1_res = solve_lf_mimo(plants, cfg, xover, &targets_lf, &lf_stage1_opts)?;
     let lf1 = lf1_res.solution.clone();
     let tr1 = total_response(plants, &lf1, &hf_id, xover, cfg)?;
+    let stage1_notes = if use_lane_targets {
+        format!(
+            "7×7 LF MIMO：卫星目标 T_LF_i=T_i·C_LP/(C_LP+C_HP)（T_i 为逐 HF lane 分组目标），Sub 目标 T_sub=T·C_LP（单一系统目标；仅 LF，无 HF 目标）；LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
+            weights.lf_spatial_weight,
+            lf1_res.per_input.len(),
+            lf1_res.per_input.iter().map(|c| c.iterations).sum::<usize>()
+        )
+    } else {
+        format!(
+            "7×7 LF MIMO：卫星目标 T_LF=T·C_LP/(C_LP+C_HP)，Sub 目标 T_sub=T·C_LP（仅 LF，无 HF 目标）；LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
+            weights.lf_spatial_weight,
+            lf1_res.per_input.len(),
+            lf1_res.per_input.iter().map(|c| c.iterations).sum::<usize>()
+        )
+    };
     let stage1 = build_stage(
         "1 LF MIMO 初始解（HF 未校准）",
         plants,
         cfg,
         target,
+        input_targets_opt,
+        hf_lane_targets,
         weights,
         &tr1,
         lf1_res.max_gain_db,
         0.0,
         t1.elapsed().as_secs_f64() * 1000.0,
-        &format!(
-            "7×7 LF MIMO：卫星目标 T_LF=T·C_LP/(C_LP+C_HP)，Sub 目标 T_sub=T·C_LP（仅 LF，无 HF 目标）；LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
-            weights.lf_spatial_weight,
-            lf1_res.per_input.len(),
-            lf1_res.per_input.iter().map(|c| c.iterations).sum::<usize>()
-        ),
-    );
+        &stage1_notes,
+    )?;
 
     // ---------- 阶段 2：在 LF MIMO 结果上求解 HF 常规校准 ----------
     // HF 目标 = 总目标 − LF 支路当前贡献（残差目标；LF 在交越区的残余由 HF 补足）。
     // 稳健 HF 目标（功率平均幅度 + 参考位相位）：由 LF 支路贡献从总目标扣除后构造
-    let targets_hf =
-        robust_hf_targets(plants, cfg, xover, &t_full, &tr1.lf, weights.hf_max_gain_db);
+    let targets_hf = if use_lane_targets {
+        robust_hf_targets_with_lane_targets(
+            plants,
+            cfg,
+            xover,
+            target,
+            hf_lane_targets,
+            &tr1.lf,
+            weights.hf_max_gain_db,
+        )?
+    } else {
+        robust_hf_targets(plants, cfg, xover, &t_full, &tr1.lf, weights.hf_max_gain_db)
+    };
     let hf_stage2_opts = hf_opts(
         weights,
         cfg,
@@ -774,38 +1093,58 @@ pub fn run_joint_calibration(
     let hf2_res = solve_hf_cal(plants, cfg, xover, &targets_hf, &hf_stage2_opts)?;
     let hf2 = hf2_res.solution.clone();
     let tr2 = total_response(plants, &lf1, &hf2, xover, cfg)?;
-    let stage2 = build_stage(
-        "2 HF 常规校准（基于 LF MIMO 结果）",
-        plants,
-        cfg,
-        target,
-        weights,
-        &tr2,
-        lf1_res.max_gain_db,
-        hf2_res.max_gain_db,
-        t2.elapsed().as_secs_f64() * 1000.0,
-        &format!(
+    let stage2_notes = if use_lane_targets {
+        format!(
+            "HF 仅校准前 {} 只卫星（Sub 不参与 HF 求解/目标）；HF 目标 = T_i − LF 支路贡献（T_i 为逐 HF lane 分组目标，残差目标按 lane 推导）；模式 {:?}/{:?}；权重 <80 Hz 为 0、80→300 升到 1（软过渡，不硬切 200 Hz）；{} 路求解。",
+            n_hf,
+            opts.hf_mode,
+            opts.hf_phase,
+            hf2_res.per_lane.len()
+        )
+    } else {
+        format!(
             "HF 仅校准前 {} 只卫星（Sub 不参与 HF 求解/目标）；HF 目标 = T − LF 支路贡献（残差目标）；模式 {:?}/{:?}；权重 <80 Hz 为 0、80→300 升到 1（软过渡，不硬切 200 Hz）；{} 路求解。",
             n_hf,
             opts.hf_mode,
             opts.hf_phase,
             hf2_res.per_lane.len()
-        ),
-    );
+        )
+    };
+    let stage2 = build_stage(
+        "2 HF 常规校准（基于 LF MIMO 结果）",
+        plants,
+        cfg,
+        target,
+        input_targets_opt,
+        hf_lane_targets,
+        weights,
+        &tr2,
+        lf1_res.max_gain_db,
+        hf2_res.max_gain_db,
+        t2.elapsed().as_secs_f64() * 1000.0,
+        &stage2_notes,
+    )?;
 
     // ---------- 阶段 3：全系统评估（统一目标 J 与分频带指标） ----------
+    let stage3_notes = if use_lane_targets {
+        "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（HF 卫星 T_i 为逐 HF lane 分组目标、LF 分支目标按 T_i 拆分，Sub T_sub=T·C_LP 单一系统目标；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。"
+    } else {
+        "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（卫星 T，Sub T_sub=T·C_LP；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。"
+    };
     let stage3 = build_stage(
         "3 全系统评估（阶段 2 解）",
         plants,
         cfg,
         target,
+        input_targets_opt,
+        hf_lane_targets,
         weights,
         &tr2,
         lf1_res.max_gain_db,
         hf2_res.max_gain_db,
         0.0,
-        "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（卫星 T，Sub T_sub=T·C_LP；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。",
-    );
+        stage3_notes,
+    )?;
 
     // ---------- 阶段 4：联合调整（块坐标下降 + 线搜索混合） ----------
     let mut lf = lf1.clone();
@@ -837,6 +1176,7 @@ pub fn run_joint_calibration(
             cfg,
             xover,
             target,
+            input_targets_opt,
             weights,
             &lf,
             &lf_j_res.solution,
@@ -846,8 +1186,19 @@ pub fn run_joint_calibration(
         tr = total_response(plants, &lf, &hf, xover, cfg)?;
 
         // (b) HF 更新：目标 = T_total − 当前 LF 支路贡献；权重 = 联合权重。
-        let targets_hf_j =
-            robust_hf_targets(plants, cfg, xover, &t_full, &tr.lf, weights.hf_max_gain_db);
+        let targets_hf_j = if use_lane_targets {
+            robust_hf_targets_with_lane_targets(
+                plants,
+                cfg,
+                xover,
+                target,
+                hf_lane_targets,
+                &tr.lf,
+                weights.hf_max_gain_db,
+            )?
+        } else {
+            robust_hf_targets(plants, cfg, xover, &t_full, &tr.lf, weights.hf_max_gain_db)
+        };
         let hf_j_opts = hf_opts(
             weights,
             cfg,
@@ -864,6 +1215,7 @@ pub fn run_joint_calibration(
             cfg,
             xover,
             target,
+            input_targets_opt,
             weights,
             &hf,
             &hf_j_res.solution,
@@ -872,24 +1224,37 @@ pub fn run_joint_calibration(
         hf = hf_new;
         tr = total_response(plants, &lf, &hf, xover, cfg)?;
 
-        stages.push(build_stage(
-            &format!("4 联合优化 第 {round} 轮"),
-            plants,
-            cfg,
-            target,
-            weights,
-            &tr,
-            lf_gain_max,
-            hf_gain_max,
-            ts.elapsed().as_secs_f64() * 1000.0,
-            &format!(
+        let stage4_notes = if use_lane_targets {
+            format!(
+                "LF 更新：目标=逐输入系统目标−HF 贡献（卫星 T_i−HF（T_i 为逐 HF lane 分组目标）；Sub T_sub）；联合权重（交越 150–250 Hz ×2，空间项 μ={:.2}）；线搜索 α_LF={alpha_lf:.2}（J_LF={:.5}）。HF 更新（仅 {} 只卫星）：目标=T_i−LF 贡献（逐 lane 残差）；线搜索 α_HF={alpha_hf:.2}（J_HF={:.5}）。",
+                weights.joint_spatial_weight,
+                obj_lf.j_total,
+                n_hf,
+                obj_hf.j_total
+            )
+        } else {
+            format!(
                 "LF 更新：目标=逐输入系统目标−HF 贡献（卫星 T−HF；Sub T_sub）；联合权重（交越 150–250 Hz ×2，空间项 μ={:.2}）；线搜索 α_LF={alpha_lf:.2}（J_LF={:.5}）。HF 更新（仅 {} 只卫星）：目标=T−LF 贡献；线搜索 α_HF={alpha_hf:.2}（J_HF={:.5}）。",
                 weights.joint_spatial_weight,
                 obj_lf.j_total,
                 n_hf,
                 obj_hf.j_total
-            ),
-        ));
+            )
+        };
+        stages.push(build_stage(
+            &format!("4 联合优化 第 {round} 轮"),
+            plants,
+            cfg,
+            target,
+            input_targets_opt,
+            hf_lane_targets,
+            weights,
+            &tr,
+            lf_gain_max,
+            hf_gain_max,
+            ts.elapsed().as_secs_f64() * 1000.0,
+            &stage4_notes,
+        )?);
     }
 
     Ok(JointResult {
@@ -1096,5 +1461,586 @@ mod tests {
         let (rms, mag, sp) = branch_metrics(&cfg, &plants, &tr.lf, &targets_lf, (25.0, 150.0));
         assert!(rms.is_finite() && mag.is_finite() && sp.is_finite());
         assert!(rms > -20.0);
+    }
+
+    /// 2 只 HF 卫星 + 1 只 Sub（只 LF）的三输入 plant，用于验证逐 HF lane 目标贯通到
+    /// LF MIMO 种子/重解、联合目标/阶段指标与固定预算 HF 下的 LF 重优化。合成夹具，非实测。
+    fn two_hf_plus_sub(cfg: &DualRateConfig) -> PlantSet {
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let n_s = 3usize;
+        let mut positions = Vec::new();
+        for p in 0..2 {
+            let mut h = vec![vec![Cx::new(0.0, 0.0); bins]; n_s];
+            for k in 0..bins {
+                let f = freqs[k];
+                for s in 0..n_s {
+                    let delay = 100.0 + 30.0 * s as f64 + 15.0 * p as f64;
+                    let mag = if s < 2 { 0.5 } else { 0.4 };
+                    h[s][k] = Cx::from_polar(mag, -2.0 * std::f64::consts::PI * f * delay / cfg.fs);
+                }
+            }
+            positions.push(PositionPlant {
+                name: format!("P{p}"),
+                weight: if p == 0 { 1.0 } else { 0.7 },
+                h,
+            });
+        }
+        PlantSet {
+            positions,
+            n_speakers: n_s,
+            n_inputs: n_s,
+            n_hf_speakers: 2,
+            freqs,
+            fs: cfg.fs,
+        }
+    }
+
+    fn small_joint_cfg() -> DualRateConfig {
+        let mut cfg = DualRateConfig::default();
+        cfg.nfft = 4096;
+        cfg.lf_taps = 128;
+        cfg.hf_taps = 512;
+        cfg.target_delay = 512;
+        cfg
+    }
+
+    fn small_joint_opts(cfg: &DualRateConfig) -> JointOptions {
+        let mut opts = JointOptions::from_config(cfg);
+        opts.joint_rounds = 1;
+        opts.hf_max_iterations = 40;
+        opts.lf_max_iterations = 60;
+        opts
+    }
+
+    fn assert_close(a: f64, b: f64, ctx: &str) {
+        let diff = (a - b).abs();
+        let scale = a.abs().max(b.abs()).max(1.0);
+        assert!(diff <= 1e-12 * scale, "{ctx}: {a} vs {b} (|Δ|={diff})");
+    }
+
+    fn assert_band_metrics_equal(a: &[BandMetrics], b: &[BandMetrics], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: 频带数");
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert_eq!(x.name, y.name, "{ctx}: name");
+            let fields = [
+                ("f_lo_hz", x.f_lo_hz, y.f_lo_hz),
+                ("f_hi_hz", x.f_hi_hz, y.f_hi_hz),
+                (
+                    "rms_complex_err_db",
+                    x.rms_complex_err_db,
+                    y.rms_complex_err_db,
+                ),
+                (
+                    "ref_rms_complex_err_db",
+                    x.ref_rms_complex_err_db,
+                    y.ref_rms_complex_err_db,
+                ),
+                (
+                    "avg_mag_dev_mean_db",
+                    x.avg_mag_dev_mean_db,
+                    y.avg_mag_dev_mean_db,
+                ),
+                (
+                    "avg_mag_dev_max_db",
+                    x.avg_mag_dev_max_db,
+                    y.avg_mag_dev_max_db,
+                ),
+                (
+                    "mag_mean_abs_dev_db",
+                    x.mag_mean_abs_dev_db,
+                    y.mag_mean_abs_dev_db,
+                ),
+                (
+                    "mag_max_abs_dev_db",
+                    x.mag_max_abs_dev_db,
+                    y.mag_max_abs_dev_db,
+                ),
+                (
+                    "phase_rms_err_deg",
+                    x.phase_rms_err_deg,
+                    y.phase_rms_err_deg,
+                ),
+                (
+                    "spatial_std_mean_db",
+                    x.spatial_std_mean_db,
+                    y.spatial_std_mean_db,
+                ),
+                (
+                    "spatial_std_max_db",
+                    x.spatial_std_max_db,
+                    y.spatial_std_max_db,
+                ),
+                (
+                    "mean_group_delay_ms",
+                    x.mean_group_delay_ms,
+                    y.mean_group_delay_ms,
+                ),
+                (
+                    "max_group_delay_ms",
+                    x.max_group_delay_ms,
+                    y.max_group_delay_ms,
+                ),
+            ];
+            for (field, xv, yv) in fields {
+                assert_close(xv, yv, &format!("{ctx} {} {field}", x.name));
+            }
+        }
+    }
+
+    fn assert_objective_equal(a: &Objective, b: &Objective, ctx: &str) {
+        assert_close(a.j_target, b.j_target, &format!("{ctx} j_target"));
+        assert_close(a.j_mag, b.j_mag, &format!("{ctx} j_mag"));
+        assert_close(a.j_phase, b.j_phase, &format!("{ctx} j_phase"));
+        assert_close(a.j_spatial, b.j_spatial, &format!("{ctx} j_spatial"));
+        assert_close(a.mu, b.mu, &format!("{ctx} mu"));
+        assert_close(a.j_total, b.j_total, &format!("{ctx} j_total"));
+    }
+
+    fn assert_filters_equal(a: &[Vec<Vec<f64>>], b: &[Vec<Vec<f64>>], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: S");
+        for (s, (ra, rb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(ra.len(), rb.len(), "{ctx}: S={s} I");
+            for (i, (ta, tb)) in ra.iter().zip(rb.iter()).enumerate() {
+                assert_eq!(ta.len(), tb.len(), "{ctx}: S={s} I={i} taps");
+                for (t, (xa, xb)) in ta.iter().zip(tb.iter()).enumerate() {
+                    assert_close(*xa, *xb, &format!("{ctx}: filter[{s}][{i}][{t}]"));
+                }
+            }
+        }
+    }
+
+    fn assert_cx_equal(a: &Cx, b: &Cx, ctx: &str) {
+        assert_close(a.re, b.re, &format!("{ctx} re"));
+        assert_close(a.im, b.im, &format!("{ctx} im"));
+    }
+
+    fn assert_total_responses_equal(a: &TotalResponse, b: &TotalResponse, ctx: &str) {
+        assert_eq!(a.freqs, b.freqs, "{ctx}: freqs");
+        assert_eq!(a.total.len(), b.total.len(), "{ctx}: P");
+        for p in 0..a.total.len() {
+            assert_eq!(a.total[p].len(), b.total[p].len(), "{ctx}: P={p} I");
+            for i in 0..a.total[p].len() {
+                assert_eq!(a.total[p][i].len(), b.total[p][i].len());
+                for k in 0..a.total[p][i].len() {
+                    assert_cx_equal(
+                        &a.total[p][i][k],
+                        &b.total[p][i][k],
+                        &format!("{ctx}: total[{p}][{i}][{k}]"),
+                    );
+                }
+            }
+        }
+        for (lhs, rhs, name) in [(&a.lf, &b.lf, "lf"), (&a.hf, &b.hf, "hf")] {
+            assert_eq!(lhs.len(), rhs.len(), "{ctx}: {name} P");
+            for p in 0..lhs.len() {
+                assert_eq!(lhs[p].len(), rhs[p].len());
+                for i in 0..lhs[p].len() {
+                    assert_eq!(lhs[p][i].len(), rhs[p][i].len());
+                    for k in 0..lhs[p][i].len() {
+                        assert_cx_equal(
+                            &lhs[p][i][k],
+                            &rhs[p][i][k],
+                            &format!("{ctx}: {name}[{p}][{i}][{k}]"),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(a.c_lp.len(), b.c_lp.len(), "{ctx}: c_lp len");
+        for k in 0..a.c_lp.len() {
+            assert_cx_equal(&a.c_lp[k], &b.c_lp[k], &format!("{ctx}: c_lp[{k}]"));
+        }
+        assert_eq!(a.c_hp.len(), b.c_hp.len(), "{ctx}: c_hp len");
+        for k in 0..a.c_hp.len() {
+            assert_cx_equal(&a.c_hp[k], &b.c_hp[k], &format!("{ctx}: c_hp[{k}]"));
+        }
+    }
+
+    fn assert_joint_results_equal(a: &JointResult, b: &JointResult, ctx: &str) {
+        assert_eq!(a.lf.taps, b.lf.taps, "{ctx}: lf.taps");
+        assert_filters_equal(&a.lf.filters, &b.lf.filters, &format!("{ctx} lf"));
+        assert_filters_equal(
+            &a.stage1_lf.filters,
+            &b.stage1_lf.filters,
+            &format!("{ctx} stage1_lf"),
+        );
+        assert_eq!(a.hf.mode, b.hf.mode, "{ctx}: hf.mode");
+        assert_eq!(a.hf.phase, b.hf.phase, "{ctx}: hf.phase");
+        assert_eq!(a.hf.fir, b.hf.fir, "{ctx}: hf.fir");
+        assert_eq!(a.hf.peq.len(), b.hf.peq.len(), "{ctx}: hf.peq lanes");
+        for (s, (pa, pb)) in a.hf.peq.iter().zip(b.hf.peq.iter()).enumerate() {
+            assert_eq!(pa.len(), pb.len(), "{ctx}: hf.peq[{s}] bands");
+            for (band, (xa, xb)) in pa.iter().zip(pb.iter()).enumerate() {
+                assert_close(
+                    xa.fc_hz,
+                    xb.fc_hz,
+                    &format!("{ctx}: hf.peq[{s}][{band}].fc_hz"),
+                );
+                assert_close(xa.q, xb.q, &format!("{ctx}: hf.peq[{s}][{band}].q"));
+                assert_close(
+                    xa.gain_db,
+                    xb.gain_db,
+                    &format!("{ctx}: hf.peq[{s}][{band}].gain_db"),
+                );
+            }
+        }
+        assert_eq!(a.stage2_hf.fir, b.stage2_hf.fir, "{ctx}: stage2_hf.fir");
+        assert_eq!(a.target.gain_db, b.target.gain_db, "{ctx}: target.gain_db");
+        assert_eq!(a.target.delay_samples, b.target.delay_samples);
+        assert_eq!(a.stages.len(), b.stages.len(), "{ctx}: stages");
+        for (idx, (sa, sb)) in a.stages.iter().zip(b.stages.iter()).enumerate() {
+            assert_eq!(sa.name, sb.name, "{ctx}: stage {idx} name");
+            assert_eq!(sa.notes, sb.notes, "{ctx}: stage {idx} notes");
+            assert_band_metrics_equal(
+                &sa.metrics,
+                &sb.metrics,
+                &format!("{ctx}: stage {idx} metrics"),
+            );
+            assert_objective_equal(
+                &sa.objective,
+                &sb.objective,
+                &format!("{ctx}: stage {idx} objective"),
+            );
+            assert_close(
+                sa.lf_max_gain_db,
+                sb.lf_max_gain_db,
+                &format!("{ctx}: stage {idx} lf cap"),
+            );
+            assert_close(
+                sa.hf_max_gain_db,
+                sb.hf_max_gain_db,
+                &format!("{ctx}: stage {idx} hf cap"),
+            );
+        }
+        assert_total_responses_equal(&a.total, &b.total, &format!("{ctx} total"));
+    }
+
+    fn max_filter_diff(a: &[Vec<Vec<f64>>], b: &[Vec<Vec<f64>>]) -> f64 {
+        let mut m = 0.0f64;
+        for (ra, rb) in a.iter().zip(b.iter()) {
+            for (ta, tb) in ra.iter().zip(rb.iter()) {
+                for (xa, xb) in ta.iter().zip(tb.iter()) {
+                    m = m.max((xa - xb).abs());
+                }
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn lane_targets_empty_entry_points_match_legacy_field_by_field() {
+        let cfg = small_joint_cfg();
+        let plants = two_hf_plus_sub(&cfg);
+        let (xover, target, weights) = tiny(&plants, &cfg);
+        let opts = small_joint_opts(&cfg);
+        let legacy = run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &opts)
+            .expect("旧 run_joint_calibration");
+        let empty_lane = run_joint_calibration_with_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &weights,
+            &opts,
+        )
+        .expect("空 hf_lane_targets 的 run_joint_calibration_with_lane_targets");
+        assert_joint_results_equal(
+            &legacy,
+            &empty_lane,
+            "run_joint_calibration_with_lane_targets(&[])",
+        );
+
+        let refined_legacy = optimize_lf_with_fixed_hf(
+            &plants, &cfg, &xover, &target, &weights, &opts, &legacy.lf, &legacy.hf,
+        )
+        .expect("旧 optimize_lf_with_fixed_hf");
+        let refined_empty = optimize_lf_with_fixed_hf_with_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[],
+            &weights,
+            &opts,
+            &legacy.lf,
+            &legacy.hf,
+        )
+        .expect("空 hf_lane_targets 的 optimize_lf_with_fixed_hf_with_lane_targets");
+        assert_filters_equal(
+            &refined_legacy.lf.filters,
+            &refined_empty.lf.filters,
+            "refined lf",
+        );
+        assert_close(refined_legacy.alpha, refined_empty.alpha, "refined alpha");
+        assert_close(
+            refined_legacy.max_gain_db,
+            refined_empty.max_gain_db,
+            "refined max_gain_db",
+        );
+        assert_eq!(refined_legacy.iterations, refined_empty.iterations);
+        assert_objective_equal(
+            &refined_legacy.objective,
+            &refined_empty.objective,
+            "refined objective",
+        );
+        assert_total_responses_equal(&refined_legacy.total, &refined_empty.total, "refined total");
+
+        // objective_from_total_with_input_targets 用旧 input_targets 时与 objective_from_total 一致
+        let t_sys = input_targets(&plants, &cfg, &xover, &target);
+        let tr = total_response(&plants, &legacy.lf, &legacy.hf, &xover, &cfg).unwrap();
+        let obj_old = objective_from_total(&plants, &cfg, &target, &weights, &tr);
+        let obj_new =
+            objective_from_total_with_input_targets(&plants, &cfg, &t_sys, &weights, &tr).unwrap();
+        assert_objective_equal(
+            &obj_old,
+            &obj_new,
+            "objective_from_total_with_input_targets",
+        );
+
+        // 维度非法 → Err，不 panic
+        let bad_count = vec![target.clone()];
+        assert!(run_joint_calibration_with_lane_targets(
+            &plants, &cfg, &xover, &target, &bad_count, &weights, &opts
+        )
+        .is_err());
+        assert!(optimize_lf_with_fixed_hf_with_lane_targets(
+            &plants, &cfg, &xover, &target, &bad_count, &weights, &opts, &legacy.lf, &legacy.hf,
+        )
+        .is_err());
+        let mut bad_bins = target.clone();
+        bad_bins.gain_db.pop();
+        let bad_two = vec![target.clone(), bad_bins];
+        assert!(run_joint_calibration_with_lane_targets(
+            &plants, &cfg, &xover, &target, &bad_two, &weights, &opts
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn lane_target_helpers_route_satellites_per_lane_and_sub_single_target() {
+        let cfg = small_joint_cfg();
+        let plants = two_hf_plus_sub(&cfg);
+        let (xover, target, _weights) = tiny(&plants, &cfg);
+        let bins = cfg.bins();
+        let freqs = cfg.freqs();
+        let mut lane1 = target.clone();
+        for k in 0..bins {
+            if freqs[k] >= 120.0 {
+                lane1.gain_db[k] = -6.0;
+            }
+        }
+        let lanes = vec![target.clone(), lane1.clone()];
+        // 空 slice：与旧口径完全相同
+        assert_eq!(
+            input_targets_with_lane_targets(&plants, &cfg, &xover, &target, &[]).unwrap(),
+            input_targets(&plants, &cfg, &xover, &target)
+        );
+        assert_eq!(
+            lf_branch_targets_with_lane_targets(&plants, &cfg, &xover, &target, &[]).unwrap(),
+            lf_branch_targets(&plants, &cfg, &xover, &target)
+        );
+        // 逐输入系统目标：卫星逐 lane；Sub 仍为单一系统目标 T·C_LP
+        let sys = input_targets_with_lane_targets(&plants, &cfg, &xover, &target, &lanes).unwrap();
+        assert_eq!(sys.len(), 3, "2 卫星 + 1 Sub");
+        let base = target.complex(&cfg);
+        let lane1_c = lane1.complex(&cfg);
+        let (c_lp, _) = xover.responses(&freqs);
+        assert_eq!(sys[0], base, "lane 0 使用 lane0 曲线");
+        assert_eq!(sys[1], lane1_c, "lane 1 使用 lane1 曲线");
+        for k in 0..bins {
+            let want = base[k] * c_lp[k];
+            let diff = (sys[2][k] - want).norm();
+            assert!(
+                diff < 1e-15,
+                "Sub 目标 bin {k} 必须为单一系统目标 T·C_LP，diff={diff}"
+            );
+        }
+        // 逐输入 LF 分支目标：卫星按 T_i 拆分；Sub 仍为 T·C_LP
+        let lf_sys =
+            lf_branch_targets_with_lane_targets(&plants, &cfg, &xover, &target, &lanes).unwrap();
+        let (t_lf_0, _) = split_targets(&target, &cfg, &xover);
+        let (t_lf_1, _) = split_targets(&lane1, &cfg, &xover);
+        assert_eq!(lf_sys[0], t_lf_0, "lane 0 LF 目标按 T_0 拆分");
+        assert_eq!(lf_sys[1], t_lf_1, "lane 1 LF 目标按 T_1 拆分");
+        assert_eq!(lf_sys[2], sys[2], "Sub LF 目标仍为单一系统目标 T·C_LP");
+        assert_ne!(
+            lf_sys[0], lf_sys[1],
+            "lane 1 与 lane 0 的 LF 分支目标必须不同"
+        );
+        // 长度/维度非法 → Err，不 panic
+        assert!(input_targets_with_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            std::slice::from_ref(&target)
+        )
+        .is_err());
+        let mut bad_bins = target.clone();
+        bad_bins.gain_db.pop();
+        assert!(input_targets_with_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[target.clone(), bad_bins.clone()]
+        )
+        .is_err());
+        assert!(lf_branch_targets_with_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            std::slice::from_ref(&target)
+        )
+        .is_err());
+        assert!(lf_branch_targets_with_lane_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &[target.clone(), bad_bins]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn lane_targets_change_lf_mimo_joint_objective_and_metrics() {
+        let cfg = small_joint_cfg();
+        let plants = two_hf_plus_sub(&cfg);
+        let (xover, target, weights) = tiny(&plants, &cfg);
+        let opts = small_joint_opts(&cfg);
+        let freqs = cfg.freqs();
+        let bins = cfg.bins();
+
+        let mut lane1 = target.clone();
+        let mut lane1_hf_only = target.clone();
+        for k in 0..bins {
+            if freqs[k] >= 120.0 {
+                lane1.gain_db[k] = -6.0;
+            }
+            if freqs[k] >= 1_000.0 {
+                lane1_hf_only.gain_db[k] = -6.0;
+            }
+        }
+        let lanes = vec![target.clone(), lane1.clone()];
+        let lanes_hf = vec![target.clone(), lane1_hf_only.clone()];
+
+        let single =
+            run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &opts).unwrap();
+        let multi = run_joint_calibration_with_lane_targets(
+            &plants, &cfg, &xover, &target, &lanes, &weights, &opts,
+        )
+        .unwrap();
+        let hf_only = run_joint_calibration_with_lane_targets(
+            &plants, &cfg, &xover, &target, &lanes_hf, &weights, &opts,
+        )
+        .unwrap();
+
+        let lf_seed_delta = max_filter_diff(&single.stage1_lf.filters, &multi.stage1_lf.filters);
+        let lf_final_delta = max_filter_diff(&single.lf.filters, &multi.lf.filters);
+        let stage1_obj_delta =
+            (single.stages[1].objective.j_total - multi.stages[1].objective.j_total).abs();
+        let stage0_hf_delta = (single.stages[0].metrics[2].rms_complex_err_db
+            - multi.stages[0].metrics[2].rms_complex_err_db)
+            .abs();
+        let final_hf_rms_delta = (single.final_stage().metrics[2].rms_complex_err_db
+            - multi.final_stage().metrics[2].rms_complex_err_db)
+            .abs();
+        let final_hf_avg_mag_delta = (single.final_stage().metrics[2].avg_mag_dev_mean_db
+            - multi.final_stage().metrics[2].avg_mag_dev_mean_db)
+            .abs();
+        let final_full_avg_mag_delta = (single.final_stage().metrics[3].avg_mag_dev_mean_db
+            - multi.final_stage().metrics[3].avg_mag_dev_mean_db)
+            .abs();
+        let final_obj_delta =
+            (single.final_stage().objective.j_total - multi.final_stage().objective.j_total).abs();
+        let hf_only_final_hf_delta = (single.final_stage().metrics[2].rms_complex_err_db
+            - hf_only.final_stage().metrics[2].rms_complex_err_db)
+            .abs();
+        let hf_only_obj_delta = (single.final_stage().objective.j_total
+            - hf_only.final_stage().objective.j_total)
+            .abs();
+        let hf_only_lf_delta = max_filter_diff(&single.lf.filters, &hf_only.lf.filters);
+        println!(
+            "lane targets (>=120 Hz -6 dB): stage1 LF max|Δ|={lf_seed_delta:.6e}, final LF max|Δ|={lf_final_delta:.6e}, stage1 J {:.6} -> {:.6} (|Δ|={stage1_obj_delta:.6}); baseline HF rms {:.4} -> {:.4} dB; final HF rms {:.4} -> {:.4} dB; final HF avg_mag_dev {:.4} -> {:.4} dB (|Δ|={final_hf_avg_mag_delta:.4}); final Full avg_mag_dev |Δ|={final_full_avg_mag_delta:.4} dB; final J |Δ|={final_obj_delta:.6}",
+            single.stages[1].objective.j_total,
+            multi.stages[1].objective.j_total,
+            single.stages[0].metrics[2].rms_complex_err_db,
+            multi.stages[0].metrics[2].rms_complex_err_db,
+            single.final_stage().metrics[2].rms_complex_err_db,
+            multi.final_stage().metrics[2].rms_complex_err_db,
+            single.final_stage().metrics[2].avg_mag_dev_mean_db,
+            multi.final_stage().metrics[2].avg_mag_dev_mean_db
+        );
+        println!(
+            "lane targets (>=1 kHz -6 dB): final HF rms |Δ|={hf_only_final_hf_delta:.4} dB, final J |Δ|={hf_only_obj_delta:.6}, final LF max|Δ|={hf_only_lf_delta:.6e}, baseline HF rms {:.4} -> {:.4} dB",
+            single.stages[0].metrics[2].rms_complex_err_db,
+            hf_only.stages[0].metrics[2].rms_complex_err_db
+        );
+        assert!(
+            lf_seed_delta > 1e-3,
+            "LF MIMO 种子解必须随逐 lane 目标变化：max|Δ|={lf_seed_delta}"
+        );
+        assert!(
+            lf_final_delta > 1e-3,
+            "联合阶段 4/最终 LF 解必须随逐 lane 目标变化：max|Δ|={lf_final_delta}"
+        );
+        assert!(
+            stage1_obj_delta > 1e-3,
+            "阶段 1 目标函数必须随逐 lane 目标变化：|Δ|={stage1_obj_delta}"
+        );
+        assert!(
+            stage0_hf_delta > 0.1,
+            "阶段 0 基线 HF 指标必须随逐 lane 目标变化：|Δ|={stage0_hf_delta} dB"
+        );
+        // 最终系统指标本身对“整条 lane 的 HF 幅度缩放”不敏感（HF FIR 可把该缩放学进去），
+        // 因此这里只要求有限（不因逐 lane 目标退化），逐 lane 差异由 LF 解/阶段目标/基线指标与
+        // 最终统一目标 J 体现。
+        assert!(final_hf_rms_delta.is_finite(), "最终 HF rms 必须有限");
+        assert!(
+            final_hf_avg_mag_delta.is_finite() && final_full_avg_mag_delta.is_finite(),
+            "最终幅度偏差必须有限"
+        );
+        assert!(
+            final_obj_delta > 1e-5,
+            "最终统一目标 J 必须随逐 lane 目标变化：|Δ|={final_obj_delta}"
+        );
+        assert!(
+            hf_only_final_hf_delta > 0.01,
+            "1 kHz 以上 lane1 −6 dB 必须改变 HF 指标：|Δ|={hf_only_final_hf_delta} dB"
+        );
+        assert!(
+            hf_only_obj_delta > 1e-4,
+            "1 kHz 以上 lane1 −6 dB 必须改变统一目标 J：|Δ|={hf_only_obj_delta}"
+        );
+
+        // 固定 HF 下的 LF 重优化：逐 lane 目标改变目标函数与 LF 解
+        let refined_single = optimize_lf_with_fixed_hf(
+            &plants, &cfg, &xover, &target, &weights, &opts, &single.lf, &single.hf,
+        )
+        .unwrap();
+        let refined_lane = optimize_lf_with_fixed_hf_with_lane_targets(
+            &plants, &cfg, &xover, &target, &lanes, &weights, &opts, &single.lf, &single.hf,
+        )
+        .unwrap();
+        let refined_obj_delta =
+            (refined_single.objective.j_total - refined_lane.objective.j_total).abs();
+        let refined_lf_delta =
+            max_filter_diff(&refined_single.lf.filters, &refined_lane.lf.filters);
+        println!(
+            "optimize_lf_with_fixed_hf: J {:.6} -> {:.6} (|Δ|={refined_obj_delta:.6}), LF max|Δ|={refined_lf_delta:.6e}",
+            refined_single.objective.j_total, refined_lane.objective.j_total
+        );
+        assert!(
+            refined_obj_delta > 1e-4,
+            "固定 HF 下 LF 重优化的目标必须随逐 lane 目标变化：|Δ|={refined_obj_delta}"
+        );
+        assert!(
+            refined_lf_delta > 1e-6,
+            "固定 HF 下 LF 重优化的 LF 解必须随逐 lane 目标变化：max|Δ|={refined_lf_delta}"
+        );
     }
 }

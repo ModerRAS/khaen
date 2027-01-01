@@ -614,6 +614,88 @@ pub fn input_targets_with_lp(
     out
 }
 
+/// 校验逐 HF lane 目标曲线。空 slice 合法（代表旧单目标行为）；非空时：
+/// - 数量必须等于 `plants.n_hf_speakers`；
+/// - 每条 lane 曲线与单一系统 `target` 的 `gain_db` 长度必须等于 `cfg.bins()` 且全为有限值。
+///
+/// 维度/数值非法返回 `Err`（不 panic）。
+fn validate_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+) -> Result<()> {
+    let bins = cfg.bins();
+    if target.gain_db.len() != bins {
+        bail!(
+            "单一系统目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+            target.gain_db.len()
+        );
+    }
+    if !target.gain_db.iter().all(|g| g.is_finite()) {
+        bail!("单一系统目标曲线 gain_db 必须全为有限值");
+    }
+    if hf_lane_targets.is_empty() {
+        return Ok(());
+    }
+    if hf_lane_targets.len() != plants.n_hf_speakers {
+        bail!(
+            "逐 HF lane 目标曲线数量 {} 必须等于 HF 卫星数 n_hf_speakers={}",
+            hf_lane_targets.len(),
+            plants.n_hf_speakers
+        );
+    }
+    for (lane, curve) in hf_lane_targets.iter().enumerate() {
+        if curve.gain_db.len() != bins {
+            bail!(
+                "HF lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={bins}",
+                curve.gain_db.len()
+            );
+        }
+        if !curve.gain_db.iter().all(|g| g.is_finite()) {
+            bail!("HF lane {lane} 目标曲线 gain_db 必须全为有限值");
+        }
+    }
+    Ok(())
+}
+
+/// 逐输入系统目标（可选逐 HF lane 目标曲线）。
+///
+/// - `hf_lane_targets` 为空：与 [`input_targets`] 完全相同（旧单目标行为）；
+/// - 非空：长度必须等于 `plants.n_hf_speakers`（否则 `Err`），卫星输入 `i < n_hf` 的目标为
+///   `hf_lane_targets[i].complex(cfg)`；低音炮输入 `i >= n_hf`（只 LF 支路）仍使用单一系统
+///   目标 `target.complex(cfg)·C_LP`。
+pub fn input_targets_with_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+) -> Result<Vec<Vec<Cx>>> {
+    if hf_lane_targets.is_empty() {
+        return Ok(input_targets(plants, cfg, xover, target));
+    }
+    validate_lane_targets(plants, cfg, target, hf_lane_targets)?;
+    let bins = cfg.bins();
+    let (c_lp, _) = xover.responses(&cfg.freqs());
+    let base = target.complex(cfg);
+    let lane_complex: Vec<Vec<Cx>> = hf_lane_targets
+        .iter()
+        .map(|curve| curve.complex(cfg))
+        .collect();
+    let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
+    let mut out = Vec::with_capacity(n_i);
+    for i in 0..n_i {
+        if i < n_hf {
+            out.push(lane_complex[i].clone());
+        } else {
+            out.push((0..bins).map(|k| base[k] * c_lp[k]).collect());
+        }
+    }
+    Ok(out)
+}
+
 /// 逐内容输入的 LF 分支目标（[I][bins]，是 LF 求解器 y = C_LP·Σ_s H·W_LF 的目标）：
 /// - 卫星输入：T_LF = T·C_LP/(C_LP+C_HP)（与 HF 分摊，和为 T）；
 /// - 低音炮输入：T_sub = T·C_LP（HF 目标为 0，不参与 HF 校准）。
@@ -636,6 +718,43 @@ pub fn lf_branch_targets(
         }
     }
     out
+}
+
+/// 逐输入 LF 分支目标（可选逐 HF lane 目标曲线）。
+///
+/// - `hf_lane_targets` 为空：与 [`lf_branch_targets`] 完全相同（旧单目标行为）；
+/// - 非空：卫星输入 `i < n_hf` 的目标为 `T_i·C_LP/(C_LP+C_HP)`（按 lane 的 `T_i` 逐条
+///   [`split_targets`] 拆分，保持旧拆分语义）；低音炮输入 `i >= n_hf` 仍使用单一系统目标
+///   `target.complex(cfg)·C_LP`（与 `lf_branch_targets` 的 Sub 口径一致）。
+pub fn lf_branch_targets_with_lane_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    hf_lane_targets: &[TargetCurve],
+) -> Result<Vec<Vec<Cx>>> {
+    if hf_lane_targets.is_empty() {
+        return Ok(lf_branch_targets(plants, cfg, xover, target));
+    }
+    validate_lane_targets(plants, cfg, target, hf_lane_targets)?;
+    let lane_lf: Vec<Vec<Cx>> = hf_lane_targets
+        .iter()
+        .map(|curve| split_targets(curve, cfg, xover).0)
+        .collect();
+    let bins = cfg.bins();
+    let (c_lp, _) = xover.responses(&cfg.freqs());
+    let base = target.complex(cfg);
+    let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
+    let mut out = Vec::with_capacity(n_i);
+    for i in 0..n_i {
+        if i < n_hf {
+            out.push(lane_lf[i].clone());
+        } else {
+            out.push((0..bins).map(|k| base[k] * c_lp[k]).collect());
+        }
+    }
+    Ok(out)
 }
 
 /// 完整系统总响应（每个位置、每个内容输入）。

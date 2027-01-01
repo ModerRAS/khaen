@@ -327,7 +327,10 @@ pub fn evaluate_system(
 /// - 目标曲线 `gain_db` 长度必须等于 `cfg.bins()`（不匹配返回 `Err`，不 panic）。
 ///
 /// 四频带（LF / Xover / HF / Full）的误差、幅度、相位、空间 std 与群延迟全部按上述逐输入
-/// 目标评估；LF MIMO 种子/重解仍使用调用方传入的单一 `target`。
+/// 目标评估。LF MIMO 种子/重解、联合目标/阶段指标与固定预算 HF 下的 LF 重优化可由
+/// `joint::run_joint_calibration_with_lane_targets` /
+/// `joint::optimize_lf_with_fixed_hf_with_lane_targets` 使用同一套逐输入目标（卫星逐 lane、
+/// sub 单一系统目标）；本函数只负责按给定逐输入目标评估四频带指标。
 pub fn evaluate_system_with_lane_targets(
     cfg: &DualRateConfig,
     plants: &PlantSet,

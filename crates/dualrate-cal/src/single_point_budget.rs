@@ -19,9 +19,10 @@
 //! 多点 PlantSet 时：LF MIMO 与 `system_metrics` 按 `PlantSet::position_weights()` 跨位置加权；
 //! HF 支路原始 IR 只取参考听位（`build_branches` 用 `reference_position`），HF 残差幅度目标
 //! 由 `robust_hf_target_points` 按跨位置功率平均后以参考听位归零。
-//! 提供逐 HF lane 目标曲线（`request.hf_lane_targets`）时，HF 残差目标、lane_scales 与
-//! `system_metrics`/内部质量门/候选排序按各 lane 分组目标评估（sub 与 LF MIMO 种子/重解
-//! 仍使用调用方传入的单一 `target`）；未提供时全部沿用单一系统目标旧行为。
+//! 提供逐 HF lane 目标曲线（`request.hf_lane_targets`）时，HF 残差目标、lane_scales、
+//! `system_metrics`/内部质量门/候选排序，以及 LF MIMO 联合校准种子/重解与固定预算 HF 下的
+//! LF 重优化均按各 lane 分组目标评估（卫星输入逐 lane；sub 输入仍使用单一系统目标
+//! `target.complex·C_LP`）；未提供时全部沿用单一系统目标旧行为。
 //! 这是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不做设备写入。
 
 use anyhow::{bail, Context, Result};
@@ -38,7 +39,10 @@ use crate::hf_mixed_phase::{
     robust_hf_target_points_with_lane_targets, HfMixedPhaseLane, HfMixedPhaseOptions,
     HfMixedPhaseResult,
 };
-use crate::joint::{optimize_lf_with_fixed_hf, run_joint_calibration, JointOptions};
+use crate::joint::{
+    optimize_lf_with_fixed_hf_with_lane_targets, run_joint_calibration_with_lane_targets,
+    JointOptions,
+};
 use crate::linalg::Fft;
 use crate::metrics::{evaluate_system_with_lane_targets, reference_position, BandMetrics};
 use crate::model::{
@@ -884,8 +888,16 @@ fn design_single_point_budget_impl(
     if let Some(rounds) = request.joint_rounds {
         seed_opts.joint_rounds = rounds;
     }
-    let seed_joint = run_joint_calibration(plants, cfg, xover, target, weights, &seed_opts)
-        .context("HF 目标推导前的 LF MIMO 种子校准失败")?;
+    let seed_joint = run_joint_calibration_with_lane_targets(
+        plants,
+        cfg,
+        xover,
+        target,
+        &request.hf_lane_targets,
+        weights,
+        &seed_opts,
+    )
+    .context("HF 目标推导前的 LF MIMO 种子校准失败")?;
     let (lane_targets, lane_scales) = derive_hf_lane_targets(
         plants,
         cfg,
@@ -1144,14 +1156,23 @@ fn design_single_point_budget_impl(
     if let Some(rounds) = request.joint_rounds {
         joint_opts.joint_rounds = rounds;
     }
-    let joint = run_joint_calibration(plants, &adjusted, xover, target, weights, &joint_opts)
-        .context("LF MIMO 联合校准失败")?;
-    // 固定预算 HF FIR，重新优化 LF MIMO，使最终 LF 与导出的 HF 支路同一联合目标。
-    let refined = optimize_lf_with_fixed_hf(
+    let joint = run_joint_calibration_with_lane_targets(
         plants,
         &adjusted,
         xover,
         target,
+        &request.hf_lane_targets,
+        weights,
+        &joint_opts,
+    )
+    .context("LF MIMO 联合校准失败")?;
+    // 固定预算 HF FIR，重新优化 LF MIMO，使最终 LF 与导出的 HF 支路同一联合目标。
+    let refined = optimize_lf_with_fixed_hf_with_lane_targets(
+        plants,
+        &adjusted,
+        xover,
+        target,
+        &request.hf_lane_targets,
         weights,
         &joint_opts,
         &joint.lf,
@@ -1262,11 +1283,12 @@ fn design_single_point_budget_impl(
                                                     , new_assembled.actual_samples, total_budget_samples
                                                 );
                                             } else {
-                                                match optimize_lf_with_fixed_hf(
+                                                match optimize_lf_with_fixed_hf_with_lane_targets(
                                                     plants,
                                                     &adjusted,
                                                     xover,
                                                     target,
+                                                    &request.hf_lane_targets,
                                                     weights,
                                                     &joint_opts,
                                                     &lf,
@@ -1489,6 +1511,7 @@ fn design_single_point_budget_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::joint::run_joint_calibration;
     use crate::linalg::Cx;
     use crate::metrics::evaluate_system;
     use crate::sim::{synthetic_plants, synthetic_target, SimSpec};
