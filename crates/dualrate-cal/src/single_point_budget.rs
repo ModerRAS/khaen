@@ -32,7 +32,7 @@
 //! 卫星/sub 全部沿用单一系统目标旧行为。
 //! 这是固定架构与离散候选上的预测性设计，不是 Dirac 合格结论，也不做设备写入。
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use khaen_designer::mixed_phase::{find_peak, TargetPoint};
 use khaen_designer::mixed_phase_budget::{
@@ -63,7 +63,8 @@ use crate::multipoint_compromise::{
 use crate::selected_plan_time_domain::{
     acoustic_risk_within_internal_line, prepare_plan_acoustic_risk_base,
     verify_prepared_plan_acoustic_risk_positions, verify_selected_plan_acoustic_positions_for_risk,
-    worst_acoustic_risk, AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
+    worst_acoustic_risk, AcousticReferenceCheckOptions, AcousticReferenceReport,
+    AcousticRiskPreparedBase, AcousticRiskWorst,
 };
 
 /// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
@@ -793,6 +794,77 @@ fn assemble_candidate_hf_solution(
     })
 }
 
+type MultipointCandidateEvaluation = Result<(f64, f64, f64, AcousticRiskWorst)>;
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_multipoint_candidate(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    request: &SinglePointBudgetRequest,
+    seed_lf: &LfSolution,
+    lane_scales: &[f64],
+    risk_base: &AcousticRiskPreparedBase,
+    solution: &CommonDelaySolution,
+    candidate_index_in_solution: usize,
+    candidate_spec: &SinglePointCandidate,
+    system_target_delay_samples: u32,
+) -> MultipointCandidateEvaluation {
+    let selected_d = system_target_delay_samples as usize;
+    let mut candidate_cfg = cfg.clone();
+    candidate_cfg.target_delay = selected_d;
+    candidate_cfg.hf_taps = candidate_spec.taps;
+    let roles = effective_hf_lane_roles(
+        &request.hf_lane_roles,
+        plants.n_hf_speakers,
+        candidate_spec.role,
+    );
+    let assembled =
+        assemble_candidate_hf_solution(solution, candidate_index_in_solution, lane_scales)?;
+    let total = total_response(plants, seed_lf, &assembled, xover, &candidate_cfg)?;
+    let input_targets = input_targets_with_lane_and_sub_targets(
+        plants,
+        &candidate_cfg,
+        xover,
+        target,
+        &request.hf_lane_targets,
+        &request.sub_lane_targets,
+    )?;
+    let report = evaluate_multipoint_compromise_with_input_targets(
+        &candidate_cfg,
+        plants,
+        &total,
+        &input_targets,
+        COMPROMISE_FULL_BAND_HZ,
+        &MULTIPOINT_COMPROMISE_REPORT_EMPHASIS,
+    )?;
+    if !report.weighted_cost_db.is_finite() {
+        bail!("多点折中代价非有限");
+    }
+    if !report.weighted_phase_cost_deg.is_finite() || !report.weighted_total_score.is_finite() {
+        bail!("多点相位折中代价或混合总分非有限");
+    }
+    let risk_options = multipoint_acoustic_risk_options(&candidate_cfg, plants.n_inputs, &roles);
+    let risk_reports = verify_prepared_plan_acoustic_risk_positions(
+        risk_base,
+        plants,
+        &candidate_cfg,
+        xover,
+        seed_lf,
+        &assembled,
+        &risk_options,
+    )?;
+    let acoustic_worst =
+        worst_acoustic_risk(&risk_reports).context("多点候选声学风险最差摘要为空")?;
+    Ok((
+        report.weighted_cost_db,
+        report.weighted_phase_cost_deg,
+        report.weighted_total_score,
+        acoustic_worst,
+    ))
+}
+
 /// 组装预算 HF 结果（应用 lane_scales、检查 lane 峰值与声明 D_sys 一致、计算门/警告）。
 /// `solution.selected` 必须已指向要导出的 lane 候选；`selected_candidate_idx` 是同一候选在
 /// `solution.candidates` 中的下标（保证选中解与候选报告按同一增益缩放）。
@@ -1355,98 +1427,107 @@ fn design_single_point_budget_impl(
         }
     }
     if multipoint_ranking_enabled {
+        let mut eligible: Vec<usize> = Vec::new();
         for (i, f) in flat.iter().enumerate() {
             if !(f.within_budget && f.peak_consistent) {
                 continue;
             }
-            let Some(sol) = evals[f.strategy_index].solution.as_ref() else {
+            if evals[f.strategy_index].solution.is_none() {
                 multipoint_ranking_enabled = false;
                 multipoint_ranking_note = Some(
                     "多点候选排序未启用：候选策略缺少预算解，回退旧的最差 HF lane 得分排序"
                         .to_string(),
                 );
                 break;
-            };
-            let candidate_spec = &evals[f.strategy_index].candidate;
-            let result: Result<(f64, f64, f64, AcousticRiskWorst)> = (|| {
-                let selected_d = f.candidate.system_target_delay_samples as usize;
-                let mut candidate_cfg = cfg.clone();
-                candidate_cfg.target_delay = selected_d;
-                candidate_cfg.hf_taps = candidate_spec.taps;
-                let roles = effective_hf_lane_roles(
-                    &request.hf_lane_roles,
-                    plants.n_hf_speakers,
-                    candidate_spec.role,
-                );
-                let assembled = assemble_candidate_hf_solution(
-                    sol,
-                    f.candidate_index_in_solution,
-                    &lane_scales,
-                )?;
-                let total =
-                    total_response(plants, &seed_joint.lf, &assembled, xover, &candidate_cfg)?;
-                let input_targets = input_targets_with_lane_and_sub_targets(
-                    plants,
-                    &candidate_cfg,
-                    xover,
-                    target,
-                    &request.hf_lane_targets,
-                    &request.sub_lane_targets,
-                )?;
-                let report = evaluate_multipoint_compromise_with_input_targets(
-                    &candidate_cfg,
-                    plants,
-                    &total,
-                    &input_targets,
-                    COMPROMISE_FULL_BAND_HZ,
-                    &MULTIPOINT_COMPROMISE_REPORT_EMPHASIS,
-                )?;
-                if !report.weighted_cost_db.is_finite() {
-                    bail!("多点折中代价非有限");
+            }
+            eligible.push(i);
+        }
+        if multipoint_ranking_enabled {
+            match risk_base.as_ref() {
+                Some(base) => {
+                    // 每个合格候选的折中/声学风险评价可并行执行；共享只读基线/plant/seed LF，
+                    // 候选结果按原 flat 下标顺序回填；任一失败仍按最小下标报错并整组回退旧得分。
+                    let seed_lf = &seed_joint.lf;
+                    let lane_scales_slice: &[f64] = &lane_scales;
+                    let mut outcomes: Vec<(usize, MultipointCandidateEvaluation)> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = eligible
+                                .iter()
+                                .map(|&i| {
+                                    let f = &flat[i];
+                                    let sol = evals[f.strategy_index]
+                                        .solution
+                                        .as_ref()
+                                        .expect("eligible candidate checked to have solution");
+                                    let candidate_spec = &evals[f.strategy_index].candidate;
+                                    scope.spawn(move || {
+                                        let result = evaluate_multipoint_candidate(
+                                            plants,
+                                            cfg,
+                                            xover,
+                                            target,
+                                            request,
+                                            seed_lf,
+                                            lane_scales_slice,
+                                            base,
+                                            sol,
+                                            f.candidate_index_in_solution,
+                                            candidate_spec,
+                                            f.candidate.system_target_delay_samples,
+                                        );
+                                        (i, result)
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|handle| {
+                                    handle.join().unwrap_or_else(|_| {
+                                        (usize::MAX, Err(anyhow!("多点候选评价线程异常终止")))
+                                    })
+                                })
+                                .collect()
+                        });
+                    outcomes.sort_by_key(|(i, _)| *i);
+                    for (i, result) in outcomes {
+                        match result {
+                            Ok((cost, phase_cost, total_score, acoustic_worst))
+                                if i < flat.len() =>
+                            {
+                                multipoint_scores[i] = Some(cost);
+                                multipoint_phase_scores[i] = Some(phase_cost);
+                                multipoint_total_scores[i] = Some(total_score);
+                                candidate_acoustic_worst[i] = Some(acoustic_worst);
+                            }
+                            Ok(_) => {
+                                multipoint_ranking_enabled = false;
+                                multipoint_ranking_note = Some(
+                                    "多点候选排序未启用：候选结果下标越界，全部候选回退旧的最差 HF lane 得分排序"
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                            Err(error) => {
+                                multipoint_ranking_enabled = false;
+                                let label = if i == usize::MAX {
+                                    "线程异常".to_string()
+                                } else {
+                                    i.to_string()
+                                };
+                                multipoint_ranking_note = Some(format!(
+                                    "多点候选排序未启用：候选 {label} 折中代价/声学风险核对失败（{error}），全部候选回退旧的最差 HF lane 得分排序"
+                                ));
+                                break;
+                            }
+                        }
+                    }
                 }
-                if !report.weighted_phase_cost_deg.is_finite()
-                    || !report.weighted_total_score.is_finite()
-                {
-                    bail!("多点相位折中代价或混合总分非有限");
-                }
-                // 候选评价同时核对逐座位声学时域风险（种子 LF + 候选 HF + plant；仅内部 -40 dB 候选评价，
-                // 不是 Dirac 认证，也不改变 met_gate）。
-                let risk_options =
-                    multipoint_acoustic_risk_options(&candidate_cfg, plants.n_inputs, &roles);
-                let base = risk_base
-                    .as_ref()
-                    .context("多点候选排序缺少种子 LF/plant 声学时域预计算基线")?;
-                let risk_reports = verify_prepared_plan_acoustic_risk_positions(
-                    base,
-                    plants,
-                    &candidate_cfg,
-                    xover,
-                    &seed_joint.lf,
-                    &assembled,
-                    &risk_options,
-                )?;
-                let acoustic_worst =
-                    worst_acoustic_risk(&risk_reports).context("多点候选声学风险最差摘要为空")?;
-                Ok((
-                    report.weighted_cost_db,
-                    report.weighted_phase_cost_deg,
-                    report.weighted_total_score,
-                    acoustic_worst,
-                ))
-            })();
-            match result {
-                Ok((cost, phase_cost, total_score, acoustic_worst)) => {
-                    multipoint_scores[i] = Some(cost);
-                    multipoint_phase_scores[i] = Some(phase_cost);
-                    multipoint_total_scores[i] = Some(total_score);
-                    candidate_acoustic_worst[i] = Some(acoustic_worst);
-                }
-                Err(error) => {
+                None => {
                     multipoint_ranking_enabled = false;
-                    multipoint_ranking_note = Some(format!(
-                        "多点候选排序未启用：候选 {i} 折中代价/声学风险核对失败（{error}），全部候选回退旧的最差 HF lane 得分排序"
-                    ));
-                    break;
+                    multipoint_ranking_note = Some(
+                        "多点候选排序未启用：缺少种子 LF/plant 声学时域预计算基线，全部候选回退旧的最差 HF lane 得分排序"
+                            .to_string(),
+                    );
                 }
             }
         }
