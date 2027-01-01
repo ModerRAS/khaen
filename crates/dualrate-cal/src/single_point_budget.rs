@@ -3408,9 +3408,11 @@ mod tests {
                     c.within_budget,
                     c.score,
                     c.objective_score,
-                    c.acoustic_risk_worst
-                        .as_ref()
-                        .is_none_or(acoustic_risk_within_internal_line),
+                    c.acoustic_risk_worst.as_ref().map(|w| (
+                        w.worst_pre_peak_db,
+                        w.worst_pre_energy_db,
+                        acoustic_risk_within_internal_line(w),
+                    )),
                     c.selected
                 ))
                 .collect::<Vec<_>>()
