@@ -284,6 +284,8 @@ struct PreparedInput {
 /// 所有输入声道的 plant 前信号缓存；多座位评估时只构建一次，避免逐座位重复重采样/分频/卷积。
 struct PreparedSimulation {
     inputs: Vec<PreparedInput>,
+    /// 逐评估位置、逐扬声器的 plant IR（时域），跨输入复用，避免每输入重复逆变换。
+    h_ir: Vec<Vec<Vec<f64>>>,
 }
 
 fn prepare_simulation(
@@ -291,6 +293,7 @@ fn prepare_simulation(
     xover: &Crossover,
     lf: &LfSolution,
     hf: &HfSolution,
+    plants: &PlantSet,
     input_end: usize,
     impulse_samples: usize,
 ) -> Result<PreparedSimulation> {
@@ -302,6 +305,17 @@ fn prepare_simulation(
     x[0] = 1.0;
     let lp = xover.process(&x, false);
     let low = down(&lp, factor, taps, cutoff)?;
+    let h_ir: Vec<Vec<Vec<f64>>> = plants
+        .positions
+        .iter()
+        .map(|position| {
+            position
+                .h
+                .iter()
+                .map(|h| Fft::new(cfg.nfft).irfft(h))
+                .collect()
+        })
+        .collect();
     let mut inputs = Vec::with_capacity(input_end);
     for input in 0..input_end {
         let mut lf_before_plant = Vec::with_capacity(lf.filters.len());
@@ -323,12 +337,10 @@ fn prepare_simulation(
             hf_before_plant,
         });
     }
-    Ok(PreparedSimulation { inputs })
+    Ok(PreparedSimulation { inputs, h_ir })
 }
 
 fn simulate_prepared(
-    cfg: &DualRateConfig,
-    plants: &PlantSet,
     reference: usize,
     input: usize,
     prepared: &PreparedSimulation,
@@ -337,16 +349,22 @@ fn simulate_prepared(
         .inputs
         .get(input)
         .context("预计算时域信号缺少输入声道")?;
+    let reference_irs = prepared
+        .h_ir
+        .get(reference)
+        .context("预计算 plant IR 缺少参考位置")?;
     let mut lf_out: Vec<f64> = Vec::new();
     for (s, u) in prepared_input.lf_before_plant.iter().enumerate() {
-        let h_ir = Fft::new(cfg.nfft).irfft(&plants.positions[reference].h[s]);
-        let y = fft_conv(u, &h_ir);
+        let h_ir = reference_irs.get(s).context("预计算 plant IR 缺少扬声器")?;
+        let y = fft_conv(u, h_ir);
         add_into(&mut lf_out, &y);
     }
     let hf_out = match &prepared_input.hf_before_plant {
         Some(delayed) => {
-            let h_ir_i = Fft::new(cfg.nfft).irfft(&plants.positions[reference].h[input]);
-            fft_conv(delayed, &h_ir_i)
+            let h_ir_i = reference_irs
+                .get(input)
+                .context("预计算 plant IR 缺少 HF 输入")?;
+            fft_conv(delayed, h_ir_i)
         }
         None => Vec::new(),
     };
@@ -488,8 +506,15 @@ fn verify_selected_plan_acoustic_reference_impl(
     let prepared = match prepared {
         Some(cache) => cache,
         None => {
-            prepared_owned =
-                prepare_simulation(cfg, xover, lf, hf, input_end, options.impulse_samples)?;
+            prepared_owned = prepare_simulation(
+                cfg,
+                xover,
+                lf,
+                hf,
+                plants,
+                input_end,
+                options.impulse_samples,
+            )?;
             &prepared_owned
         }
     };
@@ -497,7 +522,7 @@ fn verify_selected_plan_acoustic_reference_impl(
     let mut max_pre_peak = f64::NEG_INFINITY;
     let mut max_pre_energy = f64::NEG_INFINITY;
     for input in 0..input_end {
-        let (total, lf_only, hf_only) = simulate_prepared(cfg, plants, reference, input, prepared)
+        let (total, lf_only, hf_only) = simulate_prepared(reference, input, prepared)
             .with_context(|| format!("模拟参考位输入 {input} 失败"))?;
         let (peak, pre_peak_db, pre_energy_db, pre_energy_abs_db, total_energy_abs_db, pre_window) = {
             let pre_window = options
@@ -617,7 +642,15 @@ fn verify_selected_plan_acoustic_positions_impl(
     } else {
         plants.n_hf_speakers
     };
-    let prepared = prepare_simulation(cfg, xover, lf, hf, input_end, options.impulse_samples)?;
+    let prepared = prepare_simulation(
+        cfg,
+        xover,
+        lf,
+        hf,
+        plants,
+        input_end,
+        options.impulse_samples,
+    )?;
     let mut reports = Vec::with_capacity(plants.positions.len());
     for position in 0..plants.positions.len() {
         let mut selected = plants.clone();
