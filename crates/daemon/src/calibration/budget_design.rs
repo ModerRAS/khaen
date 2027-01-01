@@ -33,7 +33,9 @@ use khaen_designer::mixed_phase_budget::ChannelRole;
 use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::export::{FilterPackage, PlanExportOptions};
 use khaen_dualrate_cal::measured_plant::{plant_from_measured_irs, MeasuredPositionIrs};
-use khaen_dualrate_cal::metrics::{evaluate_system_with_lane_and_sub_targets, BandMetrics};
+use khaen_dualrate_cal::metrics::{
+    evaluate_system_with_lane_and_sub_targets, reference_position, BandMetrics,
+};
 use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
@@ -42,6 +44,12 @@ use khaen_dualrate_cal::single_point_budget::{
 
 /// design.multipoint_compromise 的固定说明文本（display-only，不改优化/门控/资格判断）。
 const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "display-only 多点折中报告：由最终导出 FIR（与 plan_bytes 同一最终 LF/HF）的模型预测 TotalResponse 计算；仅包含参与优化的 design 位置（validation/holdout 测点不进入该报告，仍在 position_reports 中按四频带逐座位披露）；reference_position 为权重最大的 design 位置（reference_position(design PlantSet)）；emphasis 权重（reference/other_weighted_average/worst_other）仅用于报告中的显式加权折中代价，不参与优化目标、候选排序、内部质量门或资格判断，也不是 Dirac 合格结论；该报告是模型预测（可为合成数据），不是实测；单点路径为 null。";
+
+/// design 顶层 `reference_position_definition` 的固定说明文本（display-only 标记口径，
+/// 不改权重策略、优化目标、候选排序或门控）。与 dualrate-cal `metrics::reference_position`
+/// 逐条对应：权重最大的 design 位置；并列取位置顺序最前者；全 0 权重取首个 design 位置；
+/// validation/holdout 位置永不获得参考位标记。
+const REFERENCE_POSITION_DEFINITION: &str = "highest-weight design position; ties broken by earliest order; zero-weight design positions first; validation/holdout positions never receive reference status";
 
 /// 适配层错误：只有非法输入或预算放不下任何合法 FIR 才失败。
 #[derive(Clone, Debug)]
@@ -432,6 +440,9 @@ struct PositionReportInput {
     role: String,
     weight: f64,
     optimization_role: &'static str,
+    /// design 位置在 `plant_positions`（即优化 PlantSet `plants.positions`）中的 0-based 序号；
+    /// validation/holdout 位置为 None（永不获得参考位标记）。
+    design_index: Option<usize>,
     speaker_ir: Vec<Vec<f64>>,
 }
 
@@ -779,6 +790,12 @@ pub(crate) fn design_budget_hybrid(
         for position in request.positions {
             let speaker_ir = speaker_ir_for(position.irs_f32);
             let is_design = position.role == "design";
+            let design_index = if is_design {
+                // design 位置按 request.positions 顺序进入 PlantSet，序号即当前 plant_positions 长度。
+                Some(plant_positions.len())
+            } else {
+                None
+            };
             position_report_inputs.push(PositionReportInput {
                 position_id: position.position_id.to_string(),
                 label: position.label.to_string(),
@@ -789,6 +806,7 @@ pub(crate) fn design_budget_hybrid(
                 } else {
                     "validation_holdout"
                 },
+                design_index,
                 speaker_ir: speaker_ir.clone(),
             });
             if position.role == "design" {
@@ -822,6 +840,7 @@ pub(crate) fn design_budget_hybrid(
             role: "design".to_string(),
             weight: 1.0,
             optimization_role: "design",
+            design_index: Some(0),
             speaker_ir: speaker_ir.clone(),
         });
         plant_positions.push(MeasuredPositionIrs {
@@ -841,6 +860,15 @@ pub(crate) fn design_budget_hybrid(
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
     let plants = plant_from_measured_irs(&cfg, &plant_positions, n_hf_speakers)
         .map_err(|e| invalid("irs", format!("整理 plant 失败：{e}")))?;
+    // 参考位定义完全沿用 dualrate-cal `reference_position(&plants)`（权重最大的 design 位置；
+    // 并列取最前；全 0 权重取首个），这里只做显式标记/披露，不改权重策略、优化目标或门控。
+    // `plants.positions` 与 `plant_positions` 一一对应且同序，单点路径为单个 "single-point"。
+    let reference_design_index = reference_position(&plants);
+    let reference_position_id = plant_positions
+        .get(reference_design_index)
+        .expect("reference_position 指向 plants 内的 design 位置，plant_positions 与其同序一一对应")
+        .name
+        .clone();
     let freqs = cfg.freqs();
     let (target, target_source): (TargetCurve, String) = match request.target_points {
         Some(points) if points.len() >= 2 => match TargetCurve::from_points(&freqs, points, 0) {
@@ -1309,6 +1337,7 @@ pub(crate) fn design_budget_hybrid(
                             "role": input.role,
                             "weight": finite_json(input.weight),
                             "optimization_role": input.optimization_role,
+                            "is_reference": input.design_index == Some(reference_design_index),
                             "metrics": bands.iter().map(band_metrics_json).collect::<Vec<Value>>(),
                         }));
                     }
@@ -1320,6 +1349,7 @@ pub(crate) fn design_budget_hybrid(
                             "role": input.role,
                             "weight": finite_json(input.weight),
                             "optimization_role": input.optimization_role,
+                            "is_reference": input.design_index == Some(reference_design_index),
                             "metrics": [],
                             "metrics_error": error,
                         }));
@@ -1610,6 +1640,9 @@ pub(crate) fn design_budget_hybrid(
         "optimization_positions": optimization_positions,
         "validation_positions": validation_positions,
         "position_reports": position_reports,
+        "reference_position_id": reference_position_id,
+        "reference_position_design_index": reference_design_index,
+        "reference_position_definition": REFERENCE_POSITION_DEFINITION,
         "position_report_summary": {
             "source": "final FilterPackage (config/crossover/lf/hf/target) -> per-position single-position PlantSet (weight=1.0, same speaker order & n_hf_speakers) -> total_response + evaluate_system_with_lane_and_sub_targets (4 bands; HF satellite inputs per-lane group targets when provided, sub inputs per-sub-lane group targets S_j*C_LP when provided, LF satellite branch targets split per lane from their group curves, whichever lane set is missing falls back to the single system target, both empty falls back to evaluate_system); model prediction, NOT measured, NOT Dirac qualification",
             "worst_case_band": "Full 25-16k (matched by band name prefix Full)",

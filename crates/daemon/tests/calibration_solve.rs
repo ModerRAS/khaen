@@ -1,4 +1,4 @@
-//! T24b：求解 job（第 3 步）端到端测试——**假测量 + 合成 WAV，不连设备、不出声**。
+//! 求解 job（第 3 步）端到端测试——**假测量 + 合成 WAV，不连设备、不出声**。
 //!
 //! 覆盖：
 //! - 正常路径：合成采集 WAV + 按组目标曲线 -> solution/solution.json + plan/plan.bin，
@@ -328,8 +328,8 @@ fn write_six_channel_two_sub_measurement(project: &Path) {
 }
 
 /// 2 通道多点合成测量：2 个 design 测点（主位权重 1.0、第二位置权重 0.5，IR 延迟/增益不同）
-/// + 1 个 validation 测点（holdout，权重 0.6，不参与优化）。
-fn write_multipoint_budget_measurement(project: &Path) {
+/// + 1 个 validation 测点（holdout，权重 `holdout_weight`，不参与优化）。
+fn write_multipoint_budget_measurement_with_holdout_weight(project: &Path, holdout_weight: f64) {
     let stimulus = stimulus();
     let positions = [
         (
@@ -350,7 +350,7 @@ fn write_multipoint_budget_measurement(project: &Path) {
             "holdout",
             "Holdout seat",
             "validation",
-            0.6,
+            holdout_weight,
             [(270, 0.35), (276, 0.30)],
         ),
     ];
@@ -372,6 +372,11 @@ fn write_multipoint_budget_measurement(project: &Path) {
     }
     write_measurement_index(project, captures);
     seal_measurement_manifest(project);
+}
+
+/// 默认多点夹具：holdout 权重 0.6（小于主位 1.0、大于第二位置 0.5，但不参与优化）。
+fn write_multipoint_budget_measurement(project: &Path) {
+    write_multipoint_budget_measurement_with_holdout_weight(project, 0.6);
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,7 +1099,7 @@ fn solve_job_steps_are_the_documented_pipeline() {
 }
 
 // ===========================================================================
-// T28：求解 job 接线（kind calibration_solve）——REST 创建 -> 轮询 -> 下载产物
+// 求解 job 接线（kind calibration_solve）——REST 创建 -> 轮询 -> 下载产物
 //
 // 这一段的 fixture 就是上面第 1 部分用的那套：合成采集 WAV（离线，不碰设备）+ 按组目标曲线；
 // 差别只是把求解从"直接调 solve_project"换成"经 POST /api/calibration/jobs 排队给 JobManager"，
@@ -1444,7 +1449,7 @@ async fn solve_job_runs_the_pipeline_and_exposes_solution_and_plan() {
             .contains("plan/plan.bin"),
         "{body}"
     );
-    // T38：apply 端点对该 kind 已接线——对账通过后把**工程目录**的方案交给控制面 prepare。
+    // apply 端点对该 kind 已接线——对账通过后把**工程目录**的方案交给控制面 prepare。
     // 本用例的 host_link 是 process 目标（daemon 进程内引擎 96 kHz/128/2），而求解产物按测量
     // 48 kHz 编译，控制面会如实拒绝格式不符（400 bad_request：sample_rate 不一致），
     // 而不是 daemon 假装成功、也不是过去的"本 kind 未接线"409。
@@ -1787,7 +1792,7 @@ async fn solve_job_is_idempotent_for_the_same_inputs() {
 }
 
 // ===========================================================================
-// T38：第 4 步"应用"——求解 job 的 apply 走**既有**两阶段控制面（prepare -> commit）
+// 第 4 步"应用"——求解 job 的 apply 走**既有**两阶段控制面（prepare -> commit）
 //
 // 这一段的 fixture 与上面相同（合成测量 + 按组曲线）；差别只是 apply 的 host_link.target
 // 指向**假 rt-host 控制通道**（support::host_link_fake::FakeTransport）：
@@ -2211,7 +2216,7 @@ async fn solve_apply_commit_failure_leaves_the_job_not_applied() {
     assert_eq!(job["apply"]["plan_sha256"], Value::Null);
     // NOTE：控制面拒绝的码在本次 POST 的响应体里（上面的 commit_rejected），不进 job.apply.error
     // ——那一栏只记 daemon 侧对账失败（稳定码）。这里断言它没被伪造成"已应用"。
-    // T466：staged apply commit 被拒后引擎仍握着 apply 草稿，必须 best-effort abort（token 已消费）。
+    // staged apply commit 被拒后引擎仍握着 apply 草稿，必须 best-effort abort（token 已消费）。
     assert_eq!(
         transport.op_count("abort"),
         1,
@@ -2223,7 +2228,7 @@ async fn solve_apply_commit_failure_leaves_the_job_not_applied() {
     assert_error_code(&response.json(), "engine_token_invalid");
 }
 
-// T466：legacy raw apply 的 commit 失败也必须 best-effort abort 已签发的 apply 草稿，
+// legacy raw apply 的 commit 失败也必须 best-effort abort 已签发的 apply 草稿，
 // 不把 job 标成 applied、不吞控制面原始码；随后直接重试必须成功（无需重启/重新求解）。
 #[tokio::test(flavor = "current_thread")]
 async fn legacy_apply_commit_failure_aborts_prepared_draft_and_allows_retry() {
@@ -2370,7 +2375,7 @@ async fn solve_apply_missing_plan_file_keeps_plan_unavailable() {
 }
 
 // ---------------------------------------------------------------------------
-// 8) T403b：可选 inputs.fir -> ABI v4 plan + solution.fir_lanes -> artifact
+// 8) 可选 inputs.fir -> ABI v4 plan + solution.fir_lanes -> artifact
 // ---------------------------------------------------------------------------
 
 fn post_fir_request() -> khaen_daemon::calibration::solve_job::SolveFirInputs {
@@ -2386,7 +2391,7 @@ fn post_fir_request() -> khaen_daemon::calibration::solve_job::SolveFirInputs {
         phase_policy: None,
         band_cap: None,
         // Loose gate for this synthetic 240-sample delta fixture: this test is about
-        // wiring/serialization/compile, not about the T403 quality thresholds (the real
+        // wiring/serialization/compile, not about the quality thresholds (the real
         // IR gate replay is post_fir::tests::real_t403_project_irs_through_gate_match_the_measured_gate_table).
         limits: Some([100.0, 1000.0, 100.0]),
     }
@@ -2738,7 +2743,7 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
             taps: 2048,
             band_hz: [500.0, 16_000.0],
             latency_samples: 480,
-            // T403a-5/6: main channels 0..5 are designed; sub (lane7) and unmeasured lanes stay delta@D.
+            // main channels 0..5 are designed; sub (lane7) and unmeasured lanes stay delta@D.
             lanes: vec![0, 1, 2, 3, 4, 5],
             smoothing_oct: Some(0.333),
             eval_smoothing_oct: Some(0.333),
@@ -2948,7 +2953,7 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
 }
 
 // ===========================================================================
-// T461：合并 apply（POST /api/model/calibration）后的回滚
+// 合并 apply（POST /api/model/calibration）后的回滚
 // ===========================================================================
 
 /// 与假 rt-host 的 channels_status 相符的 4 路 DAC 模型（内容 4 路 / 稳定 id）。
@@ -3047,7 +3052,7 @@ async fn merged_apply_then_rollback_restores_the_previous_model_and_artifact() {
         assert_eq!(after["design"]["mode"], json!("iir"), "{model_after}");
     }
     assert!(state.path().join("calibration/apply-plan.json").exists());
-    // T454：合并不回写 job.apply_state，raw 排障入口保持可用。
+    // 合并不回写 job.apply_state，raw 排障入口保持可用。
     let before_rollback = get_job(&server, &job_id).await;
     assert_eq!(before_rollback["job"]["apply_state"], json!("not_applied"));
 
@@ -3259,7 +3264,7 @@ async fn staged_merged_rollback_prepare_is_side_effect_free_and_commit_restores_
     );
     assert!(state.path().join("calibration/apply-plan.json").exists());
 
-    // T462：staged prepare 只签发控制面草稿，不得提前改 model/产物，也不得回写 job。
+    // staged prepare 只签发控制面草稿，不得提前改 model/产物，也不得回写 job。
     let prepare = support::request_json(
         &server,
         "POST",
@@ -3377,7 +3382,7 @@ async fn raw_apply_after_merged_apply_discards_merged_snapshot_and_raw_rollback_
         "merged apply should leave a rollback snapshot"
     );
 
-    // T454/T461：合并之后 raw apply 仍可用；raw 提交成功后不能再被旧 merged 快照回滚。
+    // 合并之后 raw apply 仍可用；raw 提交成功后不能再被旧 merged 快照回滚。
     let raw_apply =
         support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/apply"), "{}").await;
     assert_eq!(
@@ -3655,7 +3660,7 @@ async fn legacy_merged_rollback_commit_failure_restores_merged_state_and_allows_
     );
 }
 
-// T470：多个 merged apply 并发到达时必须串行成独立层。
+// 多个 merged apply 并发到达时必须串行成独立层。
 // 没有串行化时，两个请求都会读到同一份旧 model/version，谁最后写盘谁覆盖谁；
 // 两个都报 200 但 model 只多 1 个版本/只含一层，并且回滚顺序与快照记录对不上。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3854,7 +3859,7 @@ async fn concurrent_merged_applies_serialize_into_two_independent_rollback_layer
     }
 }
 
-// T470：同一个 merged job 的并发 rollback 只能成功一次；另一个请求必须在拿到锁后看到已回滚状态并 409，
+// 同一个 merged job 的并发 rollback 只能成功一次；另一个请求必须在拿到锁后看到已回滚状态并 409，
 // 不能两个都进 control_rollback/restore（否则会用同一份快照恢复两次/两次 commit）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_merged_rollbacks_allow_exactly_one_and_leave_no_residue() {
@@ -3946,7 +3951,7 @@ async fn concurrent_merged_rollbacks_allow_exactly_one_and_leave_no_residue() {
     assert_eq!(after["job"]["applied"], json!(false), "{after}");
 }
 
-/// T468：同一 daemon 上两个工程各自求解/合并 apply，验证按 LIFO 逐层回滚快照。
+/// 同一 daemon 上两个工程各自求解/合并 apply，验证按 LIFO 逐层回滚快照。
 async fn run_solve_job_for_project(
     server: &support::TestServer,
     project: &str,
@@ -4053,7 +4058,7 @@ async fn nested_merged_applies_roll_back_in_reverse_order_restoring_each_layer()
     );
     assert!(snapshot_root.join(&job_b).is_dir(), "snapshot B must exist");
 
-    // T469：非 LIFO 直接回滚被 B 压住的 A 必须 409 rollback_unavailable；不得只切引擎/改盘/删任一层快照。
+    // 非 LIFO 直接回滚被 B 压住的 A 必须 409 rollback_unavailable；不得只切引擎/改盘/删任一层快照。
     let rollback_a_while_b =
         support::request_json(&server, "POST", &format!("{JOBS}/{job_a}/rollback"), "{}").await;
     assert_eq!(
@@ -4226,7 +4231,7 @@ async fn nested_merged_applies_roll_back_in_reverse_order_restoring_each_layer()
 
 #[tokio::test(flavor = "current_thread")]
 async fn raw_apply_failure_after_merged_apply_keeps_snapshot_and_merged_rollback_still_restores() {
-    // T467 / T454+T466：合并方案生效时 raw apply 是排障覆盖入口。raw apply 在 commit 阶段被拒绝时：
+    // 合并方案生效时 raw apply 是排障覆盖入口。raw apply 在 commit 阶段被拒绝时：
     // 不能清掉 merged-rollback 快照、不能改 model/产物；页面上的回滚入口必须仍能真正恢复旧方案。
     let state = support::TempStateDir::new("solve-raw-fail-after-merged");
     let (_layout, curve) = prepare_solve_project(state.path(), "demo");
@@ -4364,7 +4369,7 @@ async fn raw_apply_failure_after_merged_apply_keeps_snapshot_and_merged_rollback
     );
 }
 
-// T464：legacy merged rollback 的 restore 失败注入。必须让 capture_state 能读、restore_state 写失败。
+// legacy merged rollback 的 restore 失败注入。必须让 capture_state 能读、restore_state 写失败。
 #[cfg(windows)]
 fn block_model_restore(state_dir: &std::path::Path) {
     let path = state_dir.join("model.json");
@@ -4437,7 +4442,7 @@ async fn legacy_merged_rollback_restore_failure_aborts_prepared_rollback_and_ret
         .join(format!("calibration/merged-rollback/{job_id}"));
     assert!(snapshot_dir.join("record.json").exists());
 
-    // T464：让 restore 对 model.json 的原子写失败，但允许 capture 读取当前模型：
+    // 让 restore 对 model.json 的原子写失败，但允许 capture 读取当前模型：
     // Windows 置只读（rename 覆盖只读目标失败）；Unix 收走状态目录写权限（目录内 tmp 写失败）。
     block_model_restore(state.path());
     assert_eq!(
@@ -4729,7 +4734,7 @@ async fn staged_merged_rollback_commit_failure_restores_merged_state_and_fresh_p
     );
 }
 
-// T465：raw legacy rollback 的 commit 失败也必须 best-effort abort 已签发的 rollback 草稿，
+// raw legacy rollback 的 commit 失败也必须 best-effort abort 已签发的 rollback 草稿，
 // 且不能把 job 标成 rolled_back 或吞掉控制面的原始错误码；随后直接重试必须成功。
 #[tokio::test(flavor = "current_thread")]
 async fn raw_legacy_rollback_commit_failure_aborts_prepared_draft_and_allows_retry() {
@@ -4822,7 +4827,7 @@ async fn raw_legacy_rollback_commit_failure_aborts_prepared_draft_and_allows_ret
     );
 }
 
-// T471：合并 apply 与直接修改 model 的通道属性写入必须共用 FLOW_LOCK。
+// 合并 apply 与直接修改 model 的通道属性写入必须共用 FLOW_LOCK。
 // 用 FakeTransport 的 commit 闸门把合并 apply 确定性地停在持锁窗口内，再发通道写入：
 // 有锁 -> 通道写入必须等到合并完成；无锁 -> 它会立即成功，随后合并基于旧快照覆盖它。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4957,7 +4962,7 @@ async fn concurrent_merged_apply_and_channel_edit_serialize_without_losing_eithe
     assert_eq!(after["job"]["apply_state"], json!("not_applied"), "{after}");
 }
 
-// T472：合并 apply 与 PUT /api/aes67/input 的内容通道对齐（sync_content_from_runtime）共用 FLOW_LOCK。
+// 合并 apply 与 PUT /api/aes67/input 的内容通道对齐（sync_content_from_runtime）共用 FLOW_LOCK。
 // 合并 apply 的 commit 被闸门停在持锁窗口内；此时保存 AES67 设置。
 // 有锁 -> 内容对齐必须等合并完成，再读新快照并保留 merged 现场（model v4，4 原有内容声道 + 2 新声道）；
 // 无锁 -> 对齐读旧快照先落盘，随后被合并写入覆盖，新声道丢失。
@@ -5131,7 +5136,7 @@ use std::sync::{Condvar, Mutex};
 
 use khaen_daemon::system::{DeviceInfo, ServiceSnapshot, SystemProbe};
 
-/// T477：可卡住 `restart_service` 的闸门；用来证明 AES67 apply 在重启期间仍持有 FLOW_LOCK。
+/// 可卡住 `restart_service` 的闸门；用来证明 AES67 apply 在重启期间仍持有 FLOW_LOCK。
 #[derive(Debug, Default)]
 struct RestartGate {
     state: Mutex<RestartGateState>,
@@ -5182,7 +5187,7 @@ impl RestartGate {
     }
 }
 
-/// T477：只记录 systemctl 动作的假系统探针；不碰本机真实服务。
+/// 只记录 systemctl 动作的假系统探针；不碰本机真实服务。
 #[derive(Debug)]
 struct RecordingSystemProbe {
     calls: Arc<Mutex<Vec<String>>>,
@@ -5258,7 +5263,7 @@ impl SystemProbe for RecordingSystemProbe {
     }
 }
 
-// T477：`POST /api/system/engine`（启停 rt-host）与 `POST /api/system/restart`（重启 rt-host）
+// `POST /api/system/engine`（启停 rt-host）与 `POST /api/system/restart`（重启 rt-host）
 // 会替换/中止 rt-host 进程；必须与合并校准 apply/rollback 共用 FLOW_LOCK，不能在合并持锁的
 // prepare→commit 窗口内执行 systemctl。无锁时两个端点会提前 200 并调用假探针。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5375,7 +5380,7 @@ async fn concurrent_merged_apply_blocks_system_lifecycle_endpoints() {
     assert_eq!(after["cells"].as_array().map(Vec::len), Some(4), "{after}");
 }
 
-// T477：AES67 `PUT /api/aes67/input` 的 `apply=true` 会在内容对齐后 `systemctl restart`；
+// AES67 `PUT /api/aes67/input` 的 `apply=true` 会在内容对齐后 `systemctl restart`；
 // 该重启必须仍在 FLOW_LOCK 内。无锁时（旧实现把 guard move 进同步闭包，闭包结束即释放），
 // 合并 apply 可以在重启尚未返回时完成并改写 model。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5516,7 +5521,7 @@ async fn aes67_apply_restart_holds_flow_lock_against_merged_apply() {
     );
 }
 
-// T476：旧的两阶段控制面写入（/api/prepare /api/commit /api/abort /api/surface /api/format /api/rollback）
+// 旧的两阶段控制面写入（/api/prepare /api/commit /api/abort /api/surface /api/format /api/rollback）
 // 也直接改 rt-host 草稿；必须与合并 apply/rollback 共用 FLOW_LOCK。否则在合并 apply 持有草稿到 commit 的窗口里，
 // 这些请求可以覆盖或消费掉合并流程的草稿（commit/abort 甚至会让合并的 commit 拿到 token_invalid）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5636,7 +5641,7 @@ async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
     assert_eq!(after["cells"].as_array().map(Vec::len), Some(4), "{after}");
 }
 
-// T473：总音量/静音意图与通道编辑一样直接写 model（不涨 version）；必须与合并 apply 共用
+// 总音量/静音意图与通道编辑一样直接写 model（不涨 version）；必须与合并 apply 共用
 // FLOW_LOCK。无锁时 volume/mute 在合并持锁窗口内完成，随后被合并基于旧快照的 save 覆盖。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_merged_apply_and_volume_mute_serialize_without_losing_model_fields() {
@@ -5751,7 +5756,7 @@ async fn concurrent_merged_apply_and_volume_mute_serialize_without_losing_model_
     let artifact_path = state.path().join("calibration/apply-plan.json");
     let artifact_before = fs::read(&artifact_path).expect("merged artifact must exist");
 
-    // T472 的 model_after_sha256：音量/静音不涨 version 但改变 model 字节，旧快照回滚必须拒绝。
+    // model_after_sha256：音量/静音不涨 version 但改变 model 字节，旧快照回滚必须拒绝。
     let rollback =
         support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
     assert_eq!(
@@ -5798,7 +5803,7 @@ async fn concurrent_merged_apply_and_volume_mute_serialize_without_losing_model_
     assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
 }
 
-// T473：音频档案 commit 会读 model 快照、同步角色再保存（失败还可能回滚整份 model）；
+// 音频档案 commit 会读 model 快照、同步角色再保存（失败还可能回滚整份 model）；
 // 必须与合并 apply 共用 FLOW_LOCK，不能把合并刚写入的 model/快照覆盖成操作前版本。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_merged_apply_and_audio_profile_commit_serialize_without_losing_roles() {
@@ -5928,7 +5933,7 @@ async fn concurrent_merged_apply_and_audio_profile_commit_serialize_without_losi
     let artifact_path = state.path().join("calibration/apply-plan.json");
     let artifact_before = fs::read(&artifact_path).expect("merged artifact must exist");
 
-    // 角色同步不涨 version 但改变 model 字节：T472 hash 校验必须让旧合并快照回滚 409。
+    // 角色同步不涨 version 但改变 model 字节：hash 校验必须让旧合并快照回滚 409。
     let rollback =
         support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
     assert_eq!(
@@ -6108,11 +6113,12 @@ fn position_reports_audit_line(reports: &[Value]) -> String {
             .collect::<Vec<String>>()
             .join("; ");
         line.push_str(&format!(
-            " | id={} label={:?} role={} optimization_role={} weight={} [{}]",
+            " | id={} label={:?} role={} optimization_role={} is_reference={} weight={} [{}]",
             report["position_id"],
             report["label"].as_str().unwrap_or("?"),
             report["role"].as_str().unwrap_or("?"),
             report["optimization_role"].as_str().unwrap_or("?"),
+            report["is_reference"],
             report["weight"],
             bands
         ));
@@ -6244,6 +6250,70 @@ fn assert_gain_headroom_disclosure(design: &Value, expected_hf_lanes: usize) {
     );
 }
 
+/// 参考位显式标记的公共断言：design 顶层 reference_position_id /
+/// reference_position_design_index / reference_position_definition 与
+/// position_reports[].is_reference 必须一致，validation/holdout 永不获得参考位标记。
+fn assert_reference_position_markers(design: &Value, expected_id: &str, expected_index: usize) {
+    assert_eq!(
+        design["reference_position_id"],
+        json!(expected_id),
+        "design.reference_position_id 必须指向参考 design 位置 id：{design}"
+    );
+    assert_eq!(
+        design["reference_position_design_index"],
+        json!(expected_index),
+        "design.reference_position_design_index 必须为参考位在 design 位置中的 0-based 序号：{design}"
+    );
+    let definition = design["reference_position_definition"]
+        .as_str()
+        .expect("design.reference_position_definition 必须是字符串");
+    assert!(
+        definition.contains("highest-weight design position")
+            && definition.contains("ties broken by earliest order")
+            && definition.contains("zero-weight design positions first")
+            && definition.contains("validation/holdout positions never receive reference status"),
+        "reference_position_definition 必须准确说明参考位口径与 validation/holdout 永不获得参考位：{definition}"
+    );
+    let reports = design["position_reports"]
+        .as_array()
+        .expect("design.position_reports 必须是数组");
+    let mut reference_ids: Vec<&str> = Vec::new();
+    for report in reports {
+        assert!(
+            report["is_reference"].is_boolean(),
+            "position_reports[].is_reference 必须是布尔：{report}"
+        );
+        if report["is_reference"] == json!(true) {
+            reference_ids.push(
+                report["position_id"]
+                    .as_str()
+                    .expect("position_reports[].position_id 必须是字符串"),
+            );
+        }
+        if report["role"] == json!("validation")
+            || report["optimization_role"] == json!("validation_holdout")
+        {
+            assert_eq!(
+                report["is_reference"],
+                json!(false),
+                "validation/holdout 测点永不获得参考位标记：{report}"
+            );
+        }
+        if report["position_id"] == json!(expected_id) {
+            assert_eq!(
+                report["optimization_role"],
+                json!("design"),
+                "参考位必须是 design 位置：{report}"
+            );
+        }
+    }
+    assert_eq!(
+        reference_ids,
+        vec![expected_id],
+        "position_reports 中必须恰好一个测点 is_reference=true 且等于 reference_position_id：{design}"
+    );
+}
+
 /// 单点路径：design.position_reports 恰好 1 条 single-point（optimization_role=design），
 /// 4 频带指标有限；无 validation holdout 时汇总字段必须如实为 null。
 fn assert_single_point_position_reports(design: &Value) {
@@ -6265,6 +6335,12 @@ fn assert_single_point_position_reports(design: &Value) {
         json!("design"),
         "单点路径的 optimization_role 必须是 design：{report}"
     );
+    assert_eq!(
+        report["is_reference"],
+        json!(true),
+        "单点路径唯一 position_report（single-point）必须标记 is_reference=true：{report}"
+    );
+    assert_reference_position_markers(design, "single-point", 0);
     assert_position_band_metrics_finite(report, "single-point");
     let full_rms = position_band_rms(report, "Full 25-16k");
     assert_close(
@@ -6347,14 +6423,15 @@ fn assert_multipoint_position_reports(design: &Value) {
         "多点路径必须为 3 个测点各 1 条 position_report（2 design + 1 validation）：{design}"
     );
     let expected = [
-        ("main", "Main seat", "design", 1.0, "design"),
-        ("second", "Second seat", "design", 0.5, "design"),
+        ("main", "Main seat", "design", 1.0, "design", true),
+        ("second", "Second seat", "design", 0.5, "design", false),
         (
             "holdout",
             "Holdout seat",
             "validation",
             0.6,
             "validation_holdout",
+            false,
         ),
     ];
     // position_reports 保持调用方传入的 positions 顺序（当前为按 id 排序），测试按 id 查找，不依赖顺序。
@@ -6374,7 +6451,7 @@ fn assert_multipoint_position_reports(design: &Value) {
         vec!["holdout", "main", "second"],
         "position_reports 必须覆盖全部 3 个测点且无重复：{design}"
     );
-    for (id, label, role, weight, optimization_role) in expected {
+    for (id, label, role, weight, optimization_role, is_reference) in expected {
         let report = find(id);
         assert_eq!(report["position_id"], json!(id), "{report}");
         assert_eq!(report["label"], json!(label), "{report}");
@@ -6384,6 +6461,11 @@ fn assert_multipoint_position_reports(design: &Value) {
             report["optimization_role"],
             json!(optimization_role),
             "测点 {id} 的 optimization_role 必须如实披露：{report}"
+        );
+        assert_eq!(
+            report["is_reference"],
+            json!(is_reference),
+            "测点 {id} 的 is_reference 必须如实标记：{report}"
         );
         assert_position_band_metrics_finite(report, id);
     }
@@ -6529,6 +6611,57 @@ fn assert_multipoint_position_reports(design: &Value) {
         json!(0),
         "夹具中 main（权重 1.0）应为参考位：{compromise}"
     );
+    // 显式参考位标记：design 顶层 reference_position_* 与 position_reports[].is_reference
+    // 必须与 multipoint_compromise.reference_position 指向同一 design 位置（design 位置顺序一致）。
+    let expected_ref_id = optimization[expected_ref]["id"]
+        .as_str()
+        .expect("optimization_positions[].id 必须是字符串");
+    assert_eq!(
+        expected_ref_id, "main",
+        "夹具中 main（权重 1.0）应为权重最大的唯一 design 位置：{design}"
+    );
+    let unique_max_design_positions = design_weights
+        .iter()
+        .filter(|weight| **weight == design_weights[expected_ref])
+        .count();
+    assert_eq!(
+        unique_max_design_positions, 1,
+        "夹具中参考 design 位置权重必须唯一最大：{design}"
+    );
+    assert_reference_position_markers(design, expected_ref_id, expected_ref);
+    assert_eq!(
+        design["reference_position_id"],
+        json!("main"),
+        "reference_position_id 必须等于权重最大的 design 位置 id：{design}"
+    );
+    assert_eq!(
+        design["reference_position_design_index"],
+        json!(0),
+        "夹具 design 位置顺序为 main(0)/second(1)，参考位序号必须为 0：{design}"
+    );
+    assert_eq!(
+        compromise["reference_position"],
+        design["reference_position_design_index"],
+        "multipoint_compromise.reference_position 必须与 reference_position_design_index 一致：{design}"
+    );
+    assert_eq!(
+        compromise_positions[expected_ref]["name"],
+        json!(expected_ref_id),
+        "multipoint_compromise.positions 顺序必须与 design 位置顺序一致（同一参考位）：{compromise}"
+    );
+    for (idx, position) in compromise_positions.iter().enumerate() {
+        assert_eq!(
+            position["is_reference"],
+            json!(idx == expected_ref),
+            "multipoint_compromise.positions[{idx}].is_reference 必须只有参考位为 true：{compromise}"
+        );
+    }
+    // 夹具里 validation holdout 权重 0.6 大于第二 design 位置权重 0.5，仍不得获得参考位标记。
+    assert!(
+        find("holdout")["weight"].as_f64().expect("holdout weight") > 0.5,
+        "夹具 holdout 权重要大于 second(0.5) 才能证明 validation 即使权重更大也不获得参考位：{design}"
+    );
+    assert_eq!(find("holdout")["is_reference"], json!(false), "{design}");
     for (idx, pos) in compromise_positions.iter().enumerate() {
         assert_eq!(pos["position_index"], json!(idx), "{pos}");
         assert_eq!(
@@ -7575,6 +7708,123 @@ fn budget_hybrid_multipoint_weighted_design_discloses_validation_holdout() {
     // 多点：3 条逐座位报告（main/second 为 design，holdout 为 validation_holdout），
     // 同一最终滤波包对每个位置独立评估；指标有限且与汇总字段一致。
     assert_multipoint_position_reports(&on_disk["design"]);
+}
+
+/// 多点参考位规则：validation/holdout 权重（2.0）高于所有 design 位置时，
+/// 参考位仍是权重最大的 design 位置 main；holdout 永不获得 is_reference=true。
+/// 只标记与披露，不改优化目标/候选排序/门控；合成夹具、模型预测，不是实测、不是 Dirac。
+#[test]
+fn budget_hybrid_multipoint_reference_ignores_heavier_validation_position() {
+    let project = TempProject::new("budget-hybrid-multipoint-heavier-holdout-120");
+    write_multipoint_budget_measurement_with_holdout_weight(project.path(), 2.0);
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let all_curve = default_curve_group(project.path(), "all", &layout);
+    let front_curve = default_curve_group(project.path(), "front", &layout);
+    let req = budget_request(
+        "demo",
+        curves(&[("all", &all_curve), ("front", &front_curve)]),
+        120.0,
+    );
+    let solution = solve_project(project.path(), &req, &group)
+        .expect("multipoint heavier-holdout budget solve");
+    let design = &solution.solution["design"];
+    assert_eq!(
+        design["position_mode"],
+        json!("multipoint"),
+        "多点预算设计不得冒充单点：{design}"
+    );
+    assert_eq!(
+        design["reference_position_id"],
+        json!("main"),
+        "validation 权重再大也不能成为参考位；参考位必须是权重最大的 design 位置 main：{design}"
+    );
+    assert_eq!(
+        design["reference_position_design_index"],
+        json!(0),
+        "design 位置顺序为 main(0)/second(1)：{design}"
+    );
+    assert_reference_position_markers(design, "main", 0);
+    let reports = design["position_reports"]
+        .as_array()
+        .expect("design.position_reports 必须是数组");
+    let report_for = |id: &str| -> &Value {
+        reports
+            .iter()
+            .find(|report| report["position_id"] == json!(id))
+            .unwrap_or_else(|| panic!("缺少测点 {id} 的 position_report：{design}"))
+    };
+    let holdout = report_for("holdout");
+    assert_eq!(holdout["role"], json!("validation"), "{holdout}");
+    assert_eq!(
+        holdout["optimization_role"],
+        json!("validation_holdout"),
+        "{holdout}"
+    );
+    assert_eq!(holdout["weight"], json!(2.0), "{holdout}");
+    assert_eq!(
+        holdout["is_reference"],
+        json!(false),
+        "validation holdout 权重 2.0 高于所有 design 位置（main 1.0）也不得获得参考位标记：{holdout}"
+    );
+    assert_eq!(report_for("main")["is_reference"], json!(true), "{design}");
+    assert_eq!(
+        report_for("second")["is_reference"],
+        json!(false),
+        "{design}"
+    );
+    let optimization = design["optimization_positions"]
+        .as_array()
+        .expect("design.optimization_positions 必须是数组");
+    let design_weights: Vec<f64> = optimization
+        .iter()
+        .map(|position| {
+            position["weight"]
+                .as_f64()
+                .expect("optimization_positions[].weight 必须是数值")
+        })
+        .collect();
+    assert!(
+        design_weights.iter().all(|weight| *weight < 2.0),
+        "夹具中 validation 权重必须高于所有 design 位置权重：{design}"
+    );
+    assert!(
+        optimization
+            .iter()
+            .all(|position| position["id"] != json!("holdout")),
+        "validation holdout 不得进入优化 PlantSet：{design}"
+    );
+    let compromise = &design["multipoint_compromise"];
+    assert_eq!(
+        compromise["reference_position"],
+        design["reference_position_design_index"],
+        "multipoint_compromise.reference_position 必须与 reference_position_design_index 一致：{design}"
+    );
+    let compromise_positions = compromise["positions"]
+        .as_array()
+        .expect("multipoint_compromise.positions 必须是数组");
+    assert_eq!(compromise_positions.len(), 2, "{compromise}");
+    assert_eq!(
+        compromise_positions[0]["name"],
+        json!("main"),
+        "{compromise}"
+    );
+    assert_eq!(
+        compromise_positions[0]["is_reference"],
+        json!(true),
+        "{compromise}"
+    );
+    assert_eq!(
+        compromise_positions[1]["is_reference"],
+        json!(false),
+        "{compromise}"
+    );
+    assert!(
+        compromise_positions
+            .iter()
+            .all(|position| position["name"] != json!("holdout")),
+        "validation holdout 不得进入 multipoint_compromise：{compromise}"
+    );
 }
 
 /// 6 通道 4.2 双低音炮端到端：两只已实测 sub（DAC 1 与 5，均不是升序最大的那只）必须
