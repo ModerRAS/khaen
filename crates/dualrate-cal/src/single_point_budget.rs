@@ -1794,7 +1794,7 @@ fn design_single_point_budget_impl(
                                                                 (true, String::new())
                                                             };
                                                         let (risk_guard_ok, risk_guard_note) =
-                                                            if plants.n_positions() >= 2 {
+                                                            if !plants.positions.is_empty() {
                                                                 let risk_options =
                                                                     multipoint_acoustic_risk_options(
                                                                         &adjusted,
@@ -1834,7 +1834,7 @@ fn design_single_point_budget_impl(
                                                                             &new_worst,
                                                                         ),
                                                                         format!(
-                                                                            "多点声学时域风险最差（最终 LF/HF + plant 模型预测，HF 角色窗 + sub 15 ms，仅内部候选评价，不是 Dirac 合格结论）：原解 peak {:.3} dB / energy {:.3} dB -> 新解 peak {:.3} dB / energy {:.3} dB",
+                                                                            "声学时域风险最差（最终 LF/HF + plant 模型预测，HF 角色窗 + sub 15 ms，仅内部候选评价，不是 Dirac 合格结论）：原解 peak {:.3} dB / energy {:.3} dB -> 新解 peak {:.3} dB / energy {:.3} dB",
                                                                             old_worst.worst_pre_peak_db,
                                                                             old_worst.worst_pre_energy_db,
                                                                             new_worst.worst_pre_peak_db,
@@ -1872,7 +1872,7 @@ fn design_single_point_budget_impl(
                                                         ) {
                                                             hf_refine_iterations = 1;
                                                             hf_refine_note = format!(
-                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 多点折中代价不劣化（仅多设计位置；单一位置跳过）+ 多点声学时域风险最差不劣化（仅多设计位置；模型预测、内部候选评价，不是 Dirac 认证，不改 met_gate）+ 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。{multipoint_guard_note}；{risk_guard_note}",
+                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 多点折中代价不劣化（仅多设计位置；单一位置跳过）+ 声学时域风险最差不劣化（单点/多点；模型预测、内部候选评价，不是 Dirac 认证，不改 met_gate）+ 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。{multipoint_guard_note}；{risk_guard_note}",
                                                                 chosen_spec.taps,
                                                                 chosen_spec.phase_budget_fraction,
                                                                 old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
@@ -1908,7 +1908,7 @@ fn design_single_point_budget_impl(
                                                                 )
                                                             } else if !risk_guard_ok {
                                                                 format!(
-                                                                    "多点声学时域风险劣化：{risk_guard_note}"
+                                                                    "声学时域风险劣化：{risk_guard_note}"
                                                                 )
                                                             } else if let Err(guard_err) =
                                                                 &band_guard
@@ -3615,9 +3615,19 @@ mod tests {
         )
         .expect("启用外层迭代的合法设计必须有结果");
         assert_eq!(
-            out.hf_refine_iterations, 1,
-            "该合成夹具在复合判据下应执行并采用 1 次外层迭代，实际 {}；notes={:?}",
+            out.hf_refine_iterations, 0,
+            "该单点夹具的新解折中/全带可能改善但逐座位声学风险劣化，必须被风险守卫拒绝（实际 {}）；notes={:?}",
             out.hf_refine_iterations, out.notes
+        );
+        assert!(
+            out.notes.iter().any(|n| {
+                n.contains("声学时域风险劣化")
+                    && n.contains("原解 peak")
+                    && n.contains("新解 peak")
+                    && n.contains("energy")
+            }),
+            "单点外层迭代必须披露声学风险守卫的拒绝原因与原/新 peak/energy：{:?}",
+            out.notes
         );
         assert!(
             out.notes.iter().any(|n| n.contains("外层 HF/LF 迭代")),
@@ -3704,8 +3714,8 @@ mod tests {
         );
         assert!(
             out.notes.iter().any(|n| {
-                n.contains("多点声学时域风险最差（最终 LF/HF + plant 模型预测")
-                    || n.contains("多点声学时域风险劣化")
+                n.contains("声学时域风险最差（最终 LF/HF + plant 模型预测")
+                    || n.contains("声学时域风险劣化")
             }),
             "多设计位置外层迭代必须披露逐座位声学时域风险守卫结果：{:?}",
             out.notes
