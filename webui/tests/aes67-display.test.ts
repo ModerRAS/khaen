@@ -93,7 +93,7 @@ test('categoryOf: every known backend reason family lands in a registered catego
   const cases: Array<[string, string]> = [
     ['PTP is NOT_WIRED in this build', 'ptp'],
     ['cross-stream alignment needs per-stream SDP ts-refclk ... locked PTP clock', 'ptp'],
-    ['the running rt-host predates the T311d adjustment-record fields', 'version'],
+    ['the running rt-host predates the adjustment-record fields', 'version'],
     ['the rt-host status file reports an unsupported schema khaen-rt-status/v2', 'version'],
     ['the calibration backend is disabled by configuration (KHAEN_CAL_BACKEND=off)', 'unsupported'],
     ['this op is not implemented in this build', 'unsupported'],

@@ -215,11 +215,11 @@ test('adjustment rows carry reason, before/after frames + ms, cause, deficit/flo
         at_ns: 3_000_000_000,
         // 旧 rt-host 没落这三列：null + 后端原因原文，UI 原样显示。
         cause: null,
-        cause_reason: 'the running rt-host predates the T311d adjustment-record fields',
+        cause_reason: 'the running rt-host predates the adjustment-record fields',
         deficit_frames: null,
-        deficit_frames_reason: 'the running rt-host predates the T311d adjustment-record fields',
+        deficit_frames_reason: 'the running rt-host predates the adjustment-record fields',
         floor_frames: null,
-        floor_frames_reason: 'the running rt-host predates the T311d adjustment-record fields'
+        floor_frames_reason: 'the running rt-host predates the adjustment-record fields'
       },
       {
         before_frames: 288,
@@ -268,7 +268,7 @@ test('adjustment rows carry reason, before/after frames + ms, cause, deficit/flo
   assert.equal(first.afterMs, 6)
   // 旧 rt-host 没落 cause：显示"无数据"+ 后端原因（不从 reason 反推）
   assert.equal(first.cause.kind, 'missing')
-  assert.match(String(first.cause.kind === 'missing' ? first.cause.reason : ''), /predates the T311d/)
+  assert.match(String(first.cause.kind === 'missing' ? first.cause.reason : ''), /predates the adjustment-record fields/)
   // 单调钟只能给相对间隔：-7.50 s = 距最新一条
   assert.deepEqual(first.at, { kind: 'value', text: '-7.50 s' })
 
@@ -285,12 +285,12 @@ test('adjustment rows carry reason, before/after frames + ms, cause, deficit/flo
   assert.equal(row.adjustments[0].deficit.kind, 'missing')
   assert.match(
     String(row.adjustments[0].deficit.kind === 'missing' ? row.adjustments[0].deficit.reason : ''),
-    /predates the T311d/
+    /predates the adjustment-record fields/
   )
   assert.equal(row.adjustments[0].floor.kind, 'missing')
   assert.match(
     String(row.adjustments[0].floor.kind === 'missing' ? row.adjustments[0].floor.reason : ''),
-    /predates the T311d/
+    /predates the adjustment-record fields/
   )
   // 没有原因的 null 就是 missing + reason=null（UI 显示「无数据」，不编原因）。
   assert.deepEqual(row.adjustments[2].deficit, { kind: 'missing', reason: null })
@@ -322,9 +322,9 @@ test('deficit/floor keep the real zero and never guess a sample rate', () => {
         cause: 'deficit_raise',
         cause_reason: null,
         deficit_frames: null,
-        deficit_frames_reason: 'the running rt-host predates the T311d adjustment-record fields',
+        deficit_frames_reason: 'the running rt-host predates the adjustment-record fields',
         floor_frames: null,
-        floor_frames_reason: 'the running rt-host predates the T311d adjustment-record fields'
+        floor_frames_reason: 'the running rt-host predates the adjustment-record fields'
       }
     ]
   })
@@ -338,7 +338,7 @@ test('deficit/floor keep the real zero and never guess a sample rate', () => {
   assert.equal(row.adjustments[1].deficit.kind, 'missing')
   assert.match(
     String(row.adjustments[1].deficit.kind === 'missing' ? row.adjustments[1].deficit.reason : ''),
-    /predates the T311d/
+    /predates the adjustment-record fields/
   )
   assert.equal(row.adjustments[1].floor.kind, 'missing')
 
