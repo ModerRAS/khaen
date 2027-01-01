@@ -655,7 +655,7 @@ test('[write-path] 系统信息加载失败保留 daemon code/message/details', 
     ok: false,
     error: {
       code: 'host_link_unavailable',
-      message: 'synthetic system info failure for T410',
+      message: 'synthetic system info failure',
       details: { reason: 'e2e-details' }
     }
   })
@@ -675,7 +675,7 @@ test('[write-path] 系统信息加载失败保留 daemon code/message/details', 
     await shot(page, 'writepath-system-info-load-failed' + suffix)
     writeResult('write-path-system-info-load-failed' + suffix, { status: 503, body, text })
     expect(text, '读取失败必须带 daemon code').toContain('host_link_unavailable · ')
-    expect(text, '读取失败必须保留 daemon message').toContain('synthetic system info failure for T410')
+    expect(text, '读取失败必须保留 daemon message').toContain('synthetic system info failure')
     expect(text, '读取失败必须保留 daemon details').toContain('{"reason":"e2e-details"}')
   } finally {
     await context.close()
@@ -697,7 +697,7 @@ test('[write-path] 日志加载失败保留 daemon code/message/details', async 
     ok: false,
     error: {
       code: 'internal_error',
-      message: 'synthetic logs failure for T411',
+      message: 'synthetic logs failure',
       details: { reason: 'e2e-logs-details' }
     }
   })
@@ -717,7 +717,7 @@ test('[write-path] 日志加载失败保留 daemon code/message/details', async 
     await shot(page, 'writepath-logs-load-failed' + suffix)
     writeResult('write-path-logs-load-failed' + suffix, { status: 500, body, text })
     expect(text, '日志页加载失败必须带 daemon code').toContain('internal_error · ')
-    expect(text, '日志页加载失败必须保留 daemon message').toContain('synthetic logs failure for T411')
+    expect(text, '日志页加载失败必须保留 daemon message').toContain('synthetic logs failure')
     expect(text, '日志页加载失败必须保留 daemon details').toContain('{"reason":"e2e-logs-details"}')
   } finally {
     await context.close()

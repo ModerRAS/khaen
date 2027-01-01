@@ -1,11 +1,11 @@
-# RT 模块清单 —— rt-check coverage 的唯一输入（T321，2026-12-12 接进 CI）。
+# RT 模块清单 —— rt-check coverage 的唯一输入（2026-12-12 接进 CI）。
 #
 # 规则：crates/host/src/**/*.rs 与 crates/rt-host/src/**/*.rs 的每个文件必须出现在下面两段之一，
 # 否则 `rt-check coverage` FAIL —— 新模块不能默认免检。
 #   [scan]    RT 规则扫描对象：在音频线程/块线程执行，或定义 RT 可见契约
 #   [exclude] 显式排除：纯控制面 / 设置 / 测试 / 入口；每行必须写 `# 理由`，否则 FAIL
 #
-# 依赖方向门禁（T21，`rt-check coverage` 与 `rt-check deps` 都跑）：[scan] 的 RT 模块不得引用
+# 依赖方向门禁（`rt-check coverage` 与 `rt-check deps` 都跑）：[scan] 的 RT 模块不得引用
 # [exclude] 的控制面模块（扫 use 路径）。已评审的既有耦合写在 [allow-dep]（RT 文件 -> 控制面文件，
 # 每行必须写理由）；引用消失的豁免 FAIL（防腐烂），`rt-check deps --strict` 忽略基线看全部耦合。
 #
@@ -63,9 +63,9 @@ rt-host/src/main.rs  # 进程入口：读配置/建 Runtime/调 drive_loop，无
 rt-host/src/sdp_config.rs  # 启动期 SDP 解析（离线、无设备）
 
 [allow-dep]
-# 已评审的「RT 模块 -> 控制面模块」耦合基线（T21，2026-12-13 实测 10 对）。
+# 已评审的「RT 模块 -> 控制面模块」耦合基线（2026-12-13 实测 10 对）。
 # 这些是 host/rt-host 里「混合模块」的既有耦合（同一个 .rs 既含 RT 代码又含控制面代码），
-# 不是免检区：**新增**耦合没有豁免就 FAIL。逐条收口需要拆分这些文件，属独立任务（见 T21 报告）。
+# 不是免检区：**新增**耦合没有豁免就 FAIL。逐条收口需要拆分这些文件，属独立任务。
 host/src/backend.rs -> host/src/owner.rs  # DeviceConfig.device 只用 DeviceId 数据类型（设备标识），不触碰 owner.rs 的所有权注册表（Mutex/HashSet）；把类型挪走会改 host 公共 API，留给拆分任务
 host/src/graph/mod.rs -> host/src/admission.rs  # PlanGraph::compile 是控制面构造函数（commit 时在控制线程跑），准入 admit 是它的前置校验；RT 只调 process()，但文件是混合模块
 host/src/runtime.rs -> host/src/admission.rs  # Runtime::apply_plan 用准入预算校验方案（控制面路径）；run_block 不调用它，但文件是混合模块

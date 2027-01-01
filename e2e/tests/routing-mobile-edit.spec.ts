@@ -512,7 +512,7 @@ test('[routing-mobile] 真实 daemon：读到真矩阵，但本机没有 rt-host
     // daemon 明确 503 device_offline（结构化错误，不是 403）。这就是「2xx 写路径只能用假后端」的原因。
     const put = await page.request.put(BASE_URL + '/api/routing', {
       headers: { 'x-khaen-csrf': stack!.csrf },
-      data: { expected_version: matrix.version ?? 0, request_id: 't50-real-put', cells: matrix.cells ?? [] }
+      data: { expected_version: matrix.version ?? 0, request_id: 'routing-real-put', cells: matrix.cells ?? [] }
     })
     const putBody = (await put.json()) as { error?: { code?: string; message?: string } }
     record.write = { status: put.status(), code: putBody.error?.code ?? null, message: (putBody.error?.message ?? '').slice(0, 160) }

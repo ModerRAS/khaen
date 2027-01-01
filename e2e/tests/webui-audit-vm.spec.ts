@@ -1915,7 +1915,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     // 把 20 Hz 点抬到 +12.5 dB（超过默认 max_boost_db=6）：必须被后端拒绝，页面原样显示 code/reason。
     for (let press = 0; press < 6; press += 1) await firstHandle.press('PageUp')
     await page.waitForTimeout(150)
-    await page.locator('.c3-name').first().fill('T437 invalid over boost')
+    await page.locator('.c3-name').first().fill('audit target over boost cap')
     api.length = 0
     const badReqP = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
     const badRespP = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
@@ -1950,8 +1950,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     await midHandle.press('ArrowUp')
     await midHandle.press('ArrowUp')
     await page.waitForTimeout(200)
-    await page.locator('.c3-name').first().fill('T437 audit target')
-    await page.locator('.c3-note').first().fill('T437 real-daemon audit: user-drawn target curve')
+    await page.locator('.c3-name').first().fill('audit target')
+    await page.locator('.c3-note').first().fill('real-daemon audit: user-drawn target curve')
     const createReqP = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
     const createRespP = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
     await saveCurveBtn.click()
@@ -2026,7 +2026,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     await midHandle.focus()
     await midHandle.press('PageUp')
     await page.waitForTimeout(150)
-    await page.locator('.c3-name').first().fill('T437 audit target v2')
+    await page.locator('.c3-name').first().fill('audit target v2')
     api.length = 0
     const v2ReqP = page.waitForRequest((request) => request.method() === 'PUT' && new URL(request.url()).pathname === '/api/calibration/target-curves/' + createdId, { timeout: 15_000 }).catch(() => null)
     const v2RespP = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === '/api/calibration/target-curves/' + createdId, { timeout: 15_000 }).catch(() => null)
@@ -2376,7 +2376,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
       await shot(page, 'calib-step2-delete-current')
       if (delResp?.status() === 204) {
         await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
-        await expect.poll(async () => (await page.locator('.c3-curve-table tbody tr').first().innerText().catch(() => '')).includes('T437 audit target'), { timeout: 10_000 }).toBe(true)
+        await expect.poll(async () => (await page.locator('.c3-curve-table tbody tr').first().innerText().catch(() => '')).includes('audit target'), { timeout: 10_000 }).toBe(true)
         const loadBtn = page.locator('.c3-curve-table tbody tr .c3-load').first()
         await loadBtn.click()
         await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(targetCurveOldId), { timeout: 10_000 }).toBe(true)
@@ -2433,13 +2433,13 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   if (calibCsrf.length > 0) {
     const baseResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', {
       headers: { 'X-KHAEN-CSRF': calibCsrf },
-      data: { project: 'default', group: fixtureGroup, name: 'T443 referenced base', max_boost_db: 6, points: flatPoints }
+      data: { project: 'default', group: fixtureGroup, name: 'referenced base', max_boost_db: 6, points: flatPoints }
     })
     const baseJson = (await baseResp.json().catch(() => ({}))) as Record<string, unknown>
     conflictBaseId = String(baseJson.id ?? '')
     const derivedResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', {
       headers: { 'X-KHAEN-CSRF': calibCsrf },
-      data: { project: 'default', group: fixtureGroup, name: 'T443 derived curve', max_boost_db: 6, points: flatPoints, base_id: conflictBaseId }
+      data: { project: 'default', group: fixtureGroup, name: 'derived curve', max_boost_db: 6, points: flatPoints, base_id: conflictBaseId }
     })
     const derivedJson = (await derivedResp.json().catch(() => ({}))) as Record<string, unknown>
     conflictDerivedId = String(derivedJson.id ?? '')
@@ -2459,7 +2459,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
       await page.locator('.c3-curve-table').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
       await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(2)
       await page.waitForTimeout(400)
-      const baseRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'T443 referenced base' }).first()
+      const baseRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'referenced base' }).first()
       await baseRow.locator('.c3-load').click()
       await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(conflictBaseId), { timeout: 10_000 }).toBe(true)
       await page.waitForTimeout(400)
@@ -2539,13 +2539,13 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   const historyFixture: Record<string, unknown> = { csrfPresent: calibCsrf.length > 0 }
   if (calibCsrf.length > 0 && fixtureGroup.length > 0) {
     const historyBody = (name: string): Record<string, unknown> => ({ project: 'default', group: fixtureGroup, name, max_boost_db: 6, points: flatPoints })
-    const v1Resp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('T444 superseded oldest') })
+    const v1Resp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('superseded oldest') })
     const v1Json = (await v1Resp.json().catch(() => ({}))) as Record<string, unknown>
     historyIds.v1 = String(v1Json.id ?? '')
     let v2Status = 0
     let v2Json: Record<string, unknown> = {}
     if (historyIds.v1.length > 0) {
-      const v2Resp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + historyIds.v1, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('T444 superseded middle') })
+      const v2Resp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + historyIds.v1, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('superseded middle') })
       v2Status = v2Resp.status()
       v2Json = (await v2Resp.json().catch(() => ({}))) as Record<string, unknown>
       historyIds.v2 = String(v2Json.id ?? '')
@@ -2553,7 +2553,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     let v3Status = 0
     let v3Json: Record<string, unknown> = {}
     if (historyIds.v2.length > 0) {
-      const v3Resp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + historyIds.v2, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('T444 current tip') })
+      const v3Resp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + historyIds.v2, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('current tip') })
       v3Status = v3Resp.status()
       v3Json = (await v3Resp.json().catch(() => ({}))) as Record<string, unknown>
       historyIds.v3 = String(v3Json.id ?? '')
@@ -2602,7 +2602,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           ...(await deleteCounts())
         }
         await shot(page, 'calib-step2-show-superseded')
-        const middleRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'T444 superseded middle' }).first()
+        const middleRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'superseded middle' }).first()
         await middleRow.locator('.c3-load').click()
         await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(historyIds.v2), { timeout: 10_000 }).toBe(true)
         await page.waitForTimeout(400)
@@ -2665,9 +2665,9 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
             v3Get: await getCurve(historyIds.v3)
           }
         }
-        supersededHistory.deleteOldest = await uiDeleteHistoryRow('T444 superseded oldest', historyIds.v1, 'calib-step2-superseded-oldest-deleted')
-        supersededHistory.deleteMiddle = await uiDeleteHistoryRow('T444 superseded middle', historyIds.v2, 'calib-step2-superseded-middle-deleted')
-        supersededHistory.deleteTip = await uiDeleteHistoryRow('T444 current tip', historyIds.v3, 'calib-step2-superseded-cleaned')
+        supersededHistory.deleteOldest = await uiDeleteHistoryRow('superseded oldest', historyIds.v1, 'calib-step2-superseded-oldest-deleted')
+        supersededHistory.deleteMiddle = await uiDeleteHistoryRow('superseded middle', historyIds.v2, 'calib-step2-superseded-middle-deleted')
+        supersededHistory.deleteTip = await uiDeleteHistoryRow('current tip', historyIds.v3, 'calib-step2-superseded-cleaned')
       }
     }
   }
@@ -2684,13 +2684,13 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   const branchFixture: Record<string, unknown> = { csrfPresent: calibCsrf.length > 0 }
   if (calibCsrf.length > 0 && fixtureGroup.length > 0) {
     const branchBody = (name: string): Record<string, unknown> => ({ project: 'default', group: fixtureGroup, name, max_boost_db: 6, points: flatPoints })
-    const oldResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: branchBody('T445 draft source') })
+    const oldResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: branchBody('draft source') })
     const oldJson = (await oldResp.json().catch(() => ({}))) as Record<string, unknown>
     branchIds.old = String(oldJson.id ?? '')
     let currentStatus = 0
     let currentJson: Record<string, unknown> = {}
     if (branchIds.old.length > 0) {
-      const currentResp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + branchIds.old, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: branchBody('T445 draft current') })
+      const currentResp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + branchIds.old, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: branchBody('draft current') })
       currentStatus = currentResp.status()
       currentJson = (await currentResp.json().catch(() => ({}))) as Record<string, unknown>
       branchIds.current = String(currentJson.id ?? '')
@@ -2718,8 +2718,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
       const beforeSelectNoticeVisible = await page.locator('.c3-superseded-notice').first().isVisible().catch(() => false)
       await branchToggle.check()
       await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(2)
-      await shot(page, 'calib-step2-t445-branch-before')
-      const oldRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'T445 draft source' }).first()
+      await shot(page, 'calib-step2-branch-before')
+      const oldRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'draft source' }).first()
       await oldRow.locator('.c3-load').click()
       await expect.poll(async () => (await page.locator('.c3-readback').allInnerTexts().catch(() => [] as string[])).join(' ').includes(branchIds.old), { timeout: 10_000 }).toBe(true)
       const oldNotice = page.locator('.c3-superseded-notice').first()
@@ -2733,8 +2733,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         noticeText: (await oldNotice.allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 500),
         nameValue: await page.locator('.c3-name').first().inputValue().catch(() => '')
       }
-      await shot(page, 'calib-step2-t445-superseded-loaded')
-      await page.locator('.c3-name').first().fill('T445 draft saved copy')
+      await shot(page, 'calib-step2-superseded-loaded')
+      await page.locator('.c3-name').first().fill('draft saved copy')
       await page.waitForTimeout(250)
       api.length = 0
       const postReqP = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
@@ -2750,7 +2750,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
       branchIds.copy = String(postRespBody.id ?? '')
       await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 15_000 }).toBe(3)
       await page.waitForTimeout(1000)
-      await shot(page, 'calib-step2-t445-saved-as-new')
+      await shot(page, 'calib-step2-saved-as-new')
       const afterNotice = page.locator('.c3-superseded-notice').first()
       supersededSave.attempt = {
         requestMethod: postReq?.method() ?? null,
@@ -2779,10 +2779,10 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
       // 不能停留在保存前自动补上的旧当前版本；下拉必须同时列出两条当前版本且绝不包含被取代旧版。
       // 切换下拉只是本地选择（不发写请求）；只有用户明确选择后才让求解按钮可用。
       const multiCurrent: Record<string, unknown> = {}
-      const step3T446 = page.locator('.c3-step[data-step="3"]').first()
-      if ((await step3T446.count()) > 0) {
+      const multiStep3 = page.locator('.c3-step[data-step="3"]').first()
+      if ((await multiStep3.count()) > 0) {
         api.length = 0
-        await step3T446.click()
+        await multiStep3.click()
         await page.locator('[data-testid="solve-panel"]').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => undefined)
         await page.waitForTimeout(800)
         const groupSel = page.locator('.c3-solve-group').first()
@@ -2797,7 +2797,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         multiCurrent.initialButtonDisabled = await solveBtn.isDisabled().catch(() => null)
         multiCurrent.initialWarningVisible = await warning.isVisible().catch(() => false)
         multiCurrent.initialWarningText = (await warning.innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200)
-        await shot(page, 'calib-step3-t446-multi-current-initial')
+        await shot(page, 'calib-step3-multi-current-initial')
         await curveSel.selectOption(branchIds.current)
         await page.waitForTimeout(350)
         multiCurrent.afterSelectOriginal = {
@@ -2807,14 +2807,14 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         }
         // 用户显式选了另一条当前曲线后，去第 4 步看对比再回第 3 步；选择必须保持原样，
         // 不得因第 2 步仍选着当前草案就被 setStep(3|4) 的 sync 重置回草案。
-        const step4T447 = page.locator('.c3-step[data-step="4"]').first()
-        if ((await step4T447.count()) > 0) {
+        const returnStep4 = page.locator('.c3-step[data-step="4"]').first()
+        if ((await returnStep4.count()) > 0) {
           const step4ReqP = page.waitForRequest((request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/calibration/compare', { timeout: 10_000 }).catch(() => null)
-          await step4T447.click()
+          await returnStep4.click()
           const step4Req = await step4ReqP
           await page.waitForTimeout(900)
-          await shot(page, 'calib-step4-t447-before-return')
-          await step3T446.click()
+          await shot(page, 'calib-step4-before-return')
+          await multiStep3.click()
           await page.waitForTimeout(900)
           multiCurrent.afterStepRoundtrip = {
             compareRequested: step4Req !== null,
@@ -2825,7 +2825,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
             options: await readOptions(),
             writes: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status }))
           }
-          await shot(page, 'calib-step3-t447-after-roundtrip')
+          await shot(page, 'calib-step3-after-roundtrip')
         }
         await curveSel.selectOption(branchIds.copy)
         await page.waitForTimeout(350)
@@ -2836,7 +2836,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         }
         multiCurrent.finalValue = await curveSel.inputValue().catch(() => '')
         multiCurrent.writes = api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status }))
-        await shot(page, 'calib-step3-t446-multi-current-selected')
+        await shot(page, 'calib-step3-multi-current-selected')
       }
       supersededSave.multiCurrentSolve = multiCurrent
 
@@ -2866,8 +2866,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           await expect.poll(async () => mobile.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(3)
           await mobile.waitForTimeout(500)
           mobileEnglish.toggledRows = await mobile.locator('.c3-curve-table tbody tr').count()
-          await shot(mobile, 'calib-mobile-390x844-en-t446-toggled')
-          const oldRowMobile = mobile.locator('.c3-curve-table tbody tr').filter({ hasText: 'T445 draft source' }).first()
+          await shot(mobile, 'calib-mobile-390x844-en-superseded-toggled')
+          const oldRowMobile = mobile.locator('.c3-curve-table tbody tr').filter({ hasText: 'draft source' }).first()
           await oldRowMobile.locator('.c3-load').click()
           await expect.poll(async () => (await mobile.locator('.c3-readback').allInnerTexts().catch(() => [] as string[])).join(' ').includes(branchIds.old), { timeout: 10_000 }).toBe(true)
           const mobileNotice = mobile.locator('.c3-superseded-notice').first()
@@ -2911,7 +2911,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
               noticeInViewport: notice !== null && notice.top >= -0.5 && notice.bottom <= window.innerHeight + 0.5
             }
           })
-          await shot(mobile, 'calib-mobile-390x844-en-t446-superseded-loaded')
+          await shot(mobile, 'calib-mobile-390x844-en-superseded-loaded')
         }
       }
       mobileEnglish.errors = { pageErrors: mobileErrors.pageErrors.slice(), consoleErrors: mobileErrors.consoleErrors.slice() }
@@ -2942,7 +2942,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     // 或读另一条合法曲线（模型回 12.00）：maxBoost 文本已恢复合法、inline 错误已消失，但 curveLocalError 仍残留旧提示。
     const curveDraftReset: Record<string, unknown> = {}
     if (calibCsrf.length > 0 && fixtureGroup.length > 0) {
-      const draftFixtureBody = { project: 'default', group: fixtureGroup, name: 'T448 saved curve', max_boost_db: 12, points: flatPoints }
+      const draftFixtureBody = { project: 'default', group: fixtureGroup, name: 'saved curve', max_boost_db: 12, points: flatPoints }
       const draftFixtureResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: draftFixtureBody })
       const draftFixtureJson = (await draftFixtureResp.json().catch(() => ({}))) as Record<string, unknown>
       const draftFixtureId = String(draftFixtureJson.id ?? '')
@@ -2983,19 +2983,19 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           await saveButton.click()
           await page.waitForTimeout(600)
           curveDraftReset.afterBlockedSave = { ...(await resetSnap()), writes: await resetWrites(), toastTexts: await resetToasts() }
-          await shot(page, 'calib-step2-t448-out-of-range-blocked')
+          await shot(page, 'calib-step2-out-of-range-blocked')
           api.length = 0
           await newButton.click()
           await page.waitForTimeout(700)
           curveDraftReset.afterNewCurve = { ...(await resetSnap()), writes: await resetWrites() }
-          await shot(page, 'calib-step2-t448-after-new-curve')
+          await shot(page, 'calib-step2-after-new-curve')
           await maxBoostInput.fill('abc')
           await page.waitForTimeout(300)
           api.length = 0
           await saveButton.click()
           await page.waitForTimeout(600)
           curveDraftReset.afterInvalidTextSave = { ...(await resetSnap()), writes: await resetWrites(), toastTexts: await resetToasts() }
-          await shot(page, 'calib-step2-t448-invalid-text-blocked')
+          await shot(page, 'calib-step2-invalid-text-blocked')
           api.length = 0
           await loadButton.click()
           await page.waitForTimeout(900)
@@ -3005,7 +3005,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
             rowTexts: await page.locator('.c3-curve-table tbody tr').allInnerTexts().catch(() => [] as string[]),
             writes: await resetWrites()
           }
-          await shot(page, 'calib-step2-t448-after-load-saved')
+          await shot(page, 'calib-step2-after-load-saved')
           // 回归：手动把 maxBoost 改成合法值仍应清掉错误（既有 onMaxBoostInput 行为）。
           await maxBoostInput.fill('25')
           await page.waitForTimeout(250)
@@ -3014,7 +3014,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           await maxBoostInput.fill('9')
           await page.waitForTimeout(350)
           curveDraftReset.afterManualFix = { ...(await resetSnap()), writes: await resetWrites() }
-          await shot(page, 'calib-step2-t448-after-manual-fix')
+          await shot(page, 'calib-step2-after-manual-fix')
         }
         const draftCleanup = await calibContext.request.delete(BASE_URL + '/api/calibration/target-curves/' + draftFixtureId + '?project=default', { headers: { 'X-KHAEN-CSRF': calibCsrf } })
         curveDraftReset.cleanup = { status: draftCleanup.status() }
@@ -3044,13 +3044,13 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         const body = (await resp.json().catch(() => ({}))) as { id?: string }
         return { status: resp.status(), id: body.id ?? '' }
       }
-      const fixA = await createSolveCurve('T450 solve curve A')
-      const fixB = await createSolveCurve('T450 solve curve B')
+      const fixA = await createSolveCurve('solve curve A')
+      const fixB = await createSolveCurve('solve curve B')
       solveFeedback.fixtures = [fixA, fixB]
       if (fixA.status === 201 && fixB.status === 201 && fixA.id.length > 0 && fixB.id.length > 0) {
         await goto(page, '/calibration')
-        const t450Step3 = page.locator('.c3-step[data-step="3"]').first()
-        await t450Step3.click()
+        const solveStep3 = page.locator('.c3-step[data-step="3"]').first()
+        await solveStep3.click()
         await page.locator('[data-testid="solve-panel"]').first().waitFor({ state: 'visible', timeout: 15_000 })
         const curveSel = page.locator('.c3-solve-curve').first()
         await expect.poll(async () => curveSel.locator('option').count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(3)
@@ -3059,8 +3059,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         solveFeedback.buttonDisabled = await solveBtn.isDisabled()
         let injected = false
         let postCount = 0
-        const injectedBody = JSON.stringify({ error: { code: 'switch_busy', message: 'another calibration job is active: job-t450-fixture; wait for it to finish or cancel it', details: { active_job_id: 'job-t450-fixture' } } })
-        const t450Handler = async (route: any, request: any): Promise<void> => {
+        const injectedBody = JSON.stringify({ error: { code: 'switch_busy', message: 'another calibration job is active: job-solve-curve; wait for it to finish or cancel it', details: { active_job_id: 'job-solve-curve' } } })
+        const solveInjectHandler = async (route: any, request: any): Promise<void> => {
           if (request.method() !== 'POST') { await route.continue(); return }
           postCount += 1
           if (!injected) {
@@ -3070,7 +3070,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
             await route.continue()
           }
         }
-        await page.route('**/api/calibration/jobs', t450Handler)
+        await page.route('**/api/calibration/jobs', solveInjectHandler)
         try {
           const reqP = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
           const respP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
@@ -3082,7 +3082,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           solveFeedback.response = { status: resp.status() }
           await expect(page.locator('.c3-solve-error')).toBeVisible({ timeout: 5_000 })
           await page.waitForTimeout(250)
-          await shot(page, 'calib-step3-t450-submit-error')
+          await shot(page, 'calib-step3-solve-submit-error')
           solveFeedback.errorVisible = await page.locator('.c3-solve-error').first().isVisible()
           solveFeedback.errorText = (await page.locator('.c3-solve-error').first().innerText()).replace(/\s+/g, ' ').trim()
           solveFeedback.errorBlocks = await page.locator('.c3-error[role="alert"], .c3-reject[role="alert"]').count()
@@ -3093,7 +3093,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           await curveSel.selectOption(fixB.id)
           await expect.poll(async () => page.locator('.c3-error[role="alert"], .c3-reject[role="alert"], .c3-solve-job').count(), { timeout: 5_000 }).toBe(0)
           await page.waitForTimeout(300)
-          await shot(page, 'calib-step3-t450-after-curve-switch')
+          await shot(page, 'calib-step3-solve-after-curve-switch')
           solveFeedback.afterSwitch = {
             curveId: await curveSel.inputValue(),
             errorCount: await page.locator('.c3-error[role="alert"], .c3-reject[role="alert"]').count(),
@@ -3103,7 +3103,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
             postBeforeSwitch
           }
         } finally {
-          await page.unroute('**/api/calibration/jobs', t450Handler)
+          await page.unroute('**/api/calibration/jobs', solveInjectHandler)
         }
         solveFeedback.postCount = postCount
         const cleanupStatuses: Record<string, number | null> = {}
@@ -3131,16 +3131,16 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     if (calibCsrf.length > 0) {
       const baseChannels = ((record.measure as Record<string, unknown> | undefined)?.groupChannels as number[] | undefined) ?? []
       await goto(page, '/calibration')
-      const t452Step1 = page.locator('.c3-step[data-step="1"]').first()
-      await t452Step1.click()
-      const t452Start = page.locator('.c3-start').first()
-      await t452Start.waitFor({ state: 'visible', timeout: 15_000 })
-      const t452Audible = page.locator('.c3-audible').first()
-      const t452Channels = page.locator('.c3-channels').first()
-      if ((await t452Audible.count()) > 0 && (await t452Channels.count()) > 0) {
-        if (!(await t452Audible.isChecked().catch(() => false))) await t452Audible.check()
-        await t452Channels.fill(baseChannels.join(','))
-        await expect.poll(async () => t452Start.isDisabled(), { timeout: 15_000 }).toBe(false)
+      const measureStep1 = page.locator('.c3-step[data-step="1"]').first()
+      await measureStep1.click()
+      const measureStart = page.locator('.c3-start').first()
+      await measureStart.waitFor({ state: 'visible', timeout: 15_000 })
+      const measureAudible = page.locator('.c3-audible').first()
+      const measureChannels = page.locator('.c3-channels').first()
+      if ((await measureAudible.count()) > 0 && (await measureChannels.count()) > 0) {
+        if (!(await measureAudible.isChecked().catch(() => false))) await measureAudible.check()
+        await measureChannels.fill(baseChannels.join(','))
+        await expect.poll(async () => measureStart.isDisabled(), { timeout: 15_000 }).toBe(false)
         measureFeedback.fixture = { channels: baseChannels.join(',') }
         const measureSnapshot = async (): Promise<Record<string, unknown>> => {
           await page.waitForTimeout(250)
@@ -3164,41 +3164,41 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
             measureErrorVisible: await page.locator('[data-testid="measure-error"]').isVisible().catch(() => false),
             measureErrorText: (await page.locator('[data-testid="measure-error"]').allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 800),
             topMeasureBlocks: topMeasure.length,
-            startDisabled: await t452Start.isDisabled().catch(() => null),
+            startDisabled: await measureStart.isDisabled().catch(() => null),
             pageHasSwitchBusy: ((await page.locator('.app-content').first().innerText().catch(() => '')) ?? '').includes('switch_busy')
           }
         }
         let injectFirst = true
-        let t452PostCount = 0
-        const t452Body = JSON.stringify({ error: { code: 'switch_busy', message: 'another calibration job is active: job-t452-fixture; wait for it to finish or cancel it', details: { active_job_id: 'job-t452-fixture' } } })
-        const t452Handler = async (route: any, request: any): Promise<void> => {
+        let measurePostCount = 0
+        const measureInjectedBody = JSON.stringify({ error: { code: 'switch_busy', message: 'another calibration job is active: job-measure-start; wait for it to finish or cancel it', details: { active_job_id: 'job-measure-start' } } })
+        const measureInjectHandler = async (route: any, request: any): Promise<void> => {
           if (request.method() !== 'POST' || new URL(request.url()).pathname !== '/api/calibration/jobs') { await route.continue(); return }
-          t452PostCount += 1
-          if (injectFirst) { injectFirst = false; await route.fulfill({ status: 409, contentType: 'application/json', body: t452Body }) } else { await route.continue() }
+          measurePostCount += 1
+          if (injectFirst) { injectFirst = false; await route.fulfill({ status: 409, contentType: 'application/json', body: measureInjectedBody }) } else { await route.continue() }
         }
-        await page.route('**/api/calibration/jobs', t452Handler)
+        await page.route('**/api/calibration/jobs', measureInjectHandler)
         try {
           measureFeedback.before = await measureSnapshot()
           const reqP = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
           const respP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
-          await t452Start.click()
+          await measureStart.click()
           const req = await reqP
           const resp = await respP
           const headers = await req.allHeaders().catch(() => ({} as Record<string, string>))
           measureFeedback.request = { method: req.method(), path: new URL(req.url()).pathname, csrf: Boolean(headers['x-khaen-csrf']), body: req.postData() ?? '' }
           measureFeedback.response = { status: resp.status() }
           await expect(page.locator('[data-testid="measure-error"]')).toBeVisible({ timeout: 5_000 })
-          await shot(page, 'calib-step1-t452-start-409-error')
+          await shot(page, 'calib-step1-measure-start-409-error')
           measureFeedback.afterServerError = await measureSnapshot()
-          await t452Audible.uncheck()
+          await measureAudible.uncheck()
           await page.waitForTimeout(250)
           measureFeedback.afterDraftEdit = await measureSnapshot()
-          await shot(page, 'calib-step1-t452-after-draft-edit')
-          await t452Audible.check()
-          await expect.poll(async () => t452Start.isDisabled(), { timeout: 10_000 }).toBe(false)
+          await shot(page, 'calib-step1-measure-after-draft-edit')
+          await measureAudible.check()
+          await expect.poll(async () => measureStart.isDisabled(), { timeout: 10_000 }).toBe(false)
           const retryReqP = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
           const retryRespP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
-          await t452Start.click()
+          await measureStart.click()
           const retryReq = await retryReqP
           const retryResp = await retryRespP
           const retryHeaders = await retryReq.allHeaders().catch(() => ({} as Record<string, string>))
@@ -3209,13 +3209,13 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           await page.waitForTimeout(1800)
           measureFeedback.afterRetry = await measureSnapshot()
           measureFeedback.afterRetryJobText = ((await page.locator('.c3-progress').first().innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ').trim().slice(0, 500)
-          await shot(page, 'calib-step1-t452-after-retry')
+          await shot(page, 'calib-step1-measure-after-retry')
           const clearBtn = page.locator('.c3-clear').first()
           if ((await clearBtn.count()) > 0) { await clearBtn.click(); await page.waitForTimeout(300); measureFeedback.afterClear = await measureSnapshot() }
         } finally {
-          await page.unroute('**/api/calibration/jobs', t452Handler)
+          await page.unroute('**/api/calibration/jobs', measureInjectHandler)
         }
-        measureFeedback.postCount = t452PostCount
+        measureFeedback.postCount = measurePostCount
       }
     }
     record.measureFeedback = measureFeedback
@@ -3296,13 +3296,13 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(cReq.points, '请求必须带 17 个目标曲线点').toBe(17)
   expect((cReq.nonZeroPoints ?? []).length, '用户手画的一个中间点 +1.0 dB 必须进入请求体').toBe(1)
   expect(cReq.nonZeroPoints?.[0]?.db, '被编辑的中间点增益必须是 +1.0 dB（不是被静默置 0）').toBe(1)
-  expect(String(cReq.name ?? ''), 'name 必须进入请求体').toBe('T437 audit target')
+  expect(String(cReq.name ?? ''), 'name 必须进入请求体').toBe('audit target')
   expect(cResp.id, 'POST 回执必须给出 64 位小写 hex 内容 id').toMatch(/^[0-9a-f]{64}$/)
-  expect(cResp.name, '回执里的 name 必须与写入一致').toBe('T437 audit target')
+  expect(cResp.name, '回执里的 name 必须与写入一致').toBe('audit target')
   expect(cResp.point_count, '回执 point_count 必须为 17').toBe(17)
   expect(cResp.superseded_by, '新保存曲线的 superseded_by 必须为 null').toBeNull()
   expect(created.tableRows, '保存后已保存曲线列表必须刷新为 1 行').toBe(1)
-  expect((created.tableTexts ?? []).join(' '), '列表行必须显示刚保存的曲线名').toContain('T437 audit target')
+  expect((created.tableTexts ?? []).join(' '), '列表行必须显示刚保存的曲线名').toContain('audit target')
   expect(String(created.readbackText ?? ''), '页面回读区必须显示服务端返回的完整 id').toContain(cResp.id)
   expect(String(created.saveLabelAfterCreate ?? ''), '保存后已有当前版本，按钮必须变成「保存新版本」').toContain('保存新版本')
   expect(cRb.status, '独立 GET /target-curves/{id} 必须 200').toBe(200)
@@ -3315,15 +3315,15 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   const v2Resp = v2.response ?? {}
   expect(v2.putStatus, '保存已有曲线必须走 PUT /target-curves/{id} 返回 200').toBe(200)
   expect(v2.csrf, '新版本写请求必须带 X-KHAEN-CSRF').toBe(true)
-  expect(v2.requestName, '新版本请求必须带新名字').toBe('T437 audit target v2')
+  expect(v2.requestName, '新版本请求必须带新名字').toBe('audit target v2')
   expect(v2.requestPoints, '新版本请求必须仍带 17 点').toBe(17)
   expect(v2Resp.id, '新版本必须得到新的 64 位 hex id').toMatch(/^[0-9a-f]{64}$/)
   expect(v2Resp.id, '新版本 id 不能等于旧 id（旧版本不得被覆盖）').not.toBe(cResp.id)
   expect(v2Resp.superseded_from, 'PUT 回执必须标明 superseded_from=旧 id').toBe(cResp.id)
-  expect(v2Resp.name, '新版本回执 name 必须为新名字').toBe('T437 audit target v2')
+  expect(v2Resp.name, '新版本回执 name 必须为新名字').toBe('audit target v2')
   expect(v2Resp.superseded_by, '新版本自身 superseded_by 必须为 null').toBeNull()
   expect(v2.tableRows, '默认列表只显示当前版本：新版本保存后仍为 1 行').toBe(1)
-  expect((v2.tableTexts ?? []).join(' '), '列表行必须更新为新名字').toContain('T437 audit target v2')
+  expect((v2.tableTexts ?? []).join(' '), '列表行必须更新为新名字').toContain('audit target v2')
   expect(v2.readbackHasNewId, '页面回读区必须更新为新版本 id').toBe(true)
   expect(String(v2.saveLabelAfterNewVersion ?? ''), '新版本保存后按钮仍为「保存新版本」').toContain('保存新版本')
   expect(v2.oldReadback?.status, '按旧 id GET 详情必须仍可读（旧版本不丢）').toBe(200)
@@ -3396,8 +3396,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(delFirst.responseErrorCode, '删除当前版本不得返回错误码').toBeNull()
   expect(delFirst.calls, '删除当前版本必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + v2Resp.id, status: 204, csrf: true }])
   expect(delFirst.rows, '删除当前版本后旧版本必须提升为当前：列表仍有 1 行（不能空了或保留已删版本）').toBe(1)
-  expect((delFirst.rowTexts ?? []).join(' '), '提升后的行必须显示旧版本名字').toContain('T437 audit target')
-  expect((delFirst.rowTexts ?? []).join(' '), '提升后的行不能仍是已删的 v2 名字').not.toContain('T437 audit target v2')
+  expect((delFirst.rowTexts ?? []).join(' '), '提升后的行必须显示旧版本名字').toContain('audit target')
+  expect((delFirst.rowTexts ?? []).join(' '), '提升后的行不能仍是已删的 v2 名字').not.toContain('audit target v2')
   expect((delFirst.rowTexts ?? []).join(' '), '提升后的唯一行状态必须是「当前」').toContain('当前')
   expect(delFirst.errorVisible, '删除成功时不得显示 .c3-error 错误块').toBe(false)
   expect(delFirst.readbackVisible, '删除后选中必须清空：回读区隐藏').toBe(false)
@@ -3407,7 +3407,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(String(delFirst.saveLabel ?? ''), '删除后不能再显示「保存新版本」').not.toContain('保存新版本')
   expect(delFirst.oldGet?.status, '被提升的旧版本必须仍可回读 200').toBe(200)
   expect(delFirst.oldGet?.superseded_by, '被提升的旧版本 superseded_by 必须清空（提升回当前版本）').toBeNull()
-  expect(delFirst.oldGet?.name, '被提升的旧版本名字必须保持原值').toBe('T437 audit target')
+  expect(delFirst.oldGet?.name, '被提升的旧版本名字必须保持原值').toBe('audit target')
   expect(delFirst.v2Get?.status, '被删的当前版本必须 404').toBe(404)
   expect(delFirst.defaultList?.status, '删除后默认列表 GET 必须 200').toBe(200)
   expect(delFirst.defaultList?.total, '删除后默认列表必须只有被提升的旧版本 total=1').toBe(1)
@@ -3448,8 +3448,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(conflictFixture.derivedBaseId, 'fixture derived.base_id 必须指向 base').toBe(conflictFixture.baseId)
   const conflictBefore = conflictRec.before ?? {}
   expect(conflictBefore.rows, '409 前列表必须显示 base 与 derived 两条当前曲线').toBe(2)
-  expect((conflictBefore.rowTexts ?? []).join(' '), '409 前列表必须含 base 行').toContain('T443 referenced base')
-  expect((conflictBefore.rowTexts ?? []).join(' '), '409 前列表必须含 derived 行').toContain('T443 derived curve')
+  expect((conflictBefore.rowTexts ?? []).join(' '), '409 前列表必须含 base 行').toContain('referenced base')
+  expect((conflictBefore.rowTexts ?? []).join(' '), '409 前列表必须含 derived 行').toContain('derived curve')
   expect(String(conflictBefore.readbackText ?? ''), '409 前读取 base 后回读区必须显示 base id').toContain(conflictFixture.baseId)
   expect(conflictBefore.deleteDisabled, '409 前 base 已选中，删除按钮必须可用').toBe(false)
   const conflictAttempt = conflictRec.attempt ?? {}
@@ -3506,10 +3506,10 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(histBefore.toggleLabel, '开关文案必须是「显示被取代版本」').toBe('显示被取代版本')
   expect(histBefore.toggleChecked, '默认状态开关必须未勾选（列表默认只看当前版本）').toBe(false)
   expect(histBefore.rows, '默认列表只显示当前版本：v1→v2→v3 链必须只有 1 行').toBe(1)
-  expect((histBefore.rowTexts ?? []).join(' '), '默认列表当前版本必须是 T444 current tip').toContain('T444 current tip')
+  expect((histBefore.rowTexts ?? []).join(' '), '默认列表当前版本必须是 current tip').toContain('current tip')
   expect((histBefore.rowTexts ?? []).join(' '), '默认列表当前行状态必须是「当前版本」').toContain('当前版本')
-  expect((histBefore.rowTexts ?? []).join(' '), '默认列表不得出现最旧被取代版本').not.toContain('T444 superseded oldest')
-  expect((histBefore.rowTexts ?? []).join(' '), '默认列表不得出现中间被取代版本').not.toContain('T444 superseded middle')
+  expect((histBefore.rowTexts ?? []).join(' '), '默认列表不得出现最旧被取代版本').not.toContain('superseded oldest')
+  expect((histBefore.rowTexts ?? []).join(' '), '默认列表不得出现中间被取代版本').not.toContain('superseded middle')
   expect(histBefore.defaultList?.total, '默认 GET 列表 total 必须为 1').toBe(1)
   expect(histBefore.defaultList?.ids, '默认 GET 列表只含当前版本 v3').toEqual([histFixture.v3Id])
   expect(histBefore.allList?.total, 'include_superseded=true 的 GET 必须能读到 v1/v2/v3 共 3 条').toBe(3)
@@ -3521,9 +3521,9 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(histAfter.calls, '勾选开关必须由页面发出 GET 且 200').toContain(200)
   expect(histAfter.rows, '勾选「显示被取代版本」后列表必须显示 3 行（v1/v2 旧版 + v3 当前）').toBe(3)
   const histRows = (histAfter.rowTexts ?? []) as string[]
-  expect(histRows.some((text) => text.includes('T444 superseded oldest') && text.includes('已被取代')), '列表必须显示最旧版本 v1 且标记「已被取代」').toBe(true)
-  expect(histRows.some((text) => text.includes('T444 superseded middle') && text.includes('已被取代')), '列表必须显示中间版本 v2 且标记「已被取代」').toBe(true)
-  expect(histRows.some((text) => text.includes('T444 current tip') && text.includes('当前版本')), '列表必须仍显示当前版本 v3 且标记「当前版本」').toBe(true)
+  expect(histRows.some((text) => text.includes('superseded oldest') && text.includes('已被取代')), '列表必须显示最旧版本 v1 且标记「已被取代」').toBe(true)
+  expect(histRows.some((text) => text.includes('superseded middle') && text.includes('已被取代')), '列表必须显示中间版本 v2 且标记「已被取代」').toBe(true)
+  expect(histRows.some((text) => text.includes('current tip') && text.includes('当前版本')), '列表必须仍显示当前版本 v3 且标记「当前版本」').toBe(true)
   expect(histAfter.defaultList?.total, '打开开关不影响默认 GET 列表仍 total=1').toBe(1)
   expect(histAfter.allList?.total, '打开开关后独立 GET include_superseded=true 仍 total=3').toBe(3)
   const histSelected = historyRec.middleSelected ?? {}
@@ -3561,9 +3561,9 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(histDelOld.status, '删除最旧被取代版本 v1（无前驱指向它）必须 204').toBe(204)
   expect(histDelOld.calls, '删除 v1 必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + histFixture.v1Id, status: 204, csrf: true }])
   expect(histDelOld.rows, '删 v1 后列表必须还剩 v2/v3 两行').toBe(2)
-  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后旧版 v2 行必须仍在且标「已被取代」').toMatch(/T444 superseded middle[\s\S]*已被取代/)
-  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后当前 v3 行必须仍在').toContain('T444 current tip')
-  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后最旧行必须消失').not.toContain('T444 superseded oldest')
+  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后旧版 v2 行必须仍在且标「已被取代」').toMatch(/superseded middle[\s\S]*已被取代/)
+  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后当前 v3 行必须仍在').toContain('current tip')
+  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后最旧行必须消失').not.toContain('superseded oldest')
   expect(histDelOld.allList?.total, '删 v1 后独立 include_superseded=true 列表必须 total=2').toBe(2)
   expect(histDelOld.allList?.ids, '删 v1 后独立列表只含 v2/v3').toEqual(expect.arrayContaining([histFixture.v2Id, histFixture.v3Id]))
   expect(histDelOld.v1Get?.status, '删 v1 后 GET v1 必须 404').toBe(404)
@@ -3579,7 +3579,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(histDelMid.status, 'v1 已删后 v2 无前驱指向它，删除旧版 v2 必须 204').toBe(204)
   expect(histDelMid.calls, '删除 v2 必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + histFixture.v2Id, status: 204, csrf: true }])
   expect(histDelMid.rows, '删 v2 后列表必须只剩当前版本 v3 一行').toBe(1)
-  expect((histDelMid.rowTexts ?? []).join(' '), '唯一行必须是 T444 current tip 且为「当前版本」').toMatch(/T444 current tip[\s\S]*当前版本/)
+  expect((histDelMid.rowTexts ?? []).join(' '), '唯一行必须是 current tip 且为「当前版本」').toMatch(/current tip[\s\S]*当前版本/)
   expect((histDelMid.rowTexts ?? []).join(' '), '删 v2 后不得再出现被取代行').not.toContain('已被取代')
   expect(histDelMid.allList?.total, '删 v2 后独立 include_superseded=true 列表必须 total=1').toBe(1)
   expect(histDelMid.allList?.ids, '删 v2 后独立列表只含 v3').toEqual([histFixture.v3Id])
@@ -3618,7 +3618,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(String(saveBefore.beforeSelectSaveLabel ?? ''), '未读取旧版前保存按钮仍应是普通「保存」').toBe('保存')
   expect(saveBefore.beforeSelectNoticeVisible, '未读取旧版前不应显示旧版提示').toBe(false)
   expect(String(saveBefore.readbackText ?? ''), '读取旧版后回读区必须显示旧版完整 id').toContain(saveFix.oldId)
-  expect(String(saveBefore.nameValue ?? ''), '读取旧版后名称输入必须回填旧版名称').toBe('T445 draft source')
+  expect(String(saveBefore.nameValue ?? ''), '读取旧版后名称输入必须回填旧版名称').toBe('draft source')
   expect(String(saveBefore.saveLabel ?? ''), '读取已被取代旧版后保存按钮必须改为「另存为新曲线」').toContain('另存为新曲线')
   expect(saveBefore.noticeVisible, '读取已被取代旧版后必须显示明确提示（不能静默当普通保存）').toBe(true)
   expect(String(saveBefore.noticeText ?? ''), '提示必须说明正在查看旧版本、保存会创建新当前曲线且不修改当前版本/不恢复链').toMatch(/已被取代的旧版本[\s\S]*创建一条新的当前曲线[\s\S]*不会修改当前版本[\s\S]*不会恢复版本链/)
@@ -3628,13 +3628,13 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(String(saveAttempt.requestQuery ?? ''), '保存 POST 不应把旧版 id 塞进 query').toBe('')
   expect(saveAttempt.csrf, '保存 POST 必须带 X-KHAEN-CSRF').toBe(true)
   expect(saveAttempt.status, '保存唯一新当前曲线必须 201').toBe(201)
-  expect(String(saveAttempt.requestName ?? ''), '改名必须进入 POST 请求体').toBe('T445 draft saved copy')
+  expect(String(saveAttempt.requestName ?? ''), '改名必须进入 POST 请求体').toBe('draft saved copy')
   expect(saveAttempt.requestProject, 'POST 请求必须带 project=default').toBe('default')
   expect(saveAttempt.requestPoints, 'POST 请求必须带原始 17 个点（读旧版不重采样/不丢点）').toBe(17)
   expect(saveAttempt.responseId, 'POST 回执必须给出新的 64 位 hex id').toMatch(/^[0-9a-f]{64}$/)
   expect(saveAttempt.responseId, '新曲线 id 不能等于旧版 id').not.toBe(saveFix.oldId)
   expect(saveAttempt.responseId, '新曲线 id 不能等于原当前版本 id').not.toBe(saveFix.currentId)
-  expect(saveAttempt.responseName, '回执 name 必须为改名后的新名字').toBe('T445 draft saved copy')
+  expect(saveAttempt.responseName, '回执 name 必须为改名后的新名字').toBe('draft saved copy')
   expect(saveAttempt.responseSupersededBy, '新曲线自身 superseded_by 必须为 null（是一条新的当前曲线）').toBeNull()
   expect(saveAttempt.calls, '点保存只能发出一次带 CSRF 的 POST 201；不得 PUT/PATCH').toEqual([{ method: 'POST', path: '/api/calibration/target-curves', status: 201, csrf: true }])
   expect(String(saveAttempt.toastText ?? ''), '保存成功提示应显示新曲线 id/17 点').toMatch(/已保存曲线[\s\S]*17/)
@@ -3642,22 +3642,22 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(String(saveAttempt.saveLabel ?? ''), '保存后选中的是新当前版本，按钮应变为「保存新版本」').toContain('保存新版本')
   expect(String(saveAttempt.readbackText ?? ''), '保存后回读区必须显示新曲线 id').toContain(String(saveAttempt.responseId ?? ''))
   expect(saveAttempt.rows, '保存后（开关仍勾选）列表应为 3 行：旧版 v1、原当前 v2、新当前副本').toBe(3)
-  expect((saveAttempt.rowTexts ?? []).join(' '), '列表中旧版 v1 必须仍在且仍标「已被取代」').toMatch(/T445 draft source[\s\S]*已被取代/)
-  expect((saveAttempt.rowTexts ?? []).join(' '), '原当前 v2 必须仍在且仍为「当前版本」').toMatch(/T445 draft current[\s\S]*当前版本/)
-  expect((saveAttempt.rowTexts ?? []).join(' '), '新副本必须出现在列表且为「当前版本」').toMatch(/T445 draft saved copy[\s\S]*当前版本/)
+  expect((saveAttempt.rowTexts ?? []).join(' '), '列表中旧版 v1 必须仍在且仍标「已被取代」').toMatch(/draft source[\s\S]*已被取代/)
+  expect((saveAttempt.rowTexts ?? []).join(' '), '原当前 v2 必须仍在且仍为「当前版本」').toMatch(/draft current[\s\S]*当前版本/)
+  expect((saveAttempt.rowTexts ?? []).join(' '), '新副本必须出现在列表且为「当前版本」').toMatch(/draft saved copy[\s\S]*当前版本/)
   expect(saveAttempt.allList?.total, '独立 include_superseded=true 列表必须 total=3').toBe(3)
   expect(saveAttempt.allList?.ids, '含 superseded 列表必须同时含 v1、v2、新副本').toEqual(expect.arrayContaining([saveFix.oldId, saveFix.currentId, saveAttempt.responseId]))
   expect(saveAttempt.defaultList?.total, '独立默认列表（不含旧版）必须 total=2（原当前 + 新当前副本）').toBe(2)
   expect(saveAttempt.defaultList?.ids, '默认列表 id 必须为原当前 v2 + 新副本').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
   const saveAfter = saveRec.after ?? {}
   expect(saveAfter.oldGet?.status, '保存后独立 GET 旧版 v1 必须仍 200（没被修改/删除）').toBe(200)
-  expect(saveAfter.oldGet?.name, '保存后旧版 v1 名称必须保持原值（没被 PUT 改名）').toBe('T445 draft source')
+  expect(saveAfter.oldGet?.name, '保存后旧版 v1 名称必须保持原值（没被 PUT 改名）').toBe('draft source')
   expect(saveAfter.oldGet?.superseded_by, '保存后旧版 v1 仍指向原当前 v2（版本链不恢复）').toBe(saveFix.currentId)
   expect(saveAfter.currentGet?.status, '保存后独立 GET 原当前 v2 必须仍 200').toBe(200)
-  expect(saveAfter.currentGet?.name, '原当前 v2 名称必须保持「T445 draft current」（没被覆盖）').toBe('T445 draft current')
+  expect(saveAfter.currentGet?.name, '原当前 v2 名称必须保持「draft current」（没被覆盖）').toBe('draft current')
   expect(saveAfter.currentGet?.superseded_by, '原当前 v2 仍为当前版本').toBeNull()
   expect(saveAfter.copyGet?.status, '保存后独立 GET 新副本必须 200').toBe(200)
-  expect(saveAfter.copyGet?.name, '新副本 name 必须为改名后的值').toBe('T445 draft saved copy')
+  expect(saveAfter.copyGet?.name, '新副本 name 必须为改名后的值').toBe('draft saved copy')
   expect(saveAfter.copyGet?.superseded_by, '新副本 detail 的 superseded_by 必须为 null').toBeNull()
   expect(saveAfter.copyGet?.base_id, '另存新曲线不得悄悄写 base_id 改动请求').toBeNull()
   // 同组两条当前曲线时的第 3 步求解选择 + 新控件英文/390×844 移动端。
@@ -3669,8 +3669,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(multiOptions.slice(1).map((option) => option.value), '求解下拉只能有两条当前版本').toHaveLength(2)
   expect(multiOptions.some((option) => option.value === saveFix.oldId), '被取代旧版即使显示在列表中也绝不能进入求解下拉').toBe(false)
   const multiOptionTexts = (multiOptions.slice(1).map((option) => option.text) ?? []).join(' ')
-  expect(multiOptionTexts, '求解下拉文案必须含原当前版本名').toContain('T445 draft current')
-  expect(multiOptionTexts, '求解下拉文案必须含另存的新副本名').toContain('T445 draft saved copy')
+  expect(multiOptionTexts, '求解下拉文案必须含原当前版本名').toContain('draft current')
+  expect(multiOptionTexts, '求解下拉文案必须含另存的新副本名').toContain('draft saved copy')
   expect(String(multiRec.group ?? ''), '求解组必须与第 2 步曲线组一致').toBe(curveRec.group)
   expect(multiRec.initialValue, '保存新当前副本后第 3 步必须默认选中刚保存的新副本（不能停留在保存前自动补上的旧当前版本）').toBe(saveAttempt.responseId)
   expect(multiRec.initialButtonDisabled, '默认已选中刚保存的当前曲线时求解按钮必须可用').toBe(false)
@@ -3680,16 +3680,16 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(selOriginal.buttonDisabled, '选择原当前版本后求解按钮必须可用').toBe(false)
   expect(selOriginal.warningVisible, '选择原当前版本后不应显示未选警告').toBe(false)
   // 第 3 步显式选原当前 → 去第 4 步看对比 → 回第 3 步，选择不得被重置成第 2 步的当前草案（新副本）。
-  const rt447 = multiRec.afterStepRoundtrip ?? {}
-  expect(rt447.value, '第 3 步显式选原当前后，切到第 4 步再回第 3 步，求解选择必须仍是原当前（不得被重置回第 2 步当前草案）').toBe(saveFix.currentId)
-  expect(rt447.buttonDisabled, '往返后所选原当前仍是有效候选，求解按钮必须可用').toBe(false)
-  expect(rt447.warningVisible, '往返后已有有效选择，不应显示未选警告').toBe(false)
-  expect(rt447.panelVisible, '回到第 3 步后求解面板必须可见').toBe(true)
-  const rtOptions = (rt447.options ?? []) as Array<{ value: string; text: string }>
+  const stepRoundtrip = multiRec.afterStepRoundtrip ?? {}
+  expect(stepRoundtrip.value, '第 3 步显式选原当前后，切到第 4 步再回第 3 步，求解选择必须仍是原当前（不得被重置回第 2 步当前草案）').toBe(saveFix.currentId)
+  expect(stepRoundtrip.buttonDisabled, '往返后所选原当前仍是有效候选，求解按钮必须可用').toBe(false)
+  expect(stepRoundtrip.warningVisible, '往返后已有有效选择，不应显示未选警告').toBe(false)
+  expect(stepRoundtrip.panelVisible, '回到第 3 步后求解面板必须可见').toBe(true)
+  const rtOptions = (stepRoundtrip.options ?? []) as Array<{ value: string; text: string }>
   expect(rtOptions.length, '往返后求解下拉仍是占位 + 两条当前版本').toBe(3)
   expect(rtOptions.map((option) => option.value), '往返后求解下拉仍含原当前与副本、不含旧版').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
   expect(rtOptions.some((option) => option.value === saveFix.oldId), '往返后下拉仍不得出现被取代旧版').toBe(false)
-  expect(rt447.writes, '步骤往返只允许读 compare，不得发任何写请求').toEqual([])
+  expect(stepRoundtrip.writes, '步骤往返只允许读 compare，不得发任何写请求').toEqual([])
   const selCopy = multiRec.afterSelectCopy ?? {}
   expect(selCopy.value, '再切回新副本后选择值必须为副本 id').toBe(saveAttempt.responseId)
   expect(selCopy.buttonDisabled, '选择新副本后求解按钮必须可用').toBe(false)
@@ -3754,7 +3754,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     expect(rBad.writes, '非数字最大提升被本地校验拦住时不得发写请求').toEqual([])
     const rLoad = resetRec.afterLoadSaved ?? {}
     expect(rLoad.maxBoostText, '读取已保存曲线后最大提升必须回填服务端值 12').toBe('12')
-    expect(rLoad.nameValue, '读取已保存曲线后名称必须回填 T448 saved curve').toBe('T448 saved curve')
+    expect(rLoad.nameValue, '读取已保存曲线后名称必须回填 saved curve').toBe('saved curve')
     expect(rLoad.inlineInvalidVisible, '读取合法曲线后 inline 最大提升错误必须消失').toBe(false)
     expect(rLoad.localErrorVisible, '点「读取」已保存曲线替换草稿后，旧的本地校验错误提示必须消失（不能残留）').toBe(false)
     expect(rLoad.errorBlocks, '读取合法曲线后页面上不应残留任何 .c3-error').toBe(0)
@@ -3788,8 +3788,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     expect(sfRec.errorBlocks, '同一次 409 失败只能显示一个错误块（原先本地主句 + jobError 原文重复两遍）').toBe(1)
     expect(sfRec.errorRoleAlert, '求解创建失败错误块必须 role=alert').toBe(1)
     expect(String(sfRec.errorText ?? ''), '错误块必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
-    expect(String(sfRec.errorText ?? ''), '错误块必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t450-fixture')
-    expect(String(sfRec.originalText ?? ''), '第二条原文行必须是 code · message 原样').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t450-fixture/)
+    expect(String(sfRec.errorText ?? ''), '错误块必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-solve-curve')
+    expect(String(sfRec.originalText ?? ''), '第二条原文行必须是 code · message 原样').toMatch(/switch_busy\s*·\s*another calibration job is active: job-solve-curve/)
     expect(sfRec.jobPanelBeforeSwitch, '同步 409 失败不应生成假求解 job 面板').toBe(0)
     expect(sfRec.postCount, '整个失败场景只应点击求解并发出一次 POST').toBe(1)
     expect(sfRec.afterSwitch?.curveId, '换曲线后下拉必须真的切到第二条 fixture').toBe(sfFix[1]?.id)
@@ -3811,8 +3811,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     expect(mfRec.afterServerError?.localErrorVisible, '服务端已记录 jobError 时不得再显示本地主句').toBe(false)
     expect(mfRec.afterServerError?.measureErrorVisible, '测量创建失败必须显示统一 measure-error 块').toBe(true)
     expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'measure-error 必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
-    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'measure-error 必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t452-fixture')
-    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), '错误原文必须保持 code · message 一行').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t452-fixture/)
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'measure-error 必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-measure-start')
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), '错误原文必须保持 code · message 一行').toMatch(/switch_busy\s*·\s*another calibration job is active: job-measure-start/)
     expect(mfRec.afterDraftEdit?.errorBlocks, '改草稿（取消出声授权）后旧的测量创建错误必须立即消失').toBe(0)
     expect(mfRec.afterDraftEdit?.localErrorVisible, '改草稿后本地错误也不得残留').toBe(false)
     expect(mfRec.afterDraftEdit?.measureErrorVisible, '改草稿后旧 measure-error 必须消失').toBe(false)

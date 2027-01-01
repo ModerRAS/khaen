@@ -18,7 +18,7 @@ export const LONG_ALIGNMENT_REASON =
 
 /** 缺失字段原因（同样是后端原文）。 */
 export const MISSING_MODE_REASON =
-  'the rt-host status file (khaen-rt-status/v1) does not report this stream mode: the running rt-host predates the T311/T311b per-stream buffer snapshot, so mode is null instead of being inferred from the settings file'
+  'the rt-host status file (khaen-rt-status/v1) does not report this stream mode: the running rt-host predates the per-stream buffer snapshot, so mode is null instead of being inferred from the settings file'
 
 export const MISSING_TARGET_REASON =
   'the rt-host status file (khaen-rt-status/v1) does not report target_ms for this stream, so the value is null instead of being derived from latency_frames'
