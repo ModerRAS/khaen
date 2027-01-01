@@ -165,11 +165,77 @@ impl Default for SinglePointBudgetRequest {
 }
 
 /// 默认候选网格（少量、避免默认搜索无限慢）：已验证低延迟策略 + 大延迟回退。
+///
+/// 这是与预算无关的旧基线（低预算/显式兼容用）；空 `request.candidates` 时入口改用
+/// `default_candidates_for_budget`，在大预算时追加更大 taps 的预算利用候选。
 pub fn default_candidates() -> Vec<SinglePointCandidate> {
     vec![
         SinglePointCandidate::verified_default(),
         SinglePointCandidate::relaxed_delay(),
     ]
+}
+
+/// 预算感知默认候选网格里按预算放大 taps 的上限（性能约束）。
+/// 默认 nfft=16384；taps=16384 的单次设计 FFT 为 32768 点明显更慢，
+/// 因此默认网格最多用到 8192；更大的 taps 仍可由调用方显式 `candidates` 传入。
+pub const BUDGET_AWARE_DEFAULT_MAX_TAPS: usize = 8192;
+/// 默认候选网格最多追加的预算利用候选个数（性能约束：每个候选都跑完整预算搜索）。
+pub const BUDGET_AWARE_DEFAULT_MAX_EXTRA_CANDIDATES: usize = 2;
+
+/// 预算感知默认候选：旧两项基线（taps=2048）保持不变 + 按本次可用 FIR 预算追加较大 taps 候选。
+///
+/// 旧基线的 relaxed_delay（taps=2048, delay_fraction=0.5）在 `available_for_fir_samples * 0.5`
+/// 超过 taps 时会被设计器跳过并逐半回退到更小 D_sys，大预算因此无法利用更多允许延迟。
+/// 这里按比例 `[0.5, 0.25, 0.125]`（按顺序，最多追加
+/// `BUDGET_AWARE_DEFAULT_MAX_EXTRA_CANDIDATES` 个）计算 `target = floor(available * fraction)`
+/// （即该候选声明的 D_sys），取大于 target 的最小 2 的幂作为 taps，仅当：
+/// `taps > DEFAULT_HF_TAPS`、`taps <= nfft`、`taps <= BUDGET_AWARE_DEFAULT_MAX_TAPS` 且
+/// `target < nfft`（保证导出配置 target_delay < nfft 合法）时追加；
+/// 这样设计器在该候选上不需要因 taps 上限回退，D_sys 随预算真实增长。
+/// `available_for_fir_samples == 0` 或 `nfft == 0` 时仅返回旧基线（保持低预算/错误行为）。
+pub fn default_candidates_for_budget(
+    available_for_fir_samples: usize,
+    nfft: usize,
+) -> Vec<SinglePointCandidate> {
+    let mut out = default_candidates();
+    if available_for_fir_samples == 0 || nfft == 0 {
+        return out;
+    }
+    let mut extra = 0usize;
+    for fraction in [0.5_f64, 0.25_f64, 0.125_f64] {
+        if extra >= BUDGET_AWARE_DEFAULT_MAX_EXTRA_CANDIDATES {
+            break;
+        }
+        let target = ((available_for_fir_samples as f64) * fraction).floor() as usize;
+        if target == 0 || target >= nfft {
+            continue;
+        }
+        let Some(taps) = target
+            .checked_add(1)
+            .and_then(usize::checked_next_power_of_two)
+        else {
+            continue;
+        };
+        if taps <= DEFAULT_HF_TAPS
+            || taps > nfft
+            || taps > BUDGET_AWARE_DEFAULT_MAX_TAPS
+            || out
+                .iter()
+                .any(|c| c.taps == taps && (c.delay_fraction - fraction).abs() <= f64::EPSILON)
+        {
+            continue;
+        }
+        out.push(SinglePointCandidate {
+            label: format!("taps{taps}-d{fraction}-p{DEFAULT_PHASE_BUDGET_FRACTION}"),
+            taps,
+            delay_fraction: fraction,
+            phase_budget_fraction: DEFAULT_PHASE_BUDGET_FRACTION,
+            role: ChannelRole::Main,
+            lf_taps: None,
+        });
+        extra += 1;
+    }
+    out
 }
 
 /// 结果状态。
@@ -879,8 +945,17 @@ fn design_single_point_budget_impl(
             bail!("joint_rounds 必须 >= 1");
         }
     }
-    let candidates: Vec<SinglePointCandidate> = if request.candidates.is_empty() {
-        default_candidates()
+    let total_budget_samples = (request.total_latency_budget_ms / 1000.0 * cfg.fs).floor() as usize;
+    let other_stages_samples = (request.other_stages_delay_ms / 1000.0 * cfg.fs).ceil() as usize;
+    let available_for_fir_samples = total_budget_samples.saturating_sub(other_stages_samples);
+    let using_default_candidates = request.candidates.is_empty();
+    let candidates: Vec<SinglePointCandidate> = if using_default_candidates {
+        if available_for_fir_samples == 0 {
+            // 预算连其他阶段都覆盖不了：保持旧默认候选，走既有校验/预算不足行为。
+            default_candidates()
+        } else {
+            default_candidates_for_budget(available_for_fir_samples, cfg.nfft)
+        }
     } else {
         request.candidates.clone()
     };
@@ -904,9 +979,6 @@ fn design_single_point_budget_impl(
         }
     }
 
-    let total_budget_samples = (request.total_latency_budget_ms / 1000.0 * cfg.fs).floor() as usize;
-    let other_stages_samples = (request.other_stages_delay_ms / 1000.0 * cfg.fs).ceil() as usize;
-    let available_for_fir_samples = total_budget_samples.saturating_sub(other_stages_samples);
     let mut ledger = SinglePointBudgetLedger {
         total_latency_budget_ms: request.total_latency_budget_ms,
         total_budget_samples_floor: total_budget_samples,
@@ -1552,6 +1624,25 @@ fn design_single_point_budget_impl(
             selected_d,
             actual_samples,
             actual_samples as f64 / cfg.fs * 1000.0
+        ),
+        format!(
+            "候选网格：{}（共 {} 个：{}）；选中候选 {}（taps={}，delay_fraction={}，phase_budget_fraction={}，D_sys={} samples）",
+            if using_default_candidates {
+                "预算感知默认（空 request.candidates）"
+            } else {
+                "调用方显式 request.candidates"
+            },
+            candidates.len(),
+            candidates
+                .iter()
+                .map(|c| format!("{}[taps={},d={},p={}]", c.label, c.taps, c.delay_fraction, c.phase_budget_fraction))
+                .collect::<Vec<_>>()
+                .join(", "),
+            chosen_spec.label,
+            chosen_spec.taps,
+            chosen_spec.delay_fraction,
+            chosen_spec.phase_budget_fraction,
+            selected_d
         ),
         format!(
             "内部质量门：{}（仅用于排序与披露，不是 Dirac 合格结论）",
@@ -2231,6 +2322,207 @@ mod tests {
         assert!(
             out_b.budget.actual_total_delay_samples.unwrap()
                 <= out_b.budget.total_budget_samples_floor
+        );
+    }
+
+    #[test]
+    fn default_candidates_for_budget_grows_with_available_fir_budget() {
+        let legacy = default_candidates();
+        assert_eq!(legacy.len(), 2);
+        let legacy_specs: Vec<(usize, f64)> =
+            legacy.iter().map(|c| (c.taps, c.delay_fraction)).collect();
+        assert_eq!(legacy_specs, vec![(2048, 0.0625), (2048, 0.5)]);
+
+        // 60 ms - 20 ms = 1920 samples：加不出比 taps=2048 更大的候选，保持旧两项基线。
+        let low = default_candidates_for_budget(1_920, 16_384);
+        assert_eq!(
+            low.iter()
+                .map(|c| (c.taps, c.delay_fraction))
+                .collect::<Vec<_>>(),
+            legacy_specs,
+            "低预算默认候选必须与旧网格完全一致"
+        );
+
+        // 120 ms - 20 ms = 4800 samples：追加 taps=4096@d0.5（D_sys=2400）。
+        let mid = default_candidates_for_budget(4_800, 16_384);
+        assert_eq!(mid.len(), 3);
+        assert_eq!((mid[2].taps, mid[2].delay_fraction), (4096, 0.5));
+        assert_eq!(mid[2].label, "taps4096-d0.5-p0.75");
+        assert_eq!(mid[2].phase_budget_fraction, DEFAULT_PHASE_BUDGET_FRACTION);
+        assert_eq!(mid[2].role, ChannelRole::Main);
+        assert_eq!(mid[2].lf_taps, None);
+        assert_eq!(
+            mid[..2]
+                .iter()
+                .map(|c| (c.taps, c.delay_fraction))
+                .collect::<Vec<_>>(),
+            legacy_specs,
+            "预算利用候选只能追加，旧基线保持在前"
+        );
+
+        // 240 ms - 20 ms = 10560 samples：追加 taps=8192@d0.5（D_sys=5280）与 taps=4096@d0.25（D_sys=2640）。
+        let high = default_candidates_for_budget(10_560, 16_384);
+        assert_eq!(high.len(), 4);
+        assert_eq!(
+            high[2..]
+                .iter()
+                .map(|c| (c.taps, c.delay_fraction, c.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (8192, 0.5, "taps8192-d0.5-p0.75"),
+                (4096, 0.25, "taps4096-d0.25-p0.75"),
+            ]
+        );
+        for (available, grid) in [(4_800, &mid), (10_560, &high)] {
+            for c in grid.iter().skip(2) {
+                let target = ((available as f64) * c.delay_fraction).floor() as usize;
+                assert!(
+                    c.taps > target,
+                    "预算利用候选必须保证 D_sys={target} < taps={} 以免被回退",
+                    c.taps
+                );
+                assert!(target < 16_384, "target_delay 必须 < nfft");
+                assert!(c.taps <= 16_384);
+            }
+        }
+
+        // 更大预算：0.5 需要 16384 超过上限 8192 → 跳过；改由 0.25→8192、0.125→4096 补齐，
+        // 仍最多只追加 BUDGET_AWARE_DEFAULT_MAX_EXTRA_CANDIDATES 个候选。
+        let huge = default_candidates_for_budget(20_000, 16_384);
+        assert_eq!(huge.len(), 4);
+        assert_eq!(
+            huge[2..]
+                .iter()
+                .map(|c| (c.taps, c.delay_fraction))
+                .collect::<Vec<_>>(),
+            vec![(8192, 0.25), (4096, 0.125)]
+        );
+        assert!(huge.iter().all(|c| c.taps <= BUDGET_AWARE_DEFAULT_MAX_TAPS));
+
+        // nfft 上限：taps 不得超过 nfft；nfft=2048 时没有可追加的更大 taps 候选。
+        let capped = default_candidates_for_budget(4_800, 4_096);
+        assert!(capped.iter().all(|c| c.taps <= 4_096));
+        assert!(capped.iter().any(|c| c.taps == 4_096));
+        let small_nfft = default_candidates_for_budget(4_800, 2_048);
+        assert_eq!(
+            small_nfft
+                .iter()
+                .map(|c| (c.taps, c.delay_fraction))
+                .collect::<Vec<_>>(),
+            legacy_specs
+        );
+
+        // 可用预算为 0：旧基线（走既有校验/预算不足行为）。
+        let zero = default_candidates_for_budget(0, 16_384);
+        assert_eq!(
+            zero.iter()
+                .map(|c| (c.taps, c.delay_fraction))
+                .collect::<Vec<_>>(),
+            legacy_specs
+        );
+    }
+
+    #[test]
+    fn default_grid_uses_budget_for_larger_taps_and_delay() {
+        let (cfg, xover, plants, target, weights) = fixture();
+        let design_at = |total_ms: f64| {
+            let mut req = request_with(total_ms, -40.0);
+            req.candidates.clear();
+            design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+                .unwrap_or_else(|e| panic!("合法预算 {total_ms} ms 必须成功：{e:#}"))
+        };
+        let low = design_at(60.0);
+        let mid = design_at(120.0);
+        let high = design_at(240.0);
+
+        let mut summaries = Vec::new();
+        for (name, out, total_ms, expected_max_taps) in [
+            ("60ms", &low, 60.0, 2048usize),
+            ("120ms", &mid, 120.0, 4096),
+            ("240ms", &high, 240.0, 8192),
+        ] {
+            let total_budget = (total_ms / 1000.0 * cfg.fs).floor() as usize;
+            let actual = out
+                .budget
+                .actual_total_delay_samples
+                .unwrap_or_else(|| panic!("{name}: 必须有实际延迟"));
+            assert!(
+                actual <= total_budget,
+                "{name}: 实际延迟 {actual} 必须 <= 总预算 {total_budget}"
+            );
+            let bytes = out
+                .plan_bytes
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}: 必须产出 ABI v3 方案字节"));
+            let decoded = Plan::decode(bytes).expect("方案字节必须可按 ABI v3 解码");
+            assert!(decoded.crossover.is_some(), "{name}: 应含分频段");
+            assert!(decoded.post_fir.is_none(), "{name}: 应是 ABI v3 分叉支路");
+            let max_taps = out
+                .candidates
+                .iter()
+                .map(|c| c.taps)
+                .max()
+                .unwrap_or_default();
+            assert_eq!(
+                max_taps, expected_max_taps,
+                "{name}: 候选评估应覆盖预算感知网格的最大 taps"
+            );
+            let chosen_idx = out.selected_candidate.expect("必须有选中候选");
+            let report = &out.candidates[chosen_idx];
+            assert!(report.selected);
+            assert_eq!(out.config.hf_taps, report.taps);
+            let d_sys = report
+                .system_target_delay_samples
+                .expect("选中候选必须带 D_sys");
+            assert_eq!(out.config.target_delay as u32, d_sys);
+            assert_eq!(out.budget.system_target_delay_samples, Some(d_sys));
+            assert!(
+                out.notes.iter().any(|n| n.contains("候选网格：")),
+                "{name}: notes 必须披露候选网格"
+            );
+            println!(
+                "{name}: selected={} taps={} D_sys={} actual={} met_gate={} score={:.6} graph_id={} plan_bytes={}",
+                report.label,
+                report.taps,
+                d_sys,
+                actual,
+                report.met_gate,
+                report.score,
+                decoded.graph_id_hex(),
+                bytes.len()
+            );
+            summaries.push((
+                out.budget.system_target_delay_samples,
+                out.config.hf_taps,
+                decoded.graph_id_hex(),
+                bytes.clone(),
+            ));
+        }
+        let (low_s, mid_s, high_s) = (&summaries[0], &summaries[1], &summaries[2]);
+        assert_ne!(
+            low_s, mid_s,
+            "60ms 与 120ms 必须在 D_sys/taps/方案上真正重新设计"
+        );
+        assert_ne!(
+            mid_s, high_s,
+            "120ms 与 240ms 必须在 D_sys/taps/方案上真正重新设计"
+        );
+        assert_ne!(
+            low_s, high_s,
+            "60ms 与 240ms 必须在 D_sys/taps/方案上真正重新设计"
+        );
+        // 240ms 的可用预算更大，其默认网格必须提供比 120ms 更大的 D_sys 目标候选（taps=8192@d0.5）。
+        assert!(
+            high.candidates
+                .iter()
+                .any(|c| c.taps == 8192 && c.delay_fraction == 0.5 && c.within_budget),
+            "240ms 应评估 taps8192@d0.5 预算利用候选"
+        );
+        assert!(
+            mid.candidates
+                .iter()
+                .any(|c| c.taps == 4096 && c.delay_fraction == 0.5 && c.within_budget),
+            "120ms 应评估 taps4096@d0.5 预算利用候选"
         );
     }
 

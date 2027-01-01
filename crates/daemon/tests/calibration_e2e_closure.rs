@@ -514,9 +514,10 @@ async fn get_job(server: &support::TestServer, job_id: &str) -> Value {
     response.json()
 }
 
-/// 轮询到终态（求解 job 是离线数学通过，几秒内就该结束）。
+/// 轮询到终态（求解 job 是离线数学通过；预算感知更大 taps 候选与并行测试下可能超过 60s，
+/// 这里留足余量，避免把慢求解误判成卡死）。
 async fn wait_solve_terminal(server: &support::TestServer, job_id: &str) -> Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     loop {
         let body = get_job(server, job_id).await;
         let state = body["job"]["status"].as_str().unwrap_or("");

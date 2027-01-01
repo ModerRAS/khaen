@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -1202,9 +1202,10 @@ async fn get_job(server: &support::TestServer, job_id: &str) -> Value {
     response.json()
 }
 
-/// 轮询到终态（求解 job 是离线数学通过，几秒内就该结束）。
+/// 轮询到终态（求解 job 是离线数学通过；预算感知更大 taps 候选与并行测试下可能超过 60s，
+/// 这里留足余量，避免把慢求解误判成卡死）。
 async fn wait_solve_terminal(server: &support::TestServer, job_id: &str) -> Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     loop {
         let body = get_job(server, job_id).await;
         let state = body["job"]["status"].as_str().unwrap_or("");
@@ -7886,6 +7887,494 @@ fn budget_hybrid_hf_lanes_use_per_lane_group_target_curves() {
         reference["worst_pre_margin_db"],
     );
     assert_single_point_position_reports(design);
+}
+
+/// 预算变化必须重新联合设计整套滤波器（同一 3ch L/R/Lfe 夹具 / 同一逐 HF·sub lane 分组目标
+/// 曲线 / 同一单点位置，仅改 `total_latency_budget_ms`）：80 ms 与 120 ms 两预算分别求解并读回
+/// solution.json/plan.bin，预算账本（total_budget_samples_floor/available_for_fir_samples）必须随
+/// 预算变化；host admission 的真实链延迟必须各自落在预算内，ABI v3 无 post_fir；逐 lane 目标映射
+/// 与角色窗口必须与预算无关保持一致；而方案字节、所选候选/D_sys/taps/实际链延迟必须随预算
+/// 真正重新求解（不能写死档位）。注意：旧默认候选只有 taps=2048（D_sys<2048）时两预算都饱和在
+/// 相同 D_sys、输出相同，本测试按新预期断言二者必须不同（默认候选网格按可用 FIR 预算补齐更大
+/// taps/延迟候选后应通过）。选 3ch 夹具是为控制测试耗时（5ch 4.1 两预算实测 ~108s）。
+/// 合成夹具上的模型预测，不是实测、不是 Dirac 合格结论。
+#[test]
+fn budget_change_redesigns_per_lane_group_target_design() {
+    struct BudgetSnapshot {
+        budget_ms: f64,
+        budget_floor: u64,
+        status: String,
+        met_gate: bool,
+        selected_index: u64,
+        selected_label: String,
+        selected_taps: u64,
+        selected_delay_fraction: f64,
+        available_for_fir_samples: u64,
+        d_sys: Option<u64>,
+        actual_samples: u64,
+        actual_ms: f64,
+        plan_sha256: String,
+        plan_bytes: Vec<u8>,
+        elapsed: Duration,
+        design: Value,
+    }
+
+    let total_started = Instant::now();
+    let project = TempProject::new("budget-change-per-lane-redesign");
+    // 3 通道（L/R/Lfe）合成测量：DAC 0/1 为 front 卫星、DAC 2 为低音炮（延时反相）。
+    let stimulus = stimulus();
+    let mut captures = Vec::new();
+    for channel in 0..3u32 {
+        let ir = if channel == 2 {
+            delta_ir(512, 300, -0.5)
+        } else {
+            delta_ir(512, 240, 0.5)
+        };
+        let samples = synthetic_capture(&stimulus, &ir);
+        captures.push(write_capture(project.path(), channel, &samples));
+    }
+    write_measurement_index(project.path(), captures);
+    seal_measurement_manifest(project.path());
+    let group = derive_groups(&[
+        SpeakerRow {
+            channel: 0,
+            role: SpeakerRole::L,
+        },
+        SpeakerRow {
+            channel: 1,
+            role: SpeakerRole::R,
+        },
+        SpeakerRow {
+            channel: 2,
+            role: SpeakerRole::Lfe,
+        },
+    ]);
+    let layout = group.layout.clone().expect("derived layout");
+    let front_id = write_curve(
+        project.path(),
+        curve_content("front", &layout, |hz| if hz < 200.0 { -2.0 } else { 0.0 }),
+    );
+    let sub_id = default_curve_group(project.path(), "sub", &layout);
+    let group_curves = curves(&[("front", &front_id), ("sub", &sub_id)]);
+
+    let mut snapshots = Vec::new();
+    for budget_ms in [80.0_f64, 120.0_f64] {
+        let budget_floor = (budget_ms / 1000.0 * RATE as f64).floor() as u64;
+        let mut req = budget_request("demo", group_curves.clone(), budget_ms);
+        req.channels = Some(3);
+        let started = Instant::now();
+        let outcome = solve_project(project.path(), &req, &group)
+            .unwrap_or_else(|error| panic!("{budget_ms} ms 预算求解失败：{error:?}"));
+        let elapsed = started.elapsed();
+
+        // 同一个项目目录里后一次求解覆盖 solution.json/plan.bin：读回磁盘核对这就是当前预算的设计。
+        let on_disk: Value = read_json(&outcome.solution_path);
+        let design = &outcome.solution["design"];
+        assert_eq!(
+            design, &on_disk["design"],
+            "{budget_ms} ms 预算：返回 design 必须与磁盘 solution.json 一致"
+        );
+        assert_eq!(
+            on_disk["design"]["budget_ledger"]["total_budget_samples_floor"].as_u64(),
+            Some(budget_floor),
+            "{budget_ms} ms 预算：solution.json 预算账本必须记录当前总预算"
+        );
+        assert_eq!(
+            design["mode"],
+            json!("budget_hybrid"),
+            "{budget_ms} ms 预算：必须走 budget_hybrid 分支"
+        );
+        let status = design["status"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{budget_ms} ms 预算：design.status 必须是字符串：{design}"))
+            .to_string();
+        assert_ne!(
+            status, "budget_insufficient",
+            "{budget_ms} ms 预算不足（最小所需：{} ms）：{design}",
+            design["budget_ledger"]["minimum_required_total_delay_ms"]
+        );
+        let met_gate = design["met_gate"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{budget_ms} ms 预算：design.met_gate 必须为布尔：{design}"));
+
+        let plan = Plan::decode(&outcome.plan_bytes)
+            .unwrap_or_else(|error| panic!("{budget_ms} ms 预算：ABI v3 解码失败：{error:?}"));
+        assert!(
+            plan.post_fir.is_none(),
+            "{budget_ms} ms 预算：必须保持 ABI v3 无 post_fir"
+        );
+        let crossover = plan.crossover.as_ref().expect("3ch 预算方案必须含分频段");
+        assert_eq!(
+            crossover.lanes, 5,
+            "{budget_ms} ms：3 LF + 2 HF = 5 条分频 lane"
+        );
+        let matrix = plan
+            .matrix
+            .as_ref()
+            .expect("3ch 预算方案必须含 lane 矩阵段");
+        assert_eq!(
+            (matrix.rows, matrix.cols),
+            (3, 5),
+            "{budget_ms} ms：矩阵必须为 3 行 × 5 列"
+        );
+
+        let ledger = &design["budget_ledger"];
+        assert_eq!(
+            ledger["total_budget_samples_floor"].as_u64(),
+            Some(budget_floor),
+            "{budget_ms} ms：total_budget_samples_floor 必须 = floor(ms * 48k)"
+        );
+        assert_eq!(
+            ledger["total_latency_budget_ms"].as_f64(),
+            Some(budget_ms),
+            "{budget_ms} ms：账本必须记录请求的总预算"
+        );
+        let host_admission = khaen_host::admission::admit(
+            &plan,
+            &khaen_host::admission::AdmissionLimits {
+                max_latency_samples: budget_floor,
+                ..Default::default()
+            },
+        );
+        let host_latency_samples = host_admission.budget.latency_samples;
+        assert!(
+            host_latency_samples <= budget_floor,
+            "{budget_ms} ms 预算：host admission 实际链延迟 {host_latency_samples} samples 必须 ≤ 总预算 {budget_floor} samples"
+        );
+        assert_eq!(
+            ledger["actual_total_delay_samples"].as_u64(),
+            Some(host_latency_samples),
+            "{budget_ms} ms：budget ledger 实际延迟必须报告 host admission 复核值"
+        );
+        assert_eq!(
+            ledger["plan_host_latency_samples"].as_u64(),
+            Some(host_latency_samples),
+            "{budget_ms} ms：plan_host_latency_samples 必须与 host admission 一致"
+        );
+        assert_eq!(
+            design["plan_host_latency_samples"].as_u64(),
+            Some(host_latency_samples),
+            "{budget_ms} ms：design.plan_host_latency_samples 必须与 host admission 一致"
+        );
+        let actual_ms = ledger["actual_total_delay_ms"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{budget_ms} ms：actual_total_delay_ms 必须存在：{design}"));
+        assert!(
+            actual_ms.is_finite() && actual_ms <= budget_ms + 1e-9,
+            "{budget_ms} ms：实际链延迟 {actual_ms} ms 必须有限且 ≤ 总预算"
+        );
+        assert_eq!(
+            design["plan_sha256"].as_str(),
+            Some(outcome.plan_sha256.as_str()),
+            "{budget_ms} ms：design.plan_sha256 必须与 plan.bin 身份一致"
+        );
+        assert_eq!(
+            sha256_hex(&outcome.plan_bytes),
+            outcome.plan_sha256,
+            "{budget_ms} ms：plan.bin 字节 sha256 必须与 outcome 身份一致"
+        );
+
+        // 系统指标（模型预测）必须是 4 个标准频带且全部有限。
+        let system_metrics = design["system_metrics"].as_array().unwrap_or_else(|| {
+            panic!("{budget_ms} ms：design.system_metrics 必须是数组：{design}")
+        });
+        let expected_bands = ["LF 25-150", "Xover 150-250", "HF 250-16k", "Full 25-16k"];
+        assert_eq!(
+            system_metrics.len(),
+            4,
+            "{budget_ms} ms：system_metrics 必须给出 4 个标准频带：{design}"
+        );
+        for (band, expected_name) in system_metrics.iter().zip(expected_bands) {
+            assert_eq!(
+                band["name"],
+                json!(expected_name),
+                "{budget_ms} ms：system_metrics 频带顺序/名称必须稳定：{band}"
+            );
+            for field in [
+                "f_lo_hz",
+                "f_hi_hz",
+                "rms_complex_err_db",
+                "ref_rms_complex_err_db",
+                "avg_mag_dev_mean_db",
+                "avg_mag_dev_max_db",
+                "mag_mean_abs_dev_db",
+                "mag_max_abs_dev_db",
+                "phase_rms_err_deg",
+                "spatial_std_mean_db",
+                "spatial_std_max_db",
+                "mean_group_delay_ms",
+                "max_group_delay_ms",
+            ] {
+                let value = band[field].as_f64().unwrap_or_else(|| {
+                    panic!("{budget_ms} ms：system_metrics.{expected_name}.{field} 必须是有限数值：{band}")
+                });
+                assert!(
+                    value.is_finite(),
+                    "{budget_ms} ms：system_metrics.{expected_name}.{field} 必须是有限数值：{band}"
+                );
+            }
+        }
+        let system_band_rms = |name: &str| -> f64 {
+            system_metrics
+                .iter()
+                .find(|band| band["name"] == json!(name))
+                .unwrap_or_else(|| panic!("{budget_ms} ms：system_metrics 缺频带 {name}"))
+                ["rms_complex_err_db"]
+                .as_f64()
+                .expect("system band rms")
+        };
+
+        let selected = &design["selected_candidate"];
+        let report = &selected["report"];
+        let selected_index = selected["index"].as_u64().unwrap_or_else(|| {
+            panic!("{budget_ms} ms：selected_candidate.index 必须存在：{selected}")
+        });
+        let selected_label = report["label"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!("{budget_ms} ms：selected_candidate.report.label 必须存在：{report}")
+            })
+            .to_string();
+        let selected_taps = report["taps"].as_u64().unwrap_or_else(|| {
+            panic!("{budget_ms} ms：selected_candidate.report.taps 必须存在：{report}")
+        });
+        let selected_delay_fraction = report["delay_fraction"].as_f64().unwrap_or_else(|| {
+            panic!("{budget_ms} ms：selected_candidate.report.delay_fraction 必须存在：{report}")
+        });
+        let d_sys = report["system_target_delay_samples"].as_u64();
+        assert!(selected_taps > 0, "{budget_ms} ms：taps 必须 > 0：{report}");
+        assert!(
+            selected_delay_fraction > 0.0 && selected_delay_fraction <= 1.0,
+            "{budget_ms} ms：delay_fraction 必须在 (0,1]：{report}"
+        );
+        assert!(
+            d_sys.unwrap_or(0) > 0,
+            "{budget_ms} ms：D_sys 必须 > 0：{report}"
+        );
+        assert_eq!(
+            ledger["system_target_delay_samples"].as_u64(),
+            d_sys,
+            "{budget_ms} ms：账本 D_sys 必须与所选候选一致"
+        );
+        let available_for_fir_samples = ledger["available_for_fir_samples"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                panic!("{budget_ms} ms：available_for_fir_samples 必须存在：{ledger}")
+            });
+
+        // 逐 lane 分组目标映射与角色/窗口按布局分组（3ch：DAC 0/1 为 front main，DAC 2 为 sub），与预算无关。
+        let mapping = &design["target_mapping"];
+        assert_eq!(
+            mapping["mode"],
+            json!("per_lane_hf_group_curves"),
+            "{budget_ms} ms：必须声明逐 HF lane 分组目标映射：{mapping}"
+        );
+        assert_eq!(
+            mapping["sub_target_mapping"],
+            json!("per_lane_sub_group_curves"),
+            "{budget_ms} ms：必须声明逐 sub lane 分组目标映射：{mapping}"
+        );
+        let hf_lanes = mapping["hf_lanes"].as_array().unwrap_or_else(|| {
+            panic!("{budget_ms} ms：target_mapping.hf_lanes 必须是数组：{mapping}")
+        });
+        let sub_lanes = mapping["sub_lanes"].as_array().unwrap_or_else(|| {
+            panic!("{budget_ms} ms：target_mapping.sub_lanes 必须是数组：{mapping}")
+        });
+        assert_eq!(
+            hf_lanes.len(),
+            2,
+            "{budget_ms} ms：2 个 HF 卫星 lane：{mapping}"
+        );
+        assert_eq!(
+            sub_lanes.len(),
+            1,
+            "{budget_ms} ms：1 个 sub lane：{mapping}"
+        );
+        assert_eq!(
+            hf_lanes
+                .iter()
+                .map(|lane| lane["group"].as_str().expect("hf lane group"))
+                .collect::<Vec<_>>(),
+            vec!["front", "front"],
+            "{budget_ms} ms：HF lane 分组必须按布局 front/front：{mapping}"
+        );
+        assert_eq!(
+            hf_lanes
+                .iter()
+                .map(|lane| lane["dac"].as_u64().expect("hf lane dac"))
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "{budget_ms} ms：HF lane 顺序按非 sub 升序：{mapping}"
+        );
+        assert_eq!(
+            sub_lanes[0]["dac"],
+            json!(2),
+            "{budget_ms} ms：sub lane DAC 2：{mapping}"
+        );
+        assert_eq!(
+            sub_lanes[0]["group"],
+            json!("sub"),
+            "{budget_ms} ms：sub lane 必须映射 sub 分组曲线：{mapping}"
+        );
+        assert_per_lane_dirac_roles(design, &["main", "main"], &[2.0, 2.0]);
+        assert_gain_headroom_disclosure(design, 2);
+        assert_single_point_position_reports(design);
+
+        println!(
+            "budget_redesign: budget={budget_ms}ms floor={budget_floor} elapsed_ms={} status={status} met_gate={met_gate} selected_index={selected_index} label={selected_label} taps={selected_taps} delay_fraction={selected_delay_fraction} D_sys={d_sys:?} available_for_fir={available_for_fir_samples} actual_chain_samples={host_latency_samples} actual_chain_ms={:.3} plan_sha256={} full_rms_db={:.4} hf_rms_db={:.4} lf_rms_db={:.4}",
+            elapsed.as_millis(),
+            actual_ms,
+            &outcome.plan_sha256[..16.min(outcome.plan_sha256.len())],
+            system_band_rms("Full 25-16k"),
+            system_band_rms("HF 250-16k"),
+            system_band_rms("LF 25-150"),
+        );
+
+        snapshots.push(BudgetSnapshot {
+            budget_ms,
+            budget_floor,
+            status,
+            met_gate,
+            selected_index,
+            selected_label,
+            selected_taps,
+            selected_delay_fraction,
+            available_for_fir_samples,
+            d_sys,
+            actual_samples: host_latency_samples,
+            actual_ms,
+            plan_sha256: outcome.plan_sha256.clone(),
+            plan_bytes: outcome.plan_bytes.clone(),
+            elapsed,
+            design: design.clone(),
+        });
+    }
+
+    assert_eq!(snapshots.len(), 2, "必须分别求出两个预算的方案");
+    let (small, large) = (&snapshots[0], &snapshots[1]);
+    assert_eq!(small.budget_ms, 80.0);
+    assert_eq!(large.budget_ms, 120.0);
+    assert_eq!(small.budget_floor, 3_840, "80 ms @48k = 3840 samples");
+    assert_eq!(large.budget_floor, 5_760, "120 ms @48k = 5760 samples");
+    assert!(
+        large.available_for_fir_samples > small.available_for_fir_samples,
+        "总预算扩大后可用 FIR 预算必须扩大：80ms={} 120ms={}",
+        small.available_for_fir_samples,
+        large.available_for_fir_samples
+    );
+
+    // 预算变化必须由账本真实驱动：总预算 floor 与可用 FIR 预算必须随请求变化（不是写死的固定档位）。
+    assert_ne!(
+        small.design["budget_ledger"]["total_budget_samples_floor"],
+        large.design["budget_ledger"]["total_budget_samples_floor"],
+        "budget_ledger.total_budget_samples_floor 必须随总预算变化：80ms={} 120ms={}",
+        small.budget_floor,
+        large.budget_floor
+    );
+    assert_ne!(
+        small.design["budget_ledger"]["available_for_fir_samples"],
+        large.design["budget_ledger"]["available_for_fir_samples"],
+        "available_for_fir_samples 必须随总预算扩大"
+    );
+    assert_ne!(
+        small.design, large.design,
+        "预算变化必须让 design 结果（至少预算账本）实际不同"
+    );
+
+    // 预算变化必须真正重新联合设计：方案字节 + (D_sys / 所选候选 label/taps/delay_fraction /
+    // 实际链延迟) 至少一项不同。旧实现只有 taps=2048 默认候选时两预算都饱和在 D_sys=1440、输出
+    // 相同；默认候选网格按可用 FIR 预算加入更大 taps/延迟候选后，120ms 必须选出不同设计。
+    assert_ne!(
+        small.plan_bytes, large.plan_bytes,
+        "同一夹具不同总预算必须重新求解出不同方案字节（不能写死档位）：80ms_sha={} 120ms_sha={}",
+        small.plan_sha256, large.plan_sha256
+    );
+    let redesign_fields_differ = small.d_sys != large.d_sys
+        || small.selected_taps != large.selected_taps
+        || (small.selected_delay_fraction - large.selected_delay_fraction).abs() > 1e-12
+        || small.selected_label != large.selected_label
+        || small.actual_samples != large.actual_samples;
+    assert!(
+        redesign_fields_differ,
+        "预算变化必须实际改变所选候选/D_sys/taps/delay_fraction/实际链延迟中至少一项：\
+         80ms index={} label={} taps={} delay_fraction={} D_sys={:?} actual={}；\
+         120ms index={} label={} taps={} delay_fraction={} D_sys={:?} actual={}",
+        small.selected_index,
+        small.selected_label,
+        small.selected_taps,
+        small.selected_delay_fraction,
+        small.d_sys,
+        small.actual_samples,
+        large.selected_index,
+        large.selected_label,
+        large.selected_taps,
+        large.selected_delay_fraction,
+        large.d_sys,
+        large.actual_samples,
+    );
+
+    // 与预算无关的披露/目标映射/角色窗口必须跨预算保持一致。
+    assert_eq!(
+        small.design["target_mapping"]["hf_lanes"], large.design["target_mapping"]["hf_lanes"],
+        "逐 HF lane 分组目标映射必须与总预算无关保持一致"
+    );
+    assert_eq!(
+        small.design["target_mapping"]["sub_lanes"], large.design["target_mapping"]["sub_lanes"],
+        "逐 sub lane 分组目标映射必须与总预算无关保持一致"
+    );
+    assert_eq!(
+        small.design["target_mapping"]["lf_target_curve"],
+        large.design["target_mapping"]["lf_target_curve"],
+        "LF 目标映射披露必须与总预算无关保持一致"
+    );
+    assert_eq!(
+        small.design["dirac_baseline_reference"]["applied_design_roles_by_hf_lane"],
+        large.design["dirac_baseline_reference"]["applied_design_roles_by_hf_lane"],
+        "逐 HF lane Dirac 角色必须与总预算无关保持一致"
+    );
+    assert_eq!(
+        small.design["dirac_baseline_reference"]["applied_pre_ringing_window_ms_by_hf_lane"],
+        large.design["dirac_baseline_reference"]["applied_pre_ringing_window_ms_by_hf_lane"],
+        "逐 HF lane 预响应时间窗必须与总预算无关保持一致"
+    );
+    assert_eq!(
+        small.design["multipoint_compromise"],
+        Value::Null,
+        "单点夹具没有多点折中报告"
+    );
+    assert_eq!(
+        large.design["multipoint_compromise"],
+        Value::Null,
+        "单点夹具没有多点折中报告"
+    );
+    println!(
+        "budget_redesign summary: 80ms(floor={} elapsed_ms={} status={} met_gate={} selected_index={} label={} taps={} delay_fraction={} D_sys={:?} actual={} samples/{:.3}ms sha16={}) vs 120ms(floor={} elapsed_ms={} status={} met_gate={} selected_index={} label={} taps={} delay_fraction={} D_sys={:?} actual={} samples/{:.3}ms sha16={}) redesign_fields_differ={redesign_fields_differ} total_elapsed_ms={}",
+        small.budget_floor,
+        small.elapsed.as_millis(),
+        small.status,
+        small.met_gate,
+        small.selected_index,
+        small.selected_label,
+        small.selected_taps,
+        small.selected_delay_fraction,
+        small.d_sys,
+        small.actual_samples,
+        small.actual_ms,
+        &small.plan_sha256[..16.min(small.plan_sha256.len())],
+        large.budget_floor,
+        large.elapsed.as_millis(),
+        large.status,
+        large.met_gate,
+        large.selected_index,
+        large.selected_label,
+        large.selected_taps,
+        large.selected_delay_fraction,
+        large.d_sys,
+        large.actual_samples,
+        large.actual_ms,
+        &large.plan_sha256[..16.min(large.plan_sha256.len())],
+        total_started.elapsed().as_millis(),
+    );
 }
 
 /// 预算混合相位：项目声明 front/surround 分组曲线但缺少 sub 分组曲线时，

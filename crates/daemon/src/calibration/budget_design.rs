@@ -39,7 +39,7 @@ use khaen_dualrate_cal::metrics::{
 use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
-    default_candidates, SinglePointBudgetRequest, SinglePointCandidate, SinglePointStatus,
+    SinglePointBudgetRequest, SinglePointCandidate, SinglePointStatus,
 };
 
 /// design.multipoint_compromise 的固定说明文本（display-only，不改优化/门控/资格判断）。
@@ -1169,13 +1169,16 @@ pub(crate) fn design_budget_hybrid(
     let mut last_insufficient = None;
     let mut last_host_latency_samples = None;
     for attempt in 0..4 {
+        // 默认请求传空 candidates：由 single_point_budget 按本次可用 FIR 预算生成预算感知默认网格
+        // （旧 taps=2048 两项基线 + 大预算时的更大 taps/D_sys 利用候选）；避免总预算变化时
+        // 一直回退到同一 D_sys/taps。小预算回退路径（attempt>0）仍用显式 smaller_tap_candidates()。
         let mut current = design_single_point_budget_with_hf_refine(
             &plants,
             &cfg,
             &xover,
             &target,
             &weights,
-            &base_request(default_candidates(), reserved_other_ms),
+            &base_request(Vec::new(), reserved_other_ms),
         )
         .map_err(|e| invalid("budget_design", format!("默认候选设计失败：{e}")))?;
         if current.status == SinglePointStatus::BudgetInsufficient {
