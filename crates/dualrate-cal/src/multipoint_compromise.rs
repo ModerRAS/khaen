@@ -1,4 +1,10 @@
-//! 多座位均衡折中的可审计评价与候选排序（离线研究，不接生产）。
+//! 多座位均衡折中的可审计评价与候选排序。
+//!
+//! 生产多点路径（`single_point_budget`）的候选排序与最终报告使用本模块：
+//! `weighted_cost_db` 仅由幅度偏差合成（保持既有口径）、`weighted_phase_cost_deg` 用同一组
+//! emphasis 权重合成相位误差、`weighted_total_score = weighted_cost_db + weighted_phase_cost_deg / 5`
+//! 与设计器单点 lane 得分的幅度+相位/5 口径一致，供多点候选排序与折中守卫使用；
+//! 这些分值只用于内部模型预测比较，不是物理量、不是门槛、不是 Dirac 合格认证。
 //!
 //! 口径来自用户 2026-12-27 的澄清：多点要的是相对均衡的妥协值；皇帝位是主锚，
 //! 其他测点用于约束、防止把只在参考位出现的局部问题过度拟合。这里不设“每个座位
@@ -435,7 +441,7 @@ pub struct MultipointCompromiseReport {
     pub worst_other_position: usize,
     /// 最差非参考位相对参考位多出来的偏差（dB，正=其他位更差）；仅诊断。
     pub worst_other_excess_over_reference_db: f64,
-    /// 显式加权折中代价（dB，越低越好；不是硬门槛）。
+    /// 显式加权幅度折中代价（dB，仅由 magnitude_mean_abs_dev_db 合成，保持既有口径；越低越好；不是硬门槛）。
     pub weighted_cost_db: f64,
     /// 参考位卫星相位误差 RMS（度，与逐座位报告同口径）。
     pub reference_phase_error_deg: f64,
