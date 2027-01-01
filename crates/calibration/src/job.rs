@@ -101,7 +101,7 @@ impl fmt::Display for JobId {
 /// - `SinglePointOffline`：离线闭环证据 job（PLAN §4.7）。输入是已上传的方案 +
 ///   两段 WAV（基线/施加），步骤 `validate -> compile -> levels -> closed_loop -> bundle`，
 ///   不打开设备、不跑 RT 图（真实测量采集不在此路径）。
-/// - `SinglePointRtHost`（C3b1 测量 + C3b2a solve + C3b2b compile）：真实单点测量 job。daemon
+/// - `SinglePointRtHost`（测量 + solve + compile）：真实单点测量 job。daemon
 ///   经 host link 驱动 rt-host 的 `cal_enter -> cal_measure -> cal_status -> cal_solve ->
 ///   cal_leave`（真实设备/UMIK 采集），步骤
 ///   `validate -> sweep_capture -> quality_check -> solve_g -> compile -> bundle`；测量成功后
@@ -163,7 +163,7 @@ pub const SINGLE_POINT_OFFLINE_PLAN: [JobStage; 5] = [
     JobStage::Bundle,
 ];
 
-/// SinglePointRtHost 的 stage 顺序（C3b1 测量 + C3b2a solve + C3b2b compile：证据链，不跳步）。
+/// SinglePointRtHost 的 stage 顺序（测量 + solve + compile：证据链，不跳步）。
 ///
 /// `validate`（MicProfile/rt-host 可用性/可闻授权）-> `sweep_capture`（rt-host cal_enter +
 /// cal_measure + 轮询 cal_status）-> `quality_check`（只搬 rt-host 真实质量字段；没有就写
@@ -4273,7 +4273,7 @@ mod tests {
             .iter()
             .map(|stage| stage.as_str())
             .collect();
-        // C3b2a：测量成功后多一个 solve_g（cal_solve -> design.json）；C3b2b 再加 compile
+        // 测量成功后多一个 solve_g（cal_solve -> design.json）；随后 compile
         // （校验 rt-host 的 plan 字节并落 plan.bin + compile-report.json），最后 bundle（leave）。
         assert_eq!(
             names,

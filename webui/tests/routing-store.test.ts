@@ -52,7 +52,7 @@ function networkError() {
 }
 
 function notWiredError() {
-  return new ApiError({ status: 501, code: 'not_wired', message: 'M4 API is not implemented (T55)' })
+  return new ApiError({ status: 501, code: 'not_wired', message: 'routing store API is not implemented (not wired)' })
 }
 
 function unauthorizedError() {

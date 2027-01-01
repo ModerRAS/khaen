@@ -1,12 +1,12 @@
-//! C3b1 + C3b2a + C3b2b：daemon rt-host 真实测量 job（single_point_rt_host）端到端测试。
+//! daemon rt-host 真实测量 job（single_point_rt_host）端到端测试。
 //!
 //! 走真实 TCP + 真实 axum 服务 + 真实 JobManager/daemon 审计索引；rt-host 侧用脚本化
 //! FakeTransport（逐 op 断言 daemon 到底发了什么），因此不需要设备、不出声、可并行跑。
 //!
 //! 覆盖：
 //! - 成功：validate 预检 -> cal_enter（带 MicProfile 的 mic 覆盖）-> cal_measure（异步
-//!   accepted）-> 轮询 cal_status（measuring -> done）-> cal_solve（C3b2a，落 design.json）
-//!   -> compile（C3b2b：真读 rt-host 写出的 ABI v3 plan 字节、校验 sha/KHAENPLN/decode，
+//!   accepted）-> 轮询 cal_status（measuring -> done）-> cal_solve（落 design.json）
+//!   -> compile（真读 rt-host 写出的 ABI v3 plan 字节、校验 sha/KHAENPLN/decode，
 //!   落 plan/plan.bin + compile/compile-report.json）-> bundle 里 cal_leave，job succeeded；
 //!   measurement/quality/design/plan/compile-report/report 的 sha 真实（design 逐字段拷贝
 //!   cal_solve 回执、verdict 是 PREDICTED_ONLY 不是 PASS）、成功路径 cal_leave 恰好一次、
@@ -422,7 +422,7 @@ async fn success_job_records_real_measurement_and_leaves_exactly_once() {
     transport.push_reply(measure_accepted_reply()); // cal_measure
     transport.push_reply(status_doc("measuring", Some(MEASURE_ID), Some(SESSION))); // poll 1
     transport.push_reply(status_doc("done", Some(MEASURE_ID), Some(SESSION))); // poll 2
-    transport.push_reply(solve_reply(plan.receipt())); // cal_solve (C3b2a)
+    transport.push_reply(solve_reply(plan.receipt())); // cal_solve
     transport.push_reply(leave_reply()); // cal_leave
     let (server, _dir) = spawn_with_rt_host(&transport).await;
     let profile = save_mic_profile(&server).await;
@@ -449,7 +449,7 @@ async fn success_job_records_real_measurement_and_leaves_exactly_once() {
         json!({ "audible": true, "channels": [0, 1], "level_dbfs": -12.0 })
     );
 
-    // 6 个真实步骤（C3b2a solve_g + C3b2b compile）+ 产物 sha（不编造时间戳，sha 来自 ledger）。
+    // 6 个真实步骤（solve_g + compile）+ 产物 sha（不编造时间戳，sha 来自 ledger）。
     let steps = job["steps"].as_array().expect("steps");
     let names: Vec<&str> = steps
         .iter()
@@ -710,7 +710,7 @@ async fn success_job_records_real_measurement_and_leaves_exactly_once() {
     assert_eq!(calls[5]["target"], json!("flat"));
     assert_eq!(calls[6]["op"], json!("cal_leave"));
 
-    // C3b2b：job 已产出已验证 plan，但 **job 自己绝不 apply**；应用是用户显式两阶段控制面
+    // job 已产出已验证 plan，但 **job 自己绝不 apply**；应用是用户显式两阶段控制面
     // 操作（prepare -> commit，按 host_link.target 路由到 fake rt-host 控制链路）。
     let apply_url = format!("{JOBS}/{job_id}/apply");
     let response =

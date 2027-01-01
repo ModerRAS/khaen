@@ -27,7 +27,7 @@
 //! # NOT_RUN
 //!
 //! 真机 UMIK/MOTU 采集、rt-host 目标下的真实 apply（会重开 PCM/出声，需设备窗口）。
-//! C3b2b 的 compile/apply 接线用脚本化 rt-host 回执 + 临时 plan 文件测过；真机 plan 回读与
+//! compile/apply 接线用脚本化 rt-host 回执 + 临时 plan 文件测过；真机 plan 回读与
 //! 真机两阶段 apply 仍是 NOT_RUN（需设备窗口与用户授权），不得当成已实测。
 
 use std::collections::BTreeMap;
@@ -123,8 +123,7 @@ const EXPOSED_ARTIFACTS_OFFLINE: [(&str, &str); 4] = [
     ("report.json", CLOSED_LOOP_REPORT_FILE),
 ];
 
-/// 白名单产物：REST 名字 -> rt-host 真实测量 job 相对路径（C3b1 测量 + C3b2a solve +
-/// C3b2b compile）。
+/// 白名单产物：REST 名字 -> rt-host 真实测量 job 相对路径（测量 + solve + compile）。
 ///
 /// design.json 是 cal_solve 的真实回执（predicted-only 设计）；plan.bin 是 compile 从
 /// rt-host 回执路径读回并校验过的 ABI v3 方案字节，compile-report.json 是它的验证记录。
@@ -208,7 +207,7 @@ struct PersistedJob {
     plan: Option<PlanResult>,
     result: Option<JobResult>,
     apply: JobApply,
-    /// rt-host 真实测量 job 的会话输入与真实回执摘要（C3b1；离线 job 为 None）。
+    /// rt-host 真实测量 job 的会话输入与真实回执摘要（离线 job 为 None）。
     #[serde(default)]
     rt_host: Option<PersistedRtHost>,
     /// measure-only job（D-038）的工程与工具摘要；其他 kind 为 None。
@@ -477,7 +476,7 @@ impl PersistedJob {
 // 服务
 // ---------------------------------------------------------------------------
 
-/// 校准后端的执行模式（C3b1：离线 job 保持现状，rt-host 真实测量按环境选择）。
+/// 校准后端的执行模式（离线 job 保持现状，rt-host 真实测量按环境选择）。
 #[derive(Debug, Clone)]
 enum BackendMode {
     /// 离线 job backend（默认；auto 探测失败时降级到这里并带真实原因）。
@@ -685,7 +684,7 @@ impl std::fmt::Debug for JobManagerCalibration {
 impl JobManagerCalibration {
     /// 在 daemon 状态目录下创建生产后端（按 KHAEN_CAL_BACKEND 选择 offline/rt-host/auto）。
     ///
-    /// 语义（C3b1）：
+    /// 语义：
     /// - 未设置/空/offline：离线 job backend（与既有行为一致）；
     /// - rt-host：真实测量模式；控制通道按 KHAEN_RT_TARGET/KHAEN_RT_SOCKET/KHAEN_RT_TIMEOUT_MS
     ///   构造（与 daemon 主 host link 同一组配置，进程内是同一 socket 的独立短连接客户端）；
@@ -2042,7 +2041,7 @@ impl CalibrationService for JobManagerCalibration {
         self.read_exposed_artifact(&job, name)
     }
 
-    /// 取 apply 所需的 job 产物（C3b2b 起 rt-host 真实测量 job 也走同一条通用路径）。
+    /// 取 apply 所需的 job 产物（rt-host 真实测量 job 也走同一条通用路径）。
     ///
     /// 只做“job 成功 + compile 报告记录的 plan 存在 + job 目录内 plan 字节重算 sha256 与
     /// 记录一致”三件事；真正的两阶段 prepare/commit 由 REST 层按 host_link.target 路由。
@@ -2210,11 +2209,11 @@ impl CalibrationService for JobManagerCalibration {
 // 辅助
 // ---------------------------------------------------------------------------
 
-/// rt-host 模式的设备交接守卫（C3b1）。
+/// rt-host 模式的设备交接守卫。
 ///
 /// 真实测量的设备 owner 在 rt-host 进程：模式切换与"交还播放"由 rt-host 的 cal_enter /
 /// cal_leave 完成，daemon 侧不打开/不抢占任何本地设备。因此 acquire/release 记录"远端已
-/// 交接"并成功。C3b2b 的 compile 只产出 job 产物、不 apply；apply 是 REST 层按
+/// 交接"并成功。compile 只产出 job 产物、不 apply；apply 是 REST 层按
 /// host_link.target 路由的显式两阶段控制面操作，不经过 job backend 的 Safety 接口，所以
 /// job 内的 restore_last_good/activate_safe_mute 仍不可达；任何真实调用仍 fail-closed，
 /// 绝不静默假装恢复。
@@ -2577,7 +2576,7 @@ fn collect_rt_host_completion(
             changed = true;
         }
     }
-    // compile（C3b2b）：plan 几何只从 compile/compile-report.json 的记录来——compile stage
+    // compile：plan 几何只从 compile/compile-report.json 的记录来——compile stage
     // 已重读并校验过 plan 字节，这里不重算 sha/ABI、不补 result/verdict。
     if let Some(compile) = read_json(&dir.join(COMPILE_REPORT_ARTIFACT)) {
         let plan = compile

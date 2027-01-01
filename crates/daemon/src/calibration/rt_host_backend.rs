@@ -1,4 +1,4 @@
-//! daemon 侧 rt-host 真实测量 job backend（C3b1 测量 + C3b2a solve + C3b2b compile）：
+//! daemon 侧 rt-host 真实测量 job backend（测量 + solve + compile）：
 //! 经 host link 驱动 rt-host 的 cal_enter / cal_measure / cal_status / cal_solve / cal_leave，
 //! 产出真实 measurement 证据、单点设计（design.json）与**可校验但未应用**的方案
 //! （plan/plan.bin + compile/compile-report.json）。
@@ -25,11 +25,11 @@
 //!   rt-host 的 cal_status 当前只暴露测量摘要（measure.result = CalSummary，含 snr_db /
 //!   capture_peak_dbfs / xruns / clipped_samples / valid_slots 等），没有闭环质量门对象 ->
 //!   quality.json 写 available:false + verdict:null + reason，**绝不写假 PASS**；
-//! - solve_g（C3b2a）：cal_solve（校准模式下、measurement 成功后）-> 把回执里的 design 对象
+//! - solve_g：cal_solve（校准模式下、measurement 成功后）-> 把回执里的 design 对象
 //!   与 verdict/note 逐字段写成 design.json（schema khaen-calibration-rt-host-design/v1，
 //!   缺失即 null）；缺 design 对象/与本次 measure_id 不一致 -> 稳定码 E_CAL_SOLVE，不伪造。
 //!   设计是 PREDICTED_ONLY：不提交、不改正在跑的输出；**design 不是 PASS**；
-//! - compile（C3b2b）：从 design.json 读 cal_solve 回执里的 design.plan（path/sha256/
+//! - compile：从 design.json 读 cal_solve 回执里的 design.plan（path/sha256/
 //!   graph_id/bytes/block_size/sample_rate/channels），把 rt-host 写在 design.plan.path 的
 //!   plan 字节**读回来自己验证**：必须是普通文件、大小在 (0, MAX_PLAN_FILE_BYTES] 内、
 //!   sha256 与回执一致、以 KHAENPLN 魔数开头、Plan ABI v3 解码成功，且解码出的
@@ -43,7 +43,7 @@
 //!   与 plan 的 sha/graph_id 如实汇总，verdict 仍 null：PREDICTED_ONLY 不是 PASS，且没有
 //!   remeasure/holdout 复核）。
 //!
-//! # leave 时机（C3b2a/C3b2b 的关键约束）
+//! # leave 时机（solve 与 compile 的关键约束）
 //!
 //! rt-host 的 cal_solve 只在“校准模式 + 本会话已有成功测量”时可用，所以成功路径的顺序是
 //! validate -> sweep_capture -> quality_check -> solve_g -> compile -> bundle，cal_leave 只在
@@ -53,7 +53,7 @@
 //! 兜底：若进过校准模式、却没有任何 stage 尝试过 leave（例如 job 在 stage 边界被取消），
 //! backend 释放时补一次 cal_leave（只补没尝试过的第一次，绝不重试 C3a 的 leave 语义）。
 //!
-//! # apply 语义（C3b2b 不做的事）
+//! # apply 语义（compile 不做的事）
 //!
 //! compile 只把 rt-host 已经写出的 plan 字节复制/验收到 job 产物里，**job 永远不会 apply**：
 //! 应用是用户对 job 产物显式调用的既有两阶段控制面操作（prepare -> commit，按
@@ -91,9 +91,9 @@ use crate::host_link::{HostLink, Target, WireReply, HOST_LINK_UNAVAILABLE};
 pub const MEASUREMENT_ARTIFACT: &str = "measurement.json";
 /// 质量检查 artifact（available:false 时也写，绝不写假 PASS）。
 pub const QUALITY_ARTIFACT: &str = "quality.json";
-/// 单点设计 artifact（C3b2a：cal_solve 的真实回执；predicted-only 设计摘要）。
+/// 单点设计 artifact（cal_solve 的真实回执；predicted-only 设计摘要）。
 pub const DESIGN_ARTIFACT: &str = "design.json";
-/// compile 产出的方案 artifact（C3b2b：**job 目录内**的相对路径；与离线 job/daemon apply 同一约定）。
+/// compile 产出的方案 artifact（**job 目录内**的相对路径；与离线 job/daemon apply 同一约定）。
 pub const PLAN_ARTIFACT: &str = khaen_calibration::PLAN_ARTIFACT_PATH;
 /// 方案 artifact 在 job.artifacts / REST 下载里的展示名（bare filename，store 白名单同名）。
 pub const PLAN_ARTIFACT_NAME: &str = "plan.bin";
@@ -110,9 +110,9 @@ pub const CAL_LEAVE_ARTIFACT: &str = "cal_leave.json";
 pub const MEASUREMENT_SCHEMA: &str = "khaen-calibration-rt-host-measurement/v1";
 /// quality.json schema。
 pub const QUALITY_SCHEMA: &str = "khaen-calibration-rt-host-quality/v1";
-/// design.json schema（C3b2a）：job/measure 身份 + cal_solve 回执逐字段拷贝。
+/// design.json schema：job/measure 身份 + cal_solve 回执逐字段拷贝。
 pub const DESIGN_SCHEMA: &str = "khaen-calibration-rt-host-design/v1";
-/// compile/compile-report.json schema（C3b2b）：plan 摘要 + 回执原件 + 验证方式。
+/// compile/compile-report.json schema：plan 摘要 + 回执原件 + 验证方式。
 pub const COMPILE_SCHEMA: &str = "khaen-calibration-rt-host-compile/v1";
 /// report.json schema。
 pub const REPORT_SCHEMA: &str = "khaen-calibration-rt-host-report/v1";
@@ -485,10 +485,10 @@ impl RtHostJobBackend {
 
     /// 失败/取消路径的统一退出：先尽力 cal_leave（幂等），再返回原错误。
     ///
-    /// C3b2a 把成功路径的 leave 移到 bundle（solve_g 必须在校准模式下、measurement 成功后
+    /// 成功路径的 leave 移到 bundle（solve_g 必须在校准模式下、measurement 成功后
     /// 调 cal_solve），所以 sweep_capture/quality_check/solve_g 的错误路径必须自己尽早
     /// leave。leave 失败不掩盖原错误：code/取消语义保持原样，message 追加 leave 失败，
-    /// 并尽力写 cal_leave.json 证据（C3b1 语义）。
+    /// 并尽力写 cal_leave.json 证据。
     fn fail_with_leave(
         &mut self,
         ctx: &mut StageCtx<'_>,
@@ -978,7 +978,7 @@ impl RtHostJobBackend {
         let reason = if available {
             Value::Null
         } else {
-            json!("rt-host cal_status exposes the measurement summary (snr_db / capture_peak_dbfs / xruns / clipped_samples / valid_slots / total_slots) but no closed-loop quality/verdict object for this job; the daemon records available:false and does not fabricate a PASS (a closed-loop holdout quality gate is not wired in C3b2a)")
+            json!("rt-host cal_status exposes the measurement summary (snr_db / capture_peak_dbfs / xruns / clipped_samples / valid_slots / total_slots) but no closed-loop quality/verdict object for this job; the daemon records available:false and does not fabricate a PASS (a closed-loop holdout quality gate is not wired for this stage)")
         };
         let quality_json = json!({
             "schema": QUALITY_SCHEMA,
@@ -1066,7 +1066,7 @@ impl RtHostJobBackend {
     }
 
     // -----------------------------------------------------------------
-    // compile（C3b2b：读回 rt-host 写出的 plan 字节并自己校验，不 apply）
+    // compile：读回 rt-host 写出的 plan 字节并自己校验，不 apply
     // -----------------------------------------------------------------
 
     fn compile(&mut self, ctx: &mut StageCtx<'_>) -> Result<(), StageFailure> {
@@ -1706,7 +1706,7 @@ fn compile_report_json(
     })
 }
 
-/// 从 cal_solve 回执构造 design.json（C3b2a）。
+/// 从 cal_solve 回执构造 design.json。
 ///
 /// 只做三件事：身份（job_id/measure_id）+ 逐字段拷贝回执（design/verdict/note，缺失即
 /// null，不补值）+ 一致性校验（design 必须是对象、measure_id 必须等于本 job 的测量、
@@ -2005,7 +2005,7 @@ mod tests {
         }
     }
 
-    // ===== compile（C3b2b）：plan 字节必须由 daemon 重读 + 校验，回执不是证据 =====
+    // ===== compile：plan 字节必须由 daemon 重读 + 校验，回执不是证据 =====
 
     /// 造一份合法 ABI v3 方案字节（content 恒等、2 lane）。
     fn abi_plan_bytes(sample_rate: u32, block_size: u32, channels: u16) -> Vec<u8> {

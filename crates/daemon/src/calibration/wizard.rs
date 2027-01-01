@@ -1027,7 +1027,7 @@ pub(crate) fn derive_state(inputs: WizardStateInputs<'_>) -> Value {
             steps.push(measure_only_step(7, "design", last));
             steps.push(measure_only_step(8, "review_apply", last));
         } else if last.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_RT_HOST) {
-            // C3b2a：solve_g 落 design.json（predicted-only，不是 PASS）；C3b2b：compile 把
+            // solve_g 落 design.json（predicted-only，不是 PASS）；compile 把
             // rt-host cal_solve 写出的 plan 字节读回校验（sha256/KHAENPLN/ABI v3）并落
             // plan.bin + compile-report.json。第 7 步看 compile 产物，第 8 步看 apply_state：
             // job 永不自动 apply，应用是用户显式两阶段控制面操作。
@@ -1083,7 +1083,7 @@ fn step(number: usize, key: &str, status: &str, reason: Value, task: Value) -> V
 }
 
 fn measurement_step(last_job: Option<&JobRecord>, measurement: &MeasurementDraft) -> Value {
-    // C3b1：真实测量 job 的 gate 与离线 WAV 不同——它不需要两段上传，只看真实 job 是否完成。
+    // 真实测量 job 的 gate 与离线 WAV 不同——它不需要两段上传，只看真实 job 是否完成。
     // 还没有 job 时 blocked（用户仍可在第 5 步点击开始测量），完成后 passed。
     if last_job.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_MEASURE) {
         let job = last_job.expect("checked above");
@@ -1230,7 +1230,7 @@ fn measure_only_step(step_number: usize, key: &'static str, job: Option<&JobReco
 
 /// rt-host 真实测量 job 的第 6 步（analysis）。
 ///
-/// C3b2a 的 solve_g 在真实测量成功后调用 rt-host cal_solve，并落 design.json（真实的
+/// solve_g 在真实测量成功后调用 rt-host cal_solve，并落 design.json（真实的
 /// predicted-only 单点设计）。只有 job succeeded 且 design artifact 真实存在才 passed；
 /// reason 必须说明「PREDICTED_ONLY 不是实测 PASS」，且 compile 只是把它变成可校验的
 /// plan（第 7 步）、job 自身永不 apply。
@@ -1290,7 +1290,7 @@ fn rt_host_analysis_step(last_job: Option<&JobRecord>) -> Value {
 
 /// rt-host 真实测量 job 的第 7 步（design）：compile 产物是否真实存在。
 ///
-/// C3b2b 的 compile 只在 “rt-host cal_solve 写出的 plan 字节通过 sha256/KHAENPLN/ABI v3
+/// compile 只在 “rt-host cal_solve 写出的 plan 字节通过 sha256/KHAENPLN/ABI v3
 /// 校验” 后写 plan/plan.bin + compile/compile-report.json；这里只按 artifact ledger 判断
 /// （不重读文件、不把设计当 PASS）。job 未成功 -> blocked（可重试）；succeeded 但没有
 /// compile 产物 -> blocked（compile 没有产出可审阅方案，重跑 job 而不是假装有方案）。
@@ -1351,9 +1351,9 @@ fn rt_host_design_step(last_job: Option<&JobRecord>) -> Value {
 
 /// rt-host 真实测量 job 的第 8 步（review_apply）。
 ///
-/// C3b2b 只产出可应用 plan，**永不自动 apply**：应用是用户显式调用的两阶段控制面操作
+/// compile 只产出可应用 plan，**永不自动 apply**：应用是用户显式调用的两阶段控制面操作
 /// （prepare -> commit，按 host_link.target 路由）。只有 job.apply_state=applied 才 passed；
-/// 其余一律 blocked 并提示手动两阶段 apply（不再 not_available/C3b2b）。
+/// 其余一律 blocked 并提示手动两阶段 apply（不再 not_available）。
 fn rt_host_review_step(last_job: Option<&JobRecord>) -> Value {
     match last_job {
         Some(job) if job.apply.state == super::service::ApplyState::Applied => step(
@@ -1848,7 +1848,7 @@ mod tests {
         assert!(state["steps"][4]["reason"]
             .as_str()
             .is_some_and(|reason| reason.contains("real rt-host measurement job")));
-        // C3b2a：第 6 步（analysis）只在 job succeeded 且 design.json 真实存在时放行，
+        // 第 6 步（analysis）只在 job succeeded 且 design.json 真实存在时放行，
         // 且必须写明 PREDICTED_ONLY 不是实测 PASS。
         assert_eq!(state["steps"][5]["status"], json!("passed"), "{state}");
         let reason = state["steps"][5]["reason"]
@@ -1857,11 +1857,11 @@ mod tests {
         assert!(reason.contains("design.json"), "{reason}");
         assert!(reason.contains("PREDICTED_ONLY"), "{reason}");
         assert_eq!(state["steps"][5]["task"], Value::Null, "{state}");
-        // C3b2b：第 7 步（design）以 compile 产物为 gate；该 job 只有 design.json、没有
+        // 第 7 步（design）以 compile 产物为 gate；该 job 只有 design.json、没有
         // plan.bin/compile-report.json -> blocked（不是 not_available，也不给任务号）。
         assert_eq!(state["steps"][6]["status"], json!("blocked"), "{state}");
         assert_eq!(state["steps"][6]["task"], Value::Null, "{state}");
-        // 第 8 步（review_apply）未应用 -> blocked 并提示手动两阶段 apply；不再 C3b2b。
+        // 第 8 步（review_apply）未应用 -> blocked 并提示手动两阶段 apply；task 恒 null。
         assert_eq!(state["steps"][7]["status"], json!("blocked"), "{state}");
         assert_eq!(state["steps"][7]["task"], Value::Null, "{state}");
         let reason = state["steps"][7]["reason"]
