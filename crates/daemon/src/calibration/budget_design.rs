@@ -40,6 +40,9 @@ use khaen_dualrate_cal::single_point_budget::{
     default_candidates, SinglePointBudgetRequest, SinglePointCandidate, SinglePointStatus,
 };
 
+/// design.multipoint_compromise 的固定说明文本（display-only，不改优化/门控/资格判断）。
+const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "display-only 多点折中报告：由最终导出 FIR（与 plan_bytes 同一最终 LF/HF）的模型预测 TotalResponse 计算；仅包含参与优化的 design 位置（validation/holdout 测点不进入该报告，仍在 position_reports 中按四频带逐座位披露）；reference_position 为权重最大的 design 位置（reference_position(design PlantSet)）；emphasis 权重（reference/other_weighted_average/worst_other）仅用于报告中的显式加权折中代价，不参与优化目标、候选排序、内部质量门或资格判断，也不是 Dirac 合格结论；该报告是模型预测（可为合成数据），不是实测；单点路径为 null。";
+
 /// 适配层错误：只有非法输入或预算放不下任何合法 FIR 才失败。
 #[derive(Clone, Debug)]
 pub(crate) enum BudgetHybridError {
@@ -1571,6 +1574,8 @@ pub(crate) fn design_budget_hybrid(
         "holdout_full_rms_complex_err_db": holdout_full_rms_complex_err_db,
         "design_full_rms_complex_err_db": design_full_rms_complex_err_db,
         "holdout_risk": holdout_risk,
+        "multipoint_compromise": outcome.multipoint_compromise,
+        "multipoint_compromise_disclosure": MULTIPOINT_COMPROMISE_DISCLOSURE,
         "channel_mapping_assumption": mapping_assumption,
         "subwoofer_dac": subwoofer_dac,
         "subwoofer_dacs": subwoofers,

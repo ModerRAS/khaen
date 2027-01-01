@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::crossover::Crossover;
 use crate::joint::JointOptions;
+use crate::linalg::Cx;
 use crate::metrics::{band_indices, reference_position};
 use crate::model::{
     input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights,
@@ -60,14 +61,13 @@ pub struct PositionBandEvaluation {
     pub magnitude_samples: usize,
 }
 
-/// 逐座位评估；每个位置都按同一参考目标、同一频带和同一子通道范围计算。
-pub fn evaluate_positions_band(
+/// 校验评价频带与 `TotalResponse` 维度/频率网格，返回带内频点下标。
+fn validate_positions_band_inputs(
     cfg: &DualRateConfig,
     plants: &PlantSet,
     total: &TotalResponse,
-    target: &TargetCurve,
     band_hz: (f64, f64),
-) -> Result<Vec<PositionBandEvaluation>> {
+) -> Result<Vec<usize>> {
     ensure!(
         band_hz.0.is_finite() && band_hz.1.is_finite() && band_hz.0 >= 0.0 && band_hz.0 < band_hz.1,
         "评价频带必须为有限且 0 <= lo < hi，得到 {band_hz:?}"
@@ -80,7 +80,6 @@ pub fn evaluate_positions_band(
     );
     let n_p = plants.n_positions();
     let n_i = plants.n_inputs;
-    let n_hf = plants.n_hf_speakers;
     let bins = cfg.bins();
     ensure!(
         total.total.len() == n_p
@@ -96,7 +95,46 @@ pub fn evaluate_positions_band(
     );
     let idx = band_indices(cfg, band_hz);
     ensure!(!idx.is_empty(), "评价频带 {band_hz:?} 在网格内没有频点");
-    let targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
+    Ok(idx)
+}
+
+/// 校验显式逐输入目标的维度 `[n_inputs][cfg.bins()]` 与逐值有限性。
+fn validate_input_targets_for_positions(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    input_targets: &[Vec<Cx>],
+) -> Result<()> {
+    let n_i = plants.n_inputs;
+    let bins = cfg.bins();
+    ensure!(
+        input_targets.len() == n_i,
+        "input_targets 数量 {} 必须等于 n_inputs={n_i}",
+        input_targets.len()
+    );
+    for (i, row) in input_targets.iter().enumerate() {
+        ensure!(
+            row.len() == bins,
+            "input_targets[{i}] 长度 {} 必须等于 cfg.bins()={bins}",
+            row.len()
+        );
+        ensure!(
+            row.iter().all(|t| t.re.is_finite() && t.im.is_finite()),
+            "input_targets[{i}] 必须全为有限值"
+        );
+    }
+    Ok(())
+}
+
+/// 逐座位评估核心（频点/目标已校验）：每个位置都按同一目标、同一频带和同一子通道范围计算。
+fn evaluate_positions_band_inner(
+    plants: &PlantSet,
+    total: &TotalResponse,
+    idx: &[usize],
+    input_targets: &[Vec<Cx>],
+) -> Result<Vec<PositionBandEvaluation>> {
+    let n_p = plants.n_positions();
+    let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
     let pweights = plants.position_weights();
     let refp = reference_position(plants);
     // 与现有评价一致：Sub 仅在其交越上限内纳入，卫星全频带纳入。
@@ -112,12 +150,12 @@ pub fn evaluate_positions_band(
         let mut err_pow = 0.0f64;
         let mut tgt_pow = 0.0f64;
         for i in 0..n_i {
-            for &k in &idx {
+            for &k in idx {
                 if !in_scope(i, k) {
                     continue;
                 }
                 let m = total.total[p][i][k];
-                let tk = targets[i][k];
+                let tk = input_targets[i][k];
                 let target_mag = tk.norm();
                 let d = 20.0 * (m.norm().max(1e-12) / target_mag.max(1e-12)).log10();
                 mag_sum += d.abs();
@@ -158,6 +196,35 @@ pub fn evaluate_positions_band(
         });
     }
     Ok(out)
+}
+
+/// 逐座位评估；每个位置都按同一参考目标、同一频带和同一子通道范围计算。
+pub fn evaluate_positions_band(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+) -> Result<Vec<PositionBandEvaluation>> {
+    let idx = validate_positions_band_inputs(cfg, plants, total, band_hz)?;
+    let targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
+    evaluate_positions_band_inner(plants, total, &idx, &targets)
+}
+
+/// 逐座位评估（显式逐输入目标）：`input_targets[i][k]` 为内容输入 `i` 在频点 `k` 的复目标。
+/// 与 [`evaluate_positions_band`] 同一套幅度/相位/复误差口径，只是目标来源由调用方给出
+/// （例如逐 HF lane / 逐 sub lane 分组目标）。`input_targets` 必须为 `[n_inputs][cfg.bins()]`
+/// 且全为有限复数值，否则 `Err`。
+pub fn evaluate_positions_band_with_input_targets(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    input_targets: &[Vec<Cx>],
+    band_hz: (f64, f64),
+) -> Result<Vec<PositionBandEvaluation>> {
+    let idx = validate_positions_band_inputs(cfg, plants, total, band_hz)?;
+    validate_input_targets_for_positions(cfg, plants, input_targets)?;
+    evaluate_positions_band_inner(plants, total, &idx, input_targets)
 }
 
 /// 折中代价的显式权重；不是通过/失败门槛，全部输出分量便于人工审阅。
@@ -367,18 +434,22 @@ pub struct MultipointCompromiseReport {
     pub weighted_cost_db: f64,
 }
 
-/// 评估一份总响应的多座位折中；要求至少两个座位，单座位请走单点指标。
-pub fn evaluate_multipoint_compromise(
+/// 评估一份总响应的多座位折中（显式逐输入目标）；要求至少两个座位，单座位请走单点指标。
+/// 折中代价公式、权重含义与逐座位指标口径与 [`evaluate_multipoint_compromise`] 完全一致，
+/// 仅目标由调用方逐输入给出（例如按 HF lane / sub lane 分组目标）。`input_targets` 必须为
+/// `[n_inputs][cfg.bins()]` 且全为有限复数值，否则 `Err`。
+pub fn evaluate_multipoint_compromise_with_input_targets(
     cfg: &DualRateConfig,
     plants: &PlantSet,
     total: &TotalResponse,
-    target: &TargetCurve,
+    input_targets: &[Vec<Cx>],
     band_hz: (f64, f64),
     emphasis: &CompromiseEmphasis,
 ) -> Result<MultipointCompromiseReport> {
     emphasis.validate()?;
     ensure!(plants.n_positions() >= 2, "多点折中至少需要两个座位");
-    let positions = evaluate_positions_band(cfg, plants, total, target, band_hz)?;
+    let positions =
+        evaluate_positions_band_with_input_targets(cfg, plants, total, input_targets, band_hz)?;
     ensure!(
         positions.iter().all(|p| {
             p.magnitude_mean_abs_dev_db.is_finite()
@@ -425,6 +496,30 @@ pub fn evaluate_multipoint_compromise(
         worst_other_excess_over_reference_db: worst_other_error_db - reference_error_db,
         weighted_cost_db,
     })
+}
+
+/// 评估一份总响应的多座位折中；要求至少两个座位，单座位请走单点指标。
+/// 目标为单一系统 `target`（经 `input_targets_with_lp` 推导逐输入目标），结果与
+/// [`evaluate_multipoint_compromise_with_input_targets`] 在相同目标下逐字段一致。
+pub fn evaluate_multipoint_compromise(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+    band_hz: (f64, f64),
+    emphasis: &CompromiseEmphasis,
+) -> Result<MultipointCompromiseReport> {
+    emphasis.validate()?;
+    ensure!(plants.n_positions() >= 2, "多点折中至少需要两个座位");
+    let input_targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
+    evaluate_multipoint_compromise_with_input_targets(
+        cfg,
+        plants,
+        total,
+        &input_targets,
+        band_hz,
+        emphasis,
+    )
 }
 
 /// 被排序的解来自同候选标准联合基线还是后续交替块。
@@ -4324,7 +4419,7 @@ fn solve_automatic_pre_response_portfolio_hf_fir_impl(
 mod tests {
     use super::*;
     use crate::linalg::Cx;
-    use crate::model::{PositionPlant, TargetCurve};
+    use crate::model::{input_targets_with_lane_and_sub_targets, PositionPlant, TargetCurve};
 
     /// 三个座位：参考位目标准确，另两位分别恒定偏响 1 dB / 3 dB。
     fn three_seat_fixture() -> (DualRateConfig, PlantSet, TotalResponse, TargetCurve) {
@@ -4499,6 +4594,250 @@ mod tests {
             &emphasis
         )
         .is_err());
+    }
+
+    #[test]
+    fn with_input_targets_matches_legacy_single_target_report_field_by_field() {
+        let (cfg, plants, total, target) = three_seat_fixture();
+        let emphasis = CompromiseEmphasis {
+            reference: 2.0,
+            other_weighted_average: 0.5,
+            worst_other: 0.25,
+        };
+        let input_targets = input_targets_with_lp(&plants, &cfg, &target, &total.c_lp);
+        let legacy_positions =
+            evaluate_positions_band(&cfg, &plants, &total, &target, COMPROMISE_FULL_BAND_HZ)
+                .expect("legacy positions");
+        let explicit_positions = evaluate_positions_band_with_input_targets(
+            &cfg,
+            &plants,
+            &total,
+            &input_targets,
+            COMPROMISE_FULL_BAND_HZ,
+        )
+        .expect("explicit positions");
+        assert_eq!(
+            serde_json::to_value(&legacy_positions).unwrap(),
+            serde_json::to_value(&explicit_positions).unwrap(),
+            "逐座位字段必须与旧单目标路径完全一致"
+        );
+        let legacy = evaluate_multipoint_compromise(
+            &cfg,
+            &plants,
+            &total,
+            &target,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )
+        .expect("legacy report");
+        let explicit = evaluate_multipoint_compromise_with_input_targets(
+            &cfg,
+            &plants,
+            &total,
+            &input_targets,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )
+        .expect("explicit report");
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::to_value(&explicit).unwrap(),
+            "整份折中报告（逐座位事实+汇总+代价）必须逐字段一致"
+        );
+        println!(
+            "legacy==with_input_targets: reference_position={} reference_error_db={:.6} other_weighted_average_error_db={:.6} worst_other_error_db={:.6} worst_other_position={} weighted_cost_db={:.6}",
+            legacy.reference_position,
+            legacy.reference_error_db,
+            legacy.other_weighted_average_error_db,
+            legacy.worst_other_error_db,
+            legacy.worst_other_position,
+            legacy.weighted_cost_db
+        );
+    }
+
+    #[test]
+    fn per_lane_hf_targets_change_per_seat_errors_and_compromise_cost() {
+        let cfg = DualRateConfig::default();
+        let freqs = cfg.freqs();
+        let bins = cfg.bins();
+        let zero = vec![Cx::new(0.0, 0.0); bins];
+        let plants = PlantSet {
+            positions: vec![
+                PositionPlant {
+                    name: "reference".to_string(),
+                    weight: 1.0,
+                    h: vec![zero.clone(), zero.clone()],
+                },
+                PositionPlant {
+                    name: "other".to_string(),
+                    weight: 0.5,
+                    h: vec![zero.clone(), zero.clone()],
+                },
+            ],
+            n_speakers: 2,
+            n_inputs: 2,
+            n_hf_speakers: 2,
+            freqs: freqs.clone(),
+            fs: cfg.fs,
+        };
+        // 2 HF lane 的合成复响应：位置0 输入0=0dB、输入1=+3dB；位置1 输入0=+1dB、输入1=+1dB。
+        let mag_db = [[0.0f64, 3.0], [1.0, 1.0]];
+        let total = TotalResponse {
+            freqs: freqs.clone(),
+            c_lp: vec![Cx::new(1.0, 0.0); bins],
+            c_hp: vec![],
+            lf: vec![],
+            hf: vec![],
+            total: mag_db
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|db| vec![Cx::new(10.0f64.powf(db / 20.0), 0.0); bins])
+                        .collect()
+                })
+                .collect(),
+        };
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let target_all = TargetCurve::flat(&freqs, 0.0, 0);
+        let lane0 = TargetCurve::flat(&freqs, 0.0, 0);
+        let lane1 = TargetCurve::flat(&freqs, 3.0, 0);
+        let single_targets =
+            input_targets_with_lane_and_sub_targets(&plants, &cfg, &xover, &target_all, &[], &[])
+                .expect("single target inputs");
+        let lane_targets = input_targets_with_lane_and_sub_targets(
+            &plants,
+            &cfg,
+            &xover,
+            &target_all,
+            &[lane0, lane1],
+            &[],
+        )
+        .expect("per-lane target inputs");
+        let emphasis = CompromiseEmphasis {
+            reference: 2.0,
+            other_weighted_average: 0.5,
+            worst_other: 0.25,
+        };
+        let single = evaluate_multipoint_compromise_with_input_targets(
+            &cfg,
+            &plants,
+            &total,
+            &single_targets,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )
+        .expect("single target report");
+        let per_lane = evaluate_multipoint_compromise_with_input_targets(
+            &cfg,
+            &plants,
+            &total,
+            &lane_targets,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis,
+        )
+        .expect("per-lane report");
+        let r0_single = single.positions[0].magnitude_mean_abs_dev_db;
+        let r0_lane = per_lane.positions[0].magnitude_mean_abs_dev_db;
+        let r1_single = single.positions[1].magnitude_mean_abs_dev_db;
+        let r1_lane = per_lane.positions[1].magnitude_mean_abs_dev_db;
+        println!(
+            "2 HF lane targets: single[ref={r0_single:.6} dB, other={r1_single:.6} dB, cost={:.6} dB] vs per-lane[ref={r0_lane:.6} dB, other={r1_lane:.6} dB, cost={:.6} dB]",
+            single.weighted_cost_db, per_lane.weighted_cost_db
+        );
+        assert!((r0_single - 1.5).abs() < 1e-9, "单目标参考位误差");
+        assert!(r0_lane.abs() < 1e-9, "逐 lane 目标下参考位应贴合两 lane");
+        assert!((r1_single - 1.0).abs() < 1e-9, "单目标非参考位误差");
+        assert!((r1_lane - 1.5).abs() < 1e-9, "逐 lane 目标下非参考位误差");
+        assert!((single.weighted_cost_db - 3.75).abs() < 1e-9);
+        assert!((per_lane.weighted_cost_db - 1.125).abs() < 1e-9);
+        assert!(
+            (single.weighted_cost_db - per_lane.weighted_cost_db).abs() > 1.0,
+            "分组目标必须显著改变折中代价"
+        );
+        assert!(
+            (r0_single - r0_lane).abs() > 1.0,
+            "分组目标必须显著改变参考位逐座位误差"
+        );
+        assert!(
+            (r1_lane - r1_single).abs() > 0.4,
+            "分组目标必须改变非参考位逐座位误差"
+        );
+        // 只改目标来源，座位权重/参考位/最差非参考位口径不变。
+        assert_eq!(single.reference_position, per_lane.reference_position);
+        assert_eq!(single.positions.len(), per_lane.positions.len());
+        assert_eq!(single.worst_other_position, per_lane.worst_other_position);
+    }
+
+    #[test]
+    fn input_targets_dimension_length_and_non_finite_are_rejected() {
+        let (cfg, plants, total, target) = three_seat_fixture();
+        let emphasis = CompromiseEmphasis {
+            reference: 1.0,
+            other_weighted_average: 1.0,
+            worst_other: 1.0,
+        };
+        let valid = input_targets_with_lp(&plants, &cfg, &target, &total.c_lp);
+        let bins = cfg.bins();
+        let mid = bins / 2;
+        let call = |targets: &[Vec<Cx>]| {
+            evaluate_multipoint_compromise_with_input_targets(
+                &cfg,
+                &plants,
+                &total,
+                targets,
+                COMPROMISE_FULL_BAND_HZ,
+                &emphasis,
+            )
+        };
+        // 输入数 != n_inputs
+        assert!(call(&[]).is_err(), "缺少输入目标必须 Err");
+        let mut too_many = valid.clone();
+        too_many.push(valid[0].clone());
+        assert!(call(&too_many).is_err(), "输入目标数量过多必须 Err");
+        // 行长度 != cfg.bins()
+        let mut wrong_bins = valid.clone();
+        wrong_bins[0].pop();
+        assert!(call(&wrong_bins).is_err(), "目标频点数不匹配必须 Err");
+        // 非有限（NaN / Inf，实部或虚部）
+        let mut nan = valid.clone();
+        nan[0][mid] = Cx::new(f64::NAN, 0.0);
+        assert!(call(&nan).is_err(), "NaN 目标必须 Err");
+        let mut inf = valid.clone();
+        inf[0][mid] = Cx::new(0.0, f64::INFINITY);
+        assert!(call(&inf).is_err(), "Inf 目标必须 Err");
+        // 公共逐座位版本同样校验
+        assert!(evaluate_positions_band_with_input_targets(
+            &cfg,
+            &plants,
+            &total,
+            &nan,
+            COMPROMISE_FULL_BAND_HZ
+        )
+        .is_err());
+        assert!(evaluate_positions_band_with_input_targets(
+            &cfg,
+            &plants,
+            &total,
+            &wrong_bins,
+            COMPROMISE_FULL_BAND_HZ
+        )
+        .is_err());
+        // 单座位仍 Err（即使输入目标合法）
+        let mut single = plants.clone();
+        single.positions.truncate(1);
+        assert!(evaluate_multipoint_compromise_with_input_targets(
+            &cfg,
+            &single,
+            &total,
+            &valid,
+            COMPROMISE_FULL_BAND_HZ,
+            &emphasis
+        )
+        .is_err());
+        println!(
+            "input_targets validation rejected: empty / too_many / wrong_bins / nan / inf; valid n_inputs={} bins={bins}",
+            plants.n_inputs
+        );
     }
 }
 

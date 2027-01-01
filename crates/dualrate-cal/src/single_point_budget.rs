@@ -48,7 +48,12 @@ use crate::joint::{
 use crate::linalg::Fft;
 use crate::metrics::{evaluate_system_with_lane_and_sub_targets, reference_position, BandMetrics};
 use crate::model::{
-    DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, Weights,
+    input_targets_with_lane_and_sub_targets, total_response, DualRateConfig, HfMode, HfSolution,
+    LfSolution, PhaseMode, PlantSet, TargetCurve, Weights,
+};
+use crate::multipoint_compromise::{
+    evaluate_multipoint_compromise_with_input_targets, CompromiseEmphasis,
+    MultipointCompromiseReport, COMPROMISE_FULL_BAND_HZ,
 };
 
 /// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
@@ -57,6 +62,14 @@ pub const DEFAULT_HF_TAPS: usize = 2048;
 pub const DEFAULT_DELAY_FRACTION: f64 = 0.0625;
 /// 默认相位预算比例（已验证策略 0.75）。
 pub const DEFAULT_PHASE_BUDGET_FRACTION: f64 = 0.75;
+/// 多点折中报告（`SinglePointBudgetOutcome::multipoint_compromise`）的固定显式权重。
+/// 仅用于报告/审计中的加权折中代价展示，**不参与**优化目标、候选排序、内部质量门或资格判断；
+/// 参考位（皇帝位）主锚优先，其他测点以加权平均与最差非参考位约束单座过拟合。
+pub const MULTIPOINT_COMPROMISE_REPORT_EMPHASIS: CompromiseEmphasis = CompromiseEmphasis {
+    reference: 2.0,
+    other_weighted_average: 0.5,
+    worst_other: 0.25,
+};
 
 /// 单个 HF 支路候选策略。
 #[derive(Clone, Debug)]
@@ -280,6 +293,12 @@ pub struct SinglePointBudgetOutcome {
     pub hf_budget_report: Option<serde_json::Value>,
     /// 本次设计始终使用联合校准 + LF MIMO。
     pub lf_mimo_enabled: bool,
+    /// 多点（>=2 位置）时按最终导出 LF/HF 的模型预测 TotalResponse 计算的逐座位折中报告，
+    /// 含逐座位幅度/相位/复误差、参考位、其他加权平均、最差非参考位与显式权重代价。
+    /// 只读披露：权重见 `MULTIPOINT_COMPROMISE_REPORT_EMPHASIS`，不参与优化目标/候选排序/
+    /// 内部质量门/资格判断；仅覆盖参与优化的 design 位置（validate/holdout 见 position_reports）。
+    /// 单点（1 位置）或评估失败时为 None（失败原因追加到 `notes`，不使合法预算设计失败）。
+    pub multipoint_compromise: Option<MultipointCompromiseReport>,
     pub notes: Vec<String>,
 }
 
@@ -889,6 +908,7 @@ fn design_single_point_budget_impl(
                 hf_refine_iterations: 0,
                 hf_budget_report: None,
                 lf_mimo_enabled: true,
+                multipoint_compromise: None,
                 notes,
             }
         };
@@ -1430,6 +1450,39 @@ fn design_single_point_budget_impl(
         }
     }
     let selected = solution.selected.clone();
+    // ---- 多点折中只读报告：必须用最终导出 LF/HF 的同一模型预测重算 TotalResponse，
+    // 不能用外层迭代前的旧 total；不改优化目标/候选排序/内部质量门/资格判断。 ----
+    let mut multipoint_compromise: Option<MultipointCompromiseReport> = None;
+    let mut multipoint_compromise_note: Option<String> = None;
+    if plants.n_positions() >= 2 {
+        let evaluated =
+            total_response(plants, &lf, &hf_solution, xover, &adjusted).and_then(|final_total| {
+                let input_targets = input_targets_with_lane_and_sub_targets(
+                    plants,
+                    &adjusted,
+                    xover,
+                    target,
+                    &request.hf_lane_targets,
+                    &request.sub_lane_targets,
+                )?;
+                evaluate_multipoint_compromise_with_input_targets(
+                    &adjusted,
+                    plants,
+                    &final_total,
+                    &input_targets,
+                    COMPROMISE_FULL_BAND_HZ,
+                    &MULTIPOINT_COMPROMISE_REPORT_EMPHASIS,
+                )
+            });
+        match evaluated {
+            Ok(report) => multipoint_compromise = Some(report),
+            Err(error) => {
+                multipoint_compromise_note = Some(format!(
+                    "multipoint_compromise 未生成：按最终导出 LF/HF 重算 TotalResponse/折中评价失败（{error}）；该失败不改变预算设计结果/门控，字段保持 null"
+                ));
+            }
+        }
+    }
     // ---- ABI v3 方案与滤波包导出 ----
     let plan = build_plan(&adjusted, xover, &lf, &hf_solution, &request.plan_options)
         .context("构建 ABI v3 方案失败")?;
@@ -1517,6 +1570,15 @@ fn design_single_point_budget_impl(
     if !warnings.is_empty() {
         all_notes.extend(warnings);
     }
+    if let Some(reason) = multipoint_compromise_note {
+        all_notes.push(reason);
+    }
+    if multipoint_compromise.is_some() {
+        all_notes.push(
+            "multipoint_compromise：由最终导出 LF/HF 的模型预测 TotalResponse 计算，仅含参与优化的 design 位置（validation/holdout 仍在 position_reports）；reference 为权重最大的 design 位置；报告权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25 仅用于报告展示，不参与优化目标/候选排序/内部质量门/资格判断；模型预测且可为合成数据，不是实测、不是 Dirac 合格结论。"
+                .to_string(),
+        );
+    }
 
     Ok(SinglePointBudgetOutcome {
         status: if met_gate {
@@ -1540,6 +1602,7 @@ fn design_single_point_budget_impl(
         hf_refine_iterations,
         hf_budget_report,
         lf_mimo_enabled: true,
+        multipoint_compromise,
         notes: all_notes,
     })
 }
@@ -2014,6 +2077,17 @@ mod tests {
             .expect("合法单测点预算设计必须有结果");
         assert!(out.lf_mimo_enabled, "LF MIMO 必须保持开启");
         assert!(out.lf.is_some());
+        assert!(
+            out.multipoint_compromise.is_none(),
+            "单点（1 位置）设计不应产出多点折中报告：{:?}",
+            out.multipoint_compromise
+        );
+        assert!(
+            !out.notes
+                .iter()
+                .any(|n| n.contains("multipoint_compromise 未生成")),
+            "单点路径不应出现多点报告评估失败说明"
+        );
         let bytes = out.plan_bytes.as_ref().expect("应产出 ABI v3 方案字节");
         assert!(!bytes.is_empty());
         let decoded = Plan::decode(bytes).expect("方案字节必须可解码");
@@ -2302,6 +2376,118 @@ mod tests {
                 m.ref_rms_complex_err_db,
                 m.avg_mag_dev_mean_db,
                 m.spatial_std_mean_db
+            );
+        }
+
+        // 多点折中只读报告：必须挂在 outcome 上、覆盖全部 design 位置、逐座位指标有限，
+        // 并与最终导出 LF/HF 的模型预测 TotalResponse 重算结果逐字段一致。
+        let report = out
+            .multipoint_compromise
+            .as_ref()
+            .expect("多点（2 位置）设计必须产出 multipoint_compromise 只读报告");
+        assert_eq!(
+            report.positions.len(),
+            plants.n_positions(),
+            "报告必须覆盖全部参与优化的 design 位置"
+        );
+        assert_eq!(
+            report.reference_position,
+            reference_position(&plants),
+            "reference_position 必须是权重最大的 design 位置"
+        );
+        assert_eq!(report.reference_position, 0);
+        assert_eq!(report.band_hz, COMPROMISE_FULL_BAND_HZ);
+        assert_eq!(report.band_hz, (20.0, 20_000.0));
+        assert!((report.emphasis.reference - 2.0).abs() < 1e-12);
+        assert!((report.emphasis.other_weighted_average - 0.5).abs() < 1e-12);
+        assert!((report.emphasis.worst_other - 0.25).abs() < 1e-12);
+        assert_eq!(
+            report.positions.iter().filter(|p| p.is_reference).count(),
+            1,
+            "必须恰好一个参考位"
+        );
+        for (idx, pos) in report.positions.iter().enumerate() {
+            assert_eq!(pos.position_index, idx);
+            assert_eq!(pos.is_reference, idx == report.reference_position);
+            assert!(pos.magnitude_mean_abs_dev_db.is_finite());
+            assert!(pos.magnitude_max_abs_dev_db.is_finite());
+            assert!(pos.magnitude_mean_signed_dev_db.is_finite());
+            assert!(pos.complex_rms_err_db.is_finite());
+            assert!(pos.phase_rms_err_deg.is_finite());
+            assert!(pos.magnitude_samples > 0);
+        }
+        assert!(report.reference_error_db.is_finite());
+        assert!(report.other_weighted_average_error_db.is_finite());
+        assert!(report.worst_other_error_db.is_finite());
+        assert!(report.worst_other_excess_over_reference_db.is_finite());
+        assert!(report.weighted_cost_db.is_finite());
+        assert_ne!(report.worst_other_position, report.reference_position);
+        // 用最终导出滤波包重算 TotalResponse + 目标，逐字段核对报告来源（不是外层迭代前旧 total）。
+        let pkg = out
+            .filter_package
+            .as_ref()
+            .expect("多点设计必须产出 FilterPackage");
+        let final_total = total_response(&plants, &pkg.lf, &pkg.hf, &pkg.crossover, &pkg.config)
+            .expect("最终导出 LF/HF 的 TotalResponse");
+        let final_targets = input_targets_with_lane_and_sub_targets(
+            &plants,
+            &pkg.config,
+            &pkg.crossover,
+            &pkg.target,
+            &[],
+            &[],
+        )
+        .expect("最终导出目标");
+        let recomputed = evaluate_multipoint_compromise_with_input_targets(
+            &pkg.config,
+            &plants,
+            &final_total,
+            &final_targets,
+            COMPROMISE_FULL_BAND_HZ,
+            &MULTIPOINT_COMPROMISE_REPORT_EMPHASIS,
+        )
+        .expect("最终导出重算折中报告");
+        assert_eq!(
+            serde_json::to_value(report).unwrap(),
+            serde_json::to_value(&recomputed).unwrap(),
+            "outcome.multipoint_compromise 必须与最终导出 LF/HF 重算逐字段一致"
+        );
+        assert!(
+            out.notes.iter().any(|n| {
+                n.contains("multipoint_compromise")
+                    && n.contains("不参与优化目标/候选排序/内部质量门/资格判断")
+            }),
+            "notes 必须说明折中报告权重仅用于展示：{:?}",
+            out.notes
+        );
+        println!(
+            "multipoint_compromise: positions={} reference_position={} ref_err_db={:.6} other_avg_db={:.6} worst_other_db={:.6} worst_pos={} excess_db={:.6} cost_db={:.6} emphasis=({},{},{})",
+            report.positions.len(),
+            report.reference_position,
+            report.reference_error_db,
+            report.other_weighted_average_error_db,
+            report.worst_other_error_db,
+            report.worst_other_position,
+            report.worst_other_excess_over_reference_db,
+            report.weighted_cost_db,
+            report.emphasis.reference,
+            report.emphasis.other_weighted_average,
+            report.emphasis.worst_other
+        );
+        for pos in &report.positions {
+            println!(
+                " [seat {}] {} ref={} raw_weight={:.6} norm_weight={:.6} mag_mean_abs={:.6} dB mag_max={:.6} dB mag_signed={:.6} dB phase_rms={:.6} deg complex_rms={:.6} dB samples={}",
+                pos.position_index,
+                pos.name,
+                pos.is_reference,
+                pos.raw_weight,
+                pos.normalized_weight,
+                pos.magnitude_mean_abs_dev_db,
+                pos.magnitude_max_abs_dev_db,
+                pos.magnitude_mean_signed_dev_db,
+                pos.phase_rms_err_deg,
+                pos.complex_rms_err_db,
+                pos.magnitude_samples
             );
         }
     }

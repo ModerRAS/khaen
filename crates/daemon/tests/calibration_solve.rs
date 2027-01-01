@@ -6195,6 +6195,31 @@ fn assert_single_point_position_reports(design: &Value) {
         disclosure.contains("holdout_risk"),
         "disclosure 必须交代 holdout_risk 未评估：{design}"
     );
+    // 多点折中报告在单点路径必须为 null（不伪造）；固定说明仍存在并声明 display-only。
+    assert!(
+        design["multipoint_compromise"].is_null(),
+        "单点路径 design.multipoint_compromise 必须为 null：{design}"
+    );
+    let compromise_disclosure = design["multipoint_compromise_disclosure"]
+        .as_str()
+        .expect("multipoint_compromise_disclosure 必须是字符串");
+    assert!(
+        compromise_disclosure.contains("display-only")
+            && compromise_disclosure.contains("模型预测")
+            && compromise_disclosure.contains("design 位置")
+            && compromise_disclosure.contains("validation/holdout")
+            && compromise_disclosure.contains("position_reports")
+            && compromise_disclosure.contains("reference_position")
+            && compromise_disclosure.contains("emphasis")
+            && compromise_disclosure.contains("不参与优化目标、候选排序、内部质量门或资格判断")
+            && compromise_disclosure.contains("不是 Dirac 合格结论")
+            && compromise_disclosure.contains("不是实测"),
+        "multipoint_compromise_disclosure 必须完整说明只读口径与限制：{compromise_disclosure}"
+    );
+    println!(
+        "single-point multipoint_compromise=null; disclosure len={}",
+        compromise_disclosure.chars().count()
+    );
 }
 
 /// 多点路径：design.position_reports 恰好 3 条（2 design + 1 validation holdout），
@@ -6315,6 +6340,174 @@ fn assert_multipoint_position_reports(design: &Value) {
     assert!(
         disclosure.contains("holdout_risk") && disclosure.contains("不是 Dirac 合格标准"),
         "disclosure 必须交代 holdout_risk 与内部阈值口径（非 Dirac 合格标准）：{design}"
+    );
+
+    // 多点折中只读报告：非 null，仅覆盖参与优化的 design 位置（不含 validation/holdout），
+    // reference_position 为权重最大的 design 位置，emphasis 为固定报告权重，逐座位指标有限。
+    let compromise = &design["multipoint_compromise"];
+    assert!(
+        compromise.is_object(),
+        "多点路径 design.multipoint_compromise 必须是非空对象：{compromise}"
+    );
+    let optimization = design["optimization_positions"]
+        .as_array()
+        .expect("design.optimization_positions 必须是数组");
+    let compromise_positions = compromise["positions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("multipoint_compromise.positions 必须是数组：{compromise}"));
+    assert_eq!(
+        compromise_positions.len(),
+        optimization.len(),
+        "multipoint_compromise 必须只覆盖参与优化的 design 位置（不含 validation/holdout）：{compromise}"
+    );
+    assert_eq!(
+        compromise_positions.len(),
+        2,
+        "夹具应含 2 个 design 位置：{compromise}"
+    );
+    let mut compromise_names: Vec<&str> = compromise_positions
+        .iter()
+        .map(|pos| {
+            pos["name"].as_str().unwrap_or_else(|| {
+                panic!("multipoint_compromise.positions[].name 必须为字符串：{pos}")
+            })
+        })
+        .collect();
+    compromise_names.sort_unstable();
+    let mut design_ids: Vec<&str> = optimization
+        .iter()
+        .map(|pos| {
+            pos["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("optimization_positions[].id 必须为字符串：{pos}"))
+        })
+        .collect();
+    design_ids.sort_unstable();
+    assert_eq!(
+        compromise_names, design_ids,
+        "multipoint_compromise 位置集合必须等于 design 位置集合（不含 holdout）：{compromise}"
+    );
+    assert!(
+        !compromise_names.contains(&"holdout"),
+        "validation/holdout 测点不得进入 multipoint_compromise：{compromise}"
+    );
+    // reference_position = design 位置中权重最大者（并列取下标最小）。
+    let design_weights: Vec<f64> = optimization
+        .iter()
+        .map(|pos| {
+            pos["weight"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("optimization_positions[].weight 必须为数值：{pos}"))
+        })
+        .collect();
+    let mut expected_ref = 0usize;
+    for (idx, weight) in design_weights.iter().enumerate() {
+        if *weight > design_weights[expected_ref] {
+            expected_ref = idx;
+        }
+    }
+    assert_eq!(
+        compromise["reference_position"],
+        json!(expected_ref),
+        "reference_position 必须等于权重最大的 design 位置下标：{compromise}"
+    );
+    assert_eq!(
+        compromise["reference_position"],
+        json!(0),
+        "夹具中 main（权重 1.0）应为参考位：{compromise}"
+    );
+    for (idx, pos) in compromise_positions.iter().enumerate() {
+        assert_eq!(pos["position_index"], json!(idx), "{pos}");
+        assert_eq!(
+            pos["is_reference"],
+            json!(idx == expected_ref),
+            "逐座位 is_reference 必须与 reference_position 一致：{pos}"
+        );
+        for key in [
+            "magnitude_mean_abs_dev_db",
+            "magnitude_max_abs_dev_db",
+            "magnitude_mean_signed_dev_db",
+            "phase_rms_err_deg",
+            "complex_rms_err_db",
+        ] {
+            let value = pos[key].as_f64().unwrap_or_else(|| {
+                panic!("multipoint_compromise.positions[{idx}].{key} 必须为数值：{pos}")
+            });
+            assert!(
+                value.is_finite(),
+                "multipoint_compromise.positions[{idx}].{key} 必须有限：{pos}"
+            );
+        }
+        assert!(
+            pos["magnitude_samples"].as_u64().unwrap_or(0) > 0,
+            "multipoint_compromise.positions[{idx}].magnitude_samples 必须 > 0：{pos}"
+        );
+    }
+    for key in [
+        "reference_error_db",
+        "other_weighted_average_error_db",
+        "worst_other_error_db",
+        "worst_other_excess_over_reference_db",
+        "weighted_cost_db",
+    ] {
+        let value = compromise[key]
+            .as_f64()
+            .unwrap_or_else(|| panic!("multipoint_compromise.{key} 必须为数值：{compromise}"));
+        assert!(
+            value.is_finite(),
+            "multipoint_compromise.{key} 必须有限：{compromise}"
+        );
+    }
+    assert_eq!(
+        compromise["band_hz"],
+        json!([20.0, 20_000.0]),
+        "multipoint_compromise 频带必须为 20-20k：{compromise}"
+    );
+    let emphasis = &compromise["emphasis"];
+    assert_eq!(
+        emphasis["reference"],
+        json!(2.0),
+        "报告权重必须显式：{emphasis}"
+    );
+    assert_eq!(
+        emphasis["other_weighted_average"],
+        json!(0.5),
+        "报告权重必须显式：{emphasis}"
+    );
+    assert_eq!(
+        emphasis["worst_other"],
+        json!(0.25),
+        "报告权重必须显式：{emphasis}"
+    );
+    let compromise_disclosure = design["multipoint_compromise_disclosure"]
+        .as_str()
+        .expect("multipoint_compromise_disclosure 必须是字符串");
+    assert!(
+        compromise_disclosure.contains("display-only")
+            && compromise_disclosure.contains("模型预测")
+            && compromise_disclosure.contains("design 位置")
+            && compromise_disclosure.contains("validation/holdout")
+            && compromise_disclosure.contains("position_reports")
+            && compromise_disclosure.contains("reference_position")
+            && compromise_disclosure.contains("emphasis")
+            && compromise_disclosure.contains("不参与优化目标、候选排序、内部质量门或资格判断")
+            && compromise_disclosure.contains("不是 Dirac 合格结论")
+            && compromise_disclosure.contains("不是实测"),
+        "multipoint_compromise_disclosure 必须完整说明只读口径与限制：{compromise_disclosure}"
+    );
+    println!(
+        "multipoint_compromise: design_positions={} reference_position={} emphasis=({},{},{}) band_hz={} reference_error_db={} other_weighted_average_error_db={} worst_other_error_db={} worst_other_position={} weighted_cost_db={}",
+        compromise_positions.len(),
+        compromise["reference_position"],
+        emphasis["reference"],
+        emphasis["other_weighted_average"],
+        emphasis["worst_other"],
+        compromise["band_hz"],
+        compromise["reference_error_db"],
+        compromise["other_weighted_average_error_db"],
+        compromise["worst_other_error_db"],
+        compromise["worst_other_position"],
+        compromise["weighted_cost_db"]
     );
 }
 
