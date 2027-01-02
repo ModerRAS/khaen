@@ -1154,6 +1154,9 @@ fn design_single_point_budget_impl(
             cfg.bins()
         );
     }
+    if target.gain_db.iter().any(|gain| !gain.is_finite()) {
+        bail!("目标曲线 target.gain_db 必须全为有限值");
+    }
     if (xover.fs - cfg.fs).abs() > 1e-9 {
         bail!("xover.fs={} 与 cfg.fs={} 不一致", xover.fs, cfg.fs);
     }
@@ -1173,6 +1176,27 @@ fn design_single_point_budget_impl(
             request.hf_lane_roles.len(),
             plants.n_hf_speakers
         );
+    }
+    if !request.hf_lane_targets.is_empty() {
+        if request.hf_lane_targets.len() != plants.n_hf_speakers {
+            bail!(
+                "逐 HF lane 目标曲线数量 {} 必须等于 HF 卫星 lane 数 n_hf_speakers={}",
+                request.hf_lane_targets.len(),
+                plants.n_hf_speakers
+            );
+        }
+        for (lane, curve) in request.hf_lane_targets.iter().enumerate() {
+            if curve.gain_db.len() != cfg.bins() {
+                bail!(
+                    "HF lane {lane} 目标曲线 gain_db 长度 {} 必须等于频点数 cfg.bins()={}",
+                    curve.gain_db.len(),
+                    cfg.bins()
+                );
+            }
+            if !curve.gain_db.iter().all(|gain| gain.is_finite()) {
+                bail!("HF lane {lane} 目标曲线 gain_db 必须全为有限值");
+            }
+        }
     }
     if !request.sub_lane_targets.is_empty() {
         let n_sub = plants.n_inputs.saturating_sub(plants.n_hf_speakers);
@@ -3298,6 +3322,31 @@ mod tests {
     #[test]
     fn invalid_inputs_return_err() {
         let (cfg, xover, plants, target, weights) = fixture();
+        let mut bad_target = target.clone();
+        bad_target.gain_db[0] = f64::NAN;
+        let error = design_single_point_budget(
+            &plants,
+            &cfg,
+            &xover,
+            &bad_target,
+            &weights,
+            &request_with(60.0, -40.0),
+        )
+        .expect_err("非有限顶层目标必须 fail-closed");
+        assert!(
+            error.to_string().contains("target.gain_db"),
+            "顶层目标非有限错误信息必须指出字段：{error}"
+        );
+        let mut bad_hf_targets = request_with(60.0, -40.0);
+        bad_hf_targets.hf_lane_targets = vec![target.clone(); plants.n_hf_speakers];
+        bad_hf_targets.hf_lane_targets[0].gain_db[0] = f64::INFINITY;
+        let error =
+            design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &bad_hf_targets)
+                .expect_err("非有限逐 HF lane 目标必须 fail-closed");
+        assert!(
+            error.to_string().contains("HF lane 0 目标曲线"),
+            "逐 HF lane 非有限错误信息必须指出 lane：{error}"
+        );
         let mut bad = request_with(60.0, -40.0);
         bad.total_latency_budget_ms = -1.0;
         assert!(
