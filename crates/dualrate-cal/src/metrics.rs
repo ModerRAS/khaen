@@ -99,6 +99,44 @@ pub fn band_indices(cfg: &DualRateConfig, band: (f64, f64)) -> Vec<usize> {
         .collect()
 }
 
+/// 群延迟统计（ms）：对给定位置的所有 HF 卫星输入，按相位解缠中心差分计算，
+/// Sub 输入不计入。全负群延迟（相位超前）保留真实负最大值，不再被 0 夹断；
+/// 无有效样本时 mean/max 均为 NaN。
+pub(crate) fn group_delay_stats_ms(
+    total: &TotalResponse,
+    position: usize,
+    n_hf: usize,
+    idx: &[usize],
+    df: f64,
+) -> (f64, f64) {
+    let mut gd_sum = 0.0f64;
+    let mut gd_max = f64::NEG_INFINITY;
+    let mut gd_cnt = 0.0f64;
+    for i in 0..n_hf {
+        let phases: Vec<f64> = (0..total.freqs.len())
+            .map(|k| total.total[position][i][k].arg())
+            .collect();
+        let u = unwrap_phase(&phases);
+        for &k in idx {
+            if k == 0 || k + 1 >= total.freqs.len() {
+                continue;
+            }
+            let dphi = (u[k + 1] - u[k - 1]) / (2.0 * df);
+            let gd_ms = -dphi / (2.0 * PI) * 1000.0;
+            gd_sum += gd_ms;
+            gd_cnt += 1.0;
+            if gd_ms > gd_max {
+                gd_max = gd_ms;
+            }
+        }
+    }
+    if gd_cnt > 0.0 {
+        (gd_sum / gd_cnt, gd_max)
+    } else {
+        (f64::NAN, f64::NAN)
+    }
+}
+
 /// 单频带指标。`total` 可来自任意阶段（基线、仅 LF、LF+HF、联合）。
 pub fn evaluate_band(
     cfg: &DualRateConfig,
@@ -235,30 +273,10 @@ fn evaluate_band_with_input_targets(
             }
         }
     }
-    // 群延迟：参考位置，跨输入统计
+    // 群延迟：参考位置，跨输入统计（只看卫星；Sub 无 HF 相位/延迟目标）。
     let df = cfg.fs / cfg.nfft as f64;
-    let mut gd_sum = 0.0f64;
-    let mut gd_max = 0.0f64;
-    let mut gd_cnt = 0.0f64;
-    // 群延迟只看卫星（Sub 无 HF 相位/延迟目标；其 LF 群延迟由 LF/交越指标单独覆盖）。
-    for i in 0..n_hf {
-        let phases: Vec<f64> = (0..freqs.len())
-            .map(|k| total.total[refp][i][k].arg())
-            .collect();
-        let u = unwrap_phase(&phases);
-        for &k in &idx {
-            if k == 0 || k + 1 >= freqs.len() {
-                continue;
-            }
-            let dphi = (u[k + 1] - u[k - 1]) / (2.0 * df);
-            let gd_ms = -dphi / (2.0 * PI) * 1000.0;
-            gd_sum += gd_ms;
-            gd_cnt += 1.0;
-            if gd_ms > gd_max {
-                gd_max = gd_ms;
-            }
-        }
-    }
+    let (mean_group_delay_ms, max_group_delay_ms) =
+        group_delay_stats_ms(total, refp, n_hf, &idx, df);
     BandMetrics {
         name: name.to_string(),
         f_lo_hz: band.0,
@@ -288,12 +306,8 @@ fn evaluate_band_with_input_targets(
             f64::NAN
         },
         spatial_std_max_db: std_max,
-        mean_group_delay_ms: if gd_cnt > 0.0 {
-            gd_sum / gd_cnt
-        } else {
-            f64::NAN
-        },
-        max_group_delay_ms: gd_max,
+        mean_group_delay_ms,
+        max_group_delay_ms,
     }
 }
 
@@ -582,6 +596,44 @@ mod tests {
             full.rms_complex_err_db
         );
         let _ = metrics_table(&rows);
+    }
+
+    #[test]
+    fn group_delay_stats_preserves_negative_max_and_handles_empty_band() {
+        let cfg = DualRateConfig::default();
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let mut row = vec![Cx::new(0.0, 0.0); bins];
+        for (k, f) in freqs.iter().enumerate() {
+            let phase = 2.0 * PI * f * 100.0 / cfg.fs;
+            row[k] = Cx::from_polar(1.0, phase);
+        }
+        let zero = vec![vec![vec![Cx::new(0.0, 0.0); bins]]];
+        let total = TotalResponse {
+            freqs: freqs.clone(),
+            c_lp: vec![Cx::new(1.0, 0.0); bins],
+            c_hp: vec![],
+            lf: zero.clone(),
+            hf: zero.clone(),
+            total: vec![vec![row]],
+        };
+        let idx = band_indices(&cfg, (25.0, 16_000.0));
+        let df = cfg.fs / cfg.nfft as f64;
+        let (mean, max) = group_delay_stats_ms(&total, 0, 1, &idx, df);
+        let expected = -100.0 / cfg.fs * 1000.0;
+        assert!(
+            (mean - expected).abs() < 0.05,
+            "平均群延迟应约为 -2.08 ms，实际 {mean}"
+        );
+        assert!(
+            (max - expected).abs() < 0.05 && max < 0.0,
+            "全负群延迟的最大值必须保留真实负值而不是被 0 夹断：{max}"
+        );
+        let (empty_mean, empty_max) = group_delay_stats_ms(&total, 0, 1, &[0usize], df);
+        assert!(
+            empty_mean.is_nan() && empty_max.is_nan(),
+            "无有效样本时 mean/max 必须为 NaN"
+        );
     }
 
     #[test]

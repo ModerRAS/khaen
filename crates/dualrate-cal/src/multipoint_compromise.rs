@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::crossover::Crossover;
 use crate::joint::JointOptions;
 use crate::linalg::Cx;
-use crate::metrics::{band_indices, reference_position, unwrap_phase};
+use crate::metrics::{band_indices, group_delay_stats_ms, reference_position};
 use crate::model::{
     input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights,
 };
@@ -197,33 +197,8 @@ fn evaluate_positions_band_inner(
         // 群延迟：该座位总响应、全部卫星输入（HF lanes）；与 metrics::BandMetrics 同口径
         // （相位解缠后中心差分，Sub 输入不计入）。
         let df = cfg.fs / cfg.nfft as f64;
-        let mut gd_sum = 0.0f64;
-        let mut gd_max = 0.0f64;
-        let mut gd_cnt = 0.0f64;
-        for i in 0..n_hf {
-            let phases: Vec<f64> = (0..total.freqs.len())
-                .map(|k| total.total[p][i][k].arg())
-                .collect();
-            let u = unwrap_phase(&phases);
-            for &k in idx {
-                if k == 0 || k + 1 >= total.freqs.len() {
-                    continue;
-                }
-                let dphi = (u[k + 1] - u[k - 1]) / (2.0 * df);
-                let gd_ms = -dphi / (2.0 * std::f64::consts::PI) * 1000.0;
-                gd_sum += gd_ms;
-                gd_cnt += 1.0;
-                if gd_ms > gd_max {
-                    gd_max = gd_ms;
-                }
-            }
-        }
-        let mean_group_delay_ms = if gd_cnt > 0.0 {
-            gd_sum / gd_cnt
-        } else {
-            f64::NAN
-        };
-        let max_group_delay_ms = if gd_cnt > 0.0 { gd_max } else { f64::NAN };
+        let (mean_group_delay_ms, max_group_delay_ms) =
+            group_delay_stats_ms(total, p, n_hf, idx, df);
         out.push(PositionBandEvaluation {
             position_index: p,
             name: plants.positions[p].name.clone(),
