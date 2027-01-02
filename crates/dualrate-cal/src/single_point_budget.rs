@@ -1118,11 +1118,13 @@ pub fn design_single_point_budget(
     design_single_point_budget_impl(plants, cfg, xover, target, weights, request, false)
 }
 
-/// 显式启用 1 次外层 HF/LF 迭代的入口（须用户/调用方明确授权，不得默认启用）。
+/// 显式启用外层 HF/LF 迭代的入口（须用户/调用方明确授权，不得默认启用）。
 ///
-/// 仅在选中候选、以最终 D_sys 第一次重解 LF 之后，用最终 LF 重推 HF 残差目标与 lane_scales，
-/// 在相同 D_sys/taps/相位比例下只重设计选中候选；仅当 Full 25–16 kHz 加权 RMS 复误差不劣化
-/// 时采用新 HF 并再解一次 LF，否则保留原解。耗时约增加 1 次 HF 单候选重设计 + 1 次 LF 重优化。
+/// 仅在选中候选、以最终 D_sys 第一次重解 LF 之后，用当前 LF 重推 HF 残差目标与 lane_scales，
+/// 在相同 D_sys/taps/相位比例下只重设计选中候选；仅当 Full 25–16 kHz 加权 RMS 复误差、多点折中、
+/// 声学风险、分带守卫与内部质量门全部通过时采用新 HF 并再解一次 LF，否则保留原解。
+/// 多点最多 2 次受控尝试（单点 1 次）；每次采用后再次尝试，拒绝即停。耗时每次约增加 1 次
+/// HF 单候选重设计 + 1 次 LF 重优化。
 pub fn design_single_point_budget_with_hf_refine(
     plants: &PlantSet,
     cfg: &DualRateConfig,
@@ -1893,7 +1895,7 @@ fn design_single_point_budget_impl(
     )
     .context("按逐 HF lane 目标评估最终系统指标失败")?;
 
-    // ---- 可选 1 次外层 HF/LF 迭代 ----
+    // ---- 可选外层 HF/LF 迭代（多点最多 2 次受控尝试、单点 1 次；每次均受完整复合守卫约束） ----
     // 第一次 optimize_lf_with_fixed_hf 已用最终 D_sys 重解 LF；若启用，则用这份最终 LF 重推
     // HF 残差目标/绝对增益，在相同 D_sys、taps、相位预算比例下只重设计选中候选，不重跑整轮
     // 网格搜索；若系统级 Full 频带加权 RMS 复误差不劣化则采用新 HF 并再解一次 LF。
@@ -1901,7 +1903,18 @@ fn design_single_point_budget_impl(
     let mut hf_refine_note =
         "未启用外层 HF/LF 迭代（hf_refine_requested=0）：HF 残差目标按种子 LF 推导，hf_refine_iterations=0。"
             .to_string();
-    if allow_hf_refine {
+    let hf_refine_limit = if allow_hf_refine {
+        if plants.n_positions() >= 2 {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    for _refine_attempt in 0..hf_refine_limit {
+        let iterations_before_attempt = hf_refine_iterations;
+        let note_before_attempt = hf_refine_note.clone();
         match derive_hf_lane_targets(
             plants,
             &adjusted,
@@ -2178,9 +2191,11 @@ fn design_single_point_budget_impl(
                                                             band_guard.is_ok(),
                                                             gate_guard_ok,
                                                         ) {
-                                                            hf_refine_iterations = 1;
+                                                            hf_refine_iterations += 1;
                                                             hf_refine_note = format!(
-                                                                "外层 HF/LF 迭代 1 次并采用：按首次最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 多点混合相位折中总分不劣化（仅多设计位置；单一位置跳过；幅度加权代价 + 相位加权代价/5）+ 声学时域风险最差不劣化（单点/多点；模型预测、内部候选评价，不是 Dirac 认证，不改 met_gate）+ 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。{multipoint_guard_note}；{risk_guard_note}",
+                                                                "外层 HF/LF 迭代第 {} 次并采用（累计 {} 次）：按当前最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 多点混合相位折中总分不劣化（仅多设计位置；单一位置跳过；幅度加权代价 + 相位加权代价/5）+ 声学时域风险最差不劣化（单点/多点；模型预测、内部候选评价，不是 Dirac 认证，不改 met_gate）+ 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。{multipoint_guard_note}；{risk_guard_note}",
+                                                                hf_refine_iterations,
+                                                                hf_refine_iterations,
                                                                 chosen_spec.taps,
                                                                 chosen_spec.phase_budget_fraction,
                                                                 old_lf = system_metrics.first().map_or(f64::NAN, |m| m.rms_complex_err_db),
@@ -2247,6 +2262,12 @@ fn design_single_point_budget_impl(
                     },
                 }
             }
+        }
+        if hf_refine_iterations == iterations_before_attempt {
+            if iterations_before_attempt > 0 {
+                hf_refine_note = note_before_attempt;
+            }
+            break;
         }
     }
     // ---- 多点折中只读报告：必须用最终导出 LF/HF 的同一模型预测重算 TotalResponse，
@@ -4267,7 +4288,7 @@ mod tests {
             &plants, &cfg, &xover, &target, &weights, &req,
         )
         .expect("多设计位置启用外层迭代的合法设计必须有结果");
-        assert!(out.hf_refine_iterations <= 1);
+        assert!(out.hf_refine_iterations <= 2);
         assert!(
             out.notes.iter().any(|n| {
                 n.contains("多点混合相位折中总分（最终 LF/HF 模型预测")

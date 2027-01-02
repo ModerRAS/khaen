@@ -7986,7 +7986,10 @@ fn budget_hybrid_single_point_is_budget_driven_and_keeps_identity() {
     let iterations = design["hf_refine_iterations"]
         .as_u64()
         .expect("design.hf_refine_iterations 必须存在");
-    assert!(iterations <= 1, "外层 HF/LF 迭代最多 1 次：{design}");
+    assert!(
+        iterations <= 2,
+        "外层 HF/LF 迭代最多 2 次（多点受控二次迭代）：{design}"
+    );
     let refine_notes = design["hf_refine_notes"]
         .as_array()
         .expect("design.hf_refine_notes 必须是数组");
