@@ -591,6 +591,18 @@ fn search_strategy(
     })
 }
 
+/// 预算不足时的“最小所需总延迟”选择：有可行且峰值一致的候选时，用这些候选的最小实际
+/// 延迟（真正能容纳的方案）；一个可行候选都没有时才退回分支 IR 峰导出的理论相位下界。
+fn minimum_feasible_candidate_delay_samples(
+    candidates: impl Iterator<Item = (usize, bool)>,
+    theoretical_phase_bound: Option<usize>,
+) -> Option<usize> {
+    let feasible_min = candidates
+        .filter_map(|(delay_samples, feasible)| feasible.then_some(delay_samples))
+        .min();
+    feasible_min.or(theoretical_phase_bound)
+}
+
 /// 多点候选排序键：内部质量门优先，其次声学风险是否在内部 -40 dB 评价线内，
 /// 均未过线时先比较相对内部线的最大峰/能量超出量（dB，越小越接近线内），再比较折中代价、
 /// 实际总延迟、策略顺序；线内候选超出量为 0，排序与既有口径一致。仅候选评价，不改变 met_gate/资格。
@@ -1717,8 +1729,9 @@ fn design_single_point_budget_impl(
     }
 
     let Some(&chosen_flat) = order.first() else {
-        // 预算放不下任何候选：返回结构化结果 + 所需最小延迟。
-        let min_design_samples = flat.iter().map(|f| f.actual_samples).min();
+        // 预算放不下任何候选：返回结构化结果 + 所需最小延迟。可行候选的最小实际延迟才是
+        // 提高预算后真正可能容纳 FIR 的最小值；理论相位下界仅在没有可行候选时作下界提示，
+        // 不能与可行候选最小值取 min 而低报所需预算。
         let min_phase_samples = branches
             .iter()
             .map(|b| {
@@ -1727,12 +1740,11 @@ fn design_single_point_budget_impl(
                     .saturating_add(other_stages_samples)
             })
             .max();
-        let min_required = match (min_design_samples, min_phase_samples) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let min_required = minimum_feasible_candidate_delay_samples(
+            flat.iter()
+                .map(|f| (f.actual_samples, f.candidate.feasible && f.peak_consistent)),
+            min_phase_samples,
+        );
         ledger.minimum_required_total_delay_samples = min_required;
         ledger.minimum_required_total_delay_ms = min_required.map(|s| s as f64 / cfg.fs * 1000.0);
         let reason = match min_required {
@@ -3239,6 +3251,29 @@ mod tests {
                 "应记录未达标的预响应峰 {peak}"
             );
         }
+    }
+
+    #[test]
+    fn minimum_required_prefers_feasible_candidates_over_theoretical_phase_bound() {
+        let feasible_and_infeasible = [(1000usize, false), (900, true), (800, true)];
+        assert_eq!(
+            minimum_feasible_candidate_delay_samples(
+                feasible_and_infeasible.into_iter(),
+                Some(700)
+            ),
+            Some(800),
+            "有可行候选时不得选用更小的不可行候选或理论相位下界"
+        );
+        let all_infeasible = [(600usize, false), (500, false)];
+        assert_eq!(
+            minimum_feasible_candidate_delay_samples(all_infeasible.into_iter(), Some(450)),
+            Some(450),
+            "没有可行候选时才回退理论相位下界"
+        );
+        assert_eq!(
+            minimum_feasible_candidate_delay_samples(std::iter::empty(), None),
+            None
+        );
     }
 
     #[test]
