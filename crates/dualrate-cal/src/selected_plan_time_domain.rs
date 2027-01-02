@@ -149,6 +149,9 @@ pub struct AcousticRiskWorst {
     pub limit_pre_energy_db: f64,
     pub worst_pre_peak_exceeds_internal_limit: bool,
     pub worst_pre_energy_exceeds_internal_limit: bool,
+    /// 最差峰前幅度/能量相对内部评价线的最大超出量（dB；线内为 0，线外 >0）。
+    /// 仅内部风险披露与候选排序诊断，不是 Dirac 认证，不改门控/资格。
+    pub worst_excess_db: f64,
 }
 
 /// 从逐测点风险报告汇总最差峰前幅度/能量及其位置/输入/角色。
@@ -207,15 +210,16 @@ pub fn worst_acoustic_risk(reports: &[AcousticReferenceReport]) -> Option<Acoust
         limit_pre_energy_db: limit_energy,
         worst_pre_peak_exceeds_internal_limit: peak_db > limit_peak,
         worst_pre_energy_exceeds_internal_limit: energy_db > limit_energy,
+        worst_excess_db: (peak_db - limit_peak)
+            .max(energy_db - limit_energy)
+            .max(0.0),
     })
 }
 
 /// 最差声学风险相对内部峰/能量线的最大超出量（dB，线内为 0，线外 >0）。
 /// 仅用于多点候选在均未过内部线时按风险严重程度排序，不改变 met_gate/资格或内部线判定。
 pub fn acoustic_risk_excess_db(worst: &AcousticRiskWorst) -> f64 {
-    (worst.worst_pre_peak_db - worst.limit_pre_peak_db)
-        .max(worst.worst_pre_energy_db - worst.limit_pre_energy_db)
-        .max(0.0)
+    worst.worst_excess_db
 }
 
 /// 最差声学风险是否同时不超过内部峰前幅度/能量评价线（仅内部候选评价/披露，不是 Dirac 认证）。
@@ -1005,12 +1009,16 @@ mod tests {
         assert_eq!(worst.limit_pre_energy_db, INTERNAL_PRE_ENERGY_LIMIT_DB);
         assert!(worst.worst_pre_peak_exceeds_internal_limit);
         assert!(worst.worst_pre_energy_exceeds_internal_limit);
+        assert_eq!(worst.worst_excess_db, 2.0);
+        assert_eq!(acoustic_risk_excess_db(&worst), 2.0);
         assert!(!acoustic_risk_within_internal_line(&worst));
         let mut compliant = worst.clone();
         compliant.worst_pre_peak_db = -41.0;
         compliant.worst_pre_energy_db = -41.0;
         compliant.worst_pre_peak_exceeds_internal_limit = false;
         compliant.worst_pre_energy_exceeds_internal_limit = false;
+        compliant.worst_excess_db = 0.0;
+        assert_eq!(acoustic_risk_excess_db(&compliant), 0.0);
         assert!(acoustic_risk_within_internal_line(&compliant));
         assert!(worst_acoustic_risk(&[]).is_none());
         assert!(worst_acoustic_risk(&[test_report(0, Vec::new())]).is_none());

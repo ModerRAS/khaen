@@ -7575,6 +7575,12 @@ fn assert_multipoint_position_reports(design: &Value) {
         design_only_worst["worst_pre_peak_exceeds_internal_limit"],
         json!(max_peak > -40.0)
     );
+    let expected_worst_excess = (max_peak + 40.0).max(max_energy + 40.0).max(0.0);
+    assert_eq!(
+        design_only_worst["worst_excess_db"],
+        json!(expected_worst_excess),
+        "design_worst.worst_excess_db 必须等于最差峰/能量相对内部线的最大超出量"
+    );
     let hard_risk_disclosure = design["multipoint_acoustic_risk_disclosure"]
         .as_str()
         .expect("multipoint_acoustic_risk_disclosure 必须是字符串");

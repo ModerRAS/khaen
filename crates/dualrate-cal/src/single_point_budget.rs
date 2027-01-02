@@ -4196,6 +4196,7 @@ mod tests {
             limit_pre_energy_db: -40.0,
             worst_pre_peak_exceeds_internal_limit: peak > -40.0,
             worst_pre_energy_exceeds_internal_limit: energy > -40.0,
+            worst_excess_db: (peak + 40.0).max(energy + 40.0).max(0.0),
         }
     }
 
