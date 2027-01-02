@@ -6323,6 +6323,23 @@ fn assert_reference_position_markers(design: &Value, expected_id: &str, expected
 /// Dirac 峰前预响应基线只读披露：角色窗口取自 ChannelRole 真值；实际应用窗口/内部阈值/
 /// 最差预响应必须与 design.gate 逐字段一致；语义是时间窗约束/评价基线，不是总延迟档，
 /// 内部阈值不是 Dirac 认证，全部为模型预测/合成夹具而非实测。
+fn assert_support_fallback_disclosure(design: &Value) {
+    let support = &design["support_fallback"];
+    assert_eq!(support["modeled"], json!(false));
+    assert_eq!(support["withdrawable_support_lanes_wired"], json!(false));
+    assert_eq!(support["pressure_redistribution_modeled"], json!(false));
+    assert_eq!(support["headroom_overload_check_modeled"], json!(false));
+    let disclosure = support["disclosure"]
+        .as_str()
+        .expect("support_fallback.disclosure 必须是字符串");
+    assert!(
+        disclosure.contains("NOT_WIRED")
+            && disclosure.contains("不宣称")
+            && disclosure.contains("不改变优化/排序/预算/门控"),
+        "support_fallback.disclosure 必须如实说明未接线边界：{disclosure}"
+    );
+}
+
 fn assert_dirac_baseline_reference(design: &Value) {
     let reference = &design["dirac_baseline_reference"];
     assert!(
@@ -6776,6 +6793,7 @@ fn assert_single_point_position_reports(design: &Value) {
         "单点路径 multipoint_acoustic_risk_worst 必须保持 null：{design}"
     );
     assert_position_spread(design, 1, 1, 0);
+    assert_support_fallback_disclosure(design);
     assert_dirac_baseline_reference(design);
 }
 
@@ -7633,6 +7651,7 @@ fn assert_multipoint_position_reports(design: &Value) {
         .len() as u64;
     assert_eq!(total_positions, design_positions + holdout_positions);
     assert_position_spread(design, total_positions, design_positions, holdout_positions);
+    assert_support_fallback_disclosure(design);
     assert_dirac_baseline_reference(design);
 }
 
