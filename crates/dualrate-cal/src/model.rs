@@ -271,10 +271,19 @@ impl TargetCurve {
         if points.len() < 2 {
             bail!("目标曲线至少需要 2 个控制点");
         }
+        if points
+            .iter()
+            .any(|(freq, gain)| !freq.is_finite() || !gain.is_finite())
+        {
+            bail!("目标曲线控制点的频率与增益必须全为有限值");
+        }
         let mut pts = points.to_vec();
-        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         if pts.iter().any(|p| p.0 <= 0.0) {
             bail!("控制点频率必须 > 0");
+        }
+        if pts.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            bail!("目标曲线控制点频率不得重复（会令对数插值除零）");
         }
         let mut gain_db = Vec::with_capacity(freqs.len());
         for f in freqs {
@@ -1025,6 +1034,28 @@ mod tests {
             freqs,
             fs: cfg.fs,
         }
+    }
+
+    #[test]
+    fn target_from_points_rejects_non_finite_and_duplicate_control_points() {
+        let freqs = [20.0, 100.0, 1_000.0, 20_000.0];
+        for (points, expected) in [
+            (vec![(100.0, 0.0), (f64::NAN, 0.0)], "有限值"),
+            (vec![(100.0, f64::INFINITY), (1_000.0, 0.0)], "有限值"),
+            (vec![(100.0, 0.0), (100.0, -3.0)], "不得重复"),
+            (vec![(0.0, 0.0), (100.0, 0.0)], "> 0"),
+        ] {
+            let error = TargetCurve::from_points(&freqs, &points, 0)
+                .expect_err("非法控制点必须返回 Err 而不是 panic");
+            assert!(
+                error.to_string().contains(expected),
+                "错误信息应包含 {expected}：{error}"
+            );
+        }
+        let ok = TargetCurve::from_points(&freqs, &[(100.0, -3.0), (1_000.0, 0.0)], 0)
+            .expect("合法控制点应可构造目标曲线");
+        assert_eq!(ok.gain_db.len(), freqs.len());
+        assert!(ok.gain_db.iter().all(|g| g.is_finite()));
     }
 
     #[test]
