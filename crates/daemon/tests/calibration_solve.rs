@@ -7491,6 +7491,29 @@ fn assert_multipoint_position_reports(design: &Value) {
         3,
         "position_acoustic_risk 必须覆盖 design 2 个 + validation 1 个测点：{all_risk}"
     );
+    assert_eq!(all_risk["design_worst_position_count"], json!(2));
+    assert_eq!(all_risk["holdout_worst_position_count"], json!(1));
+    for (key, expect_holdout) in [("design_worst", false), ("holdout_worst", true)] {
+        let summary = &all_risk[key];
+        assert!(
+            summary.is_object(),
+            "position_acoustic_risk.{key} 必须是对象：{all_risk}"
+        );
+        for field in ["worst_pre_peak_position_id", "worst_pre_energy_position_id"] {
+            let position_id = summary[field]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key}.{field} 必须是字符串：{summary}"));
+            let item = all_risk_positions
+                .iter()
+                .find(|item| item["position_id"] == json!(position_id))
+                .unwrap_or_else(|| panic!("{key}.{field}={position_id} 必须存在于 positions"));
+            let is_holdout = item["optimization_role"] == json!("validation_holdout");
+            assert_eq!(
+                is_holdout, expect_holdout,
+                "{key}.{field}={position_id} 汇总范围与 optimization_role 不一致"
+            );
+        }
+    }
     for (id, _, _, _, optimization_role, _) in &expected {
         let item = all_risk_positions
             .iter()

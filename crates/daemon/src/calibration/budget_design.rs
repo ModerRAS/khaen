@@ -39,7 +39,7 @@ use khaen_dualrate_cal::metrics::{
 use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
 use khaen_dualrate_cal::selected_plan_time_domain::{
     verify_selected_plan_acoustic_positions_for_risk, worst_acoustic_risk,
-    AcousticReferenceCheckOptions,
+    AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
 };
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
@@ -51,7 +51,7 @@ const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "多点折中报告与多点候�
 /// design.multipoint_acoustic_risk 的固定披露文本（风险报告，不改优化/门控/资格）。
 const MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE: &str = "多点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位计算；每个 design 座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗按角色使用（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 四舍五入 samples = 96 / 240 / 720，见 channels[].pre_window_samples 真值），基础 pre_window_samples 字段为 2 ms 默认；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断；单点路径为 null；顶层 multipoint_acoustic_risk_worst 是该报告（仅 design 测点）的最差峰前幅度/能量摘要，position 为报告内下标，-40 dB 仅内部披露；validation/holdout 的最差摘要见 position_acoustic_risk。";
 /// design.position_acoustic_risk（全测点含 validation/holdout）的固定披露文本。
-const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对；单点路径核对 single-point 单测点，多点路径覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；position_mode 标明 single_point/multipoint；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断。";
+const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对；单点路径核对 single-point 单测点，多点路径覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；position_mode 标明 single_point/multipoint；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；design_worst 与 holdout_worst（另附各自 position_count，无该类测点或汇总失败为 null）分别仅汇总 design 与 validation/holdout 测点，内部字段同顶层摘要口径（position 下标为 position_acoustic_risk.positions 的下标）；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断。";
 /// design.position_spread 的固定披露文本（跨测点模型预测指标聚合，用于看一致性，不是房间实测）。
 const POSITION_SPREAD_DISCLOSURE: &str = "position_spread：对 position_reports 中已成功的逐测点模型预测频带指标做跨测点聚合（count/min/max/mean/std，std 为总体标准差），用于观察皇帝位与其它 design / validation 测点的预测一致性（防单座过拟合/房间环境线索）；每个频带指标（复误差 rms_complex_err_db、幅度偏差 avg_mag_dev_mean_db、相位 RMS 误差 phase_rms_err_deg、空间标准差 spatial_std_mean_db）均分别给出全部/design/holdout 的 count/min/max/mean/std 统计，design 与 validation 分开/合计统计，validation 仅 post-hoc 不参与优化/排序/门控；单点仅 1 个测点时 std=0；全部为合成/模型预测，不是实测房间声学结论、不是测量不确定度、不是 Dirac 合格结论；不改变优化/候选排序/预算/门控。";
 
@@ -69,6 +69,21 @@ struct PositionBandSamples {
     spatial_all: Vec<f64>,
     spatial_design: Vec<f64>,
     spatial_holdout: Vec<f64>,
+}
+
+/// 对 reports 的指定下标子集汇总最差峰前幅度/能量；最差位置下标映射回原 reports 下标。
+fn subset_worst_acoustic_risk(
+    reports: &[AcousticReferenceReport],
+    indices: &[usize],
+) -> Option<AcousticRiskWorst> {
+    let subset: Vec<AcousticReferenceReport> = indices
+        .iter()
+        .filter_map(|&index| reports.get(index).cloned())
+        .collect();
+    let mut worst = worst_acoustic_risk(&subset)?;
+    worst.worst_pre_peak_position = *indices.get(worst.worst_pre_peak_position)?;
+    worst.worst_pre_energy_position = *indices.get(worst.worst_pre_energy_position)?;
+    Some(worst)
 }
 
 fn finite_values_stats(values: &[f64]) -> Value {
@@ -1885,6 +1900,49 @@ pub(crate) fn design_budget_hybrid(
                                 .map(|m| json!(m.position_id))
                                 .unwrap_or(Value::Null)
                         };
+                        let design_indices: Vec<usize> = reports
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| {
+                                position_report_inputs.get(*index).is_some_and(|meta| {
+                                    meta.optimization_role != "validation_holdout"
+                                })
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        let holdout_indices: Vec<usize> = reports
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| {
+                                position_report_inputs.get(*index).is_some_and(|meta| {
+                                    meta.optimization_role == "validation_holdout"
+                                })
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        let design_worst = subset_worst_acoustic_risk(&reports, &design_indices);
+                        let holdout_worst = subset_worst_acoustic_risk(&reports, &holdout_indices);
+                        let worst_summary_json = |value: Option<&AcousticRiskWorst>| -> Value {
+                            match value {
+                                Some(w) => json!({
+                                    "worst_pre_peak_db": w.worst_pre_peak_db,
+                                    "worst_pre_peak_position": w.worst_pre_peak_position,
+                                    "worst_pre_peak_position_id": worst_position_id(w.worst_pre_peak_position),
+                                    "worst_pre_peak_input": w.worst_pre_peak_input,
+                                    "worst_pre_peak_role": w.worst_pre_peak_role,
+                                    "worst_pre_energy_db": w.worst_pre_energy_db,
+                                    "worst_pre_energy_position": w.worst_pre_energy_position,
+                                    "worst_pre_energy_position_id": worst_position_id(w.worst_pre_energy_position),
+                                    "worst_pre_energy_input": w.worst_pre_energy_input,
+                                    "worst_pre_energy_role": w.worst_pre_energy_role,
+                                    "limit_pre_peak_db": w.limit_pre_peak_db,
+                                    "limit_pre_energy_db": w.limit_pre_energy_db,
+                                    "worst_pre_peak_exceeds_internal_limit": w.worst_pre_peak_exceeds_internal_limit,
+                                    "worst_pre_energy_exceeds_internal_limit": w.worst_pre_energy_exceeds_internal_limit,
+                                }),
+                                None => Value::Null,
+                            }
+                        };
                         let positions: Vec<Value> = reports
                             .iter()
                             .enumerate()
@@ -1923,6 +1981,10 @@ pub(crate) fn design_budget_hybrid(
                             "limit_pre_energy_db": worst.as_ref().map(|w| w.limit_pre_energy_db),
                             "worst_pre_peak_exceeds_internal_limit": worst.as_ref().map(|w| w.worst_pre_peak_exceeds_internal_limit),
                             "worst_pre_energy_exceeds_internal_limit": worst.as_ref().map(|w| w.worst_pre_energy_exceeds_internal_limit),
+                            "design_worst_position_count": design_indices.len(),
+                            "design_worst": worst_summary_json(design_worst.as_ref()),
+                            "holdout_worst_position_count": holdout_indices.len(),
+                            "holdout_worst": worst_summary_json(holdout_worst.as_ref()),
                             "limits_are_internal_only": true,
                             "positions": positions,
                         })
