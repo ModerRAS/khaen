@@ -1607,6 +1607,10 @@ pub(crate) fn design_budget_hybrid(
     let mut budget_ledger_json = json!(outcome.budget);
     if let Some(object) = budget_ledger_json.as_object_mut() {
         object.insert(
+            "note".to_string(),
+            json!("daemon 预算设计路径已将 actual_total_delay_samples 改写为 host admission plan 图延迟 + 运行时阶段 samples 的整链口径（plan_host_latency_samples 已含重采样器侧延迟；resampler_side_delay_samples 仅披露该侧延迟样本数，不重复相加）；库级名义 D_sys 口径说明已被本字段替换。"),
+        );
+        object.insert(
             "plan_host_latency_samples".to_string(),
             json!(host_latency_samples),
         );

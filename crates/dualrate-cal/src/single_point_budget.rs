@@ -62,9 +62,10 @@ use crate::multipoint_compromise::{
 };
 use crate::selected_plan_time_domain::{
     acoustic_risk_excess_db, acoustic_risk_within_internal_line, prepare_plan_acoustic_risk_base,
-    verify_prepared_plan_acoustic_risk_positions, verify_selected_plan_acoustic_positions_for_risk,
-    worst_acoustic_risk, AcousticReferenceCheckOptions, AcousticReferenceReport,
-    AcousticRiskPreparedBase, AcousticRiskWorst,
+    resampler_side_delay_samples, verify_prepared_plan_acoustic_risk_positions,
+    verify_selected_plan_acoustic_positions_for_risk, worst_acoustic_risk,
+    AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskPreparedBase,
+    AcousticRiskWorst,
 };
 
 /// 默认候选 taps（HF 支路 FIR 抽头数），已验证策略 2048。
@@ -269,6 +270,10 @@ pub struct SinglePointBudgetLedger {
     pub total_budget_samples_floor: usize,
     /// 调用方给出的其他阶段延迟（预算账本，非设备实测）。
     pub other_stages_delay_ms: f64,
+    /// 重采样器固定侧延迟（48 kHz samples，由 DualRateConfig 的 taps_per_phase × lf_factor − 1 决定）。
+    /// 本字段仅披露；`actual_total_delay_samples` 为名义 D_sys 口径，不含本延迟；导出 Plan 的
+    /// host admission 会把本延迟计入整链延迟，daemon 路径据此复核并在超预算时重试。
+    pub resampler_side_delay_samples: usize,
     pub other_stages_samples_ceil: usize,
     pub available_for_fir_samples: usize,
     pub system_target_delay_samples: Option<u32>,
@@ -1235,10 +1240,13 @@ fn design_single_point_budget_impl(
         }
     }
 
+    let resampler_side_delay_samples =
+        resampler_side_delay_samples(cfg).context("计算重采样器侧延迟失败")?;
     let mut ledger = SinglePointBudgetLedger {
         total_latency_budget_ms: request.total_latency_budget_ms,
         total_budget_samples_floor: total_budget_samples,
         other_stages_delay_ms: request.other_stages_delay_ms,
+        resampler_side_delay_samples,
         other_stages_samples_ceil: other_stages_samples,
         available_for_fir_samples,
         system_target_delay_samples: None,
@@ -1248,7 +1256,7 @@ fn design_single_point_budget_impl(
         remaining_budget_samples: None,
         minimum_required_total_delay_samples: None,
         minimum_required_total_delay_ms: None,
-        note: "other_stages_delay_ms 是调用方给出的预算账本（非设备实测）；重采样侧延迟由 DualRateConfig 自动计入，未在此重复包含。".to_string(),
+        note: "other_stages_delay_ms 是调用方给出的预算账本（非设备实测）；本库预算搜索与 actual_total_delay_samples 为名义 D_sys 口径，不含重采样器侧延迟（resampler_side_delay_samples = taps_per_phase × lf_factor − 1 samples）；导出 Plan 的 host admission 会把该侧延迟计入整链，daemon 路径据此复核并在超预算时重试/改写账本，直接调用本库或需自行把该侧延迟计入总延迟。".to_string(),
     };
 
     let insufficient_early =
@@ -2947,6 +2955,15 @@ mod tests {
         let actual = out.budget.actual_total_delay_samples.expect("实际延迟");
         let total = out.budget.total_budget_samples_floor;
         assert!(actual <= total, "实际总延迟 {actual} 应 <= 预算 {total}");
+        assert_eq!(
+            out.budget.resampler_side_delay_samples, 255,
+            "夹具默认 taps_per_phase=16、lf_factor=16 → 重采样侧延迟 255 samples 必须显式披露"
+        );
+        assert!(
+            out.budget.note.contains("名义 D_sys") && out.budget.note.contains("host admission"),
+            "预算账本说明必须如实标明名义 D_sys 口径与 host admission 计入重采样侧延迟：{}",
+            out.budget.note
+        );
         assert_eq!(
             actual,
             out.budget.other_stages_samples_ceil + out.config.target_delay
