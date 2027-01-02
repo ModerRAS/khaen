@@ -6795,6 +6795,39 @@ fn assert_single_point_position_reports(design: &Value) {
         json!("single-point")
     );
     assert_eq!(all_risk["limits_are_internal_only"], json!(true));
+    let single_limit_peak = single_risk["limit_pre_peak_db"]
+        .as_f64()
+        .expect("single limit_pre_peak_db");
+    let single_limit_energy = single_risk["limit_pre_energy_db"]
+        .as_f64()
+        .expect("single limit_pre_energy_db");
+    let single_within =
+        single_max_peak <= single_limit_peak && single_max_energy <= single_limit_energy;
+    assert_eq!(single_risk["within_internal_limit"], json!(single_within));
+    assert_eq!(
+        all_risk["positions_within_internal_limit"],
+        json!(usize::from(single_within))
+    );
+    assert_eq!(
+        all_risk["positions_exceeding_internal_limit"],
+        json!(usize::from(!single_within))
+    );
+    assert_eq!(
+        all_risk["design_within_internal_limit_position_count"],
+        json!(usize::from(single_within))
+    );
+    assert_eq!(
+        all_risk["design_exceeding_internal_limit_position_count"],
+        json!(usize::from(!single_within))
+    );
+    assert_eq!(
+        all_risk["holdout_within_internal_limit_position_count"],
+        json!(0)
+    );
+    assert_eq!(
+        all_risk["holdout_exceeding_internal_limit_position_count"],
+        json!(0)
+    );
     let single_risk_disclosure = all_risk["disclosure"]
         .as_str()
         .expect("单点 position_acoustic_risk.disclosure 必须是字符串");
@@ -7553,6 +7586,10 @@ fn assert_multipoint_position_reports(design: &Value) {
             );
         }
     }
+    let mut design_within_count = 0usize;
+    let mut design_exceed_count = 0usize;
+    let mut holdout_within_count = 0usize;
+    let mut holdout_exceed_count = 0usize;
     for (id, _, _, _, optimization_role, _) in &expected {
         let item = all_risk_positions
             .iter()
@@ -7590,7 +7627,59 @@ fn assert_multipoint_position_reports(design: &Value) {
             .expect("max_pre_energy_db")
             .is_finite());
         assert_eq!(item["limit_pre_peak_db"], json!(-40.0));
+        let within = item["within_internal_limit"].as_bool().unwrap_or_else(|| {
+            panic!("position_acoustic_risk[{id}].within_internal_limit 必须是布尔：{item}")
+        });
+        let expect_within = item["max_pre_peak_db"].as_f64().expect("max_pre_peak_db")
+            <= item["limit_pre_peak_db"]
+                .as_f64()
+                .expect("limit_pre_peak_db")
+            && item["max_pre_energy_db"]
+                .as_f64()
+                .expect("max_pre_energy_db")
+                <= item["limit_pre_energy_db"]
+                    .as_f64()
+                    .expect("limit_pre_energy_db");
+        assert_eq!(
+            within, expect_within,
+            "within_internal_limit 与峰/能量内部线不一致"
+        );
+        if item["optimization_role"] == json!("validation_holdout") {
+            if within {
+                holdout_within_count += 1;
+            } else {
+                holdout_exceed_count += 1;
+            }
+        } else if within {
+            design_within_count += 1;
+        } else {
+            design_exceed_count += 1;
+        }
     }
+    assert_eq!(
+        all_risk["positions_within_internal_limit"],
+        json!(design_within_count + holdout_within_count)
+    );
+    assert_eq!(
+        all_risk["positions_exceeding_internal_limit"],
+        json!(design_exceed_count + holdout_exceed_count)
+    );
+    assert_eq!(
+        all_risk["design_within_internal_limit_position_count"],
+        json!(design_within_count)
+    );
+    assert_eq!(
+        all_risk["design_exceeding_internal_limit_position_count"],
+        json!(design_exceed_count)
+    );
+    assert_eq!(
+        all_risk["holdout_within_internal_limit_position_count"],
+        json!(holdout_within_count)
+    );
+    assert_eq!(
+        all_risk["holdout_exceeding_internal_limit_position_count"],
+        json!(holdout_exceed_count)
+    );
     let all_risk_disclosure = all_risk["disclosure"]
         .as_str()
         .expect("position_acoustic_risk.disclosure 必须是字符串");
@@ -7602,6 +7691,8 @@ fn assert_multipoint_position_reports(design: &Value) {
             && all_risk_disclosure.contains("worst_pre_peak_db / worst_pre_energy_db")
             && all_risk_disclosure.contains("channels[].role")
             && all_risk_disclosure.contains("不是实测")
+            && all_risk_disclosure.contains("within_internal_limit")
+            && all_risk_disclosure.contains("positions_within_internal_limit")
             && all_risk_disclosure.contains("不是 Dirac 合格结论"),
         "position_acoustic_risk.disclosure 必须披露全测点风险口径：{all_risk_disclosure}"
     );
