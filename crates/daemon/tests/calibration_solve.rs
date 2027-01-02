@@ -7394,6 +7394,34 @@ fn assert_multipoint_position_reports(design: &Value) {
             (objective - total_score).abs() < 1e-12,
             "多点排序启用时 objective_score 必须等于混合相位总分：{candidate}"
         );
+        if let Some(acoustic) = candidate["acoustic_risk_worst"].as_object() {
+            let excess = candidate["multipoint_acoustic_risk_excess_db"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("有风险摘要的候选必须有超出量：{candidate}"));
+            let peak = acoustic["worst_pre_peak_db"]
+                .as_f64()
+                .expect("worst_pre_peak_db");
+            let energy = acoustic["worst_pre_energy_db"]
+                .as_f64()
+                .expect("worst_pre_energy_db");
+            let limit_peak = acoustic["limit_pre_peak_db"]
+                .as_f64()
+                .expect("limit_pre_peak_db");
+            let limit_energy = acoustic["limit_pre_energy_db"]
+                .as_f64()
+                .expect("limit_pre_energy_db");
+            let expected_excess = (peak - limit_peak).max(energy - limit_energy).max(0.0);
+            assert!(excess.is_finite() && excess >= 0.0);
+            assert!(
+                (excess - expected_excess).abs() < 1e-9,
+                "候选 multipoint_acoustic_risk_excess_db 必须等于最大峰/能量超出量：{candidate}"
+            );
+            assert_eq!(
+                candidate["multipoint_acoustic_risk_within_internal_line"],
+                json!(expected_excess <= 0.0),
+                "候选内部线判定必须与超出量一致：{candidate}"
+            );
+        }
     }
     assert!(
         ranked_candidates > 0,

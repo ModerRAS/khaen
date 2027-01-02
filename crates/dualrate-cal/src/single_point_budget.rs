@@ -61,7 +61,7 @@ use crate::multipoint_compromise::{
     MultipointCompromiseReport, COMPROMISE_FULL_BAND_HZ,
 };
 use crate::selected_plan_time_domain::{
-    acoustic_risk_within_internal_line, prepare_plan_acoustic_risk_base,
+    acoustic_risk_excess_db, acoustic_risk_within_internal_line, prepare_plan_acoustic_risk_base,
     verify_prepared_plan_acoustic_risk_positions, verify_selected_plan_acoustic_positions_for_risk,
     worst_acoustic_risk, AcousticReferenceCheckOptions, AcousticReferenceReport,
     AcousticRiskPreparedBase, AcousticRiskWorst,
@@ -362,6 +362,10 @@ pub struct SinglePointCandidateReport {
     /// 评价披露，不是 Dirac 认证，不改 met_gate/资格。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multipoint_acoustic_risk_within_internal_line: Option<bool>,
+    /// 候选声学风险相对内部峰/能量线的最大超出量（dB；线内为 0，线外 >0）。多点候选在均未
+    /// 过内部线时先按本值升序再比较折中总分；无摘要为 None 不序列化，不是 Dirac 认证。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multipoint_acoustic_risk_excess_db: Option<f64>,
     pub system_target_delay_samples: Option<u32>,
     pub actual_total_delay_samples: Option<usize>,
     pub actual_total_delay_ms: Option<f64>,
@@ -583,17 +587,20 @@ fn search_strategy(
 }
 
 /// 多点候选排序键：内部质量门优先，其次声学风险是否在内部 -40 dB 评价线内，
-/// 再比较折中代价、实际总延迟、策略顺序。仅候选评价，不改变 met_gate/资格。
+/// 均未过线时先比较相对内部线的最大峰/能量超出量（dB，越小越接近线内），再比较折中代价、
+/// 实际总延迟、策略顺序；线内候选超出量为 0，排序与既有口径一致。仅候选评价，不改变 met_gate/资格。
 fn multipoint_candidate_sort_key(
     met_gate: bool,
     acoustic_within_internal_line: bool,
+    acoustic_risk_excess_db: f64,
     objective_score: f64,
     actual_samples: usize,
     strategy_index: usize,
-) -> (bool, bool, f64, usize, usize) {
+) -> (bool, bool, f64, f64, usize, usize) {
     (
         !met_gate,
         !acoustic_within_internal_line,
+        acoustic_risk_excess_db,
         objective_score,
         actual_samples,
         strategy_index,
@@ -1581,7 +1588,7 @@ fn design_single_point_budget_impl(
     }
     if multipoint_ranking_enabled && multipoint_ranking_note.is_none() {
         multipoint_ranking_note = Some(
-            "多点候选排序：按种子 LF + 候选实际 HF FIR 的模型预测 TotalResponse 计算逐座位折中代价（20 Hz–20 kHz，权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25 同时用于幅度项与相位项）；候选排序主分值 = 幅度加权折中代价 + 相位加权代价/5（与设计器单点 lane 得分同口径，把混合相位目标纳入多点候选比较；不是物理量/门槛/Dirac 认证）替代单点 HF 设计得分；并对每个参与排序的候选同时按种子 LF + 候选 HF + plant IR 核对逐座位声学时域风险（HF 角色窗 main 2 ms/support 5 ms/sub 15 ms + sub 输入 15 ms，channels 总输出未按单只扬声器隔离）；内部质量门仍为第一排序条件，随后优先声学风险未超内部 -40 dB 线（仅内部候选评价，不是 Dirac 认证，也不改 met_gate）的候选，再按混合相位折中总分、实际总延迟、策略顺序；最终导出后仍用最终 LF/HF 重算 multipoint_compromise 与 multipoint_acoustic_risk；均为合成/模型预测，不是实测、不是 Dirac 合格结论。"
+            "多点候选排序：按种子 LF + 候选实际 HF FIR 的模型预测 TotalResponse 计算逐座位折中代价（20 Hz–20 kHz，权重 reference=2.0 / other_weighted_average=0.5 / worst_other=0.25 同时用于幅度项与相位项）；候选排序主分值 = 幅度加权折中代价 + 相位加权代价/5（与设计器单点 lane 得分同口径，把混合相位目标纳入多点候选比较；不是物理量/门槛/Dirac 认证）替代单点 HF 设计得分；并对每个参与排序的候选同时按种子 LF + 候选 HF + plant IR 核对逐座位声学时域风险（HF 角色窗 main 2 ms/support 5 ms/sub 15 ms + sub 输入 15 ms，channels 总输出未按单只扬声器隔离）；内部质量门仍为第一排序条件，随后优先声学风险未超内部 -40 dB 线（仅内部候选评价，不是 Dirac 认证，也不改 met_gate）的候选；线内候选再按混合相位折中总分、实际总延迟、策略顺序，均超线时先按声学风险相对内部峰/能量线的最大超出量 dB 升序（越小越接近线内），再按折中总分、实际总延迟、策略顺序；最终导出后仍用最终 LF/HF 重算 multipoint_compromise 与 multipoint_acoustic_risk；均为合成/模型预测，不是实测、不是 Dirac 合格结论。"
                 .to_string(),
         );
     }
@@ -1607,9 +1614,19 @@ fn design_single_point_budget_impl(
                 .as_ref()
                 .is_none_or(acoustic_risk_within_internal_line)
         };
+        let acoustic_excess = |i: usize| -> f64 {
+            if !multipoint_ranking_enabled {
+                return 0.0;
+            }
+            candidate_acoustic_worst[i]
+                .as_ref()
+                .map(acoustic_risk_excess_db)
+                .unwrap_or(0.0)
+        };
         let ka = multipoint_candidate_sort_key(
             flat[a].met_gate,
             acoustic_within_line(a),
+            acoustic_excess(a),
             objective_score(a),
             flat[a].actual_samples,
             flat[a].strategy_index,
@@ -1617,6 +1634,7 @@ fn design_single_point_budget_impl(
         let kb = multipoint_candidate_sort_key(
             flat[b].met_gate,
             acoustic_within_line(b),
+            acoustic_excess(b),
             objective_score(b),
             flat[b].actual_samples,
             flat[b].strategy_index,
@@ -1667,6 +1685,9 @@ fn design_single_point_budget_impl(
             multipoint_acoustic_risk_within_internal_line: candidate_acoustic_worst[i]
                 .as_ref()
                 .map(acoustic_risk_within_internal_line),
+            multipoint_acoustic_risk_excess_db: candidate_acoustic_worst[i]
+                .as_ref()
+                .map(acoustic_risk_excess_db),
             system_target_delay_samples: Some(f.candidate.system_target_delay_samples),
             actual_total_delay_samples: Some(f.actual_samples),
             actual_total_delay_ms: Some(f.actual_samples as f64 / cfg.fs * 1000.0),
@@ -3628,16 +3649,29 @@ mod tests {
 
     #[test]
     fn multipoint_candidate_ranking_uses_compromise_cost() {
-        let compliant_with_worse_cost = multipoint_candidate_sort_key(true, true, 5.0, 100, 2);
-        let noncompliant_with_better_cost = multipoint_candidate_sort_key(true, false, 1.0, 100, 0);
+        let compliant_with_worse_cost = multipoint_candidate_sort_key(true, true, 0.0, 5.0, 100, 2);
+        let noncompliant_with_better_cost =
+            multipoint_candidate_sort_key(true, false, 0.5, 1.0, 100, 0);
         assert!(
             compliant_with_worse_cost < noncompliant_with_better_cost,
             "同门状态时声学内部线达标候选必须优先于未达标候选（即使折中代价更高）"
         );
-        let gate_failed = multipoint_candidate_sort_key(false, true, 0.0, 50, 0);
+        let gate_failed = multipoint_candidate_sort_key(false, true, 0.0, 0.0, 50, 0);
         assert!(
             compliant_with_worse_cost < gate_failed,
             "met_gate 仍必须是第一排序条件"
+        );
+        let near_line_worse_cost = multipoint_candidate_sort_key(true, false, 0.2, 8.0, 100, 1);
+        let far_over_line_better_cost =
+            multipoint_candidate_sort_key(true, false, 3.0, 1.0, 100, 0);
+        assert!(
+            near_line_worse_cost < far_over_line_better_cost,
+            "均超内部线时必须先按超出量升序，不直接比较折中总分"
+        );
+        let same_excess_better_cost = multipoint_candidate_sort_key(true, false, 0.2, 2.0, 100, 0);
+        assert!(
+            same_excess_better_cost < near_line_worse_cost,
+            "超出量相同时再按折中总分排序"
         );
         let (cfg, xover, plants, target, weights) = multi_fixture();
         let mut req = request_with(120.0, -40.0);
@@ -3691,6 +3725,21 @@ mod tests {
                 "候选 {} 的内部声学线判定必须与最差摘要一致",
                 c.label
             );
+            let excess = c
+                .multipoint_acoustic_risk_excess_db
+                .unwrap_or_else(|| panic!("候选 {} 缺少声学风险超出量", c.label));
+            let expected_excess = acoustic_risk_excess_db(acoustic);
+            assert!(
+                (excess - expected_excess).abs() <= 1e-12,
+                "候选 {} 的声学风险超出量必须与最差摘要一致",
+                c.label
+            );
+            assert_eq!(
+                c.multipoint_acoustic_risk_within_internal_line,
+                Some(expected_excess <= 0.0),
+                "候选 {} 超出量为 0 当且仅当在内部线内",
+                c.label
+            );
         }
         let selected = out
             .candidates
@@ -3718,14 +3767,34 @@ mod tests {
                     );
                 }
                 if c_within_line == selected_within_line {
+                    let c_excess = c
+                        .acoustic_risk_worst
+                        .as_ref()
+                        .map(acoustic_risk_excess_db)
+                        .unwrap_or(0.0);
+                    let selected_excess = selected
+                        .acoustic_risk_worst
+                        .as_ref()
+                        .map(acoustic_risk_excess_db)
+                        .unwrap_or(0.0);
                     assert!(
-                        selected.objective_score <= c.objective_score + 1e-12,
-                        "选中候选 {} objective_score={} 不应大于同门/同声学线状态的 {} objective_score={}",
+                        selected_excess <= c_excess + 1e-12,
+                        "选中候选 {} acoustic_excess={} 不应大于同门/同声学线状态的 {} acoustic_excess={}",
                         selected.label,
-                        selected.objective_score,
+                        selected_excess,
                         c.label,
-                        c.objective_score
+                        c_excess
                     );
+                    if (selected_excess - c_excess).abs() <= 1e-12 {
+                        assert!(
+                            selected.objective_score <= c.objective_score + 1e-12,
+                            "选中候选 {} objective_score={} 不应大于同门/同线状态且同超出量的 {} objective_score={}",
+                            selected.label,
+                            selected.objective_score,
+                            c.label,
+                            c.objective_score
+                        );
+                    }
                 }
             }
         }

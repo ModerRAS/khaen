@@ -210,6 +210,14 @@ pub fn worst_acoustic_risk(reports: &[AcousticReferenceReport]) -> Option<Acoust
     })
 }
 
+/// 最差声学风险相对内部峰/能量线的最大超出量（dB，线内为 0，线外 >0）。
+/// 仅用于多点候选在均未过内部线时按风险严重程度排序，不改变 met_gate/资格或内部线判定。
+pub fn acoustic_risk_excess_db(worst: &AcousticRiskWorst) -> f64 {
+    (worst.worst_pre_peak_db - worst.limit_pre_peak_db)
+        .max(worst.worst_pre_energy_db - worst.limit_pre_energy_db)
+        .max(0.0)
+}
+
 /// 最差声学风险是否同时不超过内部峰前幅度/能量评价线（仅内部候选评价/披露，不是 Dirac 认证）。
 pub fn acoustic_risk_within_internal_line(worst: &AcousticRiskWorst) -> bool {
     !worst.worst_pre_peak_exceeds_internal_limit && !worst.worst_pre_energy_exceeds_internal_limit
