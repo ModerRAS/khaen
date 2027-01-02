@@ -357,6 +357,11 @@ pub struct SinglePointCandidateReport {
     /// 多设计位置候选评价用的种子 LF + 候选 HF 声学时域风险最差摘要（内部 -40 dB 仅候选评价/披露；不改 met_gate，不是 Dirac 合格结论）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acoustic_risk_worst: Option<AcousticRiskWorst>,
+    /// 候选排序实际使用的内部声学风险线判定：有最差摘要且峰/能量均不超过内部 -40 dB 线时为
+    /// Some(true)，超线为 Some(false)；未参与候选评价/无摘要为 None（不参与排序）。仅内部候选
+    /// 评价披露，不是 Dirac 认证，不改 met_gate/资格。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multipoint_acoustic_risk_within_internal_line: Option<bool>,
     pub system_target_delay_samples: Option<u32>,
     pub actual_total_delay_samples: Option<usize>,
     pub actual_total_delay_ms: Option<f64>,
@@ -1659,6 +1664,9 @@ fn design_single_point_budget_impl(
             multipoint_compromise_phase_cost_deg: multipoint_phase_scores[i],
             multipoint_ranking_score: multipoint_total_scores[i],
             acoustic_risk_worst: candidate_acoustic_worst[i].clone(),
+            multipoint_acoustic_risk_within_internal_line: candidate_acoustic_worst[i]
+                .as_ref()
+                .map(acoustic_risk_within_internal_line),
             system_target_delay_samples: Some(f.candidate.system_target_delay_samples),
             actual_total_delay_samples: Some(f.actual_samples),
             actual_total_delay_ms: Some(f.actual_samples as f64 / cfg.fs * 1000.0),
@@ -3677,6 +3685,12 @@ mod tests {
             assert!(acoustic.worst_pre_peak_db.is_finite());
             assert!(acoustic.worst_pre_energy_db.is_finite());
             assert_eq!(acoustic.limit_pre_peak_db, -40.0);
+            assert_eq!(
+                c.multipoint_acoustic_risk_within_internal_line,
+                Some(acoustic_risk_within_internal_line(acoustic)),
+                "候选 {} 的内部声学线判定必须与最差摘要一致",
+                c.label
+            );
         }
         let selected = out
             .candidates
