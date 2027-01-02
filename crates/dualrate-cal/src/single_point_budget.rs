@@ -686,6 +686,55 @@ fn scale_mixed_phase_design(
     }
 }
 
+fn float_slices_close(a: &[f64], b: &[f64], tol: f64) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+}
+
+fn lf_solutions_close(a: &LfSolution, b: &LfSolution, tol: f64) -> bool {
+    a.taps == b.taps
+        && a.filters.len() == b.filters.len()
+        && a.filters
+            .iter()
+            .zip(&b.filters)
+            .all(|(left_rows, right_rows)| {
+                left_rows.len() == right_rows.len()
+                    && left_rows
+                        .iter()
+                        .zip(right_rows)
+                        .all(|(left, right)| float_slices_close(left, right, tol))
+            })
+}
+
+fn hf_solutions_close(a: &HfSolution, b: &HfSolution, tol: f64) -> bool {
+    a.mode == b.mode
+        && a.phase == b.phase
+        && a.fir.len() == b.fir.len()
+        && a.fir
+            .iter()
+            .zip(&b.fir)
+            .all(|(left, right)| float_slices_close(left, right, tol))
+        && a.peq.len() == b.peq.len()
+        && a.peq.iter().zip(&b.peq).all(|(left, right)| {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(x, y)| {
+                    (x.fc_hz - y.fc_hz).abs() <= tol
+                        && (x.q - y.q).abs() <= tol
+                        && (x.gain_db - y.gain_db).abs() <= tol
+                })
+        })
+}
+
+/// 外层迭代是否真正改变了导出 LF 或 HF 解（容差 1e-12）；完全一致时不计为采用。
+fn refine_solutions_differ(
+    old_lf: &LfSolution,
+    old_hf: &HfSolution,
+    new_lf: &LfSolution,
+    new_hf: &HfSolution,
+) -> bool {
+    let tol = 1e-12;
+    !(lf_solutions_close(old_lf, new_lf, tol) && hf_solutions_close(old_hf, new_hf, tol))
+}
+
 fn lane_met_gate(l: &khaen_designer::mixed_phase_budget::CommonDelayLaneCandidate) -> bool {
     l.feasible && l.design.accepted && l.design.passed && l.pre_ringing.passed
 }
@@ -2182,13 +2231,20 @@ fn design_single_point_budget_impl(
                                                         );
                                                         let gate_guard_ok =
                                                             !met_gate || new_assembled.met_gate;
+                                                        let solution_changed = refine_solutions_differ(
+                                                            &lf,
+                                                            &hf_solution,
+                                                            &refined2.lf,
+                                                            &new_assembled.hf_solution,
+                                                        );
                                                         if outer_refine_adoption_acceptable(
                                                             full_ok,
                                                             multipoint_guard_ok,
                                                             risk_guard_ok,
                                                             band_guard.is_ok(),
                                                             gate_guard_ok,
-                                                        ) {
+                                                        ) && solution_changed
+                                                        {
                                                             hf_refine_iterations += 1;
                                                             hf_refine_note = format!(
                                                                 "外层 HF/LF 迭代第 {} 次并采用（累计 {} 次）：按当前最终 LF 重推逐 lane HF 残差目标与 lane_scales，保持 D_sys={selected_d} samples、taps={}、phase_budget_fraction={} 不变，仅重设计选中候选；采用条件：Full 25-16 kHz 加权 RMS 复误差不劣化 + 多点混合相位折中总分不劣化（仅多设计位置；单一位置跳过；幅度加权代价 + 相位加权代价/5）+ 声学时域风险最差不劣化（单点/多点；模型预测、内部候选评价，不是 Dirac 认证，不改 met_gate）+ 分带守卫（LF/Xover/HF 不得越过 {BAND_SIGNIFICANT_ERR_FLOOR_DB:.1} dB 底限，高于底限的频带劣化不超过 {BAND_SIGNIFICANT_WORSEN_DB:.2} dB）+ 内部质量门不降级（仅内部指标）。Full {old_err:.6} -> {new_err:.6} dB；分带 rms_complex_err_db：LF {old_lf:.4}->{new_lf:.4}、Xover {old_xo:.4}->{new_xo:.4}、HF {old_hf:.4}->{new_hf:.4} dB。{multipoint_guard_note}；{risk_guard_note}",
@@ -2219,7 +2275,10 @@ fn design_single_point_budget_impl(
                                                             lf_max_gain_db = Some(refined2.max_gain_db);
                                                             system_metrics = new_metrics;
                                                         } else {
-                                                            let reason = if !full_ok {
+                                                            let reason = if !solution_changed {
+                                                                "重设计解与原解一致（no-op，无 FIR/LF 变化），不计为采用并停止"
+                                                                    .to_string()
+                                                            } else if !full_ok {
                                                                 format!(
                                                                     "Full 25-16 kHz 加权 RMS 复误差原解 {old_err:.6} dB -> 新解 {new_err:.6} dB（劣化或非有限）"
                                                                 )
@@ -4551,6 +4610,36 @@ mod tests {
     }
 
     #[test]
+    fn refine_solutions_differ_detects_identical_and_changed_filters() {
+        let lf = LfSolution {
+            taps: 4,
+            filters: vec![vec![vec![0.0, 1.0, 0.0, 0.0]]],
+        };
+        let hf = HfSolution {
+            mode: HfMode::Fir,
+            phase: PhaseMode::Mixed,
+            fir: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            peq: vec![Vec::new()],
+        };
+        assert!(
+            !refine_solutions_differ(&lf, &hf, &lf.clone(), &hf.clone()),
+            "完全一致的 LF/HF 解必须判为 no-op"
+        );
+        let mut lf_changed = lf.clone();
+        lf_changed.filters[0][0][1] += 1e-6;
+        assert!(refine_solutions_differ(&lf, &hf, &lf_changed, &hf));
+        let mut hf_changed = hf.clone();
+        hf_changed.fir[0][0] += 1e-6;
+        assert!(refine_solutions_differ(&lf, &hf, &lf, &hf_changed));
+        let mut tiny = hf.clone();
+        tiny.fir[0][0] += 1e-13;
+        assert!(
+            !refine_solutions_differ(&lf, &hf, &lf, &tiny),
+            "1e-12 容差内视为相同"
+        );
+    }
+
+    #[test]
     fn hf_lane_roles_length_mismatch_is_invalid_input_error() {
         let (cfg, xover, plants, target, weights) = small_role_fixture();
         let mut req = request_with(120.0, -40.0);
@@ -4565,7 +4654,7 @@ mod tests {
     }
 
     #[test]
-    fn multipoint_outer_refine_adopts_two_passes_on_80ms_fixture() {
+    fn multipoint_outer_refine_stops_after_meaningful_pass_on_80ms_fixture() {
         let (cfg, xover, plants, target, weights) = multi_fixture();
         let req = request_with(80.0, -40.0);
         let baseline = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
@@ -4575,16 +4664,21 @@ mod tests {
         )
         .expect("启用外层迭代的多点设计必须有结果");
         assert_eq!(
-            refined.hf_refine_iterations, 2,
-            "80 ms 多点夹具应实际采用两次外层 HF/LF 迭代；notes={:?}",
+            refined.hf_refine_iterations, 1,
+            "80 ms 多点夹具只有第 1 次外层迭代产生实际 LF/HF 变化；第 2 次为 no-op 不得计数；notes={:?}",
             refined.notes
         );
         assert!(
             refined
                 .notes
                 .iter()
-                .any(|n| n.contains("第 2 次并采用（累计 2 次）")),
-            "notes 必须披露第 2 次采用及累计次数：{:?}",
+                .any(|n| n.contains("第 1 次并采用（累计 1 次）")),
+            "notes 必须披露第 1 次采用及累计次数：{:?}",
+            refined.notes
+        );
+        assert!(
+            !refined.notes.iter().any(|n| n.contains("第 2 次并采用")),
+            "no-op 的第 2 次尝试不得被披露为采用：{:?}",
             refined.notes
         );
         let baseline_full = full_band_rms_complex_err_db(&baseline.system_metrics);
