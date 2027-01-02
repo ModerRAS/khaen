@@ -284,10 +284,11 @@ struct PreparedInput {
 /// 所有输入声道的 plant 前信号缓存；多座位评估时只构建一次，避免逐座位重复重采样/分频/卷积。
 struct PreparedSimulation {
     inputs: Vec<PreparedInput>,
-    /// 逐评估位置、逐扬声器的 plant IR（时域），跨输入复用，避免每输入重复逆变换。
-    h_ir: Vec<Vec<Vec<f64>>>,
+    /// 逐评估位置、逐扬声器的 plant IR（时域），跨输入复用，避免每输入重复逆变换；
+    /// 候选评价共享只读基线时用 Arc 克隆指针，不整份复制大向量。
+    h_ir: std::sync::Arc<Vec<Vec<Vec<f64>>>>,
     /// 可选：逐评估位置、逐输入声道的 LF 支路经 plant 后的时域输出缓存（跨候选复用）。
-    lf_out: Option<Vec<Vec<Vec<f64>>>>,
+    lf_out: Option<std::sync::Arc<Vec<Vec<Vec<f64>>>>>,
 }
 
 /// 与候选 HF FIR 无关的时域预计算（LF 解、分频、重采样参数与 plant 固定时可在多候选间复用）。
@@ -296,9 +297,9 @@ pub struct AcousticRiskPreparedBase {
     impulse_samples: usize,
     input_end: usize,
     lf_before_plant: Vec<Vec<Vec<f64>>>,
-    h_ir: Vec<Vec<Vec<f64>>>,
+    h_ir: std::sync::Arc<Vec<Vec<Vec<f64>>>>,
     /// 可选：逐评估位置、逐输入声道的 LF 支路经 plant 后的时域输出（与候选 HF 无关，可跨候选复用）。
-    lf_out: Option<Vec<Vec<Vec<f64>>>>,
+    lf_out: Option<std::sync::Arc<Vec<Vec<Vec<f64>>>>>,
 }
 
 /// 准备跨候选复用的 LF/plant 时域基线；只依赖 LF 解与 plant，不依赖 HF FIR。
@@ -398,8 +399,8 @@ fn prepare_plan_acoustic_risk_base_inner(
         impulse_samples,
         input_end,
         lf_before_plant,
-        h_ir,
-        lf_out,
+        h_ir: std::sync::Arc::new(h_ir),
+        lf_out: lf_out.map(std::sync::Arc::new),
     })
 }
 
@@ -430,7 +431,7 @@ fn assemble_prepared_simulation(
     }
     Ok(PreparedSimulation {
         inputs,
-        h_ir: base.h_ir.clone(),
+        h_ir: std::sync::Arc::clone(&base.h_ir),
         lf_out: base.lf_out.clone(),
     })
 }
