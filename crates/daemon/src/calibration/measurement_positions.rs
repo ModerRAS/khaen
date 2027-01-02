@@ -497,6 +497,71 @@ fn patch_layout_plan_position(
     }
 }
 
+/// 比较已保存测点视图与已保存布局计划，列出元数据漂移（label/role/weight）或未在布局中声明的测点。
+/// 仅做只读披露（如 PUT 更新布局后尚未重新测量/PATCH 同步的测点）；缺失字段按文档默认值比较
+/// （role=design、weight=1.0、label=null）。
+fn layout_metadata_conflicts(positions: &[Value], layout: &Value) -> Vec<Value> {
+    let layout_positions = layout
+        .get("positions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut conflicts = Vec::new();
+    for position in positions {
+        let Some(position_id) = position.get("position_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(declared) = layout_positions
+            .iter()
+            .find(|item| item.get("position_id").and_then(Value::as_str) == Some(position_id))
+        else {
+            conflicts.push(json!({
+                "position_id": position_id,
+                "fields": ["missing_in_layout"],
+            }));
+            continue;
+        };
+        let mut fields: Vec<&str> = Vec::new();
+        let saved_label = position.get("label").and_then(Value::as_str).map(str::trim);
+        let declared_label = declared.get("label").and_then(Value::as_str).map(str::trim);
+        if saved_label != declared_label {
+            fields.push("label");
+        }
+        let saved_role = position
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("design");
+        let declared_role = declared
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("design");
+        if saved_role != declared_role {
+            fields.push("role");
+        }
+        let saved_weight = position
+            .get("weight")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        let declared_weight = declared
+            .get("weight")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        if !saved_weight.is_finite()
+            || !declared_weight.is_finite()
+            || (saved_weight - declared_weight).abs() > 1e-9
+        {
+            fields.push("weight");
+        }
+        if !fields.is_empty() {
+            conflicts.push(json!({
+                "position_id": position_id,
+                "fields": fields,
+            }));
+        }
+    }
+    conflicts
+}
+
 fn layout_plan_path(project_dir: &Path) -> std::path::PathBuf {
     project_dir
         .join(PROJECT_MEASUREMENT_DIR)
@@ -1506,6 +1571,11 @@ fn build_positions_response(
                 "positions": [],
                 "unpositioned_channels": [],
                 "layout": layout,
+                "layout_consistency": {
+                    "status": "no_saved_positions",
+                    "checked_positions": 0,
+                    "conflicts": [],
+                },
             }));
         }
         return Err(measurement_not_found(&project, &index_path));
@@ -1556,8 +1626,34 @@ fn build_positions_response(
         );
     }
     let mut body = build_positions_body(&index);
+    let saved_positions: Vec<Value> = body
+        .get("positions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let layout_consistency = match &layout {
+        None => json!({
+            "status": "no_layout",
+            "checked_positions": 0,
+            "conflicts": [],
+        }),
+        Some(plan) => {
+            let conflicts = layout_metadata_conflicts(&saved_positions, plan);
+            let status = if conflicts.is_empty() {
+                "consistent"
+            } else {
+                "conflicts"
+            };
+            json!({
+                "status": status,
+                "checked_positions": saved_positions.len(),
+                "conflicts": conflicts,
+            })
+        }
+    };
     if let Some(object) = body.as_object_mut() {
         object.insert("layout".to_string(), layout.unwrap_or(Value::Null));
+        object.insert("layout_consistency".to_string(), layout_consistency);
     }
     Ok(body)
 }
@@ -1683,6 +1779,121 @@ mod tests {
             .expect("response body");
         let body = serde_json::from_slice(&bytes).expect("response json");
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn get_reports_layout_consistency_conflicts_without_changing_data() {
+        let temp = TempDir::new("layout-consistency");
+        let state = test_state(temp.path());
+        let original = index(
+            "demo",
+            vec![
+                with_position(
+                    capture(0),
+                    "front",
+                    Some("Front"),
+                    Some("design"),
+                    Some(1.0),
+                ),
+                with_position(capture(1), "rear", Some("Old"), Some("design"), Some(1.0)),
+                capture(2),
+            ],
+        );
+        write_index(temp.path(), "demo", &original);
+        let layout_path = layout_plan_path(&project_root(temp.path(), "demo"));
+        fs::create_dir_all(layout_path.parent().expect("layout parent")).expect("measurement dir");
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "front", "label": "Front", "role": "design", "weight": 1.0, "physical_point_id": "front"},
+                {"position_id": "rear", "label": "Rear", "role": "validation", "weight": 0.5, "physical_point_id": "rear"}
+            ]
+        });
+        fs::write(
+            &layout_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        let (status, body) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status, StatusCode::OK, "resp={body}");
+        let consistency = &body["layout_consistency"];
+        assert_eq!(consistency["status"], json!("conflicts"));
+        assert_eq!(consistency["checked_positions"], json!(2));
+        let conflicts = consistency["conflicts"].as_array().expect("conflicts");
+        assert_eq!(conflicts.len(), 1, "只有 rear 与布局矛盾：{consistency}");
+        assert_eq!(conflicts[0]["position_id"], json!("rear"));
+        assert_eq!(conflicts[0]["fields"], json!(["label", "role", "weight"]));
+        // 只读披露，不改写索引或布局计划。
+        let stored: Value = serde_json::from_slice(
+            &fs::read(
+                project_root(temp.path(), "demo")
+                    .join(PROJECT_MEASUREMENT_DIR)
+                    .join(PROJECT_MEASUREMENT_INDEX),
+            )
+            .expect("read index"),
+        )
+        .expect("index json");
+        assert_eq!(stored, original);
+        let stored_layout: Value =
+            serde_json::from_slice(&fs::read(&layout_path).expect("layout")).expect("layout json");
+        assert_eq!(stored_layout, plan);
+    }
+
+    #[tokio::test]
+    async fn get_reports_missing_in_layout_consistent_and_no_layout() {
+        let temp = TempDir::new("layout-consistency-missing");
+        let state = test_state(temp.path());
+        let original = index(
+            "demo",
+            vec![with_position(
+                capture(0),
+                "front",
+                Some("Front"),
+                Some("design"),
+                Some(1.0),
+            )],
+        );
+        write_index(temp.path(), "demo", &original);
+        let layout_path = layout_plan_path(&project_root(temp.path(), "demo"));
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "front", "label": "Front", "role": "design", "weight": 1.0, "physical_point_id": "front"}
+            ]
+        });
+        fs::write(
+            &layout_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        let (status, body) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status, StatusCode::OK, "resp={body}");
+        assert_eq!(body["layout_consistency"]["status"], json!("consistent"));
+        assert_eq!(body["layout_consistency"]["checked_positions"], json!(1));
+        assert_eq!(body["layout_consistency"]["conflicts"], json!([]));
+
+        let mut missing_plan = plan.clone();
+        missing_plan["positions"][0]["position_id"] = json!("rear");
+        missing_plan["positions"][0]["physical_point_id"] = json!("rear");
+        fs::write(
+            &layout_path,
+            serde_json::to_vec_pretty(&missing_plan).expect("missing plan json"),
+        )
+        .expect("write missing plan");
+        let (status, body) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status, StatusCode::OK, "resp={body}");
+        assert_eq!(body["layout_consistency"]["status"], json!("conflicts"));
+        assert_eq!(
+            body["layout_consistency"]["conflicts"],
+            json!([{ "position_id": "front", "fields": ["missing_in_layout"] }])
+        );
+
+        fs::remove_file(&layout_path).expect("remove layout");
+        let (status, body) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status, StatusCode::OK, "resp={body}");
+        assert_eq!(body["layout_consistency"]["status"], json!("no_layout"));
+        assert_eq!(body["layout_consistency"]["checked_positions"], json!(0));
+        assert_eq!(body["layout_consistency"]["conflicts"], json!([]));
     }
 
     async fn patch_positions(
