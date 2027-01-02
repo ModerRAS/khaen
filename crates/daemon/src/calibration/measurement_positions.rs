@@ -425,6 +425,20 @@ pub fn validate_layout_plan(payload: &Value) -> Result<Value, CalibrationError> 
     }))
 }
 
+/// 若布局计划包含同一 position_id，返回移除该项后的计划副本（未校验）；
+/// 未包含该 position_id 时返回 None（布局计划保持不动）。
+fn remove_layout_plan_position(plan: &Value, position_id: &str) -> Option<Value> {
+    let mut updated = plan.clone();
+    let positions = updated.get_mut("positions")?.as_array_mut()?;
+    let before = positions.len();
+    positions.retain(|entry| entry.get("position_id").and_then(Value::as_str) != Some(position_id));
+    if positions.len() == before {
+        None
+    } else {
+        Some(updated)
+    }
+}
+
 /// 若布局计划包含同一 position_id，返回同口径更新 label/role/weight 后的计划副本（未校验）；
 /// 未包含该 position_id 时返回 None（布局计划保持不动）。
 fn patch_layout_plan_position(
@@ -931,9 +945,12 @@ fn patch_measurement_positions_inner(
 /// `DELETE /api/calibration/measurement/positions?project=<id>&position_id=<id>`：删除已保存测点的采集记录。
 ///
 /// 从 `measurement.json` 移除该 position_id 的全部采集，并删除不再被其它采集引用的安全 artifact 文件
-/// （相对测量目录、仅普通路径段；共享文件保留并计数）；不会删除/修改布局计划。若会清空全部采集则 409
-/// `E_MEASURE_POSITIONS_LAST_CAPTURES` 且不写盘；索引先原子写回，文件删除错误如实列在响应的
-/// `file_removal_errors` 中（不掩盖）。返回同 GET 的列表与 layout + 删除计数。
+/// （相对测量目录、仅普通路径段；共享文件保留并计数）。默认不修改布局计划；仅当 query 显式
+/// `remove_layout_position=true` 且已保存布局计划含该 position_id 时同时移除该项（移除后布局仍须
+/// 合法，否则 409 `E_MEASURE_POSITIONS_LAYOUT_CONFLICT` 且不写盘不删文件；布局中无该项则
+/// `layout_updated=false`）。若会清空全部采集则 409 `E_MEASURE_POSITIONS_LAST_CAPTURES` 且不写盘；
+/// 先原子写回索引，再原子写回布局计划（布局写失败回滚索引），之后删除 artifact；文件删除错误如实
+/// 列在响应 `file_removal_errors`（不掩盖）。返回同 GET 的列表与 layout + 删除计数 + `layout_updated`。
 pub(crate) async fn delete_measurement_positions(
     State(state): State<Arc<DaemonState>>,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
@@ -950,15 +967,29 @@ fn delete_measurement_positions_inner(
 ) -> Result<Value, CalibrationError> {
     let params = query_params(query)?;
     for key in params.keys() {
-        if !matches!(key.as_str(), "project" | "position_id") {
+        if !matches!(
+            key.as_str(),
+            "project" | "position_id" | "remove_layout_position"
+        ) {
             return Err(CalibrationError::invalid_request(
                 key,
                 format!(
-                    "unknown query parameter {key:?}: allowed parameters are project, position_id"
+                    "unknown query parameter {key:?}: allowed parameters are project, position_id, remove_layout_position"
                 ),
             ));
         }
     }
+    let remove_layout_position = match params.get("remove_layout_position") {
+        None => false,
+        Some(value) if value == "true" => true,
+        Some(value) if value == "false" => false,
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "remove_layout_position",
+                "remove_layout_position must be \"true\" or \"false\"",
+            ))
+        }
+    };
     let project = required_project(&params)?;
     let Some(raw_position_id) = params.get("position_id") else {
         return Err(CalibrationError::invalid_request(
@@ -1081,6 +1112,35 @@ fn delete_measurement_positions_inner(
         .with_detail("position_id", json!(position_id))
         .with_detail("remaining_captures", json!(0)));
     }
+    // 可选：仅当调用方显式要求且移除后布局仍合法时，才从已保存布局计划中删除该测点；
+    // 布局校验失败必须在写索引/删文件之前拒绝，避免两边分叉或部分落盘。
+    let layout_path = layout_plan_path(&project_dir);
+    let layout_plan_after = if remove_layout_position {
+        match load_layout_plan(&project_dir, &project)? {
+            Some(plan) => match remove_layout_plan_position(&plan, &position_id) {
+                Some(candidate) => {
+                    let validated = validate_layout_plan(&candidate).map_err(|error| {
+                        CalibrationError::new(
+                            StatusCode::CONFLICT,
+                            E_MEASURE_POSITIONS_LAYOUT_CONFLICT,
+                            format!(
+                                "removing measurement position {position_id:?} would make the saved layout plan invalid: {}",
+                                error.message()
+                            ),
+                        )
+                        .with_detail("project", json!(project))
+                        .with_detail("position_id", json!(position_id))
+                    })?;
+                    Some(validated)
+                }
+                None => None,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    let layout_updated = layout_plan_after.is_some();
     if let Some(object) = raw.as_object_mut() {
         object.insert("captures".to_string(), Value::Array(kept));
     }
@@ -1102,6 +1162,35 @@ fn delete_measurement_positions_inner(
         )
         .with_detail("project", json!(project))
     })?;
+    if let Some(layout_plan) = &layout_plan_after {
+        let layout_bytes = serde_json::to_vec_pretty(layout_plan).map_err(|error| {
+            CalibrationError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL_ERROR,
+                format!("cannot encode layout plan: {error}"),
+            )
+        })?;
+        if let Err(error) = write_atomic(&layout_path, &layout_bytes, 0o644) {
+            let rollback = write_atomic(&index_path, &bytes, 0o600);
+            let message = match rollback {
+                Ok(()) => format!(
+                    "cannot persist layout plan {}: {error}; measurement index was rolled back",
+                    layout_path.display()
+                ),
+                Err(rollback_error) => format!(
+                    "cannot persist layout plan {}: {error}; rolling back measurement index also failed: {rollback_error}",
+                    layout_path.display()
+                ),
+            };
+            return Err(CalibrationError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL_ERROR,
+                message,
+            )
+            .with_detail("project", json!(project))
+            .with_detail("position_id", json!(position_id)));
+        }
+    }
     let updated_index = parse_measurement_index(&raw).map_err(|error| {
         invalid_index(
             &project,
@@ -1141,10 +1230,12 @@ fn delete_measurement_positions_inner(
             "file_removal_errors".to_string(),
             json!(file_removal_errors),
         );
-        object.insert(
-            "layout".to_string(),
-            load_layout_plan(&project_dir, &project)?.unwrap_or(Value::Null),
-        );
+        object.insert("layout_updated".to_string(), json!(layout_updated));
+        let layout_response = match layout_plan_after {
+            Some(layout) => layout,
+            None => load_layout_plan(&project_dir, &project)?.unwrap_or(Value::Null),
+        };
+        object.insert("layout".to_string(), layout_response);
     }
     Ok(response)
 }
@@ -2012,6 +2103,14 @@ mod tests {
                 ],
                 "extra",
             ),
+            (
+                vec![
+                    ("project", "demo"),
+                    ("position_id", "front"),
+                    ("remove_layout_position", "maybe"),
+                ],
+                "remove_layout_position",
+            ),
         ] {
             let (status, body) = delete_positions(&state, &params).await;
             assert_eq!(
@@ -2028,6 +2127,130 @@ mod tests {
         assert_eq!(
             body["error"]["code"],
             json!(E_MEASURE_POSITIONS_POSITION_NOT_FOUND)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_with_remove_layout_position_updates_valid_layout_plan() {
+        let temp = TempDir::new("delete-layout");
+        let state = test_state(temp.path());
+        let measurement_dir = project_root(temp.path(), "demo").join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(measurement_dir.join("captures")).expect("captures dir");
+        for ch in 0..3 {
+            fs::write(
+                measurement_dir.join(format!("captures/ch{ch}.wav")),
+                b"audio",
+            )
+            .expect("artifact");
+        }
+        let original = index(
+            "demo",
+            vec![
+                with_position(
+                    capture(0),
+                    "front",
+                    Some("Front"),
+                    Some("design"),
+                    Some(1.0),
+                ),
+                with_position(capture(1), "rear", Some("Rear"), Some("design"), Some(0.5)),
+                capture(2),
+            ],
+        );
+        write_index(temp.path(), "demo", &original);
+        let layout_path = measurement_dir.join(LAYOUT_PLAN_FILE);
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "front", "label": "Front", "role": "design", "weight": 1.0, "physical_point_id": "front"},
+                {"position_id": "rear", "label": "Rear", "role": "design", "weight": 0.5, "physical_point_id": "rear"}
+            ]
+        });
+        fs::write(
+            &layout_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        let (status, body) = delete_positions(
+            &state,
+            &[
+                ("project", "demo"),
+                ("position_id", "front"),
+                ("remove_layout_position", "true"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "delete failed: {body}");
+        assert_eq!(body["layout_updated"], json!(true));
+        let layout_positions = body["layout"]["positions"]
+            .as_array()
+            .expect("layout positions");
+        assert_eq!(layout_positions.len(), 1);
+        assert_eq!(layout_positions[0]["position_id"], json!("rear"));
+        let stored_layout: Value =
+            serde_json::from_slice(&fs::read(&layout_path).expect("layout")).expect("layout json");
+        assert_eq!(stored_layout["positions"], json!(layout_positions));
+        assert!(!measurement_dir.join("captures/ch0.wav").exists());
+        // 默认（不传 remove_layout_position）只删测量采集，不再改布局计划；剩余 rear 布局保留。
+        let (status, body) =
+            delete_positions(&state, &[("project", "demo"), ("position_id", "rear")]).await;
+        assert_eq!(status, StatusCode::OK, "default delete failed: {body}");
+        assert_eq!(body["layout_updated"], json!(false));
+        assert_eq!(body["layout"]["positions"], json!(layout_positions));
+        assert_eq!(body["layout"]["positions"][0]["position_id"], json!("rear"));
+    }
+
+    #[tokio::test]
+    async fn delete_with_remove_layout_position_refuses_invalid_layout_without_writes() {
+        let temp = TempDir::new("delete-layout-conflict");
+        let state = test_state(temp.path());
+        let measurement_dir = project_root(temp.path(), "demo").join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(measurement_dir.join("captures")).expect("captures dir");
+        fs::write(measurement_dir.join("captures/ch0.wav"), b"audio").expect("artifact");
+        let original = index(
+            "demo",
+            vec![
+                with_position(
+                    capture(0),
+                    "front",
+                    Some("Front"),
+                    Some("design"),
+                    Some(1.0),
+                ),
+                capture(1),
+            ],
+        );
+        write_index(temp.path(), "demo", &original);
+        let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
+        let layout_path = measurement_dir.join(LAYOUT_PLAN_FILE);
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "front", "label": "Front", "role": "design", "weight": 1.0, "physical_point_id": "front"}
+            ]
+        });
+        let plan_bytes = serde_json::to_vec_pretty(&plan).expect("plan json");
+        fs::write(&layout_path, &plan_bytes).expect("write plan");
+        let index_bytes = fs::read(&index_path).expect("index bytes");
+        let (status, body) = delete_positions(
+            &state,
+            &[
+                ("project", "demo"),
+                ("position_id", "front"),
+                ("remove_layout_position", "true"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "resp={body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!(E_MEASURE_POSITIONS_LAYOUT_CONFLICT)
+        );
+        assert_eq!(fs::read(&index_path).expect("index bytes"), index_bytes);
+        assert_eq!(fs::read(&layout_path).expect("layout bytes"), plan_bytes);
+        assert!(
+            measurement_dir.join("captures/ch0.wav").exists(),
+            "refused delete must not remove artifacts"
         );
     }
 
