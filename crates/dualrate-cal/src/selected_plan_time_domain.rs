@@ -275,8 +275,6 @@ fn add_into(dst: &mut Vec<f64>, src: &[f64]) {
 
 /// 单个输入声道在进入 plant 卷积之前的预计算信号（与评估参考座位无关）。
 struct PreparedInput {
-    /// 逐扬声器 LF 支路（已上采样）信号。
-    lf_before_plant: Vec<Vec<f64>>,
     /// HF 支路（HF FIR → 高通 → 重采样侧延迟）信号；sub 输入为 None。
     hf_before_plant: Option<Vec<f64>>,
 }
@@ -284,6 +282,8 @@ struct PreparedInput {
 /// 所有输入声道的 plant 前信号缓存；多座位评估时只构建一次，避免逐座位重复重采样/分频/卷积。
 struct PreparedSimulation {
     inputs: Vec<PreparedInput>,
+    /// 逐输入声道、逐扬声器的 LF 支路（已上采样）信号；基线固定，候选共享同一 Arc。
+    lf_before_plant: std::sync::Arc<Vec<Vec<Vec<f64>>>>,
     /// 逐评估位置、逐扬声器的 plant IR（时域），跨输入复用，避免每输入重复逆变换；
     /// 候选评价共享只读基线时用 Arc 克隆指针，不整份复制大向量。
     h_ir: std::sync::Arc<Vec<Vec<Vec<f64>>>>,
@@ -296,7 +296,7 @@ struct PreparedSimulation {
 pub struct AcousticRiskPreparedBase {
     impulse_samples: usize,
     input_end: usize,
-    lf_before_plant: Vec<Vec<Vec<f64>>>,
+    lf_before_plant: std::sync::Arc<Vec<Vec<Vec<f64>>>>,
     h_ir: std::sync::Arc<Vec<Vec<Vec<f64>>>>,
     /// 可选：逐评估位置、逐输入声道的 LF 支路经 plant 后的时域输出（与候选 HF 无关，可跨候选复用）。
     lf_out: Option<std::sync::Arc<Vec<Vec<Vec<f64>>>>>,
@@ -398,7 +398,7 @@ fn prepare_plan_acoustic_risk_base_inner(
     Ok(AcousticRiskPreparedBase {
         impulse_samples,
         input_end,
-        lf_before_plant,
+        lf_before_plant: std::sync::Arc::new(lf_before_plant),
         h_ir: std::sync::Arc::new(h_ir),
         lf_out: lf_out.map(std::sync::Arc::new),
     })
@@ -424,13 +424,11 @@ fn assemble_prepared_simulation(
         } else {
             None
         };
-        inputs.push(PreparedInput {
-            lf_before_plant: base.lf_before_plant[input].clone(),
-            hf_before_plant,
-        });
+        inputs.push(PreparedInput { hf_before_plant });
     }
     Ok(PreparedSimulation {
         inputs,
+        lf_before_plant: std::sync::Arc::clone(&base.lf_before_plant),
         h_ir: std::sync::Arc::clone(&base.h_ir),
         lf_out: base.lf_out.clone(),
     })
@@ -477,6 +475,10 @@ fn simulate_prepared(
         .h_ir
         .get(reference)
         .context("预计算 plant IR 缺少参考位置")?;
+    let lf_before_plant = prepared
+        .lf_before_plant
+        .get(input)
+        .context("预计算 LF 信号缺少输入声道")?;
     let lf_out: Vec<f64> = match prepared
         .lf_out
         .as_ref()
@@ -486,7 +488,7 @@ fn simulate_prepared(
         Some(cached) => cached.clone(),
         None => {
             let mut computed: Vec<f64> = Vec::new();
-            for (s, u) in prepared_input.lf_before_plant.iter().enumerate() {
+            for (s, u) in lf_before_plant.iter().enumerate() {
                 let h_ir = reference_irs.get(s).context("预计算 plant IR 缺少扬声器")?;
                 let y = fft_conv(u, h_ir);
                 add_into(&mut computed, &y);
