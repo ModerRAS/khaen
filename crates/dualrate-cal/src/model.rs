@@ -100,6 +100,18 @@ impl DualRateConfig {
                 fs_lf / 2.0
             );
         }
+        if self.resampler_taps_per_phase == 0 {
+            bail!("resampler_taps_per_phase 必须 > 0");
+        }
+        if !self.resampler_cutoff_norm.is_finite()
+            || self.resampler_cutoff_norm <= 0.0
+            || self.resampler_cutoff_norm > 1.0
+        {
+            bail!(
+                "resampler_cutoff_norm 必须为有限值且落在 (0, 1]，得到 {}",
+                self.resampler_cutoff_norm
+            );
+        }
         if self.lf_taps == 0 || self.lf_taps > self.lf_fft_len() {
             bail!(
                 "lf_taps={} 必须落在 1..={}（3 kHz 域 FFT 长度）",
@@ -1037,6 +1049,20 @@ mod tests {
         DualRateConfig::default()
             .validate()
             .expect("默认配置必须合法");
+        let mut zero_taps = DualRateConfig::default();
+        zero_taps.resampler_taps_per_phase = 0;
+        let error = zero_taps
+            .validate()
+            .expect_err("resampler 抽头数为 0 必须 fail-closed");
+        assert!(error.to_string().contains("resampler_taps_per_phase"));
+        for cutoff in [f64::NAN, f64::INFINITY, 0.0, -0.1, 1.1] {
+            let mut cfg = DualRateConfig::default();
+            cfg.resampler_cutoff_norm = cutoff;
+            let error = cfg
+                .validate()
+                .expect_err("非法 resampler cutoff 必须 fail-closed");
+            assert!(error.to_string().contains("resampler_cutoff_norm"));
+        }
         for band in [(20.0, f64::INFINITY), (f64::NAN, 200.0)] {
             let cfg = DualRateConfig::default();
             let mut weights = Weights::default_for(&cfg);
