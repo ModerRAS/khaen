@@ -720,14 +720,24 @@ fn multipoint_acoustic_risk_options(
     options
 }
 
-/// 多点外层迭代声学风险守卫：新解最差峰前幅度与能量均不得劣于原解（容差 1e-9 dB）；
-/// 非有限视为不可接受；仅内部采用决策/披露，不是 Dirac 合格判定。
+/// 多点外层迭代声学风险守卫：原解与新解都在内部 -40 dB 评价线内时，允许最差峰前幅度/能量
+/// 在内部线内变化（此时仍由多点折中总分、Full/分带误差与质量门守卫约束是否采用）；
+/// 否则要求新解最差峰前幅度与能量均不得劣于原解（容差 1e-9 dB）。非有限一律不可接受；
+/// 仅内部采用决策/披露，不是 Dirac 合格判定，也不改变任何对外门控/资格。
 fn acoustic_risk_not_worse(old: &AcousticRiskWorst, new: &AcousticRiskWorst) -> bool {
-    old.worst_pre_peak_db.is_finite()
+    let both_finite = old.worst_pre_peak_db.is_finite()
         && old.worst_pre_energy_db.is_finite()
         && new.worst_pre_peak_db.is_finite()
-        && new.worst_pre_energy_db.is_finite()
-        && new.worst_pre_peak_db <= old.worst_pre_peak_db + 1e-9
+        && new.worst_pre_energy_db.is_finite();
+    if !both_finite {
+        return false;
+    }
+    let old_within = acoustic_risk_within_internal_line(old);
+    let new_within = acoustic_risk_within_internal_line(new);
+    if old_within && new_within {
+        return true;
+    }
+    new.worst_pre_peak_db <= old.worst_pre_peak_db + 1e-9
         && new.worst_pre_energy_db <= old.worst_pre_energy_db + 1e-9
 }
 
@@ -4230,6 +4240,26 @@ mod tests {
         assert!(!acoustic_risk_not_worse(
             &old,
             &risk_worst_for_guard(f64::NAN, -30.0)
+        ));
+        // 双方都在内部 -40 dB 线内：允许线内变化，由其它守卫继续约束采用。
+        let old_in_line = risk_worst_for_guard(-50.0, -60.0);
+        let new_in_line_worse = risk_worst_for_guard(-45.0, -55.0);
+        assert!(acoustic_risk_within_internal_line(&old_in_line));
+        assert!(acoustic_risk_within_internal_line(&new_in_line_worse));
+        assert!(acoustic_risk_not_worse(&old_in_line, &new_in_line_worse));
+        // 原解线内但新解超线：仍必须拒绝。
+        assert!(!acoustic_risk_not_worse(
+            &old_in_line,
+            &risk_worst_for_guard(-39.0, -60.0)
+        ));
+        // 原解超线：即使新解仍不劣于原解但更差也拒绝；变得更优则接受。
+        assert!(!acoustic_risk_not_worse(
+            &old,
+            &risk_worst_for_guard(-19.0, -30.0)
+        ));
+        assert!(acoustic_risk_not_worse(
+            &old,
+            &risk_worst_for_guard(-21.0, -30.0)
         ));
         // 其它条件全满足时，仅声学风险守卫失败也必须拒绝外层迭代采用。
         assert!(!outer_refine_adoption_acceptable(
