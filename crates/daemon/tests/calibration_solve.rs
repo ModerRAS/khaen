@@ -8221,6 +8221,10 @@ fn budget_too_tight_fails_structurally_with_minimum_required() {
         "0.5 ms 预算扣除重采样侧延迟后可用 FIR 必须如实报 0（不能把侧延迟排除后高报）：{error}"
     );
     assert!(
+        error.message().contains("重采样器侧延迟 255 samples"),
+        "最小所需总延迟必须与 available_for_fir 一致地计入重采样器侧延迟 255 samples：{error}"
+    );
+    assert!(
         !project.path().join("plan/plan.bin").exists(),
         "预算不足不得写出假方案"
     );
@@ -8258,8 +8262,12 @@ fn runtime_stage_delays_too_large_fails_structurally_with_minimum_required() {
         "失败信息必须让运行时阶段延迟的占用可审计：{error}"
     );
     assert!(
-        error.message().contains("200.02") && error.message().contains("9601"),
-        "失败信息的最小所需总延迟必须包含 200 ms 运行时阶段预留（9601 samples = 200.0208 ms）：{error}"
+        error.message().contains("205.33") && error.message().contains("9856"),
+        "失败信息的最小所需总延迟必须包含 200 ms 运行时阶段预留与 255 samples 重采样器侧延迟（9856 samples = 205.3333 ms）：{error}"
+    );
+    assert!(
+        error.message().contains("重采样器侧延迟 255 samples"),
+        "失败信息必须说明最小所需总延迟已计入重采样器侧延迟 255 samples：{error}"
     );
     assert!(
         !project.path().join("plan/plan.bin").exists(),

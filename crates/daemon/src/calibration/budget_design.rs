@@ -1315,26 +1315,37 @@ pub(crate) fn design_budget_hybrid(
     }
     let host_plus_runtime =
         last_host_latency_samples.map(|samples| samples.saturating_add(runtime_stage_samples));
+    let resampler_side_samples = resampler_side_delay_samples(&cfg).unwrap_or(0) as u64;
     let (Some(mut outcome), Some(plan), Some(bytes), Some(breakdown)) = (
         accepted_outcome,
         accepted_plan,
         accepted_bytes,
         accepted_breakdown,
     ) else {
-        let minimum_required_total_delay_samples = last_insufficient
+        // 库级 minimum_required_total_delay 是名义 D_sys + other_stages 口径，不含重采样器
+        // 侧延迟；host admission 的 plan 延迟才计入整链。无 host plan 可用时必须把已知的
+        // 重采样器侧延迟补进最小所需总延迟，与 available_for_fir 的扣减口径一致。
+        let library_minimum_required_samples = last_insufficient
             .as_ref()
             .and_then(|outcome| outcome.budget.minimum_required_total_delay_samples)
+            .map(|samples| samples.saturating_add(resampler_side_samples as usize));
+        let minimum_required_total_delay_samples = library_minimum_required_samples
             .into_iter()
             .chain(host_plus_runtime.map(|samples| samples as usize))
             .max();
         let minimum_required_total_delay_ms =
             minimum_required_total_delay_samples.map(|samples| samples as f64 / fs * 1000.0);
+        let resampler_side_note = format!(
+            "（最小所需总延迟按 host admission 整链口径已计入重采样器侧延迟 {} samples；host plan 不可用时以库级最小值为基线加该已知侧延迟，不含未知图峰延迟）",
+            resampler_side_samples
+        );
         let message = if last_insufficient.is_some() {
             fallback_notes.join("；")
                 + &format!(
-                    "；最小所需总延迟 {:?} ms / {:?} samples，预算 {} ms 无法容纳",
+                    "；最小所需总延迟 {:?} ms / {:?} samples{}，预算 {} ms 无法容纳",
                     minimum_required_total_delay_ms,
                     minimum_required_total_delay_samples,
+                    resampler_side_note,
                     request.total_latency_budget_ms
                 )
         } else {
@@ -1348,7 +1359,6 @@ pub(crate) fn design_budget_hybrid(
                 )
         };
         let reserved_other_samples = (reserved_other_ms / 1000.0 * fs).ceil() as u64;
-        let resampler_side_samples = resampler_side_delay_samples(&cfg).unwrap_or(0) as u64;
         return Err(BudgetHybridError::BudgetInsufficient {
             message,
             minimum_required_total_delay_ms,
