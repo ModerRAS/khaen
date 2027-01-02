@@ -38,8 +38,8 @@ use khaen_dualrate_cal::metrics::{
 };
 use khaen_dualrate_cal::model::{total_response, DualRateConfig, TargetCurve, Weights};
 use khaen_dualrate_cal::selected_plan_time_domain::{
-    verify_selected_plan_acoustic_positions_for_risk, worst_acoustic_risk,
-    AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
+    resampler_side_delay_samples, verify_selected_plan_acoustic_positions_for_risk,
+    worst_acoustic_risk, AcousticReferenceCheckOptions, AcousticReferenceReport, AcousticRiskWorst,
 };
 use khaen_dualrate_cal::single_point_budget::design_single_point_budget_with_hf_refine;
 use khaen_dualrate_cal::single_point_budget::{
@@ -1353,12 +1353,15 @@ pub(crate) fn design_budget_hybrid(
                     request.total_latency_budget_ms
                 )
         };
+        let reserved_other_samples = (reserved_other_ms / 1000.0 * fs).ceil() as u64;
+        let resampler_side_samples = resampler_side_delay_samples(&cfg).unwrap_or(0) as u64;
         return Err(BudgetHybridError::BudgetInsufficient {
             message,
             minimum_required_total_delay_ms,
             minimum_required_total_delay_samples,
             available_for_fir_samples: total_budget_samples_floor
-                .saturating_sub(runtime_stage_samples)
+                .saturating_sub(reserved_other_samples)
+                .saturating_sub(resampler_side_samples)
                 as usize,
         });
     };

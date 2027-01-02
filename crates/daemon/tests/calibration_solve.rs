@@ -8148,6 +8148,10 @@ fn budget_too_tight_fails_structurally_with_minimum_required() {
         "失败信息必须指出预算字段：{error}"
     );
     assert!(
+        error.message().contains("available for FIR 0 samples"),
+        "0.5 ms 预算扣除重采样侧延迟后可用 FIR 必须如实报 0（不能把侧延迟排除后高报）：{error}"
+    );
+    assert!(
         !project.path().join("plan/plan.bin").exists(),
         "预算不足不得写出假方案"
     );
