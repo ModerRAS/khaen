@@ -1777,7 +1777,30 @@ pub(crate) fn design_budget_hybrid(
     let lf_within_solver_cap: Option<bool> = outcome.lf_max_gain_db.map(|gain| {
         gain.is_finite() && gain <= weights.lf_max_gain_db + lf_cap_tolerance_db + 1e-9
     });
-    let source_text = "来自 single_point_budget outcome：hf_lane_scales_linear 为 robust HF 目标在 1 kHz 归零的逐 HF 卫星 lane 绝对增益（顺序与 target_mapping.hf_lanes 及导出 ABI 的 HF lane 顺序一致；已乘入导出 HF FIR 系数与 lane 元数据；受 Weights::hf_max_gain_db 约束）；hf_lane_gain_db 为其 20*log10（scale 非正/非有限时为 null，与 lane 对齐）；lf_mimo_max_gain_db 为最终 LF MIMO 解在 cap_band 内对所有扬声器/输入列取最大的求解器 |W| 增益（dB，与 FixedHfLfOptimization::max_gain_db 同口径；受 Weights::lf_max_gain_db 约束）；lf_within_solver_cap 按 <= lf_max_gain_db_cap + 0.2 dB（lf_mimo 硬约束容差，+1e-9 数值余量）比较；hf_lanes_within_solver_cap 在所有 scale 有限、正且 <= 10^(cap/20)+1e-9 时为 true，hf_lane_scales_linear 为空时为 null（无 lane 可检查）";
+    let hf_lane_gain_margin_db: Vec<Option<f64>> = hf_lane_gain_db
+        .iter()
+        .map(|gain| gain.map(|gain_db| weights.hf_max_gain_db - gain_db))
+        .collect();
+    let hf_over_solver_cap_lanes: Vec<usize> = hf_lane_gain_db
+        .iter()
+        .enumerate()
+        .filter_map(|(lane, gain)| match gain {
+            Some(gain_db) if gain_db.is_finite() => {
+                if *gain_db > weights.hf_max_gain_db + 1e-9 {
+                    Some(lane)
+                } else {
+                    None
+                }
+            }
+            Some(_) => Some(lane),
+            None => None,
+        })
+        .collect();
+    let lf_mimo_gain_margin_db = outcome
+        .lf_max_gain_db
+        .map(|gain| weights.lf_max_gain_db + lf_cap_tolerance_db - gain);
+    let lf_over_solver_cap = lf_within_solver_cap.map(|within| !within);
+    let source_text = "来自 single_point_budget outcome：hf_lane_scales_linear 为 robust HF 目标在 1 kHz 归零的逐 HF 卫星 lane 绝对增益（顺序与 target_mapping.hf_lanes 及导出 ABI 的 HF lane 顺序一致；已乘入导出 HF FIR 系数与 lane 元数据；受 Weights::hf_max_gain_db 约束）；hf_lane_gain_db 为其 20*log10（scale 非正/非有限时为 null，与 lane 对齐）；hf_lane_gain_margin_db = hf_max_gain_db_cap - hf_lane_gain_db（正=余量，负=超出求解器上限，与 lane 对齐；gain 为 null 时 null）；hf_over_solver_cap_lanes 为 gain 非有限或 > hf_max_gain_db_cap + 1e-9 的 lane 下标列表；lf_mimo_max_gain_db 为最终 LF MIMO 解在 cap_band 内对所有扬声器/输入列取最大的求解器 |W| 增益（dB，与 FixedHfLfOptimization::max_gain_db 同口径；受 Weights::lf_max_gain_db 约束）；lf_within_solver_cap 按 <= lf_max_gain_db_cap + 0.2 dB（lf_mimo 硬约束容差，+1e-9 数值余量）比较；lf_mimo_gain_margin_db = lf_max_gain_db_cap + lf_cap_tolerance_db - lf_mimo_max_gain_db（正=余量，负=越界；无值时 null）；lf_over_solver_cap = !lf_within_solver_cap（无值时 null）；hf_lanes_within_solver_cap 在所有 scale 有限、正且 <= 10^(cap/20)+1e-9 时为 true，hf_lane_scales_linear 为空时为 null（无 lane 可检查）";
     let interpretation_text = "仅相对求解器增益上限（hf_max_gain_db / lf_max_gain_db）的滤波增益/余量披露：不是 SPL、驱动余量或声学余量的实测，不能证明扬声器/驱动不过载；不改变优化目标、候选排序或门控；不是 Dirac 合格判定；合成/模型预测（非实测）。";
     let hf_lane_gain_db_top = hf_lane_gain_db.clone();
     let gain_headroom_disclosure = json!({
@@ -1785,10 +1808,14 @@ pub(crate) fn design_budget_hybrid(
         "hf_lane_gain_db": hf_lane_gain_db,
         "hf_max_gain_db_cap": weights.hf_max_gain_db,
         "hf_lanes_within_solver_cap": hf_lanes_within_solver_cap,
+        "hf_lane_gain_margin_db": hf_lane_gain_margin_db,
+        "hf_over_solver_cap_lanes": hf_over_solver_cap_lanes,
         "lf_mimo_max_gain_db": outcome.lf_max_gain_db,
         "lf_max_gain_db_cap": weights.lf_max_gain_db,
         "lf_cap_tolerance_db": lf_cap_tolerance_db,
         "lf_within_solver_cap": lf_within_solver_cap,
+        "lf_mimo_gain_margin_db": lf_mimo_gain_margin_db,
+        "lf_over_solver_cap": lf_over_solver_cap,
         "source": source_text,
         "interpretation": interpretation_text,
     });

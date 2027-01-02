@@ -6202,7 +6202,24 @@ fn assert_gain_headroom_disclosure(design: &Value, expected_hf_lanes: usize) {
             (gain - expected_db).abs() <= 1e-9,
             "lane {lane} dB 增益 {gain} 必须等于 20log10({scale})={expected_db}"
         );
+        let margin = disclosure["hf_lane_gain_margin_db"]
+            .as_array()
+            .and_then(|m| m.get(lane))
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| {
+                panic!("lane {lane} hf_lane_gain_margin_db 必须是数值：{disclosure}")
+            });
+        assert!(
+            (margin - (18.0 - gain)).abs() <= 1e-9,
+            "lane {lane} 余量 {margin} 必须等于 hf_max_gain_db_cap - gain = {}",
+            18.0 - gain
+        );
     }
+    assert_eq!(
+        disclosure["hf_over_solver_cap_lanes"],
+        json!([]),
+        "所有 lane 在 HF 求解器上限内时越界 lane 列表必须为空：{disclosure}"
+    );
     assert_eq!(
         disclosure["hf_max_gain_db_cap"],
         json!(18.0),
@@ -6240,6 +6257,18 @@ fn assert_gain_headroom_disclosure(design: &Value, expected_hf_lanes: usize) {
         disclosure["lf_within_solver_cap"],
         json!(true),
         "最终 LF 解必须落在求解器上限 + 0.2 dB 内：{disclosure}"
+    );
+    let lf_margin = disclosure["lf_mimo_gain_margin_db"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("lf_mimo_gain_margin_db 必须是数值：{disclosure}"));
+    assert!(
+        (lf_margin - (24.2 - lf_gain)).abs() <= 1e-9 && lf_margin >= 0.0,
+        "LF MIMO 余量 {lf_margin} 必须等于 24 + 0.2 - {lf_gain} 且非负"
+    );
+    assert_eq!(
+        disclosure["lf_over_solver_cap"],
+        json!(false),
+        "上限内 LF 解 lf_over_solver_cap 必须为 false：{disclosure}"
     );
     let source = disclosure["source"]
         .as_str()
