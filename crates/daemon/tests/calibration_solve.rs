@@ -8229,6 +8229,10 @@ fn runtime_stage_delays_too_large_fails_structurally_with_minimum_required() {
         "失败信息必须让运行时阶段延迟的占用可审计：{error}"
     );
     assert!(
+        error.message().contains("200.02") && error.message().contains("9601"),
+        "失败信息的最小所需总延迟必须包含 200 ms 运行时阶段预留（9601 samples = 200.0208 ms）：{error}"
+    );
+    assert!(
         !project.path().join("plan/plan.bin").exists(),
         "运行时阶段预算不足不得写出假方案"
     );

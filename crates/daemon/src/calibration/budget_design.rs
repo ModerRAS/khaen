@@ -1329,18 +1329,12 @@ pub(crate) fn design_budget_hybrid(
             .max();
         let minimum_required_total_delay_ms =
             minimum_required_total_delay_samples.map(|samples| samples as f64 / fs * 1000.0);
-        let message = if let Some(insufficient) = last_insufficient {
+        let message = if last_insufficient.is_some() {
             fallback_notes.join("；")
                 + &format!(
                     "；最小所需总延迟 {:?} ms / {:?} samples，预算 {} ms 无法容纳",
-                    insufficient
-                        .budget
-                        .minimum_required_total_delay_ms
-                        .or(minimum_required_total_delay_ms),
-                    insufficient
-                        .budget
-                        .minimum_required_total_delay_samples
-                        .or(minimum_required_total_delay_samples),
+                    minimum_required_total_delay_ms,
+                    minimum_required_total_delay_samples,
                     request.total_latency_budget_ms
                 )
         } else {
