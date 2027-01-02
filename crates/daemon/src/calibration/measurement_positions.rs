@@ -562,6 +562,44 @@ fn layout_metadata_conflicts(positions: &[Value], layout: &Value) -> Vec<Value> 
     conflicts
 }
 
+/// 布局计划与已保存测点的覆盖统计：列出布局中已声明但尚未保存任何采集的测点（按布局顺序）。
+fn layout_coverage(layout: Option<&Value>, saved_positions: &[Value]) -> Value {
+    let Some(plan) = layout else {
+        return json!({
+            "declared_positions": 0,
+            "measured_declared_positions": 0,
+            "measured_positions": saved_positions.len(),
+            "unmeasured_positions": [],
+        });
+    };
+    let declared: Vec<&str> = plan
+        .get("positions")
+        .and_then(Value::as_array)
+        .map(|positions| {
+            positions
+                .iter()
+                .filter_map(|entry| entry.get("position_id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let measured: BTreeSet<&str> = saved_positions
+        .iter()
+        .filter_map(|position| position.get("position_id").and_then(Value::as_str))
+        .collect();
+    let unmeasured: Vec<&str> = declared
+        .iter()
+        .copied()
+        .filter(|position_id| !measured.contains(position_id))
+        .collect();
+    let measured_declared = declared.len() - unmeasured.len();
+    json!({
+        "declared_positions": declared.len(),
+        "measured_declared_positions": measured_declared,
+        "measured_positions": saved_positions.len(),
+        "unmeasured_positions": unmeasured,
+    })
+}
+
 fn layout_plan_path(project_dir: &Path) -> std::path::PathBuf {
     project_dir
         .join(PROJECT_MEASUREMENT_DIR)
@@ -1742,6 +1780,7 @@ fn build_positions_response(
         .join(PROJECT_MEASUREMENT_INDEX);
     if !index_path.is_file() {
         if let Some(layout) = layout {
+            let coverage = layout_coverage(Some(&layout), &[]);
             return Ok(json!({
                 "schema": MEASURE_POSITIONS_SCHEMA,
                 "project": project,
@@ -1754,6 +1793,7 @@ fn build_positions_response(
                     "checked_positions": 0,
                     "conflicts": [],
                 },
+                "layout_coverage": coverage,
             }));
         }
         return Err(measurement_not_found(&project, &index_path));
@@ -1829,9 +1869,11 @@ fn build_positions_response(
             })
         }
     };
+    let coverage = layout_coverage(layout.as_ref(), &saved_positions);
     if let Some(object) = body.as_object_mut() {
         object.insert("layout".to_string(), layout.unwrap_or(Value::Null));
         object.insert("layout_consistency".to_string(), layout_consistency);
+        object.insert("layout_coverage".to_string(), coverage);
     }
     Ok(body)
 }
@@ -2091,6 +2133,15 @@ mod tests {
         assert_eq!(conflicts.len(), 1, "只有 rear 与布局矛盾：{consistency}");
         assert_eq!(conflicts[0]["position_id"], json!("rear"));
         assert_eq!(conflicts[0]["fields"], json!(["label", "role", "weight"]));
+        assert_eq!(
+            body["layout_coverage"],
+            json!({
+                "declared_positions": 2,
+                "measured_declared_positions": 2,
+                "measured_positions": 2,
+                "unmeasured_positions": [],
+            })
+        );
         // 只读披露，不改写索引或布局计划。
         let stored: Value = serde_json::from_slice(
             &fs::read(
@@ -2139,6 +2190,15 @@ mod tests {
         assert_eq!(body["layout_consistency"]["status"], json!("consistent"));
         assert_eq!(body["layout_consistency"]["checked_positions"], json!(1));
         assert_eq!(body["layout_consistency"]["conflicts"], json!([]));
+        assert_eq!(
+            body["layout_coverage"],
+            json!({
+                "declared_positions": 1,
+                "measured_declared_positions": 1,
+                "measured_positions": 1,
+                "unmeasured_positions": [],
+            })
+        );
 
         let mut missing_plan = plan.clone();
         missing_plan["positions"][0]["position_id"] = json!("rear");
@@ -2155,6 +2215,15 @@ mod tests {
             body["layout_consistency"]["conflicts"],
             json!([{ "position_id": "front", "fields": ["missing_in_layout"] }])
         );
+        assert_eq!(
+            body["layout_coverage"],
+            json!({
+                "declared_positions": 1,
+                "measured_declared_positions": 0,
+                "measured_positions": 1,
+                "unmeasured_positions": ["rear"],
+            })
+        );
 
         fs::remove_file(&layout_path).expect("remove layout");
         let (status, body) = get_positions(&state, &[("project", "demo")]).await;
@@ -2162,6 +2231,15 @@ mod tests {
         assert_eq!(body["layout_consistency"]["status"], json!("no_layout"));
         assert_eq!(body["layout_consistency"]["checked_positions"], json!(0));
         assert_eq!(body["layout_consistency"]["conflicts"], json!([]));
+        assert_eq!(
+            body["layout_coverage"],
+            json!({
+                "declared_positions": 0,
+                "measured_declared_positions": 0,
+                "measured_positions": 1,
+                "unmeasured_positions": [],
+            })
+        );
     }
 
     async fn put_positions(
