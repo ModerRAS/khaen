@@ -56,7 +56,7 @@ const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报�
 const SUPPORT_FALLBACK_DISCLOSURE: &str = "support_fallback（支援声道退让与压力转移）：NOT_WIRED — 当前 daemon 预算设计路径不启用 withdrawable_support_lanes；dualrate-cal 的支援退出原型仅在低层设计器/hf_mixed_phase 中存在，且只做“退出不可行支援并重选共同 D_sys”。压力重分配与每箱音量/声压/驱动余量过载检查均未建模（pressure_redistribution_modeled=false、headroom_overload_check_modeled=false），因此不宣称满足退让后其他箱不过载且无新相位问题；本字段仅为能力披露，不改变优化/排序/预算/门控。";
 
 /// design.position_spread 的固定披露文本（跨测点模型预测指标聚合，用于看一致性，不是房间实测）。
-const POSITION_SPREAD_DISCLOSURE: &str = "position_spread：对 position_reports 中已成功的逐测点模型预测频带指标做跨测点聚合（count/min/max/mean/std，std 为总体标准差），用于观察皇帝位与其它 design / validation 测点的预测一致性（防单座过拟合/房间环境线索）；每个频带指标（复误差 rms_complex_err_db、幅度偏差 avg_mag_dev_mean_db、相位 RMS 误差 phase_rms_err_deg、空间标准差 spatial_std_mean_db）均分别给出全部/design/holdout 的 count/min/max/mean/std 统计，design 与 validation 分开/合计统计，validation 仅 post-hoc 不参与优化/排序/门控；单点仅 1 个测点时 std=0；全部为合成/模型预测，不是实测房间声学结论、不是测量不确定度、不是 Dirac 合格结论；不改变优化/候选排序/预算/门控。";
+const POSITION_SPREAD_DISCLOSURE: &str = "position_spread：对 position_reports 中已成功的逐测点模型预测频带指标做跨测点聚合（count/min/max/mean/std，std 为总体标准差），用于观察皇帝位与其它 design / validation 测点的预测一致性（防单座过拟合/房间环境线索）；每个频带指标（复误差 rms_complex_err_db、幅度偏差 avg_mag_dev_mean_db、相位 RMS 误差 phase_rms_err_deg、空间标准差 spatial_std_mean_db、群延迟 mean_group_delay_ms、群延迟 max_group_delay_ms）均分别给出全部/design/holdout 的 count/min/max/mean/std 统计，design 与 validation 分开/合计统计，validation 仅 post-hoc 不参与优化/排序/门控；单点仅 1 个测点时 std=0；全部为合成/模型预测，不是实测房间声学结论、不是测量不确定度、不是 Dirac 合格结论；群延迟统计来自同一模型预测频带响应，不是数字延迟预算或设备测量；不改变优化/候选排序/预算/门控。";
 
 #[derive(Default)]
 struct PositionBandSamples {
@@ -72,6 +72,12 @@ struct PositionBandSamples {
     spatial_all: Vec<f64>,
     spatial_design: Vec<f64>,
     spatial_holdout: Vec<f64>,
+    mean_group_delay_all: Vec<f64>,
+    mean_group_delay_design: Vec<f64>,
+    mean_group_delay_holdout: Vec<f64>,
+    max_group_delay_all: Vec<f64>,
+    max_group_delay_design: Vec<f64>,
+    max_group_delay_holdout: Vec<f64>,
 }
 
 /// 对 reports 的指定下标子集汇总最差峰前幅度/能量；最差位置下标映射回原 reports 下标。
@@ -1444,6 +1450,24 @@ pub(crate) fn design_budget_hybrid(
                                     entry.spatial_design.push(band.spatial_std_mean_db);
                                 }
                             }
+                            if band.mean_group_delay_ms.is_finite() {
+                                entry.mean_group_delay_all.push(band.mean_group_delay_ms);
+                                if is_holdout {
+                                    entry
+                                        .mean_group_delay_holdout
+                                        .push(band.mean_group_delay_ms);
+                                } else {
+                                    entry.mean_group_delay_design.push(band.mean_group_delay_ms);
+                                }
+                            }
+                            if band.max_group_delay_ms.is_finite() {
+                                entry.max_group_delay_all.push(band.max_group_delay_ms);
+                                if is_holdout {
+                                    entry.max_group_delay_holdout.push(band.max_group_delay_ms);
+                                } else {
+                                    entry.max_group_delay_design.push(band.max_group_delay_ms);
+                                }
+                            }
                         }
                         position_reports.push(json!({
                             "position_id": input.position_id,
@@ -1510,6 +1534,12 @@ pub(crate) fn design_budget_hybrid(
                     "spatial_std_mean_db": finite_values_stats(&samples.spatial_all),
                     "design_spatial_std_mean_db": finite_values_stats(&samples.spatial_design),
                     "holdout_spatial_std_mean_db": finite_values_stats(&samples.spatial_holdout),
+                    "mean_group_delay_ms": finite_values_stats(&samples.mean_group_delay_all),
+                    "design_mean_group_delay_ms": finite_values_stats(&samples.mean_group_delay_design),
+                    "holdout_mean_group_delay_ms": finite_values_stats(&samples.mean_group_delay_holdout),
+                    "max_group_delay_ms": finite_values_stats(&samples.max_group_delay_all),
+                    "design_max_group_delay_ms": finite_values_stats(&samples.max_group_delay_design),
+                    "holdout_max_group_delay_ms": finite_values_stats(&samples.max_group_delay_holdout),
                 })
             })
             .collect::<Vec<Value>>(),

@@ -6919,11 +6919,27 @@ fn assert_position_spread(
         "avg_mag_dev_mean_db",
         "phase_rms_err_deg",
         "spatial_std_mean_db",
+        "mean_group_delay_ms",
+        "max_group_delay_ms",
     ] {
         assert_eq!(
             full[metric]["count"],
             json!(expected_total),
             "{metric} 全部统计计数"
+        );
+        for field in ["min", "max", "mean", "std"] {
+            let value = full[metric][field]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{metric}.{field} 必须是有限数值：{}", full[metric]));
+            assert!(value.is_finite(), "{metric}.{field} 必须是有限数值");
+        }
+        assert!(
+            full[metric]["min"].as_f64().expect("min")
+                <= full[metric]["mean"].as_f64().expect("mean")
+                && full[metric]["mean"].as_f64().expect("mean")
+                    <= full[metric]["max"].as_f64().expect("max")
+                && full[metric]["std"].as_f64().expect("std") >= 0.0,
+            "{metric} 统计量必须满足 min <= mean <= max 且 std >= 0"
         );
         assert_eq!(
             full[format!("design_{metric}")]["count"],
@@ -6948,6 +6964,9 @@ fn assert_position_spread(
         .expect("position_spread_disclosure 必须是字符串");
     assert!(
         disclosure.contains("模型预测")
+            && disclosure.contains("群延迟")
+            && disclosure.contains("mean_group_delay_ms")
+            && disclosure.contains("max_group_delay_ms")
             && disclosure.contains("不是实测")
             && disclosure.contains("不是 Dirac 合格结论")
             && disclosure.contains("不改变优化/候选排序/预算/门控"),
