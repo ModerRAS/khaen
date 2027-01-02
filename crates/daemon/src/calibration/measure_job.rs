@@ -1404,15 +1404,19 @@ impl MeasureJobBackend {
         self.validate_probe_budget()?;
         let project = self.project()?;
         let project_dir = self.project_dir(&project);
-        super::measurement_positions::validate_measurement_position(
-            &project_dir,
-            &project,
-            self.inputs.position_id.as_deref(),
-            self.inputs.position_role.as_deref(),
-            self.inputs.position_label.as_deref(),
-            self.inputs.position_weight,
-        )
-        .map_err(|error| StageFailure::failed(E_MEASURE_INPUT, error.message()))?;
+        let (resolved_role, resolved_label, resolved_weight) =
+            super::measurement_positions::resolve_measurement_position_metadata(
+                &project_dir,
+                &project,
+                self.inputs.position_id.as_deref(),
+                self.inputs.position_role.as_deref(),
+                self.inputs.position_label.as_deref(),
+                self.inputs.position_weight,
+            )
+            .map_err(|error| StageFailure::failed(E_MEASURE_INPUT, error.message()))?;
+        self.inputs.position_role = resolved_role;
+        self.inputs.position_label = resolved_label;
+        self.inputs.position_weight = resolved_weight;
         let measurement_dir = self.measurement_dir(&project);
         fs::create_dir_all(&measurement_dir).map_err(|error| {
             StageFailure::failed(

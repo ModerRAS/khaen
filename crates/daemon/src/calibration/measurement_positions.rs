@@ -605,21 +605,26 @@ fn load_layout_plan(project_dir: &Path, project: &str) -> Result<Option<Value>, 
 }
 
 /// `GET /api/calibration/measurement/positions?project=<id>`：列出已保存测点与布局计划。
-/// 当一个测量 job 声明了 position_id 且工程存在已保存布局时，要求该测点已在布局里声明，
-/// 且角色/标签/权重不与布局矛盾。没有布局的旧工程保持原有行为（不强制迁移）。
-pub fn validate_measurement_position(
+/// 解析测量 job 声明 position_id 时的最终落盘元数据（role, label, weight）：
+/// - 工程存在已保存布局且声明了 position_id：该测点必须已在布局声明；显式给出的 role/label/weight
+///   不得与布局矛盾（400 原字段），省略的字段按布局计划规范化值补齐（label 去空白；布局 label=null 则保持
+///   None）；这样后续 capture/solve 不会因省略字段默认成 design/1.0 而与布局分叉。
+/// - 无布局计划或未声明 position_id：保持调用方原值，不强制迁移旧工程。
+pub type ResolvedPositionMetadata = (Option<String>, Option<String>, Option<f64>);
+
+pub fn resolve_measurement_position_metadata(
     project_dir: &Path,
     project: &str,
     position_id: Option<&str>,
     role: Option<&str>,
     label: Option<&str>,
     weight: Option<f64>,
-) -> Result<(), CalibrationError> {
+) -> Result<ResolvedPositionMetadata, CalibrationError> {
     let Some(position_id) = position_id else {
-        return Ok(());
+        return Ok((role.map(str::to_string), label.map(str::to_string), weight));
     };
     let Some(plan) = load_layout_plan(project_dir, project)? else {
-        return Ok(());
+        return Ok((role.map(str::to_string), label.map(str::to_string), weight));
     };
     let declared = plan["positions"]
         .as_array()
@@ -636,8 +641,11 @@ pub fn validate_measurement_position(
                 ),
             )
         })?;
+    let declared_role = declared["role"].as_str().unwrap_or("design");
+    let declared_label = declared["label"].as_str().map(str::trim);
+    let declared_weight = declared["weight"].as_f64().unwrap_or(1.0);
     if let Some(role) = role {
-        if declared["role"].as_str() != Some(role) {
+        if declared_role != role {
             return Err(CalibrationError::invalid_request(
                 "inputs.position_role",
                 format!(
@@ -648,7 +656,6 @@ pub fn validate_measurement_position(
         }
     }
     if let Some(label) = label {
-        let declared_label = declared["label"].as_str().map(str::trim);
         if declared_label != Some(label.trim()) {
             return Err(CalibrationError::invalid_request(
                 "inputs.position_label",
@@ -660,11 +667,7 @@ pub fn validate_measurement_position(
         }
     }
     if let Some(weight) = weight {
-        let declared_weight = declared["weight"].as_f64();
-        if declared_weight
-            .map(|value| (value - weight).abs() > 1e-9)
-            .unwrap_or(true)
-        {
+        if (declared_weight - weight).abs() > 1e-9 {
             return Err(CalibrationError::invalid_request(
                 "inputs.position_weight",
                 format!(
@@ -674,7 +677,24 @@ pub fn validate_measurement_position(
             ));
         }
     }
-    Ok(())
+    Ok((
+        Some(declared_role.to_string()),
+        declared_label.map(str::to_string),
+        Some(declared_weight),
+    ))
+}
+
+/// 兼容校验入口：只核对，不返回补齐后的元数据；新调用方应使用 [`resolve_measurement_position_metadata`]。
+pub fn validate_measurement_position(
+    project_dir: &Path,
+    project: &str,
+    position_id: Option<&str>,
+    role: Option<&str>,
+    label: Option<&str>,
+    weight: Option<f64>,
+) -> Result<(), CalibrationError> {
+    resolve_measurement_position_metadata(project_dir, project, position_id, role, label, weight)
+        .map(|_| ())
 }
 
 /// `GET /api/calibration/measurement/positions?project=<id>`：列出已保存测点与布局计划。
@@ -2791,6 +2811,125 @@ mod tests {
             remove_measurement_artifact(&directory, &root, "captures/dir.wav"),
             ArtifactRemoval::Rejected(_)
         ));
+    }
+
+    #[test]
+    fn resolve_measurement_position_metadata_fills_missing_fields_from_layout() {
+        let temp = TempDir::new("resolve-position");
+        let project_dir = project_root(temp.path(), "demo");
+        let layout_path = layout_plan_path(&project_dir);
+        fs::create_dir_all(layout_path.parent().expect("layout parent")).expect("measurement dir");
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "front", "label": "Front", "role": "validation", "weight": 0.75, "physical_point_id": "front"},
+                {"position_id": "bare", "label": null, "role": "design", "weight": 1.0, "physical_point_id": "bare"}
+            ]
+        });
+        fs::write(
+            &layout_path,
+            serde_json::to_vec_pretty(&plan).expect("plan json"),
+        )
+        .expect("write plan");
+        let resolved = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("front"),
+            None,
+            None,
+            None,
+        )
+        .expect("resolve missing fields");
+        assert_eq!(
+            resolved,
+            (
+                Some("validation".to_string()),
+                Some("Front".to_string()),
+                Some(0.75)
+            )
+        );
+        // 显式给出且仅空白差异的 label 仍按布局规范化值返回。
+        let matching = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("front"),
+            Some("validation"),
+            Some("  Front  "),
+            Some(0.75),
+        )
+        .expect("matching fields");
+        assert_eq!(matching.1, Some("Front".to_string()));
+        // 布局 label=null 且省略 label -> 保持 None；role/weight 按布局补齐。
+        let bare = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("bare"),
+            None,
+            None,
+            None,
+        )
+        .expect("bare position");
+        assert_eq!(bare, (Some("design".to_string()), None, Some(1.0)));
+        // 矛盾字段必须 400。
+        let error = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("front"),
+            Some("design"),
+            None,
+            None,
+        )
+        .expect_err("contradictory role must fail");
+        assert_eq!(error.code(), "invalid_request");
+        let error = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("front"),
+            None,
+            Some("Other"),
+            None,
+        )
+        .expect_err("contradictory label must fail");
+        assert_eq!(error.code(), "invalid_request");
+        let error = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("front"),
+            None,
+            None,
+            Some(0.5),
+        )
+        .expect_err("contradictory weight must fail");
+        assert_eq!(error.code(), "invalid_request");
+        let error = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("missing"),
+            None,
+            None,
+            None,
+        )
+        .expect_err("undeclared position must fail");
+        assert_eq!(error.code(), "invalid_request");
+        // 无布局计划：保持调用方原值，不强制迁移。
+        fs::remove_file(&layout_path).expect("remove layout");
+        let passthrough = resolve_measurement_position_metadata(
+            &project_dir,
+            "demo",
+            Some("front"),
+            Some("design"),
+            Some(" Custom "),
+            Some(1.25),
+        )
+        .expect("no layout passthrough");
+        assert_eq!(
+            passthrough,
+            (
+                Some("design".to_string()),
+                Some(" Custom ".to_string()),
+                Some(1.25)
+            )
+        );
     }
 
     #[test]
