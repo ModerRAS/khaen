@@ -112,6 +112,23 @@ fn finite_values_stats(values: &[f64]) -> Value {
     })
 }
 
+/// 返回线性增益 scale 非正/非有限或超过求解器 cap（含 +1e-9 数值余量）的 lane 下标。
+/// 与 `hf_lanes_within_solver_cap` 使用同一线性 cap 判定，避免 gain 为 null 时漏报。
+fn hf_lanes_exceeding_solver_cap(scales: &[f64], cap_db: f64) -> Vec<usize> {
+    let cap_linear = 10f64.powf(cap_db / 20.0);
+    scales
+        .iter()
+        .enumerate()
+        .filter_map(|(lane, scale)| {
+            if !scale.is_finite() || *scale <= 0.0 || *scale > cap_linear + 1e-9 {
+                Some(lane)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// design 顶层 `reference_position_definition` 的固定说明文本（display-only 标记口径，
 /// 不改权重策略、优化目标、候选排序或门控）。与 dualrate-cal `metrics::reference_position`
 /// 逐条对应：权重最大的 design 位置；并列取位置顺序最前者；全 0 权重取首个 design 位置；
@@ -1791,26 +1808,13 @@ pub(crate) fn design_budget_hybrid(
         .iter()
         .map(|gain| gain.map(|gain_db| weights.hf_max_gain_db - gain_db))
         .collect();
-    let hf_over_solver_cap_lanes: Vec<usize> = hf_lane_gain_db
-        .iter()
-        .enumerate()
-        .filter_map(|(lane, gain)| match gain {
-            Some(gain_db) if gain_db.is_finite() => {
-                if *gain_db > weights.hf_max_gain_db + 1e-9 {
-                    Some(lane)
-                } else {
-                    None
-                }
-            }
-            Some(_) => Some(lane),
-            None => None,
-        })
-        .collect();
+    let hf_over_solver_cap_lanes =
+        hf_lanes_exceeding_solver_cap(&hf_lane_scales_linear, weights.hf_max_gain_db);
     let lf_mimo_gain_margin_db = outcome
         .lf_max_gain_db
         .map(|gain| weights.lf_max_gain_db + lf_cap_tolerance_db - gain);
     let lf_over_solver_cap = lf_within_solver_cap.map(|within| !within);
-    let source_text = "来自 single_point_budget outcome：hf_lane_scales_linear 为 robust HF 目标在 1 kHz 归零的逐 HF 卫星 lane 绝对增益（顺序与 target_mapping.hf_lanes 及导出 ABI 的 HF lane 顺序一致；已乘入导出 HF FIR 系数与 lane 元数据；受 Weights::hf_max_gain_db 约束）；hf_lane_gain_db 为其 20*log10（scale 非正/非有限时为 null，与 lane 对齐）；hf_lane_gain_margin_db = hf_max_gain_db_cap - hf_lane_gain_db（正=余量，负=超出求解器上限，与 lane 对齐；gain 为 null 时 null）；hf_over_solver_cap_lanes 为 gain 非有限或 > hf_max_gain_db_cap + 1e-9 的 lane 下标列表；lf_mimo_max_gain_db 为最终 LF MIMO 解在 cap_band 内对所有扬声器/输入列取最大的求解器 |W| 增益（dB，与 FixedHfLfOptimization::max_gain_db 同口径；受 Weights::lf_max_gain_db 约束）；lf_within_solver_cap 按 <= lf_max_gain_db_cap + 0.2 dB（lf_mimo 硬约束容差，+1e-9 数值余量）比较；lf_mimo_gain_margin_db = lf_max_gain_db_cap + lf_cap_tolerance_db - lf_mimo_max_gain_db（正=余量，负=越界；无值时 null）；lf_over_solver_cap = !lf_within_solver_cap（无值时 null）；hf_lanes_within_solver_cap 在所有 scale 有限、正且 <= 10^(cap/20)+1e-9 时为 true，hf_lane_scales_linear 为空时为 null（无 lane 可检查）";
+    let source_text = "来自 single_point_budget outcome：hf_lane_scales_linear 为 robust HF 目标在 1 kHz 归零的逐 HF 卫星 lane 绝对增益（顺序与 target_mapping.hf_lanes 及导出 ABI 的 HF lane 顺序一致；已乘入导出 HF FIR 系数与 lane 元数据；受 Weights::hf_max_gain_db 约束）；hf_lane_gain_db 为其 20*log10（scale 非正/非有限时为 null，与 lane 对齐）；hf_lane_gain_margin_db = hf_max_gain_db_cap - hf_lane_gain_db（正=余量，负=超出求解器上限，与 lane 对齐；gain 为 null 时 null）；hf_over_solver_cap_lanes 为 scale 非正/非有限或 scale > 10^(hf_max_gain_db_cap/20)+1e-9 的 lane 下标列表（与 hf_lanes_within_solver_cap 同一判定；gain 为 null 的 lane 也会列入）；lf_mimo_max_gain_db 为最终 LF MIMO 解在 cap_band 内对所有扬声器/输入列取最大的求解器 |W| 增益（dB，与 FixedHfLfOptimization::max_gain_db 同口径；受 Weights::lf_max_gain_db 约束）；lf_within_solver_cap 按 <= lf_max_gain_db_cap + 0.2 dB（lf_mimo 硬约束容差，+1e-9 数值余量）比较；lf_mimo_gain_margin_db = lf_max_gain_db_cap + lf_cap_tolerance_db - lf_mimo_max_gain_db（正=余量，负=越界；无值时 null）；lf_over_solver_cap = !lf_within_solver_cap（无值时 null）；hf_lanes_within_solver_cap 在所有 scale 有限、正且 <= 10^(cap/20)+1e-9 时为 true，hf_lane_scales_linear 为空时为 null（无 lane 可检查）";
     let interpretation_text = "仅相对求解器增益上限（hf_max_gain_db / lf_max_gain_db）的滤波增益/余量披露：不是 SPL、驱动余量或声学余量的实测，不能证明扬声器/驱动不过载；不改变优化目标、候选排序或门控；不是 Dirac 合格判定；合成/模型预测（非实测）。";
     let hf_lane_gain_db_top = hf_lane_gain_db.clone();
     let gain_headroom_disclosure = json!({
@@ -2226,7 +2230,38 @@ pub(crate) fn design_budget_hybrid(
 
 #[cfg(test)]
 mod tests {
-    use super::{holdout_risk_json, HOLDOUT_RISK_ELEVATED_MAX_DB, HOLDOUT_RISK_LOW_MAX_DB};
+    use super::{
+        hf_lanes_exceeding_solver_cap, holdout_risk_json, HOLDOUT_RISK_ELEVATED_MAX_DB,
+        HOLDOUT_RISK_LOW_MAX_DB,
+    };
+
+    #[test]
+    fn hf_over_cap_lanes_include_invalid_scales_and_cap_boundary() {
+        let cap_db = 18.0;
+        let cap_linear = 10f64.powf(cap_db / 20.0);
+        let scales = [
+            1.0,
+            cap_linear,
+            cap_linear * 1.001,
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        assert_eq!(
+            hf_lanes_exceeding_solver_cap(&scales, cap_db),
+            vec![2, 3, 4, 5, 6],
+            "越界 lane 列表必须包含超 cap、0、负、NaN 与 Inf，cap 边界本身不越界"
+        );
+        assert_eq!(
+            hf_lanes_exceeding_solver_cap(&[0.5, 1.0], cap_db),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            hf_lanes_exceeding_solver_cap(&[], cap_db),
+            Vec::<usize>::new()
+        );
+    }
 
     #[test]
     fn holdout_risk_classifies_delta_and_missing_values() {
