@@ -404,14 +404,27 @@ impl Weights {
                 bail!("权重组 {name} 含非有限值或负值");
             }
         }
-        if self.lf_spatial_weight < 0.0
-            || self.hf_spatial_weight < 0.0
-            || self.joint_spatial_weight < 0.0
-        {
-            bail!("空间权重 μ 必须 >= 0");
+        for (name, value) in [
+            ("lf_spatial_weight", self.lf_spatial_weight),
+            ("hf_spatial_weight", self.hf_spatial_weight),
+            ("joint_spatial_weight", self.joint_spatial_weight),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                bail!("空间权重 {name} 必须为有限且 >= 0 的数，实际 {value}");
+            }
         }
-        if self.lf_reg < 0.0 || self.hf_reg < 0.0 {
-            bail!("正则化系数必须 >= 0");
+        for (name, value) in [("lf_reg", self.lf_reg), ("hf_reg", self.hf_reg)] {
+            if !value.is_finite() || value < 0.0 {
+                bail!("正则化系数 {name} 必须为有限且 >= 0 的数，实际 {value}");
+            }
+        }
+        for (name, value) in [
+            ("lf_max_gain_db", self.lf_max_gain_db),
+            ("hf_max_gain_db", self.hf_max_gain_db),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                bail!("增益上限 {name} 必须为有限正数，实际 {value}");
+            }
         }
         for (name, band) in [
             ("lf_cap_band", self.lf_cap_band),
@@ -988,6 +1001,38 @@ mod tests {
             freqs,
             fs: cfg.fs,
         }
+    }
+
+    #[test]
+    fn weights_reject_non_finite_or_non_positive_gain_and_regularization() {
+        let cfg = DualRateConfig::default();
+        for (name, mutate) in [
+            (
+                "lf_max_gain_db",
+                (|w: &mut Weights| w.lf_max_gain_db = f64::NAN) as fn(&mut Weights),
+            ),
+            ("hf_max_gain_db", |w| w.hf_max_gain_db = f64::INFINITY),
+            ("lf_max_gain_db_zero", |w| w.lf_max_gain_db = 0.0),
+            ("hf_max_gain_db_negative", |w| w.hf_max_gain_db = -1.0),
+            ("lf_spatial_weight", |w| w.lf_spatial_weight = f64::NAN),
+            ("hf_spatial_weight", |w| w.hf_spatial_weight = f64::INFINITY),
+            ("joint_spatial_weight", |w| w.joint_spatial_weight = -0.1),
+            ("lf_reg", |w| w.lf_reg = f64::NAN),
+            ("hf_reg", |w| w.hf_reg = -1.0),
+        ] {
+            let mut weights = Weights::default_for(&cfg);
+            mutate(&mut weights);
+            let error = weights
+                .validate(&cfg)
+                .expect_err("非法权重配置必须 fail-closed");
+            assert!(
+                error.to_string().contains("必须"),
+                "{name} 的错误信息必须指出约束：{error}"
+            );
+        }
+        Weights::default_for(&cfg)
+            .validate(&cfg)
+            .expect("默认权重必须合法");
     }
 
     #[test]
