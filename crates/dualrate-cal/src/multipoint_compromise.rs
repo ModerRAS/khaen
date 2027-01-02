@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::crossover::Crossover;
 use crate::joint::JointOptions;
 use crate::linalg::Cx;
-use crate::metrics::{band_indices, reference_position};
+use crate::metrics::{band_indices, reference_position, unwrap_phase};
 use crate::model::{
     input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse, Weights,
 };
@@ -68,6 +68,11 @@ pub struct PositionBandEvaluation {
     pub phase_rms_err_deg: f64,
     /// 该座位自身的复误差 RMS（dB）；含座位传播相位差，非参考位不用于折中代价。
     pub complex_rms_err_db: f64,
+    /// 该座位总响应全部卫星输入（HF lanes）的群延迟均值（ms）；与单点逐测点报告
+    /// `mean_group_delay_ms` 同口径（含 plant 传播/房间到达，不是数字延迟预算，不参与折中代价）。
+    pub mean_group_delay_ms: f64,
+    /// 同上群延迟最大值（ms）。
+    pub max_group_delay_ms: f64,
     /// 实际进入统计的（输入,频点）样本数。
     pub magnitude_samples: usize,
 }
@@ -138,6 +143,7 @@ fn validate_input_targets_for_positions(
 
 /// 逐座位评估核心（频点/目标已校验）：每个位置都按同一目标、同一频带和同一子通道范围计算。
 fn evaluate_positions_band_inner(
+    cfg: &DualRateConfig,
     plants: &PlantSet,
     total: &TotalResponse,
     idx: &[usize],
@@ -188,6 +194,36 @@ fn evaluate_positions_band_inner(
         } else {
             f64::NAN
         };
+        // 群延迟：该座位总响应、全部卫星输入（HF lanes）；与 metrics::BandMetrics 同口径
+        // （相位解缠后中心差分，Sub 输入不计入）。
+        let df = cfg.fs / cfg.nfft as f64;
+        let mut gd_sum = 0.0f64;
+        let mut gd_max = 0.0f64;
+        let mut gd_cnt = 0.0f64;
+        for i in 0..n_hf {
+            let phases: Vec<f64> = (0..total.freqs.len())
+                .map(|k| total.total[p][i][k].arg())
+                .collect();
+            let u = unwrap_phase(&phases);
+            for &k in idx {
+                if k == 0 || k + 1 >= total.freqs.len() {
+                    continue;
+                }
+                let dphi = (u[k + 1] - u[k - 1]) / (2.0 * df);
+                let gd_ms = -dphi / (2.0 * std::f64::consts::PI) * 1000.0;
+                gd_sum += gd_ms;
+                gd_cnt += 1.0;
+                if gd_ms > gd_max {
+                    gd_max = gd_ms;
+                }
+            }
+        }
+        let mean_group_delay_ms = if gd_cnt > 0.0 {
+            gd_sum / gd_cnt
+        } else {
+            f64::NAN
+        };
+        let max_group_delay_ms = if gd_cnt > 0.0 { gd_max } else { f64::NAN };
         out.push(PositionBandEvaluation {
             position_index: p,
             name: plants.positions[p].name.clone(),
@@ -203,6 +239,8 @@ fn evaluate_positions_band_inner(
                 f64::NAN
             },
             complex_rms_err_db,
+            mean_group_delay_ms,
+            max_group_delay_ms,
             magnitude_samples: mag_cnt,
         });
     }
@@ -219,7 +257,7 @@ pub fn evaluate_positions_band(
 ) -> Result<Vec<PositionBandEvaluation>> {
     let idx = validate_positions_band_inputs(cfg, plants, total, band_hz)?;
     let targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
-    evaluate_positions_band_inner(plants, total, &idx, &targets)
+    evaluate_positions_band_inner(cfg, plants, total, &idx, &targets)
 }
 
 /// 逐座位评估（显式逐输入目标）：`input_targets[i][k]` 为内容输入 `i` 在频点 `k` 的复目标。
@@ -235,7 +273,7 @@ pub fn evaluate_positions_band_with_input_targets(
 ) -> Result<Vec<PositionBandEvaluation>> {
     let idx = validate_positions_band_inputs(cfg, plants, total, band_hz)?;
     validate_input_targets_for_positions(cfg, plants, input_targets)?;
-    evaluate_positions_band_inner(plants, total, &idx, input_targets)
+    evaluate_positions_band_inner(cfg, plants, total, &idx, input_targets)
 }
 
 /// 折中代价的显式权重；不是通过/失败门槛，全部输出分量便于人工审阅。
@@ -4538,6 +4576,18 @@ mod tests {
         assert_eq!(report.reference_position, 0);
         assert_eq!(report.positions.len(), 3);
         assert!(report.positions[0].is_reference);
+        for p in &report.positions {
+            assert!(
+                p.mean_group_delay_ms.is_finite() && p.max_group_delay_ms.is_finite(),
+                "逐座位群延迟必须为有限值：{:?}",
+                p
+            );
+            assert!(
+                p.max_group_delay_ms >= p.mean_group_delay_ms - 1e-12,
+                "逐座位 max_group_delay_ms 必须不小于 mean_group_delay_ms：{:?}",
+                p
+            );
+        }
         assert!((report.positions[0].magnitude_mean_abs_dev_db).abs() < 1e-10);
         assert!((report.positions[1].magnitude_mean_abs_dev_db - 1.0).abs() < 1e-10);
         assert!((report.positions[2].magnitude_mean_abs_dev_db - 3.0).abs() < 1e-10);
@@ -6198,6 +6248,8 @@ mod automatic_pre_response_tests {
                     magnitude_mean_signed_dev_db: 0.0,
                     phase_rms_err_deg: 1.0,
                     complex_rms_err_db: -20.0,
+                    mean_group_delay_ms: 2.0,
+                    max_group_delay_ms: 2.5,
                     magnitude_samples: 10,
                 }],
                 reference_error_db: 0.0,

@@ -7308,6 +7308,8 @@ fn assert_multipoint_position_reports(design: &Value) {
             "magnitude_mean_signed_dev_db",
             "phase_rms_err_deg",
             "complex_rms_err_db",
+            "mean_group_delay_ms",
+            "max_group_delay_ms",
         ] {
             let value = pos[key].as_f64().unwrap_or_else(|| {
                 panic!("multipoint_compromise.positions[{idx}].{key} 必须为数值：{pos}")
@@ -7317,6 +7319,11 @@ fn assert_multipoint_position_reports(design: &Value) {
                 "multipoint_compromise.positions[{idx}].{key} 必须有限：{pos}"
             );
         }
+        assert!(
+            pos["max_group_delay_ms"].as_f64().expect("max_group_delay_ms")
+                >= pos["mean_group_delay_ms"].as_f64().expect("mean_group_delay_ms") - 1e-12,
+            "multipoint_compromise.positions[{idx}].max_group_delay_ms 必须不小于 mean_group_delay_ms：{pos}"
+        );
         assert!(
             pos["magnitude_samples"].as_u64().unwrap_or(0) > 0,
             "multipoint_compromise.positions[{idx}].magnitude_samples 必须 > 0：{pos}"
