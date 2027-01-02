@@ -7335,6 +7335,12 @@ fn assert_multipoint_position_reports(design: &Value) {
         "worst_other_error_db",
         "worst_other_excess_over_reference_db",
         "weighted_cost_db",
+        "reference_mean_group_delay_ms",
+        "reference_max_group_delay_ms",
+        "other_weighted_average_mean_group_delay_ms",
+        "other_weighted_average_max_group_delay_ms",
+        "worst_other_mean_group_delay_ms",
+        "worst_other_max_group_delay_ms",
     ] {
         let value = compromise[key]
             .as_f64()

@@ -493,6 +493,20 @@ pub struct MultipointCompromiseReport {
     /// 混合相位候选排序分值：`weighted_cost_db + weighted_phase_cost_deg / PHASE_SCORE_DEG_PER_DB`
     /// （越低越好；与设计器单点 lane 得分的幅度+相位/5 口径一致，仅候选比较，不是门槛/Dirac 认证）。
     pub weighted_total_score: f64,
+    /// 参考位群延迟均值（ms，逐座位 total response 全部卫星输入，含 plant 传播；仅披露）。
+    pub reference_mean_group_delay_ms: f64,
+    /// 参考位群延迟最大值（ms）。
+    pub reference_max_group_delay_ms: f64,
+    /// 非参考位按内部归一化权重加权平均的群延迟均值（ms）。
+    pub other_weighted_average_mean_group_delay_ms: f64,
+    /// 非参考位按内部归一化权重加权平均的群延迟最大值（ms）。
+    pub other_weighted_average_max_group_delay_ms: f64,
+    /// 最差非参考位群延迟均值（ms）及其位置下标。
+    pub worst_other_mean_group_delay_ms: f64,
+    pub worst_other_mean_group_delay_position: usize,
+    /// 最差非参考位群延迟最大值（ms）及其位置下标。
+    pub worst_other_max_group_delay_ms: f64,
+    pub worst_other_max_group_delay_position: usize,
 }
 
 /// 评估一份总响应的多座位折中（显式逐输入目标）；要求至少两个座位，单座位请走单点指标。
@@ -529,6 +543,14 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
     let mut other_phase_weighted_sum = 0.0f64;
     let mut worst_other_phase_error_deg = f64::NEG_INFINITY;
     let mut worst_other_phase_position = refp;
+    let reference_mean_group_delay_ms = positions[refp].mean_group_delay_ms;
+    let reference_max_group_delay_ms = positions[refp].max_group_delay_ms;
+    let mut other_mean_group_delay_weighted_sum = 0.0f64;
+    let mut other_max_group_delay_weighted_sum = 0.0f64;
+    let mut worst_other_mean_group_delay_ms = f64::NEG_INFINITY;
+    let mut worst_other_mean_group_delay_position = refp;
+    let mut worst_other_max_group_delay_ms = f64::NEG_INFINITY;
+    let mut worst_other_max_group_delay_position = refp;
     for p in &positions {
         if p.position_index == refp {
             continue;
@@ -544,6 +566,16 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
         if p.phase_rms_err_deg > worst_other_phase_error_deg {
             worst_other_phase_error_deg = p.phase_rms_err_deg;
             worst_other_phase_position = p.position_index;
+        }
+        other_mean_group_delay_weighted_sum += p.normalized_weight * p.mean_group_delay_ms;
+        other_max_group_delay_weighted_sum += p.normalized_weight * p.max_group_delay_ms;
+        if p.mean_group_delay_ms > worst_other_mean_group_delay_ms {
+            worst_other_mean_group_delay_ms = p.mean_group_delay_ms;
+            worst_other_mean_group_delay_position = p.position_index;
+        }
+        if p.max_group_delay_ms > worst_other_max_group_delay_ms {
+            worst_other_max_group_delay_ms = p.max_group_delay_ms;
+            worst_other_max_group_delay_position = p.position_index;
         }
     }
     ensure!(
@@ -562,6 +594,15 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
     ensure!(weighted_phase_cost_deg.is_finite(), "相位折中代价非有限");
     let weighted_total_score = weighted_cost_db + weighted_phase_cost_deg / PHASE_SCORE_DEG_PER_DB;
     ensure!(weighted_total_score.is_finite(), "幅度+相位折中总分非有限");
+    ensure!(
+        reference_mean_group_delay_ms.is_finite()
+            && reference_max_group_delay_ms.is_finite()
+            && other_mean_group_delay_weighted_sum.is_finite()
+            && other_max_group_delay_weighted_sum.is_finite()
+            && worst_other_mean_group_delay_ms.is_finite()
+            && worst_other_max_group_delay_ms.is_finite(),
+        "逐座位群延迟汇总出现非有限值"
+    );
     Ok(MultipointCompromiseReport {
         band_hz,
         reference_position: refp,
@@ -579,6 +620,16 @@ pub fn evaluate_multipoint_compromise_with_input_targets(
         worst_other_phase_position,
         weighted_phase_cost_deg,
         weighted_total_score,
+        reference_mean_group_delay_ms,
+        reference_max_group_delay_ms,
+        other_weighted_average_mean_group_delay_ms: other_mean_group_delay_weighted_sum
+            / other_weight_sum,
+        other_weighted_average_max_group_delay_ms: other_max_group_delay_weighted_sum
+            / other_weight_sum,
+        worst_other_mean_group_delay_ms,
+        worst_other_mean_group_delay_position,
+        worst_other_max_group_delay_ms,
+        worst_other_max_group_delay_position,
     })
 }
 
@@ -4588,6 +4639,41 @@ mod tests {
                 p
             );
         }
+        let ref_pos = &report.positions[report.reference_position];
+        assert_eq!(
+            report.reference_mean_group_delay_ms,
+            ref_pos.mean_group_delay_ms
+        );
+        assert_eq!(
+            report.reference_max_group_delay_ms,
+            ref_pos.max_group_delay_ms
+        );
+        for value in [
+            report.other_weighted_average_mean_group_delay_ms,
+            report.other_weighted_average_max_group_delay_ms,
+            report.worst_other_mean_group_delay_ms,
+            report.worst_other_max_group_delay_ms,
+        ] {
+            assert!(value.is_finite(), "顶层群延迟汇总必须有限：{report:?}");
+        }
+        let worst_mean_pos = &report.positions[report.worst_other_mean_group_delay_position];
+        assert_eq!(
+            report.worst_other_mean_group_delay_ms,
+            worst_mean_pos.mean_group_delay_ms
+        );
+        let worst_max_pos = &report.positions[report.worst_other_max_group_delay_position];
+        assert_eq!(
+            report.worst_other_max_group_delay_ms,
+            worst_max_pos.max_group_delay_ms
+        );
+        assert_ne!(
+            report.worst_other_mean_group_delay_position,
+            report.reference_position
+        );
+        assert_ne!(
+            report.worst_other_max_group_delay_position,
+            report.reference_position
+        );
         assert!((report.positions[0].magnitude_mean_abs_dev_db).abs() < 1e-10);
         assert!((report.positions[1].magnitude_mean_abs_dev_db - 1.0).abs() < 1e-10);
         assert!((report.positions[2].magnitude_mean_abs_dev_db - 3.0).abs() < 1e-10);
@@ -6264,6 +6350,14 @@ mod automatic_pre_response_tests {
                 worst_other_phase_position: 0,
                 weighted_phase_cost_deg: 0.0,
                 weighted_total_score: cost,
+                reference_mean_group_delay_ms: 2.0,
+                reference_max_group_delay_ms: 2.5,
+                other_weighted_average_mean_group_delay_ms: 2.0,
+                other_weighted_average_max_group_delay_ms: 2.5,
+                worst_other_mean_group_delay_ms: 2.0,
+                worst_other_mean_group_delay_position: 0,
+                worst_other_max_group_delay_ms: 2.5,
+                worst_other_max_group_delay_position: 0,
             },
             acoustic_audit: audit,
         }
