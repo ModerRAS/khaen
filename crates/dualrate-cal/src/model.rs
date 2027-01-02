@@ -194,7 +194,14 @@ impl PlantSet {
         if (self.fs - cfg.fs).abs() > 1e-9 {
             bail!("plant fs={} != cfg.fs={}", self.fs, cfg.fs);
         }
-        for p in &self.positions {
+        for (index, p) in self.positions.iter().enumerate() {
+            if !p.weight.is_finite() || p.weight < 0.0 {
+                bail!(
+                    "位置 {index}（{}）权重必须有限且非负，得到 {}",
+                    p.name,
+                    p.weight
+                );
+            }
             if p.h.len() != self.n_speakers {
                 bail!(
                     "位置 {} 的 h 行数 {} != S={}",
@@ -981,6 +988,27 @@ mod tests {
             freqs,
             fs: cfg.fs,
         }
+    }
+
+    #[test]
+    fn plant_positions_reject_non_finite_or_negative_weights() {
+        let cfg = DualRateConfig::default();
+        for (weight, label) in [(f64::NAN, "NaN"), (f64::INFINITY, "Inf"), (-0.1, "负数")] {
+            let mut plants = tiny_plants(&cfg);
+            plants.positions[0].weight = weight;
+            let error = plants
+                .validate(&cfg)
+                .expect_err("非法位置权重必须 fail-closed");
+            let text = error.to_string();
+            assert!(
+                text.contains("权重必须有限且非负"),
+                "{label} 权重错误信息必须指出有限非负要求：{text}"
+            );
+        }
+        let mut zero = tiny_plants(&cfg);
+        zero.positions[0].weight = 0.0;
+        zero.validate(&cfg)
+            .expect("全 0 位置权重按既有口径允许并等权归一化");
     }
 
     #[test]
