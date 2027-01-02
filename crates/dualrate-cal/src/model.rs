@@ -77,8 +77,8 @@ impl DualRateConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.fs <= 0.0 || self.lf_factor == 0 {
-            bail!("非法 fs/lf_factor");
+        if !self.fs.is_finite() || self.fs <= 0.0 || self.lf_factor == 0 {
+            bail!("非法 fs/lf_factor（fs 必须有限且 > 0）");
         }
         if !self.nfft.is_power_of_two() || self.nfft < 256 || self.nfft % self.lf_factor != 0 {
             bail!(
@@ -93,9 +93,9 @@ impl DualRateConfig {
         if fs_lf <= 0.0 {
             bail!("非法低频采样率");
         }
-        if self.fc_hz <= 0.0 || self.fc_hz >= fs_lf / 2.0 {
+        if !self.fc_hz.is_finite() || self.fc_hz <= 0.0 || self.fc_hz >= fs_lf / 2.0 {
             bail!(
-                "分频点 fc={} Hz 必须落在 (0, fs_lf/2={}) 内",
+                "分频点 fc={} Hz 必须为有限值且落在 (0, fs_lf/2={}) 内",
                 self.fc_hz,
                 fs_lf / 2.0
             );
@@ -442,8 +442,8 @@ impl Weights {
             ("lf_cap_band", self.lf_cap_band),
             ("hf_cap_band", self.hf_cap_band),
         ] {
-            if !(band.0 > 0.0 && band.1 > band.0) {
-                bail!("频带 {name} 非法: {:?}", band);
+            if !(band.0.is_finite() && band.1.is_finite() && band.0 > 0.0 && band.1 > band.0) {
+                bail!("频带 {name} 必须为有限值且 0 < lo < hi，得到 {:?}", band);
             }
         }
         Ok(())
@@ -1012,6 +1012,42 @@ mod tests {
             n_hf_speakers: 2,
             freqs,
             fs: cfg.fs,
+        }
+    }
+
+    #[test]
+    fn config_and_cap_bands_reject_non_finite_values() {
+        for (name, mutate) in [
+            (
+                "fs_nan",
+                (|c: &mut DualRateConfig| c.fs = f64::NAN) as fn(&mut DualRateConfig),
+            ),
+            ("fs_inf", |c| c.fs = f64::INFINITY),
+            ("fc_nan", |c| c.fc_hz = f64::NAN),
+            ("fc_inf", |c| c.fc_hz = f64::INFINITY),
+        ] {
+            let mut cfg = DualRateConfig::default();
+            mutate(&mut cfg);
+            let error = cfg.validate().expect_err("非法配置必须 fail-closed");
+            assert!(
+                error.to_string().contains("有限"),
+                "{name} 错误信息必须指出有限性要求：{error}"
+            );
+        }
+        DualRateConfig::default()
+            .validate()
+            .expect("默认配置必须合法");
+        for band in [(20.0, f64::INFINITY), (f64::NAN, 200.0)] {
+            let cfg = DualRateConfig::default();
+            let mut weights = Weights::default_for(&cfg);
+            weights.lf_cap_band = band;
+            let error = weights
+                .validate(&cfg)
+                .expect_err("非法 cap 频带必须 fail-closed");
+            assert!(
+                error.to_string().contains("有限值"),
+                "cap 频带错误信息必须指出有限值：{error}"
+            );
         }
     }
 
