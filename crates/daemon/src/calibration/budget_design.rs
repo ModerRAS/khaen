@@ -1995,6 +1995,7 @@ pub(crate) fn design_budget_hybrid(
                                     "limit_pre_energy_db": w.limit_pre_energy_db,
                                     "worst_pre_peak_exceeds_internal_limit": w.worst_pre_peak_exceeds_internal_limit,
                                     "worst_pre_energy_exceeds_internal_limit": w.worst_pre_energy_exceeds_internal_limit,
+                                    "worst_excess_db": w.worst_excess_db,
                                 }),
                                 None => Value::Null,
                             }
@@ -2042,6 +2043,7 @@ pub(crate) fn design_budget_hybrid(
                             "position_mode": position_mode,
                             "disclosure": POSITION_ACOUSTIC_RISK_DISCLOSURE,
                             "position_count": reports.len(),
+                            "worst_excess_db": worst.as_ref().map(|w| w.worst_excess_db),
                             "positions_within_internal_limit": positions_within,
                             "positions_exceeding_internal_limit": reports.len() - positions_within,
                             "design_within_internal_limit_position_count": design_within,

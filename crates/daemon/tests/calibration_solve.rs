@@ -7656,6 +7656,8 @@ fn assert_multipoint_position_reports(design: &Value) {
     let mut design_exceed_count = 0usize;
     let mut holdout_within_count = 0usize;
     let mut holdout_exceed_count = 0usize;
+    let mut design_max_excess = 0.0f64;
+    let mut holdout_max_excess = 0.0f64;
     for (id, _, _, _, optimization_role, _) in &expected {
         let item = all_risk_positions
             .iter()
@@ -7710,18 +7712,50 @@ fn assert_multipoint_position_reports(design: &Value) {
             within, expect_within,
             "within_internal_limit 与峰/能量内部线不一致"
         );
+        let expected_excess = (item["max_pre_peak_db"].as_f64().expect("max_pre_peak_db")
+            - item["limit_pre_peak_db"]
+                .as_f64()
+                .expect("limit_pre_peak_db"))
+        .max(
+            item["max_pre_energy_db"]
+                .as_f64()
+                .expect("max_pre_energy_db")
+                - item["limit_pre_energy_db"]
+                    .as_f64()
+                    .expect("limit_pre_energy_db"),
+        )
+        .max(0.0);
         if item["optimization_role"] == json!("validation_holdout") {
+            holdout_max_excess = holdout_max_excess.max(expected_excess);
             if within {
                 holdout_within_count += 1;
             } else {
                 holdout_exceed_count += 1;
             }
-        } else if within {
-            design_within_count += 1;
         } else {
-            design_exceed_count += 1;
+            design_max_excess = design_max_excess.max(expected_excess);
+            if within {
+                design_within_count += 1;
+            } else {
+                design_exceed_count += 1;
+            }
         }
     }
+    assert_eq!(
+        all_risk["worst_excess_db"],
+        json!(design_max_excess.max(holdout_max_excess)),
+        "position_acoustic_risk 顶层 worst_excess_db 必须等于全部测点最大超出量"
+    );
+    assert_eq!(
+        all_risk["design_worst"]["worst_excess_db"],
+        json!(design_max_excess),
+        "design_worst.worst_excess_db 必须等于 design 测点最大超出量"
+    );
+    assert_eq!(
+        all_risk["holdout_worst"]["worst_excess_db"],
+        json!(holdout_max_excess),
+        "holdout_worst.worst_excess_db 必须等于 holdout 测点最大超出量"
+    );
     assert_eq!(
         all_risk["positions_within_internal_limit"],
         json!(design_within_count + holdout_within_count)
