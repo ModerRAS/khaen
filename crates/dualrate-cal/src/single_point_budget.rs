@@ -4565,4 +4565,41 @@ mod tests {
             "错误信息必须说明长度不匹配：{msg}"
         );
     }
+
+    #[test]
+    fn multipoint_outer_refine_adopts_two_passes_on_80ms_fixture() {
+        let (cfg, xover, plants, target, weights) = multi_fixture();
+        let req = request_with(80.0, -40.0);
+        let baseline = design_single_point_budget(&plants, &cfg, &xover, &target, &weights, &req)
+            .expect("不启用外层迭代的基线设计必须有结果");
+        let refined = design_single_point_budget_with_hf_refine(
+            &plants, &cfg, &xover, &target, &weights, &req,
+        )
+        .expect("启用外层迭代的多点设计必须有结果");
+        assert_eq!(
+            refined.hf_refine_iterations, 2,
+            "80 ms 多点夹具应实际采用两次外层 HF/LF 迭代；notes={:?}",
+            refined.notes
+        );
+        assert!(
+            refined
+                .notes
+                .iter()
+                .any(|n| n.contains("第 2 次并采用（累计 2 次）")),
+            "notes 必须披露第 2 次采用及累计次数：{:?}",
+            refined.notes
+        );
+        let baseline_full = full_band_rms_complex_err_db(&baseline.system_metrics);
+        let refined_full = full_band_rms_complex_err_db(&refined.system_metrics);
+        assert!(
+            baseline_full.is_finite()
+                && refined_full.is_finite()
+                && refined_full <= baseline_full + 1e-9,
+            "两层守卫下 Full 25-16 kHz 加权 RMS 复误差不得劣化：{baseline_full} -> {refined_full}"
+        );
+        assert_ne!(
+            baseline.plan_bytes, refined.plan_bytes,
+            "采用两次外层迭代后导出的 plan_bytes 必须实际改变（真实 FIR/LF 产物变化）"
+        );
+    }
 }
