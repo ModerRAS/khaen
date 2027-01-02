@@ -51,7 +51,7 @@ const MULTIPOINT_COMPROMISE_DISCLOSURE: &str = "多点折中报告与多点候�
 /// design.multipoint_acoustic_risk 的固定披露文本（风险报告，不改优化/门控/资格）。
 const MULTIPOINT_ACOUSTIC_RISK_DISCLOSURE: &str = "多点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应（含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论）逐座位计算；每个 design 座位作为评估参考独立计算，各 HF 输入 lane 的峰前窗按角色使用（main 2 ms / support 5 ms；任一 Sub 15 ms），sub 输入使用 15 ms 窗（48 kHz 四舍五入 samples = 96 / 240 / 720，见 channels[].pre_window_samples 真值），基础 pre_window_samples 字段为 2 ms 默认；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出（sub 输入为 LF 汇总，不单独隔离某只超低音输出）；max_pre_peak_db/max_pre_energy_db 超出内部 -40 dB 仅作披露，不参与候选排序/预算/内部质量门/资格判断；单点路径为 null；顶层 multipoint_acoustic_risk_worst 是该报告（仅 design 测点）的最差峰前幅度/能量摘要，position 为报告内下标，-40 dB 仅内部披露；validation/holdout 的最差摘要见 position_acoustic_risk。";
 /// design.position_acoustic_risk（全测点含 validation/holdout）的固定披露文本。
-const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对；单点路径核对 single-point 单测点，多点路径覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；position_mode 标明 single_point/multipoint；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；design_worst 与 holdout_worst（另附各自 position_count，无该类测点或汇总失败为 null）分别仅汇总 design 与 validation/holdout 测点，内部字段同顶层摘要口径（position 下标为 position_acoustic_risk.positions 的下标）；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断。";
+const POSITION_ACOUSTIC_RISK_DISCLOSURE: &str = "全测点声学时域风险报告：由最终导出 LF/HF + plant IR 的模型预测时域响应逐测点核对；单点路径核对单测点（legacy 无 position_id 或仅 1 个 positioned design 测点，报告 position_id 分别为 single-point 或该测点 id），多点路径（位置数 > 1）覆盖全部 design + validation/holdout 测点（validation 仅 post-hoc 风险披露，不参与优化/候选排序/门控/资格）；position_mode 标明 single_point/multipoint；每个测点独立作为评估参考；HF lane 峰前窗按角色 main 2 ms / support 5 ms，sub 输入使用 15 ms（48 kHz 对应 96/240/720 samples，见 channels[].pre_window_samples 真值），channels[].role 标注各 lane 的 main/support/sub 角色；每个输入声道为总输出响应（HF 输入=LF 汇总+对应 HF；sub 输入=LF 支路汇总），未按单只扬声器隔离输出；worst_pre_peak_db / worst_pre_energy_db 为全部测点全部输入声道的最大峰前风险及对应 position_id/input/role 摘要，exceeds_internal_limit 仅按 -40 dB 内部工程线比较、仅披露；design_worst 与 holdout_worst（另附各自 position_count，无该类测点或汇总失败为 null）分别仅汇总 design 与 validation/holdout 测点，内部字段同顶层摘要口径（position 下标为 position_acoustic_risk.positions 的下标）；含 plant 传播/房间到达，不是数字延迟预算、不是实测、不是 Dirac 合格结论；-40 dB 内部阈值不参与候选排序/预算/内部质量门/资格判断。";
 /// design.support_fallback 的固定披露文本（能力缺口如实披露，不是优化/门控开关）。
 const SUPPORT_FALLBACK_DISCLOSURE: &str = "support_fallback（支援声道退让与压力转移）：NOT_WIRED — 当前 daemon 预算设计路径不启用 withdrawable_support_lanes；dualrate-cal 的支援退出原型仅在低层设计器/hf_mixed_phase 中存在，且只做“退出不可行支援并重选共同 D_sys”。压力重分配与每箱音量/声压/驱动余量过载检查均未建模（pressure_redistribution_modeled=false、headroom_overload_check_modeled=false），因此不宣称满足退让后其他箱不过载且无新相位问题；本字段仅为能力披露，不改变优化/排序/预算/门控。";
 
@@ -653,6 +653,8 @@ pub(crate) fn design_budget_hybrid(
         ));
     }
     let multipoint = !request.positions.is_empty();
+    // position_mode 按实际测量位置数区分：仅 1 个 positioned design 测点仍属单点，不冒充多点。
+    let multi_position = request.positions.len() > 1;
     let mut channels: Vec<u16> = if multipoint {
         request.positions[0].irs_f32.keys().copied().collect()
     } else {
@@ -842,7 +844,7 @@ pub(crate) fn design_budget_hybrid(
     let mut validation_positions: Vec<Value> = Vec::new();
     // 逐座位响应报告输入：每个输入测点（design + validation，单点 1 条）各一份。
     let mut position_report_inputs: Vec<PositionReportInput> = Vec::new();
-    let position_mode = if multipoint {
+    let position_mode = if multi_position {
         "multipoint"
     } else {
         "single_point"
@@ -1665,18 +1667,32 @@ pub(crate) fn design_budget_hybrid(
         } else {
             "内部质量门未过：best-effort 交付，未达标项见 gate.failed_reasons / failed_lanes".to_string()
         },
-        if multipoint {
+        if multi_position {
             format!(
                 "多点预算设计：position_mode=multipoint，共 {position_count} 个测点；role=design 的 {} 个测点按权重进入优化 PlantSet 做加权稳健折中（权重来自分析 IR 的 position_weight），role=validation 的 {} 个测点只作 holdout、不参与优化也不进入 PlantSet；结论是固定架构与离散候选上的预测性折衷，不是 Dirac 合格结论，不是实测",
                 optimization_positions.len(),
                 validation_positions.len()
             )
+        } else if multipoint {
+            format!(
+                "单点预算设计：position_mode=single_point，仅由 1 个带 position_id 的 design 测点 IR 优化（position_id={:?}、label={:?}、weight={}），不冒充多点，不包含任何验证测点",
+                request.positions[0].position_id,
+                request.positions[0].label,
+                request.positions[0].weight
+            )
         } else {
             "单点预算设计：position_mode=single_point，仅由单测点 IR 优化（name=single-point、weight=1.0），不冒充多点，不包含任何验证测点".to_string()
         },
         "逐座位响应指标（position_reports）是用同一最终滤波包（FilterPackage 的 config/crossover/lf/hf/target）在各测点原始 IR 上做的模型预测：逐测点构造单位置 PlantSet（weight=1.0、同一扬声器顺序与 n_hf_speakers、pkg.config），经 total_response + evaluate_system_with_lane_and_sub_targets（提供逐 HF lane 分组目标时 HF 卫星输入逐 lane；提供逐 sub lane 分组目标时 sub 输入按各 sub 分组 S_j·C_LP；缺失的一侧保持单一系统目标 T / T·C_LP；两套 lane 目标都未提供时走 evaluate_system 旧路径）得到四频带 BandMetrics；不是实测、不是 Dirac 合格结论。非有限值（NaN/Inf）序列化为 null，不伪造数值".to_string(),
-        if multipoint {
+        if multi_position {
             "design 位置参与加权优化（权重仅用于 design 优化加权），validation 位置仅作 post-hoc holdout 评估、不参与优化；逐位置报告不做任何二次优化或调权；holdout_full_rms_complex_err_db = validation 位置中 Full 25-16k 频带 rms_complex_err_db 的最大值（按频带名前缀 Full 匹配），design_full_rms_complex_err_db 同理针对 design 位置；无有效有限值时为 null".to_string()
+        } else if multipoint {
+            format!(
+                "单点（positioned）路径仅 1 条 position_report（position_id={:?}、label={:?}、optimization_role=design、weight={}），不存在 holdout 测点，holdout_full_rms_complex_err_db 为 null",
+                request.positions[0].position_id,
+                request.positions[0].label,
+                request.positions[0].weight
+            )
         } else {
             "单点路径仅 1 条 position_report（position_id/label=single-point、optimization_role=design、weight=1.0），不存在 holdout 测点，holdout_full_rms_complex_err_db 为 null".to_string()
         },

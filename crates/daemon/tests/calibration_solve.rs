@@ -380,6 +380,27 @@ fn write_multipoint_budget_measurement(project: &Path) {
     write_multipoint_budget_measurement_with_holdout_weight(project, 0.6);
 }
 
+/// 单点但带 position_id 的夹具（1 个 design 测点、2 个通道）；用于验证仍如实报 single_point。
+fn write_single_positioned_budget_measurement(project: &Path) {
+    let stimulus = stimulus();
+    let mut captures = Vec::new();
+    for (channel, (delay, gain)) in [(240, 0.5), (244, 0.48)].into_iter().enumerate() {
+        let ir = delta_ir(512, delay, gain);
+        let samples = synthetic_capture(&stimulus, &ir);
+        captures.push(write_position_capture(
+            project,
+            "main",
+            "Main seat",
+            "design",
+            0.75,
+            channel as u32,
+            &samples,
+        ));
+    }
+    write_measurement_index(project, captures);
+    seal_measurement_manifest(project);
+}
+
 // ---------------------------------------------------------------------------
 // 目标曲线（直接写工程 targets/ 下的落盘形状，等价于 POST /api/calibration/target-curves）
 // ---------------------------------------------------------------------------
@@ -9009,6 +9030,72 @@ fn budget_hybrid_missing_sub_group_curve_falls_back_to_single_target_for_sub() {
         design["met_gate"].is_boolean(),
         "design.met_gate 必须为布尔：{design}"
     );
+}
+
+/// 单点但带 position_id 的布局单点：预算设计必须仍报 single_point，不冒充多点。
+/// 合成夹具上的模型预测，不是实测、不是 Dirac 合格结论。
+#[test]
+fn budget_hybrid_single_positioned_capture_reports_single_point_not_multipoint() {
+    let project = TempProject::new("budget-hybrid-single-positioned-120");
+    write_single_positioned_budget_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let all_curve = default_curve_group(project.path(), "all", &layout);
+    let front_curve = default_curve_group(project.path(), "front", &layout);
+    let req = budget_request(
+        "demo",
+        curves(&[("all", &all_curve), ("front", &front_curve)]),
+        120.0,
+    );
+    let solution =
+        solve_project(project.path(), &req, &group).expect("single positioned budget solve");
+    let design = &solution.solution["design"];
+    assert_eq!(design["mode"], json!("budget_hybrid"), "{design}");
+    assert_eq!(
+        design["position_mode"],
+        json!("single_point"),
+        "仅 1 个带 position_id 的 design 测点必须报 single_point，不冒充多点：{design}"
+    );
+    assert_eq!(design["position_count"], json!(1), "{design}");
+    assert!(
+        design["multipoint_compromise"].is_null(),
+        "单测点不得生成多点折中报告：{design}"
+    );
+    assert!(
+        design["multipoint_acoustic_risk"].is_null(),
+        "单测点不得生成多点声学风险报告：{design}"
+    );
+    let position_risk = &design["position_acoustic_risk"];
+    assert_eq!(position_risk["position_mode"], json!("single_point"));
+    let risk_positions = position_risk["positions"]
+        .as_array()
+        .expect("position_acoustic_risk.positions");
+    assert_eq!(risk_positions.len(), 1);
+    assert_eq!(risk_positions[0]["position_id"], json!("main"));
+    assert_eq!(position_risk["design_worst_position_count"], json!(1));
+    assert!(position_risk["holdout_worst"].is_null());
+    let optimization = design["optimization_positions"]
+        .as_array()
+        .expect("optimization_positions");
+    assert_eq!(optimization.len(), 1);
+    assert_eq!(optimization[0]["id"], json!("main"));
+    assert_eq!(optimization[0]["weight"], json!(0.75));
+    assert!(design["validation_positions"]
+        .as_array()
+        .is_some_and(Vec::is_empty));
+    let reports = design["position_reports"]
+        .as_array()
+        .expect("position_reports");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["position_id"], json!("main"));
+    assert_eq!(reports[0]["weight"], json!(0.75));
+    assert_eq!(design["position_spread"]["positions_reported"], json!(1));
+    let disclosure = serde_json::to_string(&design["disclosure"]).expect("disclosure json");
+    assert!(
+        disclosure.contains("position_mode=single_point") && disclosure.contains("不冒充多点"),
+        "单点 positioned 披露必须明确 single_point 且不冒充多点：{disclosure}"
+    );
+    assert_support_fallback_disclosure(design);
 }
 
 /// 多点预算混合相位端到端：2 个 design 测点（权重 1.0/0.5）加权优化 + 1 个 validation
