@@ -1159,9 +1159,7 @@ fn design_single_point_budget_impl(
     if target.gain_db.iter().any(|gain| !gain.is_finite()) {
         bail!("目标曲线 target.gain_db 必须全为有限值");
     }
-    if (xover.fs - cfg.fs).abs() > 1e-9 {
-        bail!("xover.fs={} 与 cfg.fs={} 不一致", xover.fs, cfg.fs);
-    }
+    xover.validate(cfg.fs).context("校验分频器")?;
     if plants.positions.is_empty() {
         bail!("至少需要一个测量位置（PlantSet 为空）");
     }

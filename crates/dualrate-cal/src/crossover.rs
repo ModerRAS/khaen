@@ -5,6 +5,7 @@
 
 use std::f64::consts::PI;
 
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::linalg::Cx;
@@ -75,6 +76,40 @@ pub struct Crossover {
 }
 
 impl Crossover {
+    /// 校验分频器参数：采样率与期望一致、fc 有限且落在 (0, fs/2)、全部 biquad 系数有限。
+    /// 仅针对模型输入合法性，不改变 LR4 设计公式或数值。
+    pub fn validate(&self, expected_fs: f64) -> Result<()> {
+        if !expected_fs.is_finite() || expected_fs <= 0.0 {
+            bail!("期望采样率必须有限且 > 0，得到 {expected_fs}");
+        }
+        if !self.fs.is_finite() || (self.fs - expected_fs).abs() > 1e-9 {
+            bail!("xover.fs={} 与 cfg.fs={} 不一致", self.fs, expected_fs);
+        }
+        if !self.fc_hz.is_finite() || self.fc_hz <= 0.0 || self.fc_hz >= expected_fs / 2.0 {
+            bail!(
+                "xover.fc_hz={} 必须为有限值且落在 (0, fs/2={}) 内",
+                self.fc_hz,
+                expected_fs / 2.0
+            );
+        }
+        for (name, stages) in [("lp", &self.lp), ("hp", &self.hp)] {
+            for (index, bq) in stages.iter().enumerate() {
+                for (coef, value) in [
+                    ("b0", bq.b0),
+                    ("b1", bq.b1),
+                    ("b2", bq.b2),
+                    ("a1", bq.a1),
+                    ("a2", bq.a2),
+                ] {
+                    if !value.is_finite() {
+                        bail!("xover.{name}[{index}].{coef} 必须为有限值，得到 {value}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn lr4(fc_hz: f64, fs: f64) -> Self {
         let lp = butterworth2(fc_hz, fs, false);
         let hp = butterworth2(fc_hz, fs, true);
@@ -183,6 +218,43 @@ impl Crossover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_rejects_non_finite_or_out_of_range_crossover() {
+        let good = Crossover::lr4(200.0, 48_000.0);
+        good.validate(48_000.0).expect("合法 LR4 分频器通过校验");
+        let mut bad_fc = good.clone();
+        bad_fc.fc_hz = f64::NAN;
+        assert!(bad_fc
+            .validate(48_000.0)
+            .expect_err("NaN fc 必须拒绝")
+            .to_string()
+            .contains("fc_hz"));
+        let mut high_fc = good.clone();
+        high_fc.fc_hz = 24_000.0;
+        assert!(high_fc.validate(48_000.0).is_err());
+        let mut wrong_fs = good.clone();
+        wrong_fs.fs = 44_100.0;
+        assert!(wrong_fs
+            .validate(48_000.0)
+            .expect_err("采样率不一致必须拒绝")
+            .to_string()
+            .contains("不一致"));
+        let mut bad_coef = good.clone();
+        bad_coef.lp[0].b0 = f64::INFINITY;
+        assert!(bad_coef
+            .validate(48_000.0)
+            .expect_err("Inf biquad 必须拒绝")
+            .to_string()
+            .contains("lp[0].b0"));
+        let mut nan_coef = good.clone();
+        nan_coef.hp[1].a2 = f64::NAN;
+        assert!(nan_coef
+            .validate(48_000.0)
+            .expect_err("NaN biquad 必须拒绝")
+            .to_string()
+            .contains("hp[1].a2"));
+    }
 
     #[test]
     fn lr4_magnitude_phase_and_allpass_sum() {
