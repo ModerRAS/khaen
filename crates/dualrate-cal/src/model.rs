@@ -220,6 +220,18 @@ impl PlantSet {
                         bins
                     );
                 }
+                if let Some((bin, value)) = row
+                    .iter()
+                    .enumerate()
+                    .find(|(_, value)| !value.re.is_finite() || !value.im.is_finite())
+                {
+                    bail!(
+                        "位置 {index}（{}）扬声器 {s} 频点 {bin} 的 plant 复响应含非有限值（re={}, im={}）",
+                        p.name,
+                        value.re,
+                        value.im
+                    );
+                }
             }
         }
         Ok(())
@@ -1000,6 +1012,30 @@ mod tests {
             n_hf_speakers: 2,
             freqs,
             fs: cfg.fs,
+        }
+    }
+
+    #[test]
+    fn plant_positions_reject_non_finite_responses() {
+        let cfg = DualRateConfig::default();
+        for (value, label) in [
+            (Cx::new(f64::NAN, 0.0), "实部 NaN"),
+            (Cx::new(0.0, f64::INFINITY), "虚部 Inf"),
+        ] {
+            let mut plants = tiny_plants(&cfg);
+            plants.positions[0].h[0][0] = value;
+            let error = plants
+                .validate(&cfg)
+                .expect_err("非有限 plant 复响应必须 fail-closed");
+            let text = error.to_string();
+            assert!(
+                text.contains("plant 复响应含非有限值"),
+                "{label} 错误信息必须指出非有限值：{text}"
+            );
+            assert!(
+                text.contains("位置 0") && text.contains("扬声器 0") && text.contains("频点 0"),
+                "{label} 错误信息必须带位置/扬声器/频点：{text}"
+            );
         }
     }
 
