@@ -1405,6 +1405,9 @@ fn safe_measurement_artifact_path(artifact: &str) -> Option<PathBuf> {
 
 /// `PUT /api/calibration/measurement/positions?project=<id>`：校验并持久化测点布局计划。
 /// 单点 design-only 合法；validation/holdout 可选；同一物理点重复声明被拒绝。
+/// 若已保存测量索引，同名 position_id 的采集元数据（label/role/weight）按新布局同步写回；
+/// 未在布局中声明的已保存测点在 `layout_sync.unmatched_saved_positions` 列出且不改其采集；
+/// 先写布局计划、再写索引（索引写失败回滚布局并报错）；坏索引/工程不匹配 422 且不写盘。
 pub(crate) async fn put_measurement_positions(
     State(state): State<Arc<DaemonState>>,
     query: Result<Query<HashMap<String, String>>, QueryRejection>,
@@ -1441,19 +1444,174 @@ pub(crate) async fn put_measurement_positions(
                 ))
             })?;
         }
-        let bytes = serde_json::to_vec_pretty(&plan).map_err(|error| {
+        let plan_bytes = serde_json::to_vec_pretty(&plan).map_err(|error| {
             CalibrationError::internal(format!("cannot serialize layout plan: {error}"))
         })?;
-        super::store::write_atomic(&path, &bytes, 0o644).map_err(|error| {
+        // 与已保存采集同步：布局计划中同名 position_id 的 label/role/weight 写回 measurement.json
+        // 的匹配采集（null label 移除字段；role/weight 使用规范化值），未在布局中声明的已保存测点
+        // 不改采集、只在 layout_sync.unmatched_saved_positions 列出；无索引时不同步。
+        let index_path = project_dir
+            .join(PROJECT_MEASUREMENT_DIR)
+            .join(PROJECT_MEASUREMENT_INDEX);
+        let mut updated_captures = 0usize;
+        let mut unmatched_saved_positions: Vec<String> = Vec::new();
+        let mut updated_index_bytes: Option<Vec<u8>> = None;
+        if index_path.is_file() {
+            let index_bytes = fs::read(&index_path).map_err(|error| {
+                CalibrationError::internal(format!(
+                    "cannot read measurement index {}: {error}",
+                    index_path.display()
+                ))
+                .with_detail("project", json!(project))
+            })?;
+            let mut index_raw: Value = serde_json::from_slice(&index_bytes).map_err(|error| {
+                invalid_index(
+                    &project,
+                    &index_path,
+                    format!(
+                        "the measurement index at {} is not valid JSON: {error}",
+                        index_path.display()
+                    ),
+                )
+            })?;
+            let index = parse_measurement_index(&index_raw).map_err(|error| {
+                invalid_index(
+                    &project,
+                    &index_path,
+                    format!(
+                        "the measurement index at {} is invalid: {}",
+                        index_path.display(),
+                        error.message()
+                    ),
+                )
+            })?;
+            if index.project != project {
+                return Err(
+                    invalid_index(
+                        &project,
+                        &index_path,
+                        format!(
+                            "the measurement index belongs to project {:?}, but the request is for project {:?}",
+                            index.project, project
+                        ),
+                    )
+                    .with_detail("index_project", json!(index.project)),
+                );
+            }
+            let declared: HashMap<String, Value> = plan["positions"]
+                .as_array()
+                .map(|positions| {
+                    positions
+                        .iter()
+                        .filter_map(|entry| {
+                            entry
+                                .get("position_id")
+                                .and_then(Value::as_str)
+                                .map(|id| (id.to_string(), entry.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut unmatched: BTreeSet<String> = BTreeSet::new();
+            if let Some(captures) = index_raw.get_mut("captures").and_then(Value::as_array_mut) {
+                for capture in captures {
+                    let Some(object) = capture.as_object_mut() else {
+                        continue;
+                    };
+                    let Some(position_id) = object
+                        .get("position_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let Some(entry) = declared.get(&position_id) else {
+                        unmatched.insert(position_id);
+                        continue;
+                    };
+                    match entry.get("label").and_then(Value::as_str) {
+                        Some(label) => {
+                            object.insert("position_label".to_string(), json!(label));
+                        }
+                        None => {
+                            object.remove("position_label");
+                        }
+                    }
+                    if let Some(role) = entry.get("role").and_then(Value::as_str) {
+                        object.insert("position_role".to_string(), json!(role));
+                    }
+                    if let Some(weight) = entry.get("weight").and_then(Value::as_f64) {
+                        object.insert("position_weight".to_string(), json!(weight));
+                    }
+                    updated_captures += 1;
+                }
+            }
+            unmatched_saved_positions = unmatched.into_iter().collect();
+            if updated_captures > 0 {
+                parse_measurement_index(&index_raw).map_err(|error| {
+                    invalid_index(
+                        &project,
+                        &index_path,
+                        format!("updated measurement index is invalid: {}", error.message()),
+                    )
+                })?;
+                updated_index_bytes =
+                    Some(serde_json::to_vec_pretty(&index_raw).map_err(|error| {
+                        CalibrationError::internal(format!(
+                            "cannot serialize updated measurement index: {error}"
+                        ))
+                    })?);
+            }
+        }
+        let previous_layout = if path.is_file() {
+            Some(fs::read(&path).map_err(|error| {
+                CalibrationError::internal(format!(
+                    "cannot read existing layout plan {}: {error}",
+                    path.display()
+                ))
+            })?)
+        } else {
+            None
+        };
+        super::store::write_atomic(&path, &plan_bytes, 0o644).map_err(|error| {
             CalibrationError::internal(format!(
                 "cannot write layout plan {}: {error}",
                 path.display()
             ))
         })?;
+        if let Some(index_bytes) = updated_index_bytes {
+            if let Err(error) = write_atomic(&index_path, &index_bytes, 0o600) {
+                let rollback = match &previous_layout {
+                    Some(previous) => write_atomic(&path, previous, 0o644),
+                    None => match fs::remove_file(&path) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(error),
+                    },
+                };
+                let message = match rollback {
+                    Ok(()) => format!(
+                        "cannot write synchronized measurement index {}: {error}; layout plan was rolled back",
+                        index_path.display()
+                    ),
+                    Err(rollback_error) => format!(
+                        "cannot write synchronized measurement index {}: {error}; rolling back layout plan also failed: {rollback_error}",
+                        index_path.display()
+                    ),
+                };
+                return Err(
+                    CalibrationError::internal(message).with_detail("project", json!(project))
+                );
+            }
+        }
         Ok(json!({
             "schema": LAYOUT_PLAN_SCHEMA,
             "project": project,
             "layout": plan,
+            "layout_sync": {
+                "updated_captures": updated_captures,
+                "unmatched_saved_positions": unmatched_saved_positions,
+            },
         }))
     })();
     match result {
@@ -1782,6 +1940,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_syncs_matching_measurement_metadata_and_reports_unmatched_saved_positions() {
+        let temp = TempDir::new("put-sync");
+        let state = test_state(temp.path());
+        let original = index(
+            "demo",
+            vec![
+                with_position(capture(0), "front", Some("Old"), Some("design"), Some(1.0)),
+                with_position(capture(1), "front", Some("Old"), Some("design"), Some(1.0)),
+                with_position(capture(2), "rear", Some("Rear"), Some("design"), Some(1.0)),
+                capture(3),
+            ],
+        );
+        write_index(temp.path(), "demo", &original);
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "layout_id": "living",
+            "positions": [
+                {"position_id": "front", "label": "Front Left", "role": "validation", "weight": 0.75, "physical_point_id": "front"},
+                {"position_id": "second", "label": "Second", "role": "design", "weight": 1.0, "physical_point_id": "second"}
+            ]
+        });
+        let (status, body) = put_positions(&state, &[("project", "demo")], &plan).await;
+        assert_eq!(status, StatusCode::OK, "put failed: {body}");
+        assert_eq!(body["layout_sync"]["updated_captures"], json!(2));
+        assert_eq!(
+            body["layout_sync"]["unmatched_saved_positions"],
+            json!(["rear"])
+        );
+        let measurement_dir = project_root(temp.path(), "demo").join(PROJECT_MEASUREMENT_DIR);
+        let stored: Value = serde_json::from_slice(
+            &fs::read(measurement_dir.join(PROJECT_MEASUREMENT_INDEX)).expect("read index"),
+        )
+        .expect("index json");
+        let captures = stored["captures"].as_array().expect("captures");
+        for (i, capture) in captures.iter().take(2).enumerate() {
+            assert_eq!(capture["position_label"], json!("Front Left"));
+            assert_eq!(capture["position_role"], json!("validation"));
+            assert_eq!(capture["position_weight"], json!(0.75));
+            assert_eq!(capture["artifact"], original["captures"][i]["artifact"]);
+        }
+        assert_eq!(captures[2], original["captures"][2]);
+        assert_eq!(captures[3], original["captures"][3]);
+        let stored_layout: Value = serde_json::from_slice(
+            &fs::read(layout_plan_path(&project_root(temp.path(), "demo"))).expect("read layout"),
+        )
+        .expect("layout json");
+        assert_eq!(stored_layout["positions"][0]["label"], json!("Front Left"));
+        assert_eq!(stored_layout["positions"][0]["role"], json!("validation"));
+        let (status, listing) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status, StatusCode::OK, "listing={listing}");
+        assert_eq!(listing["layout_consistency"]["status"], json!("conflicts"));
+        assert_eq!(
+            listing["layout_consistency"]["conflicts"],
+            json!([{ "position_id": "rear", "fields": ["missing_in_layout"] }])
+        );
+    }
+
+    #[tokio::test]
+    async fn put_rejects_corrupt_measurement_index_without_writing_layout() {
+        let temp = TempDir::new("put-corrupt-index");
+        let state = test_state(temp.path());
+        let measurement_dir = project_root(temp.path(), "demo").join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(&measurement_dir).expect("measurement dir");
+        fs::write(
+            measurement_dir.join(PROJECT_MEASUREMENT_INDEX),
+            b"{not json",
+        )
+        .expect("write corrupt index");
+        let layout_path = layout_plan_path(&project_root(temp.path(), "demo"));
+        let old_layout = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "old", "label": "Old", "role": "design", "weight": 1.0, "physical_point_id": "old"}
+            ]
+        });
+        let old_bytes = serde_json::to_vec_pretty(&old_layout).expect("old layout json");
+        fs::write(&layout_path, &old_bytes).expect("write old layout");
+        let plan = json!({
+            "schema": LAYOUT_PLAN_SCHEMA,
+            "positions": [
+                {"position_id": "front", "label": "Front", "role": "design", "weight": 1.0, "physical_point_id": "front"}
+            ]
+        });
+        let (status, body) = put_positions(&state, &[("project", "demo")], &plan).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "resp={body}");
+        assert_eq!(body["error"]["code"], json!(E_ANALYSIS_MEASUREMENT));
+        assert_eq!(fs::read(&layout_path).expect("layout bytes"), old_bytes);
+    }
+
+    #[tokio::test]
     async fn get_reports_layout_consistency_conflicts_without_changing_data() {
         let temp = TempDir::new("layout-consistency");
         let state = test_state(temp.path());
@@ -1894,6 +2142,26 @@ mod tests {
         assert_eq!(body["layout_consistency"]["status"], json!("no_layout"));
         assert_eq!(body["layout_consistency"]["checked_positions"], json!(0));
         assert_eq!(body["layout_consistency"]["conflicts"], json!([]));
+    }
+
+    async fn put_positions(
+        state: &Arc<DaemonState>,
+        params: &[(&str, &str)],
+        body: &Value,
+    ) -> (StatusCode, Value) {
+        let mut query = HashMap::new();
+        for (key, value) in params {
+            query.insert((*key).to_string(), (*value).to_string());
+        }
+        let bytes = Bytes::from(serde_json::to_vec(body).expect("put body json"));
+        let response =
+            put_measurement_positions(State(Arc::clone(state)), Ok(Query(query)), bytes).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("response body");
+        let body = serde_json::from_slice(&bytes).expect("response json");
+        (status, body)
     }
 
     async fn patch_positions(
